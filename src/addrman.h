@@ -169,7 +169,13 @@ static const int64_t ADDRMAN_TEST_WINDOW = 40*60; // 40 minutes
 //! Type of the ids that number the entries of CAddrMan internally: the keys of
 //! mapInfo and the values held in mapAddr, vRandom, vvNew, vvTried and
 //! m_tried_collisions. Ids are never written to peers.dat.
-using nid_type = int;
+//!
+//! Every new entry takes the next value of nIdCount, which only grows while
+//! the node runs; loading peers.dat starts it again from the number of
+//! entries. The type is 64 bits wide so that the counter cannot wrap and give
+//! one id to two entries (CVE-2024-52919, Bitcoin Core #30568). This makes
+//! vvNew and vvTried 640 KiB instead of 320 KiB.
+using nid_type = int64_t;
 
 /**
  * Stochastical (IP) address manager
