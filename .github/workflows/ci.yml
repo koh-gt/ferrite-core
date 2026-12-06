@@ -76,6 +76,7 @@ jobs:
             feature_coinbase_maturity.py feature_coinbase_maturity_activation.py \
             "feature_coinbase_maturity_activation.py --locked-in-windows=3" \
             feature_timewarp.py feature_timewarp_activation.py feature_timewarp_branches.py \
+            feature_softfork_upgrade.py feature_softfork_upgrade_compat.py \
             "wallet_import_rescan.py --legacy-wallet" wallet_inactive_hdchains.py
 
   gui:

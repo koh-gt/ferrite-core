@@ -226,6 +226,8 @@ BASE_SCRIPTS = [
     'feature_coinbase_maturity_activation.py',
     'feature_coinbase_maturity_activation.py --locked-in-windows=3',
     'feature_coinbase_maturity.py',
+    'feature_softfork_upgrade.py',
+    'feature_softfork_upgrade_compat.py',
     'rpc_preciousblock.py',
     'wallet_importprunedfunds.py',
     'wallet_importprunedfunds.py --descriptors',
