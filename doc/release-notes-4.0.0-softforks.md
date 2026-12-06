@@ -4,7 +4,9 @@
      - the estimated dates of blocks 1,250,000, 1,270,200, 1,300,000 and 1,320,200 ("Soft forks");
      - the count and the height of the census of witness version 2 outputs on mainnet ("P2MR outputs");
      - the testnet sentence ("Testnet and regtest"), if testnet gets start heights;
-     - the call to pools ("Mining"). -->
+     - the call to pools ("Mining");
+     - in doc/p2mr.md, the three testnet sentences (if testnet gets start heights) and the two links to this file,
+       which must point to the joined release notes. -->
 
 ### Soft forks
 v4.0.0 contains three soft forks. Miners switch each of them on by signalling with a version bit, as for the
@@ -81,6 +83,7 @@ points before block 1,250,000:
 * Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend. Use script trees of depth 1 or
   more: a tree with a single leaf (depth zero) can be spent by anyone who knows its leaf. Use a new P2MR address for
   every payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
+  `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
   a payment that spends it earlier is refused.
@@ -182,6 +185,8 @@ signature scheme, and P2MR does not protect a spend while it waits for confirmat
   * Further script rules, such as new signature schemes, would be separate soft forks, and none is scheduled. The
     leaves of a P2MR output are fixed when it is created: coins in a P2MR output made today would have to be moved
     again to use such a rule.
+
+  `doc/p2mr.md` has the details and a worked example.
 * **Which outputs.** Once `p2mr` is active, its rules apply to every output `OP_2 <32 bytes>` (witness version 2 with
   a 32-byte program), also to outputs created before activation: such an output can then be spent only by a valid
   P2MR spend. Until then anyone can spend these outputs.

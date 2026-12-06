@@ -221,6 +221,7 @@ BASE_SCRIPTS = [
     'feature_lockin_delay.py',
     'feature_lockin_delay_args.py',
     'feature_p2mr.py',
+    'feature_p2mr_guide.py',
     'wallet_p2mr.py --legacy-wallet',
     'wallet_p2mr.py --descriptors',
     'feature_coinbase_maturity_activation.py',

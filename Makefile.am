@@ -274,6 +274,9 @@ EXTRA_DIST += \
     test/functional \
     test/fuzz
 
+# test/functional/feature_p2mr_guide.py follows this guide.
+EXTRA_DIST += doc/p2mr.md
+
 EXTRA_DIST += \
     test/util/bitcoin-util-test.py \
     test/util/data/bitcoin-util-test.json \
