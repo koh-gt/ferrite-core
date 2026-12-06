@@ -65,7 +65,7 @@ jobs:
             mweb_mempool.py mweb_mining.py mweb_newpowvalidblock.py mweb_p2p.py mweb_p2p_large_block.py \
             mweb_p2p_mutated_block_submitblock.py mweb_p2p_mutated_block_unlinked_dup.py \
             mweb_p2p_mutated_compactblock.py mweb_pegout_all.py mweb_pre_activation_hogex_marker.py \
-            mweb_reorg.py mweb_wallet_basic.py mweb_weight.py mweb_wtxid_recentrejects.py \
+            mweb_reorg.py mweb_wallet_basic.py mweb_wallet_fee_share.py mweb_weight.py mweb_wtxid_recentrejects.py \
             feature_generated_config.py mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
