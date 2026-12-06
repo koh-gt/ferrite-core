@@ -582,7 +582,7 @@ bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
     // commit the bumped transaction
     if(!m_wallet->commitBumpTransaction(hash, std::move(mtx), errors, new_hash)) {
         QMessageBox::critical(nullptr, tr("Fee bump error"), tr("Could not commit transaction") + "<br />(" +
-            QString::fromStdString(errors[0].translated)+")");
+            (errors.size() ? QString::fromStdString(errors[0].translated) : "") +")");
         return false;
     }
     return true;

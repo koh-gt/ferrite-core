@@ -3567,6 +3567,13 @@ RPCHelpMan signrawtransactionwithwallet()
     };
 }
 
+//! The text of the first error of a failed fee bump. The fee bumper gives one with every failure; should a failure
+//! ever come without one, the call still fails with an error instead of reading past the end of the list.
+static std::string FirstFeeBumpError(const std::vector<bilingual_str>& errors)
+{
+    return errors.empty() ? std::string{"Unable to bump the fee"} : errors.front().original;
+}
+
 static RPCHelpMan bumpfee_helper(std::string method_name)
 {
     bool want_psbt = method_name == "psbtbumpfee";
@@ -3577,6 +3584,7 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
         + std::string(want_psbt ? "Returns a PSBT instead of creating and signing a new transaction.\n"
                                   "Only transparent (non-MWEB) coins are added: where the new fee would need MWEB coins, the call fails.\n" : "") +
         "An opt-in RBF transaction with the given txid must be in the wallet.\n"
+        "A transaction with an MWEB part, such as a peg-in or a peg-out, cannot be bumped.\n"
         "The command will pay the additional fee by reducing change outputs or adding inputs when necessary.\n"
         "It may add a new change output if one does not already exist.\n"
         "All inputs in the original transaction will be included in the replacement transaction.\n"
@@ -3693,19 +3701,19 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
     if (res != feebumper::Result::OK) {
         switch(res) {
             case feebumper::Result::INVALID_ADDRESS_OR_KEY:
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::INVALID_REQUEST:
-                throw JSONRPCError(RPC_INVALID_REQUEST, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_REQUEST, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::INVALID_PARAMETER:
-                throw JSONRPCError(RPC_INVALID_PARAMETER, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_PARAMETER, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::WALLET_ERROR:
-                throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
+                throw JSONRPCError(RPC_WALLET_ERROR, FirstFeeBumpError(errors));
                 break;
             default:
-                throw JSONRPCError(RPC_MISC_ERROR, errors[0].original);
+                throw JSONRPCError(RPC_MISC_ERROR, FirstFeeBumpError(errors));
                 break;
         }
     }
@@ -3721,7 +3729,7 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
 
         uint256 txid;
         if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
-            throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
+            throw JSONRPCError(RPC_WALLET_ERROR, FirstFeeBumpError(errors));
         }
 
         result.pushKV("txid", txid.GetHex());
