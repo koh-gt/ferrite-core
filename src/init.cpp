@@ -1921,7 +1921,7 @@ bool AppInitMain(const util::Ref& context, NodeContext& node, interfaces::BlockA
     // the warnings when it sets up its windows, after init.
     {
         LOCK(cs_main);
-        WarnAboutSoftForkUpgrade(::ChainActive().Tip(), chainparams.GetConsensus(), fHavePruned);
+        WarnAboutSoftForkUpgrade(::ChainActive().Tip(), chainman.BlockIndex(), chainparams.GetConsensus(), fHavePruned);
     }
 
     fs::path est_path = GetDataDir() / FEE_ESTIMATES_FILENAME;

@@ -15,11 +15,15 @@
  * nodes reject, and a miner on it loses its blocks, until the valid chain has more work or the operator
  * restarts with -reindex. The node cannot repair this cheaply, but it can know that it happened and say so.
  *
- * How it knows. ConnectBlock sets a status bit in the block index entry (BLOCK_CHECKED_*, chain.h) when it
- * accepts a block with the rule of a tracked deployment (p2mr, coinbasematurity) in force. An older version
- * keeps the bits it finds and sets none. At start, a block of the active chain at or above the activation
- * height without the bit was connected without the rule. The bit is also set when scripts were skipped for an
- * ancestor of the assumed-valid block: that is the trust -assumevalid means for every script rule.
+ * How it knows.
+ * - Rules that ConnectBlock checks (p2mr, coinbasematurity): ConnectBlock sets a status bit in the block index
+ *   entry (BLOCK_CHECKED_*, chain.h) when it accepts a block with the rule in force. An older version keeps
+ *   the bits it finds and sets none. At start, a block of the active chain at or above the activation height
+ *   without the bit was connected without the rule. The bit is also set when scripts were skipped for an
+ *   ancestor of the assumed-valid block: that is the trust -assumevalid means for every script rule.
+ * - The block time rules (timewarp) are checked when a header is stored, not in ConnectBlock, so no bit set
+ *   there can cover them. They need none: the stored headers hold everything the rule uses, so each one is
+ *   tested again. That finds the headers that break the rule, on any branch.
  *
  * What it does not cover. The mwebkernel soft fork of 3.3.0: versions 3.3.x connect blocks under it without a
  * bit, so a bit introduced now could not tell them from a version older than 3.3.0.
@@ -42,11 +46,13 @@
  * check. At every start the check walks the active chain from the tip down to each tracked rule's activation
  * height: about 0.25 microseconds per block and rule, measured on index entries scattered in memory as the load
  * of an index of mainnet size leaves them, so about 0.13 s per rule for each year of blocks since activation, and
- * nothing before activation.
+ * nothing before activation. The scan of the stored headers for the block time rules runs only where a network
+ * schedules them, which none of this release does (FindHeadersBelowTimeFloor).
  */
 
 #include <consensus/params.h>
 #include <sync.h>
+#include <uint256.h>
 #include <util/translation.h>
 #include <validation.h>
 
@@ -56,10 +62,16 @@
 
 /** What the check found for one deployment. */
 struct SoftForkUpgradeFinding {
+    enum class Kind {
+        UNCHECKED_BLOCKS,   //!< blocks of the active chain that were connected without the rule
+        HEADERS_BREAK_RULE, //!< stored headers that break the rule
+    };
     Consensus::DeploymentPos deployment{Consensus::MAX_VERSION_BITS_DEPLOYMENTS}; //!< set by the caller
-    int count{0};           //!< number of such blocks; findings with 0 are not reported
+    Kind kind{Kind::UNCHECKED_BLOCKS};
+    int count{0};           //!< number of such blocks or headers; findings with 0 are not reported
     int lowest_height{-1};  //!< height of the lowest one
-    int highest_height{-1}; //!< height of the highest one
+    int highest_height{-1}; //!< height of the highest one (UNCHECKED_BLOCKS)
+    uint256 lowest_hash;    //!< hash of the lowest one (HEADERS_BREAK_RULE; the smaller hash if two share a height)
 };
 
 /**
@@ -74,17 +86,32 @@ struct SoftForkUpgradeFinding {
 SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_height, uint32_t checked_bit) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
- * Run the check for the chain that ends at tip.
- * @param[in] tip      the tip of the active chain; nullptr (no chain loaded yet, as during -reindex and
- *                     -reindex-chainstate) gives an empty result
- * @param[in] params   the consensus parameters, with the deployment schedule
+ * Count the entries of the block index whose time is below the minimum the block time rules give for them
+ * (GetMinimumBlockTime of the parent), on any branch, with or without block data. Entries that are marked
+ * invalid are left out: the node never follows them. (At start every descendant of an entry marked invalid is
+ * marked too, by BlockManager::LoadBlockIndex.)
+ * Returns at once with an empty result when the timewarp deployment can never be active (every network of this
+ * release unless regtest's -vbparams sets it).
+ * @return deployment DEPLOYMENT_TIMEWARP, kind HEADERS_BREAK_RULE, count, lowest_height and lowest_hash
+ * Cost: one call of GetMinimumBlockTime per index entry (a median of 11 times, two ancestor lookups and one
+ * cached version bits state), 0.3 to 0.45 microseconds each on regtest. A release that schedules the block time
+ * rules must measure this scan of the whole index or restrict it to the active chain.
+ */
+SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/**
+ * Run both checks: the blocks of the chain that ends at tip, and every stored header.
+ * @param[in] tip          the tip of the active chain; nullptr (no chain loaded yet, as during -reindex and
+ *                         -reindex-chainstate) leaves out the check of the blocks
+ * @param[in] block_index  every stored entry, for the check of the headers
+ * @param[in] params       the consensus parameters, with the deployment schedule
  * @return one finding per affected deployment, in the order of Consensus::DeploymentPos; empty if there is
  *         nothing to report
  * Cost (the figures are in the file comment): per tracked deployment, one version bits lookup per window from
  * tip to the activation height (what getblockchaininfo does), then FindUncheckedBlocks from tip to the
- * activation height.
+ * activation height; then FindHeadersBelowTimeFloor.
  */
-std::vector<SoftForkUpgradeFinding> CheckSoftForkUpgrade(const CBlockIndex* tip, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+std::vector<SoftForkUpgradeFinding> CheckSoftForkUpgrade(const CBlockIndex* tip, const BlockMap& block_index, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** The log line for one finding (no newline). */
 std::string SoftForkUpgradeLogLine(const SoftForkUpgradeFinding& finding);
@@ -95,6 +122,6 @@ bilingual_str SoftForkUpgradeWarning(const std::vector<SoftForkUpgradeFinding>& 
 
 /** Called once by init after the chain tip is loaded: runs the check, logs the result and sets or clears the
  *  warning. pruned is whether block files have been pruned (fHavePruned). */
-void WarnAboutSoftForkUpgrade(const CBlockIndex* tip, const Consensus::Params& params, bool pruned) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+void WarnAboutSoftForkUpgrade(const CBlockIndex* tip, const BlockMap& block_index, const Consensus::Params& params, bool pruned) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 #endif // BITCOIN_SOFTFORK_UPGRADE_H

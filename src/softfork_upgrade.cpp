@@ -7,6 +7,7 @@
 
 #include <softfork_upgrade.h>
 
+#include <arith_uint256.h>
 #include <chain.h>
 #include <logging.h>
 #include <tinyformat.h>
@@ -60,6 +61,19 @@ std::string UncheckedBlocksLine(const std::string& name, const SoftForkUpgradeFi
                      "-reindex-chainstate, which cannot be used on a pruned node.",
                      name, finding.count, finding.lowest_height, finding.highest_height);
 }
+
+/** The log line for stored headers that break the rules of a deployment. */
+std::string HeadersLine(const std::string& name, const SoftForkUpgradeFinding& finding)
+{
+    if (finding.count == 1) {
+        return strprintf("Soft fork %s: 1 stored block header breaks its rules (%s at height %d). Only -reindex "
+                         "removes it: -reindex-chainstate does not check block headers.",
+                         name, finding.lowest_hash.GetHex(), finding.lowest_height);
+    }
+    return strprintf("Soft fork %s: %d stored block headers break its rules (the lowest is %s at height %d). Only "
+                     "-reindex removes them: -reindex-chainstate does not check block headers.",
+                     name, finding.count, finding.lowest_hash.GetHex(), finding.lowest_height);
+}
 } // namespace
 
 SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_height, uint32_t checked_bit)
@@ -78,7 +92,35 @@ SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_heig
     return finding;
 }
 
-std::vector<SoftForkUpgradeFinding> CheckSoftForkUpgrade(const CBlockIndex* tip, const Consensus::Params& params)
+SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    SoftForkUpgradeFinding finding;
+    finding.deployment = Consensus::DEPLOYMENT_TIMEWARP;
+    finding.kind = SoftForkUpgradeFinding::Kind::HEADERS_BREAK_RULE;
+    // Scheduled on no network of this release: without regtest's -vbparams there is nothing to find, and the scan
+    // of the whole index is not paid for.
+    if (params.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) return finding;
+    for (const auto& entry : block_index) {
+        const CBlockIndex* pindex = entry.second;
+        // The genesis block has no parent to be measured against; an entry marked invalid is never followed.
+        if (pindex->pprev == nullptr || !pindex->IsValid(BLOCK_VALID_TREE)) continue;
+        // GetMinimumBlockTime is where the rule is written; it applies the rule only where the deployment is
+        // active on the entry's own branch.
+        if (pindex->GetBlockTime() >= GetMinimumBlockTime(pindex->pprev, params)) continue;
+        ++finding.count;
+        // Keep the lowest by height, then by hash, so that the log line does not depend on the order of the map.
+        const bool lower = finding.count == 1 || pindex->nHeight < finding.lowest_height ||
+                           (pindex->nHeight == finding.lowest_height && UintToArith256(entry.first) < UintToArith256(finding.lowest_hash));
+        if (lower) {
+            finding.lowest_height = pindex->nHeight;
+            finding.lowest_hash = entry.first;
+        }
+    }
+    return finding;
+}
+
+std::vector<SoftForkUpgradeFinding> CheckSoftForkUpgrade(const CBlockIndex* tip, const BlockMap& block_index, const Consensus::Params& params)
 {
     AssertLockHeld(cs_main);
     std::vector<SoftForkUpgradeFinding> findings;
@@ -93,12 +135,20 @@ std::vector<SoftForkUpgradeFinding> CheckSoftForkUpgrade(const CBlockIndex* tip,
             findings.push_back(finding);
         }
     }
+    // The headers are checked also without a tip: -reindex-chainstate keeps them, and does not check them again.
+    const SoftForkUpgradeFinding headers = FindHeadersBelowTimeFloor(block_index, params);
+    if (headers.count > 0) findings.push_back(headers);
     return findings;
 }
 
 std::string SoftForkUpgradeLogLine(const SoftForkUpgradeFinding& finding)
 {
-    return UncheckedBlocksLine(DeploymentName(finding.deployment), finding);
+    const std::string name = DeploymentName(finding.deployment);
+    switch (finding.kind) {
+    case SoftForkUpgradeFinding::Kind::UNCHECKED_BLOCKS: return UncheckedBlocksLine(name, finding);
+    case SoftForkUpgradeFinding::Kind::HEADERS_BREAK_RULE: return HeadersLine(name, finding);
+    } // no default case, so the compiler can warn about missing cases
+    assert(false);
 }
 
 bilingual_str SoftForkUpgradeWarning(const std::vector<SoftForkUpgradeFinding>& findings, bool pruned)
@@ -116,10 +166,10 @@ bilingual_str SoftForkUpgradeWarning(const std::vector<SoftForkUpgradeFinding>& 
     return warning;
 }
 
-void WarnAboutSoftForkUpgrade(const CBlockIndex* tip, const Consensus::Params& params, bool pruned)
+void WarnAboutSoftForkUpgrade(const CBlockIndex* tip, const BlockMap& block_index, const Consensus::Params& params, bool pruned)
 {
     AssertLockHeld(cs_main);
-    const std::vector<SoftForkUpgradeFinding> findings = CheckSoftForkUpgrade(tip, params);
+    const std::vector<SoftForkUpgradeFinding> findings = CheckSoftForkUpgrade(tip, block_index, params);
     for (const SoftForkUpgradeFinding& finding : findings) {
         LogPrintf("%s\n", SoftForkUpgradeLogLine(finding));
     }

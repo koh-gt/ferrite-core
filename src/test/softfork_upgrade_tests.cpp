@@ -6,12 +6,14 @@
 // (softfork_upgrade.h): the status bits that ConnectBlock sets, the walk over the active chain, the texts and the
 // warning's place among the other warnings.
 
+#include <arith_uint256.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <clientversion.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
+#include <consensus/validation.h>
 #include <miner.h>
 #include <mw/models/block/Header.h>
 #include <pow.h>
@@ -23,6 +25,7 @@
 #include <test/util/setup_common.h>
 #include <txdb.h>
 #include <uint256.h>
+#include <util/time.h>
 #include <util/translation.h>
 #include <validation.h>
 #include <versionbits.h>
@@ -48,6 +51,8 @@ constexpr int SIGNALLED_ACTIVATION_HEIGHT{432};
 struct UpgradeChainSetup : public TestingSetup {
     explicit UpgradeChainSetup(const std::vector<const char*>& extra_args)
         : TestingSetup(CBaseChainParams::REGTEST, extra_args) {}
+
+    ~UpgradeChainSetup() { SetMockTime(0); }
 
     const CBlockIndex* Tip()
     {
@@ -82,22 +87,75 @@ struct UpgradeChainSetup : public TestingSetup {
         return block;
     }
 
+    void Solve(CBlockHeader& header)
+    {
+        while (!CheckProofOfWork(header.GetPoWHash(), header.nBits, Params().GetConsensus())) ++header.nNonce;
+    }
+
+    /** Whether the block was stored (connected or not). */
+    bool Process(const CBlock& block)
+    {
+        bool new_block{false};
+        Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, &new_block);
+        LOCK(cs_main);
+        const CBlockIndex* index = LookupBlockIndex(block.GetHash());
+        return index != nullptr && (index->nStatus & BLOCK_HAVE_DATA);
+    }
+
     /** Mine blocks on the tip until it is at this height; stops the test if one is not connected. */
     void MineTo(int height)
     {
         while (Tip()->nHeight < height) {
             CBlock block = Template();
-            while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, Params().GetConsensus())) ++block.nNonce;
-            bool new_block{false};
-            Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, &new_block);
+            Solve(block);
+            Process(block);
             BOOST_REQUIRE_MESSAGE(Tip()->GetBlockHash() == block.GetHash(), strprintf("block %d not connected", Tip()->nHeight + 1));
         }
+    }
+
+    /** A block on the tip from a template, stamped with the given time. */
+    CBlock BlockAt(int64_t time)
+    {
+        CBlock block = Template();
+        block.nTime = time;
+        {
+            LOCK(cs_main);
+            block.nBits = GetNextWorkRequired(::ChainActive().Tip(), &block, Params().GetConsensus());
+        }
+        Solve(block);
+        return block;
+    }
+
+    /** Mine one block on the tip with the given time; stops the test if it is not connected. */
+    void MineAt(int64_t time)
+    {
+        const CBlock block = BlockAt(time);
+        Process(block);
+        BOOST_REQUIRE_MESSAGE(Tip()->GetBlockHash() == block.GetHash(), strprintf("block %d not connected", Tip()->nHeight + 1));
+    }
+
+    /** Store a solved header on prev with the given time and a random merkle root, without its block; stops the
+     *  test if the header is refused. Returns its entry. */
+    CBlockIndex* StoreHeader(const CBlockIndex* prev, int64_t time)
+    {
+        CBlockHeader header;
+        header.nVersion = VERSIONBITS_TOP_BITS;
+        header.hashPrevBlock = prev->GetBlockHash();
+        header.hashMerkleRoot = InsecureRand256();
+        header.nTime = time;
+        header.nBits = GetNextWorkRequired(prev, &header, Params().GetConsensus());
+        Solve(header);
+        BlockValidationState state;
+        Assert(m_node.chainman)->ProcessNewBlockHeaders({header}, state, Params());
+        BOOST_REQUIRE_MESSAGE(state.IsValid(), state.ToString());
+        LOCK(cs_main);
+        return LookupBlockIndex(header.GetHash());
     }
 
     std::vector<SoftForkUpgradeFinding> Check(const CBlockIndex* tip)
     {
         LOCK(cs_main);
-        return CheckSoftForkUpgrade(tip, Params().GetConsensus());
+        return CheckSoftForkUpgrade(tip, m_node.chainman->BlockIndex(), Params().GetConsensus());
     }
 
     /** Write every changed block index entry (as at shutdown), then read the stored entries back: their status by
@@ -334,7 +392,7 @@ BOOST_AUTO_TEST_CASE(check_finds_what_another_version_connected)
         // The same chain with the default parameters, on which the deployment is never active: nothing.
         LOCK(cs_main);
         versionbitscache.Clear();
-        BOOST_CHECK(CheckSoftForkUpgrade(::ChainActive().Tip(), CreateChainParams(ArgsManager{}, CBaseChainParams::REGTEST)->GetConsensus()).empty());
+        BOOST_CHECK(CheckSoftForkUpgrade(::ChainActive().Tip(), setup.m_node.chainman->BlockIndex(), CreateChainParams(ArgsManager{}, CBaseChainParams::REGTEST)->GetConsensus()).empty());
         versionbitscache.Clear();
     }
 }
@@ -359,6 +417,86 @@ BOOST_AUTO_TEST_CASE(deployment_order_and_names)
     BOOST_CHECK_EQUAL(SoftForkUpgradeWarning(findings, false).original, WARNING_START + "p2mr, coinbasematurity" + WARNING_END);
     BOOST_CHECK(SoftForkUpgradeLogLine(findings[0]).rfind("Soft fork p2mr: 1 block of the active chain (height 3) was ", 0) == 0);
     BOOST_CHECK(SoftForkUpgradeLogLine(findings[1]).rfind("Soft fork coinbasematurity: 2 blocks of the active chain (heights 5 to 6) were ", 0) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(headers_below_time_floor)
+{
+    // A node with the default parameters, on which the block time rules are never active, stores headers as a
+    // version without the rules does. The check then looks at what it stored with the parameters of
+    // -vbparams=timewarp:-1:0.
+    UpgradeChainSetup setup({});
+    ArgsManager args;
+    args.ForceSetArg("-vbparams", "timewarp:-1:0");
+    const std::unique_ptr<const CChainParams> active_params = CreateChainParams(args, CBaseChainParams::REGTEST);
+    const Consensus::Params& active = active_params->GetConsensus();
+    const auto floor = [&active](const CBlockIndex* prev) {
+        LOCK(cs_main);
+        return GetMinimumBlockTime(prev, active);
+    };
+
+    const int64_t base = setup.Tip()->GetBlockTime();
+    SetMockTime(base + 100000);
+    // Blocks 1 to 23 one second apart. Below height 24 the rules do not apply, although each of these blocks is
+    // less than 480 seconds after the block 23 below it would be.
+    for (int height = 1; height <= 23; ++height) setup.MineAt(base + height);
+    BOOST_REQUIRE_LT(setup.Tip()->GetBlockTime(), setup.At(0)->GetBlockTime() + 480);
+    // Block 24 exactly at the floor: not counted.
+    setup.MineAt(floor(setup.Tip()));
+    BOOST_REQUIRE_EQUAL(setup.Tip()->GetBlockTime(), setup.At(1)->GetBlockTime() + 480);
+    // Block 25 one second below the floor, and a block 25 of a side branch two seconds below it, stored with its
+    // data: both counted.
+    const int64_t floor_25 = floor(setup.Tip());
+    const CBlock block_25 = setup.BlockAt(floor_25 - 1);
+    const CBlock side_25 = setup.BlockAt(floor_25 - 2);
+    BOOST_REQUIRE(setup.Process(block_25));
+    BOOST_REQUIRE(setup.Process(side_25));
+    BOOST_REQUIRE(setup.Tip()->GetBlockHash() == block_25.GetHash());
+    // Blocks 26 to 30 at the floor.
+    while (setup.Tip()->nHeight < 30) setup.MineAt(floor(setup.Tip()));
+    // A header without its block, on the tip, one second below the floor: counted.
+    CBlockIndex* header_31 = setup.StoreHeader(setup.Tip(), floor(setup.Tip()) - 1);
+    // Another header on the tip below the floor, with a child below its own floor, both marked invalid as the next
+    // start finds them after invalidateblock (the load marks every descendant of an entry marked invalid): not
+    // counted, since the node never follows them.
+    CBlockIndex* invalid_31 = setup.StoreHeader(setup.Tip(), floor(setup.Tip()) - 5);
+    CBlockIndex* child_32 = setup.StoreHeader(invalid_31, floor(invalid_31) - 1);
+    {
+        LOCK(cs_main);
+        invalid_31->nStatus |= BLOCK_FAILED_VALID;
+        child_32->nStatus |= BLOCK_FAILED_CHILD;
+    }
+    // Of the two at height 25, the one with the smaller hash is named.
+    const uint256 lowest_hash = UintToArith256(block_25.GetHash()) < UintToArith256(side_25.GetHash()) ? block_25.GetHash() : side_25.GetHash();
+
+    LOCK(cs_main);
+    const BlockMap& block_index = setup.m_node.chainman->BlockIndex();
+    // The version bits cache holds the states of one set of parameters; it is cleared around the use of others.
+    versionbitscache.Clear();
+    const SoftForkUpgradeFinding finding = FindHeadersBelowTimeFloor(block_index, active);
+    BOOST_CHECK_EQUAL(finding.deployment, Consensus::DEPLOYMENT_TIMEWARP);
+    BOOST_CHECK(finding.kind == SoftForkUpgradeFinding::Kind::HEADERS_BREAK_RULE);
+    BOOST_CHECK_EQUAL(finding.count, 3);
+    BOOST_CHECK_EQUAL(finding.lowest_height, 25);
+    BOOST_CHECK_EQUAL(finding.lowest_hash, lowest_hash);
+    // The same through CheckSoftForkUpgrade, with the tip and without one (as during -reindex-chainstate).
+    for (const CBlockIndex* tip : {static_cast<const CBlockIndex*>(::ChainActive().Tip()), static_cast<const CBlockIndex*>(nullptr)}) {
+        const std::vector<SoftForkUpgradeFinding> findings = CheckSoftForkUpgrade(tip, block_index, active);
+        BOOST_REQUIRE_EQUAL(findings.size(), 1U);
+        BOOST_CHECK_EQUAL(findings[0].count, 3);
+        BOOST_CHECK_EQUAL(SoftForkUpgradeLogLine(findings[0]),
+                          strprintf("Soft fork timewarp: 3 stored block headers break its rules (the lowest is %s at height "
+                                    "25). Only -reindex removes them: -reindex-chainstate does not check block headers.",
+                                    lowest_hash.GetHex()));
+    }
+    versionbitscache.Clear();
+
+    // With the default parameters the deployment is never active, and the index is not looked at: not even an entry
+    // whose time is not after the median of the 11 before it, which no version stores, is counted.
+    const uint32_t time_31 = header_31->nTime;
+    header_31->nTime = header_31->pprev->GetMedianTimePast();
+    BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, Params().GetConsensus()).count, 0);
+    BOOST_CHECK(CheckSoftForkUpgrade(::ChainActive().Tip(), block_index, Params().GetConsensus()).empty());
+    header_31->nTime = time_31;
 }
 
 BOOST_FIXTURE_TEST_CASE(texts, BasicTestingSetup)
@@ -393,6 +531,24 @@ BOOST_FIXTURE_TEST_CASE(texts, BasicTestingSetup)
                       "Soft fork p2mr: 1 block of the active chain (height 6) was connected without its rules and has not "
                       "been checked against them since. -reindex checks it again; so does -reindex-chainstate, which "
                       "cannot be used on a pruned node.");
+
+    // Headers that break the block time rules: the log line names the lowest one, and the warning is the same.
+    SoftForkUpgradeFinding headers = Finding(Consensus::DEPLOYMENT_TIMEWARP, 15, 136, -1);
+    headers.kind = SoftForkUpgradeFinding::Kind::HEADERS_BREAK_RULE;
+    headers.lowest_hash = uint256S("0x7a8b");
+    BOOST_CHECK_EQUAL(SoftForkUpgradeLogLine(headers),
+                      "Soft fork timewarp: 15 stored block headers break its rules (the lowest is "
+                      "0000000000000000000000000000000000000000000000000000000000007a8b at height 136). Only -reindex "
+                      "removes them: -reindex-chainstate does not check block headers.");
+    SoftForkUpgradeFinding one_header = headers;
+    one_header.count = 1;
+    BOOST_CHECK_EQUAL(SoftForkUpgradeLogLine(one_header),
+                      "Soft fork timewarp: 1 stored block header breaks its rules "
+                      "(0000000000000000000000000000000000000000000000000000000000007a8b at height 136). Only -reindex "
+                      "removes it: -reindex-chainstate does not check block headers.");
+    BOOST_CHECK_EQUAL(SoftForkUpgradeWarning({headers}, false).original, WARNING_START + "timewarp" + WARNING_END);
+    BOOST_CHECK_EQUAL(SoftForkUpgradeWarning({p2mr, maturity, headers}, true).original,
+                      WARNING_START + "p2mr, coinbasematurity, timewarp" + WARNING_END + PRUNED_SENTENCE);
 }
 
 BOOST_FIXTURE_TEST_CASE(warning_slot, BasicTestingSetup)
