@@ -53,3 +53,6 @@ LIPs implemented by Litecoin Core (up-to-date up to v0.21.3)
 * [`LIP003`](https://github.com/litecoin-project/lips/blob/master/lip-0003.mediawiki): Opt-in MimbleWimble through Extension Blocks.
 * [`LIP004`](https://github.com/litecoin-project/lips/blob/master/lip-0004.mediawiki): One sided MimbleWimble transactions without needing to build a transaction interactively with the receiving party. 
 * [`LIP006`](https://github.com/litecoin-project/lips/blob/c01068d06136fb21bf35fd6dac2977de60057714/LIP-0006.mediawiki): New p2p messages for supporting light-client syncing of MWEB components.
+
+BIPs implemented by Ferrite Core
+* [`BIP 360`](https://github.com/bitcoin/bips/blob/19f5a224ee7c11fbbb10d34e2ebc624b3368f402/bip-0360.mediawiki): Pay to Merkle Root (P2MR) outputs, as specified by version 0.12.1 of the BIP, are implemented as of **v4.0.0** as the `p2mr` soft fork, which miners signal for from block 1,300,000; it is not active before miners lock it in, and its rules apply from block 1,320,200 at the earliest.
