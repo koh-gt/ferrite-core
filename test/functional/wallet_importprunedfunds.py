@@ -18,6 +18,8 @@ class ImportPrunedFundsTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
+        # Lets the conflicting transaction of the last case replace the first one in the mempool.
+        self.extra_args = [['-mempoolreplacement=1'], []]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -124,6 +126,45 @@ class ImportPrunedFundsTest(BitcoinTestFramework):
 
         w1.removeprunedfunds(txnid3)
         assert not [tx for tx in w1.listtransactions(include_watchonly=True) if tx['txid'] == txnid3]
+
+        self.log.info("Test removeprunedfunds with conflicting transactions")
+        node = self.nodes[0]
+
+        # Create a transaction from a coin worth more than its payment (the wallet also holds the small coins above)
+        utxo = next(u for u in node.listunspent() if u["amount"] > 1)
+        addr = node.getnewaddress()
+        tx1_id = node.send(outputs=[{addr: 1}], options={'inputs': [utxo], 'replaceable': True})["txid"]
+        tx1_fee = node.gettransaction(tx1_id)["fee"]
+
+        # Create a conflicting tx with a larger fee (tx1_fee is negative)
+        output_value = utxo["amount"] + tx1_fee - Decimal("0.00001")
+        raw_tx2 = node.createrawtransaction(inputs=[utxo], outputs=[{addr: output_value}])
+        signed_tx2 = node.signrawtransactionwithwallet(raw_tx2)
+        tx2_id = node.sendrawtransaction(signed_tx2["hex"])
+        assert tx2_id != tx1_id
+
+        # Both txs should be in the wallet, tx2 replaced tx1 in mempool
+        assert tx1_id in [tx["txid"] for tx in node.listtransactions()]
+        assert tx2_id in [tx["txid"] for tx in node.listtransactions()]
+
+        # Remove the replaced tx from wallet
+        node.removeprunedfunds(tx1_id)
+
+        # The UTXO should still be considered spent (by tx2)
+        available_utxos = [(u["txid"], u["vout"]) for u in node.listunspent(minconf=0)]
+        assert (utxo["txid"], utxo["vout"]) not in available_utxos, "UTXO should still be spent by conflicting tx"
+
+        # Removing the replacement instead leaves the spend of the replaced tx, which comes first among the spends
+        # of the coin, so a fix that erased whichever spend comes first would fail here
+        utxo = next(u for u in node.listunspent() if u["amount"] > 1)
+        tx3_id = node.send(outputs=[{addr: 1}], options={'inputs': [utxo], 'replaceable': True})["txid"]
+        output_value = utxo["amount"] + node.gettransaction(tx3_id)["fee"] - Decimal("0.00001")
+        raw_tx4 = node.createrawtransaction(inputs=[utxo], outputs=[{addr: output_value}])
+        tx4_id = node.sendrawtransaction(node.signrawtransactionwithwallet(raw_tx4)["hex"])
+        node.removeprunedfunds(tx4_id)
+        available_utxos = [(u["txid"], u["vout"]) for u in node.listunspent(minconf=0)]
+        assert (utxo["txid"], utxo["vout"]) not in available_utxos, "UTXO should still be spent by the replaced tx"
+
 
 if __name__ == '__main__':
     ImportPrunedFundsTest().main()

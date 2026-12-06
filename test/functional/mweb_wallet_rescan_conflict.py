@@ -19,7 +19,8 @@ Six copies of a wallet, restored from its seed on a node that does not broadcast
 coins that the original holds as well; the original then spends one of them in a block. Of each three copies, one
 keeps its transaction, one abandons it, and one abandons it and sends again, so that two of its transactions spend
 the coins. Three copies follow the chain; the other three are not loaded when the block arrives, and catch up in
-the rescan that loading a wallet does.
+the rescan that loading a wallet does. removeprunedfunds of a copy's transactions then removes only their own spends:
+the coin that the block spent stays spent, without loading the wallet again.
 
 A transaction of a wallet that was abandoned and is mined all the same, unseen by the wallet's node, is confirmed,
 and no record of the block's spend is added for it. Where the wallet has both, a transaction that it learned while
@@ -246,6 +247,16 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         self.original.rescanblockchain()
         assert_equal(self.original.gettransaction(txid)['confirmations'], 1)
         self.check_copies(copies)
+
+        self.log.info("removeprunedfunds of a copy's transactions keeps the record of the block's spend of the same coin")
+        for name, wallet in copies.items():
+            spend_records = self.spend_records(wallet)
+            for stuck in self.stuck[name]:
+                wallet.removeprunedfunds(stuck)
+            entries = [entry['txid'] for entry in wallet.listwallettransactions()]
+            assert not set(self.stuck[name]) & set(entries)
+            assert_equal(self.spend_records(wallet), spend_records)
+            assert_equal(self.state(wallet), self.state(self.original))
 
         self.log.info("A copy spends its coins in a transaction that nodes accept")
         sent = copies['following_kept'].sendtoaddress(funder.getnewaddress(address_type='mweb'), Decimal('1.2'))

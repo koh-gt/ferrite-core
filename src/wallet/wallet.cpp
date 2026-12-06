@@ -3339,8 +3339,17 @@ DBErrors CWallet::ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256
             continue;
         }
         wtxOrdered.erase(it->second.m_it_wtxOrdered);
-        for (const auto& txin : it->second.GetInputs())
-            mapTxSpends.erase(txin.GetIndex());
+        // Erase only the removed entry's own spend of each input, transparent or MWEB. Another entry that spends the
+        // same coin, such as a conflicting transaction or the record of a spend that a block holds, keeps its spend.
+        for (const auto& txin : it->second.GetInputs()) {
+            auto range = mapTxSpends.equal_range(txin.GetIndex());
+            for (auto iter = range.first; iter != range.second; ++iter) {
+                if (iter->second == hash) {
+                    mapTxSpends.erase(iter);
+                    break;
+                }
+            }
+        }
         mapWallet.erase(it);
         NotifyTransactionChanged(this, hash, CT_DELETED);
     }
