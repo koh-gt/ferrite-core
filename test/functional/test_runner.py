@@ -165,6 +165,7 @@ BASE_SCRIPTS = [
     'rpc_psbt.py --descriptors',
     'rpc_psbt_prevout_index.py',
     'rpc_fundrawtransaction_mweb.py',
+    'rpc_rawtransaction_mweb.py',
     'rpc_users.py',
     'rpc_whitelist.py',
     'feature_proxy.py',
