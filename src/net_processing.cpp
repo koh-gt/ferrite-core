@@ -558,8 +558,23 @@ static void PushNodeVersion(CNode& pnode, CConnman& connman, int64_t nTime)
     }
 }
 
-// Returns a bool indicating whether we requested this block.
-// Also used if a block was /not/ received and timed out or started with another peer
+/**
+ * End the request for a block (mapBlocksInFlight holds at most one per block).
+ * Also used if a block was /not/ received and timed out or started with another peer.
+ *
+ * @param[in] hash       The block.
+ * @param[in] from_peer  A peer id ends the request only if that peer holds it;
+ *                       use it when a peer answers a request for the block.
+ *                       nullopt ends the request whichever peer holds it.
+ * @return  true if the block was requested (from any peer), false if not.
+ *
+ * Rule for nullopt: another peer's request for a block ends only when the
+ * block has connected. Code that ends other peers' requests because a copy
+ * of the block has arrived must ask CanClearOtherPeersRequests() first, as the
+ * compact-block handler does. PeerManager::BlockConnected() ends the request
+ * of every block that connects, and MarkBlockAsInFlight() uses nullopt to move
+ * a request to a new peer; neither needs to ask.
+ */
 static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
     if (itInFlight != mapBlocksInFlight.end()) {
@@ -587,6 +602,43 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
         return true;
     }
     return false;
+}
+
+/**
+ * Whether the requests for a block that are in flight to other peers may be
+ * cleared, now that a copy of the block from one peer has been processed.
+ *
+ * Only once the block has connected (BLOCK_VALID_SCRIPTS): then the copy has
+ * proved to be the block that the header commits to, and a different copy
+ * must not end the download of the real block. Bitcoin Core clears the
+ * requests as soon as the copy is stored with its transactions checked
+ * against the header (BLOCK_VALID_TRANSACTIONS). That is not enough here:
+ * part of a block's MWEB data can only be checked when the block connects,
+ * as the check needs the MWEB state of the parent block, and a copy whose
+ * MWEB data fails there is discarded while the block's index entry keeps
+ * BLOCK_VALID_TRANSACTIONS, because the block itself may still be valid.
+ *
+ * This guarantees that a copy which can be checked in full when it arrives,
+ * because the block's parent has connected, cannot end another peer's
+ * download of the block. It does not extend to a copy that is stored before
+ * its parent has connected and can only be checked later. A request that
+ * stays ends when its peer answers, when the block connects
+ * (PeerManager::BlockConnected()), or when the peer times out or disconnects.
+ *
+ * Every place that ends other peers' requests because a copy of the block has
+ * arrived must ask this function first.
+ *
+ * Cost: a test of index.nStatus, under cs_main, which the caller holds.
+ *
+ * @param[in] index  The block's index entry, after ProcessNewBlock() has
+ *                   processed the copy. The node must not have had the
+ *                   block's data before: a block that connected once and
+ *                   was pruned keeps BLOCK_VALID_SCRIPTS.
+ * @return  true if the requests to other peers may be cleared.
+ */
+static bool CanClearOtherPeersRequests(const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    return index.IsValid(BLOCK_VALID_SCRIPTS);
 }
 
 // returns false, still setting pit, if the block was already in flight from the same peer
@@ -1321,6 +1373,13 @@ void PeerManager::BlockConnected(const std::shared_ptr<const CBlock>& pblock, co
             m_txrequest.ForgetTxHash(ptx->GetHash());
             m_txrequest.ForgetTxHash(ptx->GetWitnessHash());
         }
+        // A block that has connected has proved its data, so no peer needs to
+        // send it any more: end the request for it, whichever peer holds it.
+        // A request can still be open here when it was kept while a copy of
+        // the block from another peer could not be checked yet (see
+        // CanClearOtherPeersRequests()); left open, it would get its peer
+        // disconnected at the download timeout for a block the node has.
+        MarkBlockAsReceived(pindex->GetBlockHash(), nullopt);
     }
 }
 
@@ -3840,7 +3899,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 mapBlockSource.erase(pblock->GetHash());
             }
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
-            if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS)) {
+            if (CanClearOtherPeersRequests(*pindex)) {
                 // Clear download state for this block, which is in
                 // process from some other peer.  We do this after calling
                 // ProcessNewBlock so that a malleated cmpctblock announcement
@@ -4973,7 +5032,7 @@ bool PeerManager::SendMessages(CNode* pto)
             pto->fDisconnect = true;
             return true;
         }
-        // In case there is a block that has been in flight from this peer for 2 + 0.5 * N times the block interval
+        // In case there is a block that has been in flight from this peer for 1 + 0.5 * N times the block interval
         // (with N the number of peers from which we're downloading validated blocks), disconnect due to timeout.
         // We compensate for other peers to prevent killing off peers due to our own downstream link
         // being saturated. We only count validated in-flight blocks so peers can't advertise non-existing block hashes
