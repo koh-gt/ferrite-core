@@ -46,7 +46,6 @@
 #include <QDataWidgetMapper>
 #include <QDir>
 #include <QPushButton>
-#include <QRegularExpression>
 #include <QSettings>
 #include <QTimer>
 #include <QTranslator>
@@ -801,7 +800,9 @@ void WalletTests::hintWhenHidden()
     OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
     const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
     QVERIFY(overview.shown("labelWatchHidden"));
-    QVERIFY(!overview.text("labelWatchHidden").contains(QRegularExpression("[0-9]")));
+    // The hint shows no amount: it holds no digit. (No QRegularExpression: the Qt of release builds has none.)
+    const QString hint{overview.text("labelWatchHidden")};
+    QVERIFY(std::none_of(hint.begin(), hint.end(), [](QChar c) { return c.isDigit(); }));
 
     // Each watch-only amount alone shows it; none does not.
     for (const interfaces::WalletBalances& one : {Balances(0, COIN, 0, 0), Balances(0, 0, COIN, 0), Balances(0, 0, 0, COIN)}) {
