@@ -60,7 +60,8 @@ static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 4 * 1000 * 1000;
  *  carry a whole MWEB block, which can take them over MAX_PROTOCOL_MESSAGE_LENGTH. */
 static const unsigned int MAX_BLOCK_MESSAGE_LENGTH = 32 * 1000 * 1000;
 /** Maximum total of the bytes received so far of the messages over MAX_PROTOCOL_MESSAGE_LENGTH that inbound peers
- *  are still sending (see LargeMessageBudget): room for four block messages of MAX_BLOCK_MESSAGE_LENGTH at once. */
+ *  without the noban permission are still sending (see LargeMessageBudget): room for four block messages of
+ *  MAX_BLOCK_MESSAGE_LENGTH at once. */
 static const uint64_t MAX_INBOUND_LARGE_MESSAGES_TOTAL = 128 * 1000 * 1000;
 /** Maximum length of the user agent string in `version` message */
 static const unsigned int MAX_SUBVERSION_LENGTH = 256;
@@ -196,7 +197,11 @@ enum class ConnectionType {
  * MAX_BLOCK_MESSAGE_LENGTH, far more than the MAX_PROTOCOL_MESSAGE_LENGTH of any other message, because a block with
  * MWEB data can be that large. The node keeps a message's payload in memory until the message is complete, so
  * without a shared limit every inbound peer could make it hold that much at the same time. CConnman gives one budget
- * to all inbound peers; outbound peers, which the node chooses itself, have none.
+ * to the inbound peers without the noban permission. Outbound peers, which the node chooses itself, and noban peers,
+ * which the operator trusts, have none: the budget never refuses them, and each of them can hold one message of up to
+ * MAX_BLOCK_MESSAGE_LENGTH outside it. noban is among the default permissions of -whitelist and -whitebind, so every
+ * entry without a permission list grants it, and every peer that connects through a whitelisted address (such as a
+ * local proxy's) gets it.
  *
  * What counts is what has arrived, never what a header announces: a peer holds nothing for announcing a large message,
  * and a peer that sends its message slowly holds only the bytes it has sent so far. So peers that are slow, or that
@@ -577,7 +582,8 @@ private:
     unsigned int nSendBufferMaxSize{0};
     unsigned int nReceiveFloodSize{0};
 
-    /** The bytes received so far of the large messages that inbound peers are still sending (see LargeMessageBudget). */
+    /** The bytes received so far of the large messages that inbound peers without the noban permission are still
+     *  sending (see LargeMessageBudget). */
     LargeMessageBudget m_inbound_large_messages{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
 
     std::vector<ListenSocket> vhListenSocket;
@@ -857,7 +863,7 @@ private:
     const CChainParams& m_chain_params;
     const NodeId m_node_id; // Only for logging
     const std::atomic_bool& m_handshake_complete; // once true, block messages may be longer than MAX_PROTOCOL_MESSAGE_LENGTH
-    // Counts the bytes of this peer's unfinished large message; nullptr for a peer that is not counted (outbound)
+    // Counts the bytes of this peer's unfinished large message; nullptr if the peer is not counted (outbound, noban)
     LargeMessageBudget* const m_large_message_budget;
     uint32_t m_large_message_counted{0}; // bytes of the current message counted in m_large_message_budget, or 0
     mutable CHash256 hasher;

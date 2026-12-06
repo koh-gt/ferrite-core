@@ -1202,7 +1202,10 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     }
 
     const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
-    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion, &m_inbound_large_messages);
+    // The operator trusts noban peers, as the node trusts the outbound peers it chooses: their large messages are not
+    // counted, so the budget never refuses them (see LargeMessageBudget)
+    LargeMessageBudget* const large_message_budget{NetPermissions::HasFlag(permissionFlags, PF_NOBAN) ? nullptr : &m_inbound_large_messages};
+    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion, large_message_budget);
     pnode->AddRef();
     pnode->m_permissionFlags = permissionFlags;
     // If this flag is present, the user probably expect that RPC and QT report it as whitelisted (backward compatibility)

@@ -22,7 +22,7 @@ MWEB block, may be up to 32 MB (MAX_BLOCK_MESSAGE_LENGTH). Check that:
   header announces: a peer whose next bytes would take the total over it is
   disconnected; a completed message and the message of a peer that has
   disconnected stop counting; messages up to 4 MB and messages from outbound
-  peers are not counted.
+  peers and from inbound peers with the noban permission are not counted.
 """
 
 import struct
@@ -34,7 +34,7 @@ from test_framework.messages import (
 )
 from test_framework.p2p import P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, p2p_port
 
 HEADER_SIZE = 24
 MAX_INBOUND_LARGE_MESSAGES_TOTAL = 128 * 1000 * 1000
@@ -84,6 +84,13 @@ class LargeMessagesTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+
+    def setup_network(self):
+        # Besides its usual port (the framework's bind=127.0.0.1), the node listens on a second port, where every peer
+        # gets the noban permission
+        self.noban_port = p2p_port(self.num_nodes)
+        self.extra_args = [['-whitebind=noban@127.0.0.1:{}'.format(self.noban_port)]]
+        self.setup_nodes()
 
     def run_test(self):
         self.test_before_handshake()
@@ -233,6 +240,15 @@ class LargeMessagesTest(BitcoinTestFramework):
         conn = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=0)
         with node.assert_debug_log(['ProcessMessages(block, {} bytes): Exception'.format(over_4mb)], unexpected_msgs=['HEADER ERROR', 'LARGE MESSAGES TOTAL']):
             conn.send_raw_message(junk_message(conn, b'block', over_4mb))
+            conn.sync_with_ping()
+
+        self.log.info("Nor are messages from inbound peers with the noban permission, even of 32 MB")
+        conn = node.add_p2p_connection(P2PInterface(), dstport=self.noban_port)
+        noban_peer_id = self.newest_peer_id()
+        assert 'noban' in [peer for peer in node.getpeerinfo() if peer['id'] == noban_peer_id][0]['permissions']
+        message = junk_message(conn, b'block', MAX_BLOCK_MESSAGE_LENGTH)
+        with node.assert_debug_log(['ProcessMessages(block, {} bytes): Exception'.format(MAX_BLOCK_MESSAGE_LENGTH)]):
+            self.send_accepted(conn, noban_peer_id, message)
             conn.sync_with_ping()
 
         self.log.info("A completed message stops counting")
