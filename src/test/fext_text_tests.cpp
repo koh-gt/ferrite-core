@@ -872,6 +872,40 @@ BOOST_AUTO_TEST_CASE(one_line)
     }
 }
 
+BOOST_AUTO_TEST_CASE(blank_text)
+{
+    // A message that shows nothing a reader can see is blank, and the list names it instead of showing an empty
+    // cell: white space of any kind, line breaks and direction marks draw nothing. One visible character, also one
+    // that DisplayMap put in place of a hidden one, makes it not blank.
+    const auto blank = [](const Text& text, size_t* spaces = nullptr) {
+        return fext::IsBlank(DisplayMap(text, DisplayMode::MULTI_LINE), spaces);
+    };
+    size_t spaces{99};
+    BOOST_CHECK(blank({}, &spaces));
+    BOOST_CHECK_EQUAL(spaces, 0U);
+    // The sample of 50 spaces and 5 ideographic spaces counts 55.
+    BOOST_CHECK(blank(Cat({Text(50, 0x20), Text(5, 0x3000)}), &spaces));
+    BOOST_CHECK_EQUAL(spaces, 55U);
+    // Line breaks of every form are not counted as spaces; a no-break space and a narrow no-break space are.
+    BOOST_CHECK(blank({0x0A, 0x0D, 0x0A, 0x2028, 0x2029, 0xA0, 0x202F}, &spaces));
+    BOOST_CHECK_EQUAL(spaces, 2U);
+    // A direction mark that DisplayMap keeps draws nothing.
+    BOOST_CHECK(blank({0x200F}, &spaces));
+    BOOST_CHECK_EQUAL(spaces, 0U);
+    // Format characters that are not default-ignorable are kept, and drawn: the Arabic number sign, the end of ayah.
+    BOOST_CHECK(!blank({0x0600}));
+    BOOST_CHECK(!blank({0x20, 0x06DD}));
+    // A tab and a lone CR show as their control pictures, and hidden characters as U+FFFD: all are seen.
+    BOOST_CHECK(!blank({0x20, 0x09}));
+    BOOST_CHECK(!blank({0x20, 0x0D}));
+    BOOST_CHECK(!blank({0x200B}));
+    BOOST_CHECK(!blank({0x2800, 0x20}));
+    BOOST_CHECK(!blank({0x3164}));
+    BOOST_CHECK(!blank(Ascii("  .  ")));
+    // On one line the line symbol is a character like any other, so ONE_LINE text with a line break is not blank.
+    BOOST_CHECK(!fext::IsBlank(DisplayMap({0x20, 0x0A}, DisplayMode::ONE_LINE)));
+}
+
 BOOST_AUTO_TEST_CASE(idempotent)
 {
     for (const Sample& sample : Samples()) {

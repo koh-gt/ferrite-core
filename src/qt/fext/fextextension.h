@@ -8,28 +8,54 @@
 #include <opreturn/options.h>
 #include <qt/guiextension.h>
 
+#include <memory>
+#include <vector>
+
+#include <QCoreApplication>
+#include <QPointer>
+
 #ifndef ENABLE_WALLET
 #error "ferrite-qt-fext is built only with the wallet"
 #endif
 
+class FextPage;
+class OptionsModel;
+class PlatformStyle;
+
 QT_BEGIN_NAMESPACE
+class QAction;
 class QSettings;
+class QStackedWidget;
 QT_END_NAMESPACE
 
 /**
- * What ferrite-qt-fext adds to the GUI of ferrite-qt. For now that is the start options of the OP_RETURN index,
- * which attachNode works out with the FEXT tab's stored choices and hands to the index that init has made, and the
- * program's name, in the window title and in the usage line of the command-line help; every other hook leaves the
- * program as ferrite-qt is, and the Send page builds its transaction with WalletModel::prepareTransaction, as
- * ferrite-qt does. The index belongs to the node's chain client, which init starts and stops; the extension holds no
- * reference to it.
+ * What ferrite-qt-fext adds to the GUI of ferrite-qt:
+ *  - the FEXT tab: wrapCentralWidget puts the wallet frame and the FEXT page (fextpage.h) in a stack in the middle
+ *    of the main window, addTabActions adds the FEXT tab action, which switches the stack, and addToolBarActions
+ *    puts it on the toolbar, right of Transactions;
+ *  - the start options of the OP_RETURN index, which attachNode works out with the FEXT tab's stored choices and
+ *    hands to the index that init has made, before it hands the index to the page;
+ *  - the program's name, in the window title and in the usage line of the command-line help.
+ * The Send page is ferrite-qt's: it builds its transaction with WalletModel::prepareTransaction.
+ *
+ * Who owns what. Each main window owns its FEXT page; the extension keeps only weak pointers to the pages and to
+ * the widgets around them, so that a window can go at any time. The index belongs to the node's chain client,
+ * which init starts and stops; the extension holds no reference to it, and the page lets go of it when the
+ * program quits (QCoreApplication::aboutToQuit) or when the page goes. The extension is a static of the
+ * program's main, destroyed after the windows and the application, so it stops no thread and touches no widget
+ * when it goes.
  *
  * No exception leaves a hook: each body runs inside a guard that catches every exception, writes one line to the
- * log and then gives what ferrite-qt would have: the bare wallet frame, the title or usage line it was given,
- * TransactionCreationFailed for the Send page's transaction, and nothing for the other hooks.
+ * log and then gives what ferrite-qt would have: the bare wallet frame (with nothing of the FEXT tab left behind),
+ * the title or usage line it was given, TransactionCreationFailed for the Send page's transaction, and nothing for
+ * the other hooks.
+ *
+ * Every hook runs on the GUI thread.
  */
 class FextExtension : public GuiExtension
 {
+    Q_DECLARE_TR_FUNCTIONS(FextExtension)
+
 public:
     //! The hooks, in the order of GuiExtension. A hook's name in the log comes from this order.
     enum class Hook {
@@ -68,6 +94,9 @@ public:
      */
     static opreturn::StoredChoices ReadStoredChoices(const QSettings& settings);
 
+    FextExtension();
+    ~FextExtension();
+
 protected:
     //! Called first inside each hook's guard. It does nothing; a test overrides it to make a hook throw.
     virtual void enterHook(Hook hook) {}
@@ -77,6 +106,26 @@ private:
     Result guarded(Hook hook, Result fallback, Body body);
     template <typename Body>
     void guarded(Hook hook, Body body);
+
+    //! The FEXT tab of one main window: its page, the stack it is in, the wallet frame beside it, its tab action
+    //! and the options model whose display unit the page follows. Null once the window has gone.
+    struct Tab {
+        QPointer<FextPage> page;
+        QPointer<QStackedWidget> stack;
+        QPointer<WalletFrame> frame;
+        QPointer<QAction> action;
+        QPointer<OptionsModel> unit_source;
+    };
+    //! The tab of a main window, or null.
+    Tab* tabOf(const BitcoinGUI& gui);
+    //! The page of each live tab follows the display unit of its window's current wallet, or FEC with none.
+    void followDisplayUnits();
+
+    std::vector<Tab> m_tabs;
+    //! attachNode has run: a page made after it gets the index at once.
+    bool m_node_attached{false};
+    //! The style of the tab action's icon, as the main window makes its own (made at the first tab action).
+    std::unique_ptr<const PlatformStyle> m_platform_style;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTEXTENSION_H

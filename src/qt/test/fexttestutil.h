@@ -1,0 +1,228 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_TEST_FEXTTESTUTIL_H
+#define BITCOIN_QT_TEST_FEXTTESTUTIL_H
+
+#include <interfaces/handler.h>
+#include <interfaces/opreturn.h>
+#include <qt/fext/fextmessagemodel.h>
+#include <test/util/opreturn.h>
+#include <uint256.h>
+
+#include <cstdint>
+#include <functional>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <QList>
+#include <QMetaObject>
+#include <QString>
+#include <QStringList>
+#include <QtGlobal>
+
+class FextPage;
+
+QT_BEGIN_NAMESPACE
+class QImage;
+class QWidget;
+QT_END_NAMESPACE
+
+/**
+ * What the FEXT tab's Qt tests share: messages for the test double of the OP_RETURN index, a page shown on it, and
+ * the pictures of the tab's states.
+ */
+namespace fexttest {
+
+using opreturn::test::FakeRecord;
+
+//! A 32-byte id made from a number; its last byte tells the kinds of ids apart and is never 0.
+uint256 Txid(uint32_t n);
+uint256 BlockId(uint32_t n);
+
+//! An OP_RETURN script with one push of these bytes.
+std::vector<unsigned char> Script(const std::string& bytes);
+
+//! The facts of a transaction with one OP_RETURN row, paid for by a coin of a P2PKH address made from `n`, with a
+//! fee of 1,000 atoms on 200 virtual bytes, in a block of time `time`.
+opreturn::TxBrief Brief(uint32_t n, uint32_t time);
+
+//! Adds a confirmed message (row `row` of `height`) with its transaction `txid_n`, at time 1,700,000,000 + height.
+void AddMessage(FakeRecord& record, int32_t height, uint32_t row, const std::string& text, uint32_t txid_n);
+
+//! An unconfirmed transaction of the list with one output of `text`, first seen at 1,800,000,000.
+opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text);
+
+//! A change of the index, as the record's worker would send it.
+opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added = {0, -1}, opreturn::HeightRange removed = {0, -1});
+
+/**
+ * Records Qt's messages while it lives, and passes each on to the handler installed before it. The test classes make
+ * one in init() and fail the case in cleanup() on every warning, critical or fatal message it recorded but the notes
+ * of the platform plugins without a window manager ("This plugin does not support propagateSizeHints()" for every
+ * window, "... raise()" and "... grabbing the keyboard" for a popup): a page must not make Qt complain. Any thread may send messages; one recorder at a time.
+ */
+class QtMessageRecorder
+{
+public:
+    QtMessageRecorder();
+    ~QtMessageRecorder();
+    QtMessageRecorder(const QtMessageRecorder&) = delete;
+    QtMessageRecorder& operator=(const QtMessageRecorder&) = delete;
+    //! The messages that fail a case.
+    QStringList unexpected() const;
+
+private:
+    static void Handle(QtMsgType type, const QMessageLogContext& context, const QString& text);
+    QtMessageHandler m_previous;
+    mutable std::mutex m_mutex;
+    QStringList m_unexpected;
+};
+
+/**
+ * The display texts of a model as its signals alone say them: it reads the cells of rows when they are inserted and
+ * when dataChanged names them, and nothing else. When the model holds other texts than the mirror, a cell changed
+ * without a signal, and the view would keep showing the old text until something else repaints it. It reads with
+ * the model passive (setPassiveForTest), so that it asks for no read. GUI thread.
+ */
+class ModelMirror
+{
+public:
+    explicit ModelMirror(FextMessageModel& model);
+    ~ModelMirror();
+    //! The first difference between the mirror and the model, or nothing.
+    QString difference() const;
+
+private:
+    QStringList rowTexts(int row) const;
+    FextMessageModel& m_model;
+    std::vector<QStringList> m_rows;
+    QList<QMetaObject::Connection> m_connections;
+};
+
+/**
+ * A FEXT page of 1000 x 680 pixels, shown, on a FakeRecord. The record is attached at once unless `attach` is false.
+ * The page is made in a fresh settings state for its table, with a mirror of its model (ModelMirror).
+ */
+struct PageFixture {
+    explicit PageFixture(bool attach = true);
+    ~PageFixture();
+
+    std::shared_ptr<FakeRecord> record;
+    std::unique_ptr<FextPage> page;
+    std::unique_ptr<ModelMirror> mirror;
+
+    FextMessageModel& model() const;
+    /**
+     * Processes events until the page has asked for nothing it has not got and has told the model its screen, at
+     * most 10 seconds; whether it got there. Then compares the mirror with the model: a difference is written as a
+     * Qt warning, which fails the case.
+     */
+    bool settle();
+    //! The text of each row's message cell (or the text a row spans: a gap row, a failed read), after settling, top
+    //! to bottom. A page that does not settle fails the case (a Qt warning).
+    QStringList messages();
+    //! The texts of the message cells the model holds now, without asking for any read (a placeholder where none).
+    QStringList heldMessages() const;
+    //! The kinds of the rows, top to bottom: "M" message, "G" gap, "F" failed, "U" unconfirmed.
+    QString kinds() const;
+};
+
+/**
+ * A record that forwards every call to a FakeRecord, and runs a test's function once at a moment of the loader's
+ * thread (never of the GUI thread): between a refresh's look at the unconfirmed list and its look at the index, in
+ * whichever order the loader takes them (BetweenTheLooks); at the start of a refresh (BeforeMempoolLook); after the
+ * n-th getRemovals() from now (AfterRemovals: after a job's check of the removal counter, before its result is
+ * posted); or at the next read of a row or of rows (BeforeReadRow, AfterReadRow, BeforeReadRows).
+ */
+class HookedRecord final : public interfaces::OpReturnRecord
+{
+public:
+    explicit HookedRecord(std::shared_ptr<FakeRecord> fake) : m_fake(std::move(fake)) {}
+    //! Runs once, before the second of the next two looks (getMempoolSnapshot() or getVisibility()) of a thread
+    //! other than the GUI thread (the loader's). Armed while the page is settled, the next two looks are those of
+    //! one refresh, so it runs between them whichever the loader takes first.
+    void BetweenTheLooks(std::function<void()> fn);
+    //! Runs once, after the n-th getRemovals() from now of a thread other than the GUI thread.
+    void AfterRemovals(int n, std::function<void()> fn);
+    //! Runs once, at the next readRow() of a thread other than the GUI thread: before it forwards, or after.
+    void BeforeReadRow(std::function<void()> fn);
+    void AfterReadRow(std::function<void()> fn);
+    //! Runs once, at the next readRows() of a thread other than the GUI thread, before it forwards: the next read of
+    //! keys (a growth's or a refresh's; a read of cells reads row by row).
+    void BeforeReadRows(std::function<void()> fn);
+    //! Runs once, at the next getMempoolSnapshot() of a thread other than the GUI thread, before it forwards: the
+    //! start of the next refresh, the only job that looks at the unconfirmed list.
+    void BeforeMempoolLook(std::function<void()> fn);
+    //! The rows every readRows() returned, of any thread.
+    uint64_t RowsRead() const { return m_rows_read.load(); }
+    //! What the loader called, in order, while Log(true): 'M' getMempoolSnapshot, 'B' readRows, and the height of
+    //! each readRow (as its decimal digits). Any thread.
+    void Log(bool on);
+    std::vector<std::string> Calls() const;
+
+    opreturn::RecordStatus getStatus() override { return m_fake->getStatus(); }
+    opreturn::VisibilityRef getVisibility() override;
+    uint64_t getRemovals() override;
+    opreturn::RowBatch readRows(const opreturn::RowRequest& request) override;
+    opreturn::ReadResult readRow(const opreturn::RowKey& key, opreturn::RowView& out, const opreturn::VisibilityRef& v) override;
+    opreturn::ReadResult readScript(const opreturn::RowKey& key, size_t offset, size_t max_bytes, std::vector<unsigned char>& out, const opreturn::VisibilityRef& v) override { return m_fake->readScript(key, offset, max_bytes, out, v); }
+    opreturn::ReadResult readTransaction(const opreturn::TxKey& key, size_t a, size_t b, opreturn::TxView& out, const opreturn::VisibilityRef& v) override { return m_fake->readTransaction(key, a, b, out, v); }
+    opreturn::ReadResult readBlock(int32_t height, opreturn::BlockView& out, const opreturn::VisibilityRef& v) override { return m_fake->readBlock(height, out, v); }
+    opreturn::ReadResult findTransaction(const uint256& txid, opreturn::TxKey& out, const opreturn::VisibilityRef& v) override { return m_fake->findTransaction(txid, out, v); }
+    opreturn::ReadResult findHeightForTime(int64_t time, int32_t& out, const opreturn::VisibilityRef& v) override { return m_fake->findHeightForTime(time, out, v); }
+    bool waitForTip(int timeout_ms) override { return m_fake->waitForTip(timeout_ms); }
+    opreturn::MempoolSnapshotRef getMempoolSnapshot() override;
+    std::unique_ptr<interfaces::Handler> requestMempoolTransaction(const uint256& txid, size_t a, size_t b, std::function<void(bool, opreturn::TxView)> done) override { return m_fake->requestMempoolTransaction(txid, a, b, std::move(done)); }
+    void markOwn(const uint256& txid) override { m_fake->markOwn(txid); }
+    void setStartOptions(const opreturn::Options& options) override { m_fake->setStartOptions(options); }
+    void setRecordEnabled(bool enabled) override { m_fake->setRecordEnabled(enabled); }
+    void setMempoolEnabled(bool enabled) override { m_fake->setMempoolEnabled(enabled); }
+    bool setMaxSize(uint64_t bytes) override { return m_fake->setMaxSize(bytes); }
+    void requestRebuild() override { m_fake->requestRebuild(); }
+    std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const opreturn::RecordChange&)> fn) override { return m_fake->handleChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleMempoolChanged(std::function<void()> fn) override { return m_fake->handleMempoolChanged(std::move(fn)); }
+
+private:
+    const std::shared_ptr<FakeRecord> m_fake;
+    mutable std::mutex m_mutex;
+    //! Runs the function of BetweenTheLooks at its moment.
+    void look();
+    void logCall(std::string call);
+    //! A hook to run now, taken from `hook` (it runs once) on a thread other than the GUI thread; empty on the GUI
+    //! thread.
+    std::function<void()> take(std::function<void()>& hook);
+
+    std::function<void()> m_between_looks;
+    int m_looks{0};
+    std::function<void()> m_before_read_row;
+    std::function<void()> m_after_read_row;
+    std::function<void()> m_before_read_rows;
+    std::function<void()> m_before_mempool_look;
+    std::atomic<uint64_t> m_rows_read{0};
+    bool m_logging{false};
+    std::vector<std::string> m_calls;
+    int m_removals_left{0};
+    std::function<void()> m_after_removals;
+};
+
+//! Processes events until the condition holds, at most `timeout_ms`; whether it holds.
+bool WaitFor(const std::function<bool()>& condition, int timeout_ms = 10000);
+
+//! Whether text is drawn: "Hello" and a CJK pair drawn into an image leave dark pixels. A pixel test that draws
+//! no text would test nothing.
+bool FontsDrawText();
+
+//! Writes a picture of the widget to $FEXT_SHOTS_DIR/<name>.png when that variable is set; nothing otherwise.
+void Shot(QWidget& widget, const QString& name);
+
+//! The widget's pixels.
+QImage Grab(QWidget& widget);
+
+} // namespace fexttest
+
+#endif // BITCOIN_QT_TEST_FEXTTESTUTIL_H

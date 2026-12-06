@@ -31,7 +31,9 @@
 #   10  uses no regular expressions and no thread pools: <regex>, std::regex, QRegExp, QRegularExpression,
 #       QtConcurrent, QFuture, QThreadPool
 #   11  builds and sends no transaction and includes no wallet or wallet GUI header: createTransaction,
-#       BroadcastTransaction, and the headers listed below, also as the header or include of a form
+#       BroadcastTransaction, and the headers listed below, also as the header or include of a form. The files of
+#       the library qt/libfext_qt.a (listed below) are the ones that must include the plain GUI's headers that do
+#       not compile under the strict string macros of the other FEXT Qt files; they are checked for the calls only
 #   12  puts text into no tooltip, status tip, What's This, window title, message box detail, status bar
 #       message or accessible name unless it is a translation, tr(...): setToolTip(, setStatusTip(,
 #       setWhatsThis(, setWindowTitle(, setTabToolTip(, setInformativeText(, setDetailedText(, showMessage(,
@@ -55,13 +57,24 @@
 #       table of messages (JSONRPCError(text.code, text.message), with any names), never a text made in place; and
 #       every throw throws such an error, since the rpc server sends any other exception's own text to the caller
 #       (std::runtime_error("..." + order) would repeat what was sent)
+#   19  no class of a feature that the Qt of the release builds is configured without (depends/packages/qt.mk,
+#       its -no-feature-... options): QTextBrowser, QColorDialog, QFontComboBox, QKeySequenceEdit, QLCDNumber,
+#       QDial, QWizard, QUndoStack and the other undo classes, QSyntaxHighlighter, the printing classes,
+#       QStateMachine and the other state machine classes (QState, QFinalState, QHistoryState, the transitions),
+#       QCommandLineParser, QUdpSocket, the SQL classes, QTextDocumentWriter, QPdfWriter, QSessionManager,
+#       QNetworkProxy, QNetworkProxyFactory, QNetworkProxyQuery, QNetworkDiskCache, QNetworkConfigurationManager,
+#       QNetworkConfiguration, QNetworkSession, and the classes of Qt XML (QDomDocument, QDomElement, QDomNode,
+#       QXmlSimpleReader). Classes newer than Qt 5.9 are not looked for here: CI's build against the release Qt
+#       fails on them
 #
 # The record's node code is checked by 5, 8, 9, 10, 11 and 16, which apply to code without a user interface; its
 # rpc calls (src/rpc/opreturn.h and .cpp), which read the record for clients, by those and by 17 and 18; the
-# record's interface (src/interfaces/opreturn.h) by 16; the FEXT GUI's code by checks 1 to 15. Its files are those of
-# src/fext/ (the code without Qt) and its forms,
-# src/qt/forms/fext*.ui, which every check reads and check 2 reads as forms; the directory of its Qt code joins
-# them when that code is checked.
+# record's interface (src/interfaces/opreturn.h) by 16; the FEXT GUI's code by checks 1 to 15 and 19. Its files are
+# those of src/fext/ (the code without Qt), of src/qt/fext/ (the tab) and its forms, src/qt/forms/fext*.ui, which
+# every check reads and check 2 reads as forms. The FEXT tests (src/test/fext_*, src/qt/test/fext*) must do some of
+# what the GUI must not, to test it: catch the URLs the tab would open, run the program, make the wallet's
+# transactions the tab is tested beside; they are checked by 10, 15 and 19, which keep them building on the Qt of
+# the release builds and free of regular expressions.
 #
 # The checks read statements, not lines: the lines of a statement written over several lines are joined into one,
 # so that a call is found however it is laid out, and a finding names the statement's first line. A line that is
@@ -95,7 +108,8 @@ WALLET_CALLS="sendCoins|commitTransaction|lockCoin|unlockCoin|setAddressBook|del
 CHECK_9="${WORD_START}(${WALLET_CALLS})${WORD_END}|${WORD_START}unlock[[:space:]]*\\([[:space:]]*[^)[:space:]]"
 CHECK_10="#[[:space:]]*include[[:space:]]*<regex>|std::regex|${WORD_START}(QRegExp|QRegularExpression|QtConcurrent|QFuture|QThreadPool)${WORD_END}"
 WALLET_HEADERS='interfaces/wallet\.h|wallet/wallet\.h|wallet/coincontrol\.h|node/transaction\.h|qt/walletmodeltransaction\.h|qt/walletmodel\.h|qt/transactiontablemodel\.h|qt/bitcoingui\.h|qt/sendcoinsdialog\.h|qt/walletframe\.h|qt/bitcoinunits\.h'
-CHECK_11="${WORD_START}(createTransaction|BroadcastTransaction)${WORD_END}|#[[:space:]]*include[[:space:]]*[<\"](${WALLET_HEADERS})[>\"]|<(header|include)([[:space:]][^>]*)?>(${WALLET_HEADERS})<"
+CHECK_11_CALLS="${WORD_START}(createTransaction|BroadcastTransaction)${WORD_END}"
+CHECK_11="${CHECK_11_CALLS}|#[[:space:]]*include[[:space:]]*[<\"](${WALLET_HEADERS})[>\"]|<(header|include)([[:space:]][^>]*)?>(${WALLET_HEADERS})<"
 TEXT_SETTERS='setToolTip|setStatusTip|setWhatsThis|setWindowTitle|setInformativeText|setDetailedText|showMessage|setAccessibleName|setAccessibleDescription'
 CHECK_12_SET="${WORD_START}(${TEXT_SETTERS})[[:space:]]*\\("
 CHECK_12_TR="${WORD_START}(${TEXT_SETTERS})[[:space:]]*\\([[:space:]]*tr[[:space:]]*\\("
@@ -116,6 +130,8 @@ CHECK_18_TABLE="${WORD_START}JSONRPCError[[:space:]]*\\([[:space:]]*[A-Za-z_][A-
 CHECK_18_THROW="${WORD_START}throw${WORD_END}"
 # The one form a throw may take: an error of the table of messages, in the form above.
 CHECK_18_THROW_TABLE="${WORD_START}throw[[:space:]]+JSONRPCError[[:space:]]*\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.code[[:space:]]*,[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.message[[:space:]]*\\)"
+RELEASE_QT_MISSING='QTextBrowser|QColorDialog|QFontComboBox|QKeySequenceEdit|QLCDNumber|QDial|QWizard|QWizardPage|QUndoStack|QUndoCommand|QUndoGroup|QUndoView|QSyntaxHighlighter|QPrinter|QPrintDialog|QPrintPreviewDialog|QPrintPreviewWidget|QPageSetupDialog|QStateMachine|QState|QFinalState|QHistoryState|QSignalTransition|QEventTransition|QKeyEventTransition|QMouseEventTransition|QAbstractState|QAbstractTransition|QCommandLineParser|QCommandLineOption|QUdpSocket|QSqlDatabase|QSqlQuery|QTextDocumentWriter|QPdfWriter|QSessionManager|QNetworkProxy|QNetworkProxyFactory|QNetworkProxyQuery|QNetworkDiskCache|QNetworkConfigurationManager|QNetworkConfiguration|QNetworkSession|QDomDocument|QDomElement|QDomNode|QXmlSimpleReader'
+CHECK_19="${WORD_START}(${RELEASE_QT_MISSING})${WORD_END}"
 
 # statements <file>...: the statements of the files, as "file:line:text", line being the statement's first line.
 statements() {
@@ -179,6 +195,7 @@ find_8() { grep_lines "${CHECK_8}" "$@"; }
 find_9() { grep_lines "${CHECK_9}" "$@"; }
 find_10() { grep_lines "${CHECK_10}" "$@"; }
 find_11() { grep_lines "${CHECK_11}" "$@"; }
+find_11_calls() { grep_lines "${CHECK_11_CALLS}" "$@"; }
 find_12() {
     grep_lines "${CHECK_12_SET}" "$@" | grep -v -E -- "${CHECK_12_TR}"
     grep_lines "${CHECK_12_TAB}" "$@" | grep -v -E -- "${CHECK_12_TAB_TR}"
@@ -203,6 +220,7 @@ find_18() {
     grep_lines "${CHECK_18_ERROR}" "$@" | grep -v -E -- "${CHECK_18_TABLE}"
     grep_lines "${CHECK_18_THROW}" "$@" | outside_comments "${CHECK_18_THROW}" | grep -v -E -- "${CHECK_18_THROW_TABLE}"
 }
+find_19() { grep_lines "${CHECK_19}" "$@"; }
 
 EXIT_CODE=0
 
@@ -247,8 +265,11 @@ run_check() {
 }
 
 RECORD_FILES=$(git ls-files -- 'src/opreturn/*')
-FEXT_FILES=$(git ls-files -- 'src/fext/*' 'src/qt/forms/fext*.ui')
+FEXT_FILES=$(git ls-files -- 'src/fext/*' 'src/qt/fext/*' 'src/qt/forms/fext*.ui')
+# The files of qt/libfext_qt.a (src/Makefile.qt.include, BITCOIN_QT_FEXT_H and BITCOIN_QT_FEXT_CPP).
+LIBFEXT_QT_FILES="src/qt/fext/fextextension.cpp src/qt/fext/fextextension.h src/qt/fext/fextunits.cpp src/qt/fext/fextunits.h"
 FEXT_FORMS=$(git ls-files -- 'src/qt/forms/fext*.ui')
+TEST_FILES=$(git ls-files -- 'src/test/fext_*' 'src/qt/test/fext*')
 RECORD="the OP_RETURN record's node code"
 RPC_FILES=$(git ls-files -- 'src/rpc/opreturn.h' 'src/rpc/opreturn.cpp')
 RPC="the OP_RETURN record's rpc calls"
@@ -273,11 +294,16 @@ check_sample find_15 15 "functor invokeMethod"
 check_sample find_16 16 "wallet and sending headers"
 check_sample find_17 17 "switches of the record, files and commands"
 check_sample find_18 18 "argument helpers that repeat their argument, and messages made in place"
+check_sample find_19 19 "classes the release Qt lacks"
+if [ ! -f "${SAMPLES}/check11calls.txt" ] || [ "$(find_11_calls "${SAMPLES}/check11calls.txt" | wc -l)" != 2 ]; then
+    echo "Check 11 (the calls alone) does not find both calls in ${SAMPLES}/check11calls.txt."
+    EXIT_CODE=1
+fi
 if [ ! -f "${SAMPLES}/check12box.txt" ] || [ -z "$(find_12_box "${SAMPLES}/check12box.txt")" ]; then
     echo "Check 12 (message boxes) does not find what it looks for in ${SAMPLES}/check12box.txt."
     EXIT_CODE=1
 fi
-for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_12 find_12_box find_13 find_14 find_15 find_16 find_17 find_18; do
+for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_11_calls find_12 find_12_box find_13 find_14 find_15 find_16 find_17 find_18 find_19; do
     OUTPUT=$(${finder} "${SAMPLES}/good.txt")
     if [ -n "${OUTPUT}" ]; then
         echo "${finder} finds lines in ${SAMPLES}/good.txt, which breaks no check:"
@@ -313,11 +339,18 @@ run_check find_7 7 "make text of bytes except in src/qt/fext/displaytext.cpp" "$
 run_check find_8 8 "write to the log except through src/fext/log.cpp" "${FEXT}" "${FEXT_FILES}" src/fext/log.cpp
 run_check find_9 9 "call the wallet" "${FEXT}" "${FEXT_FILES}"
 run_check find_10 10 "use regular expressions or thread pools" "${FEXT}" "${FEXT_FILES}"
-run_check find_11 11 "build or send transactions, or include wallet headers" "${FEXT}" "${FEXT_FILES}"
+# shellcheck disable=SC2086
+run_check find_11 11 "build or send transactions, or include wallet headers" "${FEXT}" "${FEXT_FILES}" ${LIBFEXT_QT_FILES}
+run_check find_11_calls 11 "build or send transactions" "${FEXT}" "$(tr ' ' '\n' <<< "${LIBFEXT_QT_FILES}")"
 run_check find_12 12 "put text other than translations into tooltips, titles or status lines" "${FEXT}" "${FEXT_FILES}"
 run_check find_12_box 12 "show a QMessageBox except in src/qt/fext/displaytext.cpp" "${FEXT}" "${FEXT_FILES}" src/qt/fext/displaytext.cpp
 run_check find_13 13 "translate except through tr(), or name a Q_OBJECT class without Fext" "${FEXT}" "${FEXT_FILES}" src/qt/fext/main.cpp
 run_check find_14 14 "chain .arg( calls" "${FEXT}" "${FEXT_FILES}"
 run_check find_15 15 "use the functor form of QMetaObject::invokeMethod" "${FEXT}" "${FEXT_FILES}"
+run_check find_19 19 "use a class that the release Qt lacks" "${FEXT}" "${FEXT_FILES}"
+
+run_check find_10 10 "use regular expressions or thread pools" "the FEXT tests" "${TEST_FILES}"
+run_check find_15 15 "use the functor form of QMetaObject::invokeMethod" "the FEXT tests" "${TEST_FILES}"
+run_check find_19 19 "use a class that the release Qt lacks" "the FEXT tests" "${TEST_FILES}"
 
 exit ${EXIT_CODE}

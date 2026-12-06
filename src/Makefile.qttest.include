@@ -67,18 +67,26 @@ TESTS += qt/test/test_ferrite-qt-fext
 endif
 
 TEST_QT_FEXT_MOC_CPP = \
-  qt/test/moc_fexthooktests.cpp
+  qt/test/moc_fexthooktests.cpp \
+  qt/test/moc_fextsafetytests.cpp \
+  qt/test/moc_fextviewtests.cpp
 
 TEST_QT_FEXT_H = \
-  qt/test/fexthooktests.h
+  qt/test/fexthooktests.h \
+  qt/test/fextsafetytests.h \
+  qt/test/fexttestutil.h \
+  qt/test/fextviewtests.h
 
 qt_test_test_ferrite_qt_fext_CPPFLAGS = $(qt_test_test_ferrite_qt_CPPFLAGS)
 qt_test_test_ferrite_qt_fext_SOURCES = \
   qt/test/fext_test_main.cpp \
   qt/test/fexthooktests.cpp \
+  qt/test/fextsafetytests.cpp \
+  qt/test/fexttestutil.cpp \
+  qt/test/fextviewtests.cpp \
   $(TEST_QT_FEXT_H)
 nodist_qt_test_test_ferrite_qt_fext_SOURCES = $(TEST_QT_FEXT_MOC_CPP)
-qt_test_test_ferrite_qt_fext_LDADD = $(LIBFEXT_QT) $(qt_test_test_ferrite_qt_LDADD)
+qt_test_test_ferrite_qt_fext_LDADD = $(LIBFEXT_QT) qt/libfext_qt_strict.a $(LIBFEXT_NODE) $(qt_test_test_ferrite_qt_LDADD)
 qt_test_test_ferrite_qt_fext_LDFLAGS = $(qt_test_test_ferrite_qt_LDFLAGS)
 qt_test_test_ferrite_qt_fext_CXXFLAGS = $(qt_test_test_ferrite_qt_CXXFLAGS)
 

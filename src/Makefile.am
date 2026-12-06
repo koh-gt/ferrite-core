@@ -432,11 +432,13 @@ if !ENABLE_WALLET
 libbitcoin_server_a_SOURCES += dummywallet.cpp
 endif
 
-# the code of the FEXT GUI that does not use Qt: the text rules and their Unicode tables, the pattern matcher, the
-# record queries #
+# the code of the FEXT GUI that does not use Qt: its log, the text rules and their Unicode tables, the pattern
+# matcher, the record queries #
 libfext_node_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 libfext_node_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libfext_node_a_SOURCES = \
+  fext/log.cpp \
+  fext/log.h \
   fext/matcher.cpp \
   fext/matcher.h \
   fext/query.cpp \

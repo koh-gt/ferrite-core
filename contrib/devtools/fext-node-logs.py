@@ -18,8 +18,8 @@ naming the log and the start, when
 
   - it finds no log, or a log without a start;
   - a start logged no options;
-  - a log shows that the index failed (a "state FAILED" line), that the GUI could not make the index, or that one of
-    the GUI's hooks caught an error;
+  - a log shows that the index failed (a "state FAILED" line), that the GUI could not make the index, or that the
+    GUI caught an error, in one of its hooks or in the FEXT tab;
   - in a start with the index on, the index never ran (no RUNNING or BACKFILLING state line), or in a start with the
     index off, it ran;
   - with --option-at-every-start, a start did not set -opreturnindex or -fextindex on.
@@ -54,7 +54,7 @@ INDEX_FAILED = 'OP_RETURN index: state FAILED'
 FAILURES = (
     (INDEX_FAILED, 'the OP_RETURN index failed'),
     ('FEXT: the OP_RETURN index could not be made', 'the GUI could not make the OP_RETURN index'),
-    ('FEXT: an unexpected error in the ', 'a hook of the GUI caught an error'),
+    ('FEXT: an unexpected error in the ', 'the GUI caught an error (in a hook or in the FEXT tab)'),
 )
 # Where a start's options come from, in the order the node reads them: the command line, the settings file, then
 # ferrite.conf's [regtest] section and its lines before any section.

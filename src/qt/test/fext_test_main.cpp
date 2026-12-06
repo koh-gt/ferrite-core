@@ -10,6 +10,8 @@
 #include <interfaces/node.h>
 #include <qt/bitcoin.h>
 #include <qt/test/fexthooktests.h>
+#include <qt/test/fextsafetytests.h>
+#include <qt/test/fextviewtests.h>
 #include <test/util/setup_common.h>
 
 #include <cstdlib>
@@ -81,10 +83,22 @@ int main(int argc, char* argv[])
     app.setApplicationName("Ferrite-Qt-fext-test");
 
     app.node().context()->args = &gArgs;     // Make gArgs available in the NodeContext
+    // The tests of the tab's page come first: the hook tests make main windows, which leave connections to the
+    // application's focus changes behind when they are destroyed (see FextHookTests), and the pages shown by the
+    // later tests would change the focus.
+    // FEXT_TEST_CLASS names one class to run alone, for a developer who works on it; the command line's arguments
+    // (test functions, -o and the like) then go to that class.
+    const QString only{QString::fromLocal8Bit(qgetenv("FEXT_TEST_CLASS"))};
+    const auto run = [&](QObject& tests) {
+        if (!only.isEmpty() && only != tests.metaObject()->className()) return;
+        if ((only.isEmpty() ? QTest::qExec(&tests) : QTest::qExec(&tests, argc, argv)) != 0) fInvalid = true;
+    };
+    FextViewTests view_tests;
+    run(view_tests);
+    FextSafetyTests safety_tests;
+    run(safety_tests);
     FextHookTests hook_tests(app.node());
-    if (QTest::qExec(&hook_tests) != 0) {
-        fInvalid = true;
-    }
+    run(hook_tests);
 
     return fInvalid;
 }

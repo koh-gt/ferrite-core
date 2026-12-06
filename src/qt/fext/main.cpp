@@ -6,6 +6,7 @@
 #include <opreturn/node.h>
 #include <qt/bitcoin.h>
 #include <qt/fext/fextextension.h>
+#include <qt/fext/fextloader.h>
 #include <qt/guiextension.h>
 
 #include <util/system.h>
@@ -15,6 +16,7 @@
 #include <QCoreApplication>
 #include <QtGlobal>
 
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -35,5 +37,10 @@ int main(int argc, char* argv[])
     // so that -help states this program's default.
     opreturn::SetGuiHost();
     Q_INIT_RESOURCE(fext);
-    return GuiMain(argc, argv);
+    const int result{GuiMain(argc, argv)};
+    // The GUI has ended and the node has stopped. A loader thread still in a read (once stopped it makes nothing of
+    // what it reads) gets a second to end, so that it does not outlive this program's statics; then the program ends
+    // anyway. The GUI never waits for it while it is live.
+    FextLoader::WaitForThreads(std::chrono::seconds{1});
+    return result;
 }

@@ -558,6 +558,21 @@ Mapped DisplayMap(const std::vector<uint32_t>& text, DisplayMode mode)
     return mapped;
 }
 
+bool IsBlank(const Mapped& text, size_t* spaces)
+{
+    size_t white{0};
+    for (const uint32_t c : text.Text()) {
+        const Properties p = GetProperties(c);
+        if (p.Has(unicode::WHITE_SPACE)) {
+            if (c != LINE_FEED) ++white;
+        } else if (!p.Has(unicode::DEFAULT_IGNORABLE)) {
+            return false;
+        }
+    }
+    if (spaces) *spaces = white;
+    return true;
+}
+
 std::vector<size_t> GraphemeBreaks(const std::vector<uint32_t>& text)
 {
     std::vector<size_t> breaks;

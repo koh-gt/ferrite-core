@@ -1,0 +1,496 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_FEXT_FEXTMESSAGEMODEL_H
+#define BITCOIN_QT_FEXT_FEXTMESSAGEMODEL_H
+
+#include <amount.h>
+#include <fext/query.h>
+#include <interfaces/opreturn.h>
+#include <opreturn/coverage.h>
+#include <opreturn/format.h>
+#include <qt/fext/fextloader.h>
+#include <uint256.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <list>
+#include <map>
+#include <set>
+#include <vector>
+
+#include <QAbstractTableModel>
+#include <QColor>
+#include <QFont>
+#include <QIcon>
+#include <QStringList>
+#include <QTimer>
+
+/**
+ * The message list of the FEXT tab: the messages written into the chain as OP_RETURN outputs, oldest at the top
+ * and newest at the bottom, then the unconfirmed messages of this node's mempool. A history can hold millions of
+ * messages, so the model holds only keys, reads the cells of the rows on the screen, and lets the loader thread
+ * (fextloader.h) do every read.
+ *
+ * Rows, top to bottom:
+ *
+ *   window  - a contiguous part of the index's rows in chain order, as keys (opreturn::RowKey, 8 bytes each), with
+ *             two kinds of entries beside the messages, each held as a key whose row number is no row's:
+ *             a gap row {lo, GAP_N} wherever the index has no data for a range of heights (a gap of the index, or
+ *             the heights removed below its floor), and a failed row {h, FAILED_N} for a height whose rows could
+ *             not be read (the loader read on past it; Enter, or the model's timer, reads it again). So the window
+ *             stays one sorted std::deque<RowKey>.
+ *   unconfirmed - the unconfirmed rows, after the newest confirmed row; shown only while the window reaches the
+ *             newest end of the index, and replaced by each REFRESH result.
+ *
+ * The window's ends. The window has read every position from `m_older_pos` (inclusive) to `m_newer_pos`
+ * (inclusive) and holds the keys of the rows there that the list shows. `m_older_end` says that nothing older is
+ * visible (the oldest end of the history is reached), `m_newer_end` that nothing newer is visible up to the height
+ * `m_newer_tip`, the tip of the snapshot the window was last brought up to. Gap rows are shown for the gaps that
+ * lie wholly inside those ends. The window grows at the top (OLDER jobs) while the screen nears its top; at most
+ * `m_cap` entries are kept, and when it grows past that, WINDOW_DROP entries go at the end far from the screen.
+ * When that end was the newest, the window grows at the bottom again (NEWER jobs) while the screen nears it, until
+ * it reaches the newest end.
+ *
+ * Keeping up with the index. After every notification of the index
+ * or of its unconfirmed list, the model asks for one REFRESH job (fextloader.h), which reads with one snapshot what
+ * changed: the heights the index said it removed rows of (cut to the window's heights), the heights of the
+ * window's gap rows that the snapshot shows now, the rows after the window's newest one, and the unconfirmed rows.
+ * When the snapshot's removal counter is new (a switch off, a stop, a rebuild, or a removal whose notification is
+ * still on its way), the job also checks the block hashes of the window's newest heights with rows (the model keeps
+ * them, at most BLOCK_HASHES) and reads again every height above the highest block that still stands, and the
+ * whole window when none stands. Applying a result is one update of the model: the removed heights' keys go, and
+ * with a new counter every key at a height the snapshot does not show and every key it read again; the keys read
+ * come in, with the gap rows made again from the snapshot, in one insert per run of neighbouring rows; the
+ * unconfirmed rows are replaced. Results are applied in the order their jobs took their snapshots: one older than
+ * the result applied last is dropped. A ROWS, OLDER or NEWER result read with another removal counter than the one
+ * the window was brought up to is not applied: a key may name another row by then (a block replaced under the same
+ * keys), so the refresh comes first, and the cells or the growth are asked again once it has caught up.
+ * ROWS_UPDATED marks the cached cells of its heights outdated: they show until they are read again, at once for the
+ * rows of the screen and when they are painted for the others.
+ *
+ * A failed read. A ROWS job's failed row says so in its row (Enter reads it again). A window job steps past a
+ * height whose rows cannot be read and the list shows a failed row there. A window job that failed or gave up as a
+ * whole, and the failed rows, are asked again by a timer once a second, at most RETRIES times in a row (and again
+ * after each notification).
+ *
+ * The requests, and the members that keep them (their invariants):
+ *  - `m_window_job_out`: exactly while a REFRESH, OLDER or NEWER is out; at most one is. Only these change the
+ *    window's keys, so a result meets the window as it was when its job was asked.
+ *  - `m_refresh_wanted`: a REFRESH was asked while a window job was out; it is made when that job returns.
+ *  - `m_removed`: heights to drop and read again that no REFRESH has taken yet (joined, sorted); `m_removed_out`:
+ *    those of the REFRESH that is out, which go back into `m_removed` if its result does not count.
+ *  - `m_growth_waits`: an OLDER or NEWER failed or gave up; the window grows again after the retry timer or the
+ *    next notification, not at once.
+ *  - `m_keys_after_refresh`, `m_growth_after_refresh`: the keys of a ROWS result, and the growth of an OLDER or NEWER,
+ *    read with another removal counter than the window's; asked again once a refresh has brought the window up to
+ *    the index's counter (afterRefresh). The keys stay in `m_asked_keys` meanwhile.
+ *  - `m_wanted`: cells a paint missed, asked for together when the event ends; `m_asked_keys`: exactly the keys of
+ *    the ROWS jobs that are out; `m_retry_keys`: keys of ROWS jobs that gave up, asked again by the timer or the
+ *    next notification; `m_in_flight`: the jobs out, of every kind.
+ *
+ * Cells. data() looks a row's key up in a cache of the rows used last: at most CACHE_ROWS rows, the least recently
+ * used out first. A paint touches every row of the screen, so the cache always keeps the rows of the screen (and the
+ * reads they cause never push each other out) as long as a screen shows fewer than CACHE_ROWS rows. On a miss data()
+ * returns a placeholder and asks the loader for the page of rows around it, and when they arrive one dataChanged
+ * covers them.
+ *
+ * Costs, with n entries in the window, all on the GUI thread. Memory: 8 bytes per entry, the cache (at most 8,192
+ * rows of about 1 KiB) and the unconfirmed rows (as many as the list's outputs, which the interface bounds); Qt's
+ * views keep about 18 bytes per row of their own. data(): a map look-up. Applying a result:
+ *  - k entries that go (heights removed or hidden, the cap, the window emptied): a binary search of the window to
+ *    find them, then O(k): a test of each, and their cells, a look-up of each while fewer go than the cache holds,
+ *    else one pass over the cache. Qt's views then do work that grows with the rows that stay too. Measured with
+ *    the test double and a million entries: the older half removed, one pass of the event loop of about 9 ms
+ *    (measured 8.7 ms); the window emptied (the index switched off, 500,000 entries), about 7 ms.
+ *  - heights read again (after a removal of the index): a binary search of the result's m keys for each of their
+ *    entries, and of the window for each key, O((k + m) log n). When no remembered block hash stands (a
+ *    reorganisation deeper than BLOCK_HASHES heights with rows, or the first removal after the window dropped its
+ *    newest end at its cap, which forgets them), that is the whole window: about 0.2 s in one pass of the event
+ *    loop per million entries (measured 0.18 s, all of it the model's). So it is when a removed range spans the
+ *    window, which the index's joined notifications make of a trim at its floor and a replaced tip block: then the
+ *    entries go first too, about 0.25 s per million entries (measured 0.24 to 0.25 s).
+ *  - k new entries: a binary search of the window for each, and one insert per run of them that lies between the
+ *    same two entries of the window (the rows a result reads at one end are one run), each O(k + distance to the
+ *    nearer end of the deque).
+ *  - the gap rows of a snapshot: compared in one pass over its gaps within the window (at most MAX_GAP_RANGES),
+ *    about two milliseconds at the most.
+ *  - rows the cache lets go: a binary search of the window for each, at most the rows the result brought, and one
+ *    dataChanged per run of neighbouring rows.
+ * The retry timer takes the heights of the failed rows from a set kept with the window (a look-up for each failed
+ * entry that comes or goes).
+ *
+ * Adding a column: a value in `Column` (before COLUMN_COUNT); its header in headerData(); its cell in rowData()
+ * and, if it is right-aligned or in the fixed-pitch font, in RightAligned() and FixedPitchColumn(); its widest
+ * usual text in widestTexts(); its default width in the page's COLUMN_WIDTHS (fextpage.cpp, which a static_assert
+ * ties to COLUMN_COUNT) and whether it is hidden at first; and, if it needs a fact the list does not have, a field
+ * of FextRowData filled by the loader's RowData() and UnconfirmedRows().
+ *
+ * Threads: the GUI thread only. Results come from the loader through the page as queued calls.
+ */
+class FextMessageModel : public QAbstractTableModel
+{
+    Q_OBJECT
+
+public:
+    enum Column {
+        STATE_COLUMN = 0,
+        TIME_COLUMN,
+        BLOCK_COLUMN,
+        PAID_BY_COLUMN,
+        MESSAGE_COLUMN,
+        SIZE_COLUMN,
+        FEE_RATE_COLUMN,
+        TRANSACTION_COLUMN,
+        OUTPUT_COLUMN,
+        BURNED_COLUMN,
+        COLUMN_COUNT,
+    };
+
+    //! What a row is.
+    enum class RowKind {
+        MESSAGE,     //!< a confirmed message
+        GAP,         //!< a range of heights the record has no data for
+        UNCONFIRMED, //!< an unconfirmed message
+        FAILED,      //!< a height whose rows could not be read
+    };
+
+    //! Why a gap row's heights have no data: the reasons of opreturn::GapReason, and the heights below the floor.
+    enum class GapKind {
+        PENDING,
+        PRUNED,
+        UNREADABLE,
+        SKIPPED,
+        TRIMMED,
+    };
+
+    enum Role {
+        //! RowKind, as an int.
+        KindRole = Qt::UserRole + 1,
+        //! The row's identity (FextItemKey).
+        KeyRole,
+        //! The transaction id in hexadecimal, or nothing for a gap row.
+        TxidRole,
+        //! "Paid by" in full: the address, or the kind of payer as program text.
+        PaidByRole,
+        //! The row flags of the script (opreturn::RowFlag), as an unsigned int.
+        FlagsRole,
+        //! The cell shows program text, not a message: a gap, a placeholder, a failed read, a blank message.
+        ProgramTextRole,
+        //! The message cell holds only the first part of the message.
+        CutRole,
+    };
+
+    //! The key of a gap row in the window: {first height, GAP_N}; and of a failed row: {height, FAILED_N}.
+    static constexpr uint32_t GAP_N{std::numeric_limits<uint32_t>::max()};
+    static constexpr uint32_t FAILED_N{std::numeric_limits<uint32_t>::max() - 1};
+    //! The most entries the window holds by default, and how many go at its far end when it would hold more.
+    static constexpr size_t WINDOW_CAP{2000000};
+    static constexpr size_t WINDOW_DROP{200000};
+    //! The rows the cell cache keeps: 32 pages of the list.
+    static constexpr size_t CACHE_ROWS{32 * fext::ROWS_PER_JOB};
+    //! The window is grown while the screen is within this many screens of an end of it.
+    static constexpr int SCREENS_AHEAD{5};
+    //! How often a failed or given-up window read, and the failed rows, are asked again by themselves, a second
+    //! apart, before they wait for the next notification or for Enter.
+    static constexpr int RETRIES{3};
+    static constexpr int RETRY_MS{1000};
+    //! "Paid by" shows an address as its first and last characters with an ellipsis between: these many of each,
+    //! or fewer on a narrow page (setShortPayers). An address that is no longer than both and the ellipsis shows whole.
+    static constexpr int PAYER_HEAD{12};
+    static constexpr int PAYER_TAIL{8};
+    static constexpr int SHORT_PAYER_HEAD{8};
+    static constexpr int SHORT_PAYER_TAIL{6};
+
+    explicit FextMessageModel(QObject* parent = nullptr);
+    ~FextMessageModel();
+
+    int rowCount(const QModelIndex& parent = QModelIndex()) const override;
+    int columnCount(const QModelIndex& parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
+    QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
+    Qt::ItemFlags flags(const QModelIndex& index) const override;
+
+    //! Whether the column shows its text in the fixed-pitch font (addresses and ids).
+    static bool FixedPitchColumn(int column) { return column == PAID_BY_COLUMN || column == TRANSACTION_COLUMN; }
+    //! Whether the column's text (and header) is right-aligned: the numbers.
+    static bool RightAligned(int column);
+    //! Texts that cells of the column often show and that are among its widest: the page makes the column at least
+    //! wide enough for them, in the column's font. None for the state (an icon) and the message (it stretches).
+    QStringList widestTexts(int column) const;
+    //! The column from which a row's text spans the rest of the row, or -1: a gap row and a failed row span every
+    //! column, a message whose read failed spans from Paid by on (its other cells are empty).
+    int spanColumn(int row) const;
+
+    /**
+     * Starts reading through `loader`, which must outlive stop(); `record` is the index, of which the model calls
+     * only getRemovals() (one atomic), to check a result as it arrives.
+     */
+    void start(FextLoader* loader, interfaces::OpReturnRecord* record);
+    //! Asks nothing more of the loader and calls nothing more of the index; the rows stay. Before the loader stops.
+    void stop();
+
+    //! A notification of the index.
+    void applyRecordChange(const opreturn::RecordChange& change);
+    //! A notification of the unconfirmed list.
+    void applyMempoolChange();
+    //! A loader result.
+    void applyResult(const FextJobResultPtr& result);
+
+    /**
+     * The rows on the screen (first and last, -1 when none) and how many rows one screen shows. The model reads
+     * the cells of the screen and one screen on either side, and grows the window while the screen is within
+     * SCREENS_AHEAD screens of one of its ends.
+     */
+    void setViewport(int first_row, int last_row, int rows_per_screen);
+    //! Reads again a row whose read failed: a message's row, or the rows of a failed row's height.
+    void retryRow(int row);
+    //! How the Burned column writes an amount (the display unit); no formatter: the column is empty.
+    void setAmountFormatter(std::function<QString(CAmount)> formatter);
+    //! The colour of the state icons (the text colour of the view's palette).
+    void setIconColor(const QColor& color);
+    //! Whether "Paid by" shortens addresses to SHORT_PAYER_HEAD and SHORT_PAYER_TAIL characters (a narrow page).
+    void setShortPayers(bool short_payers);
+    bool shortPayers() const { return m_short_payers; }
+
+    RowKind kindAt(int row) const;
+    //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.
+    bool reachesNewestEnd() const { return m_newer_end; }
+    //! The identity of a row, and the row with that identity, or the first row after where it was.
+    struct Anchor {
+        bool unconfirmed{false};
+        opreturn::RowKey key;          //!< a confirmed row, gap row or failed row
+        size_t unconfirmed_index{0};   //!< an unconfirmed row: its place among them
+    };
+    Anchor anchorAt(int row) const;
+    int rowOf(const Anchor& anchor) const;
+
+    //! Whether every read asked for has been answered and applied, and no retry is waiting. For tests.
+    bool settled() const;
+    //! A smaller window, so that a test can reach the cap. For tests.
+    void setWindowCapForTest(size_t cap, size_t drop);
+    //! While set, data() asks for nothing and leaves the cache's order alone, so that a test can read what the
+    //! model holds without changing it. For tests.
+    void setPassiveForTest(bool passive) { m_passive = passive; }
+    /**
+     * While set, the model keeps the window result applied last, for a test that reads it (the order in which results
+     * are applied); unset, as in the program, it keeps none: a result goes once it is applied. For tests.
+     */
+    void keepWindowResultForTest(bool keep)
+    {
+        m_keep_window_result = keep;
+        if (!keep) m_last_window_result.reset();
+    }
+    FextJobResultPtr lastWindowResultForTest() const { return m_last_window_result; }
+
+Q_SIGNALS:
+    //! An end of the window was reached or left, or it was emptied, without rows being inserted or removed.
+    void windowChanged();
+
+private:
+    // ---- the window ----
+    static bool isGap(const opreturn::RowKey& entry) { return entry.n == GAP_N; }
+    static bool isFailed(const opreturn::RowKey& entry) { return entry.n == FAILED_N; }
+    static bool isMessage(const opreturn::RowKey& entry) { return entry.n < FAILED_N; }
+    //! The first entry at or after `key`.
+    size_t lowerIndex(const opreturn::RowKey& key) const;
+    //! The entries of the window with heights in [lo, hi]: [first, last).
+    std::pair<size_t, size_t> entriesAt(int32_t lo, int32_t hi) const;
+    void removeEntries(size_t first, size_t last);
+    //! Removes the entries of [first, last) that are not gap rows (messages and failed rows), run by run.
+    void removeRows(size_t first, size_t last);
+    //! Removes the entries of [first, last) for which `drop` is true, run by run.
+    void removeIf(size_t first, size_t last, const std::function<bool(const opreturn::RowKey&)>& drop);
+    //! Inserts sorted entries that are not in the window yet, at their places: one insert per run of them that
+    //! lies between the same two entries of the window.
+    void insertEntries(const std::vector<opreturn::RowKey>& entries);
+    //! Empties the window and asks for it to be read again from the newest end; the unconfirmed rows stay.
+    void resetWindow();
+    //! Drops every row at a height `visibility` does not show, and keeps the window's ends inside it.
+    void dropNotShown(const opreturn::VisibilityRef& visibility);
+    /**
+     * Makes the gap rows with heights in [lo, hi] those of `visibility` that lie wholly inside the window's ends,
+     * with the heights below the floor at the oldest end: removes those that go, changes the reason of those whose
+     * heights stay, and returns the keys of the new ones, to be inserted with the result's other entries. It runs on
+     * the GUI thread: one pass over the snapshot's gaps in that range and the window's gap rows, at most
+     * MAX_GAP_RANGES of each, with a binary search of the window for each gap row that goes or changes, and the
+     * removal of its entry for one that goes.
+     */
+    std::vector<opreturn::RowKey> gapChanges(const opreturn::VisibilityRef& visibility, int32_t lo, int32_t hi);
+    //! The failed rows of a result's failed heights, those inside the window's ends (or after `from` when the
+    //! result read the newest end).
+    std::vector<opreturn::RowKey> failedEntries(const FextJobResult& result) const;
+    void applyRefresh(const FextJobResult& result);
+    void applyNewWindow(const FextJobResult& result);
+    void applyOlder(const FextJobResult& result);
+    void applyNewer(const FextJobResult& result);
+    //! Whether a window result is older than the one applied last: then it is dropped.
+    bool olderThanApplied(const FextJobResult& result) const;
+    //! Whether a key lies inside the window's ends.
+    bool inside(const opreturn::RowKey& key) const;
+    //! When the window holds more than its cap, drops WINDOW_DROP entries at the end far from the screen.
+    void enforceCap();
+    void setUnconfirmed(std::vector<FextRowData> rows);
+    void setNewerEnd(bool reached);
+    //! Grows the window at an end the screen is near (see setViewport); nothing before the page told the screen.
+    void growIfNeeded();
+    //! Moves the rows of the screen that the model last heard of by `delta` rows inserted (or removed) at `at`.
+    void shiftViewport(size_t at, int delta);
+    //! Keeps the block hashes of the window's newest heights with rows: drops those of heights [lo, hi], adds the
+    //! result's, and keeps the newest BLOCK_HASHES.
+    void forgetBlockHashes(int32_t lo, int32_t hi);
+    void rememberBlockHashes(const std::vector<std::pair<int32_t, uint256>>& hashes);
+    //! Heights to drop and read again by the next REFRESH, joined with those already waiting.
+    void addRemoved(const std::vector<opreturn::HeightRange>& ranges);
+
+    // ---- the cell cache ----
+    //! The cached cell of a key, or null; `outdated` (if given) says whether an update made it outdated.
+    const FextRowData* cached(const opreturn::RowKey& key, bool* outdated = nullptr) const;
+    //! Whether the key's cell is cached and not outdated.
+    bool fresh(const opreturn::RowKey& key) const;
+    //! Marks the cached cells of the heights [lo, hi] outdated: they show until they are read again.
+    void markOutdated(int32_t lo, int32_t hi);
+    //! Asks for the cells of the screen, and of one screen on either side, that are not cached or are outdated.
+    void wantScreenCells();
+    void cacheRows(const std::vector<std::pair<opreturn::RowKey, FextRowData>>& rows, uint64_t update_count);
+    void uncache(const opreturn::RowKey& key);
+    //! Drops the cached cells of the heights [lo, hi], and of the keys [first, last].
+    void dropCached(int32_t lo, int32_t hi);
+    void dropCachedKeys(const opreturn::RowKey& first, const opreturn::RowKey& last);
+    void emitChanged(const std::vector<opreturn::RowKey>& keys);
+    //! One dataChanged for each run of neighbouring rows among those of `keys`, for keys spread over the window (the
+    //! rows the cache lets go): one binary search of the window per key.
+    void emitChangedRuns(const std::vector<opreturn::RowKey>& keys);
+
+    // ---- asking the loader ----
+    FextJob makeJob(FextJob::Kind kind);
+    void submit(FextJob job);
+    //! Asks for a REFRESH now, or when the window job that is out returns.
+    void requestRefresh();
+    void requestOlder();
+    void requestNewer();
+    void requestWanted();
+    //! The rows of a missed cell, and the page around it, to be asked for once this event is handled.
+    void want(const opreturn::RowKey& key) const;
+    //! Whether the result was read with the removal counter the index has now; otherwise it is asked again.
+    bool stillCurrent(const FextJobResult& result) const;
+    //! Whether the result was read with another removal counter than the one the window was brought up to: rows were
+    //! removed that the window has not dropped yet, so a ROWS, OLDER or NEWER result waits for the refresh.
+    bool newerThanWindow(const FextJobResult& result) const;
+    //! After a refresh: once the window has caught up with the index, the keys and the growth that waited are asked.
+    void afterRefresh();
+    //! Starts the retry timer, unless RETRIES retries in a row were made already.
+    void scheduleRetry();
+    //! The retry timer: failed rows, given-up cells and a waiting growth are asked again.
+    void retry();
+
+    // ---- the cells ----
+    QVariant gapData(const opreturn::RowKey& entry, int column, int role) const;
+    QVariant failedData(const opreturn::RowKey& entry, int column, int role) const;
+    QVariant rowData(const FextRowData* row, bool unconfirmed, int column, int role) const;
+    QString paidByText(const FextRowData& row, bool full) const;
+    QString messageText(const FextRowData& row) const;
+
+    FextLoader* m_loader{nullptr};
+    interfaces::OpReturnRecord* m_record{nullptr};
+    fext::RowFilter m_filter;
+    std::function<QString(CAmount)> m_amount_formatter;
+    //! The state icons in the text colour (fext::MessageState order) and the font of the fixed-pitch columns, made
+    //! once: a paint asks for them in every row, and an icon made anew would decode its picture each time.
+    QIcon m_state_icons[3];
+    QFont m_fixed_pitch_font;
+    bool m_short_payers{false};
+
+    std::deque<opreturn::RowKey> m_window;
+    struct GapRow {
+        int32_t hi{0};
+        GapKind kind{GapKind::PENDING};
+    };
+    std::map<int32_t, GapRow> m_gap_rows; //!< by first height, one per gap row of the window
+    //! The heights of the window's failed rows, so that the retry timer does not walk the window to find them.
+    std::set<int32_t> m_failed_heights;
+    std::vector<FextRowData> m_unconfirmed;
+
+    bool m_initialized{false}; //!< the window has been read once since it was last emptied
+    opreturn::RowKey m_older_pos;
+    bool m_older_end{false};
+    opreturn::RowKey m_newer_pos;
+    bool m_newer_end{false};
+    int32_t m_newer_tip{-1};
+    size_t m_cap{WINDOW_CAP};
+    size_t m_drop{WINDOW_DROP};
+
+    //! The snapshot of the index the window was last brought up to, and the removal counter it dropped keys for.
+    opreturn::VisibilityRef m_visibility;
+    uint64_t m_handled_removals{0};
+    //! The block hashes of the window's newest heights with rows, at most BLOCK_HASHES.
+    std::map<int32_t, uint256> m_block_hashes;
+    //! The order of the window results applied: the generation of the newest snapshot applied, and the epoch
+    //! and sequence of the newest snapshot of the unconfirmed list applied.
+    uint64_t m_applied_generation{0};
+    uint64_t m_applied_mempool_epoch{0};
+    uint64_t m_applied_mempool_sequence{0};
+    bool m_keep_window_result{false};
+    FextJobResultPtr m_last_window_result;
+    //! The window's epoch: it grows each time the window is emptied, and results of an earlier one are ignored.
+    uint64_t m_epoch{1};
+
+    // The requests (see the class comment for their invariants).
+    uint64_t m_next_ticket{1};
+    size_t m_in_flight{0};
+    bool m_window_job_out{false};
+    bool m_refresh_wanted{false};
+    std::vector<opreturn::HeightRange> m_removed;
+    std::vector<opreturn::HeightRange> m_removed_out;
+    bool m_growth_waits{false};
+    std::set<opreturn::RowKey> m_retry_keys;
+    std::set<opreturn::RowKey> m_keys_after_refresh;
+    bool m_growth_after_refresh{false};
+    int m_retries{0};
+    QTimer m_retry_timer;
+
+    // The cache of cells: the rows used last, most recently used first in `m_cache_use`.
+    struct CachedRow {
+        FextRowData data;
+        std::list<opreturn::RowKey>::iterator use;
+        //! An update of its height came after it was read: it is read again (and shows meanwhile).
+        bool outdated{false};
+    };
+    mutable std::map<opreturn::RowKey, CachedRow> m_cache;
+    mutable std::list<opreturn::RowKey> m_cache_use;
+    /**
+     * The model's count of ROWS_UPDATED notifications, and the heights of the latest, newest last (at most
+     * UPDATES_KEPT). A row read by a job asked before an update of its height was handled may lack what the update
+     * brought, so it is not cached but read again. (Counting the notifications the model handled catches every row
+     * that a comparison of the snapshots' generations catches, and those read with the same generation too.)
+     */
+    uint64_t m_update_count{0};
+    std::deque<std::pair<uint64_t, opreturn::HeightRange>> m_updates;
+    static constexpr size_t UPDATES_KEPT{64};
+
+    // Cells missed by data(), asked for once the event that painted them is handled.
+    mutable std::set<opreturn::RowKey> m_wanted;
+    std::set<opreturn::RowKey> m_asked_keys;
+    mutable QTimer m_want_timer;
+    bool m_passive{false};
+
+    bool m_viewport_known{false};
+    int m_view_first{-1};
+    int m_view_last{-1};
+    int m_rows_per_screen{1};
+};
+
+//! The identity of a row of the message list, for KeyRole.
+struct FextItemKey {
+    FextMessageModel::RowKind kind{FextMessageModel::RowKind::MESSAGE};
+    opreturn::RowKey key; //!< a message or gap row: its key ({first height, GAP_N} for a gap)
+    uint256 txid;         //!< an unconfirmed row: its transaction
+    uint32_t vout{0};     //!< ... and its output
+};
+Q_DECLARE_METATYPE(FextItemKey)
+
+#endif // BITCOIN_QT_FEXT_FEXTMESSAGEMODEL_H

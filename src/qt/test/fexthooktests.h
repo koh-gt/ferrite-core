@@ -5,6 +5,8 @@
 #ifndef BITCOIN_QT_TEST_FEXTHOOKTESTS_H
 #define BITCOIN_QT_TEST_FEXTHOOKTESTS_H
 
+#include <qt/test/fexttestutil.h>
+
 #include <QObject>
 
 #include <memory>
@@ -45,6 +47,8 @@ public:
 
 private Q_SLOTS:
     void initTestCase();
+    void init();
+    void cleanup();
     void titleAndUsage();
     void sendPageHooksInert();
     void throwingHooks();
@@ -52,8 +56,14 @@ private Q_SLOTS:
     void optionsRegistered();
     void resolveAtH2();
     void noTabWithoutWallet();
+    void tabPlacement();
+    void stackSwitching();
+    void lastWalletClosedKeepsFext();
+    void containerUndo();
+    void burnedFollowsTheDisplayUnit();
     void pageWithoutRecord();
     void destroyWithoutAboutToQuit();
+    void guiNeverWaitsForCsMain();
     void recordConstructedForGuiHost();
     void watchOnlyBalances();
     void cleanupTestCase();
@@ -66,6 +76,8 @@ private:
     //! QApplication::focusWindowChanged; they stay connected when the window is destroyed and would use freed memory
     //! at the next change of focus. So the windows are destroyed only after the last test.
     std::vector<std::unique_ptr<BitcoinGUI>> m_windows;
+    //! Qt's messages during the case (see QtMessageRecorder).
+    std::unique_ptr<fexttest::QtMessageRecorder> m_recorder;
 };
 
 #endif // BITCOIN_QT_TEST_FEXTHOOKTESTS_H

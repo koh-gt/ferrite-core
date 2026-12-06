@@ -163,6 +163,14 @@ jobs:
           src/qt/test/test_ferrite-qt-fext
         timeout-minutes: 10
 
+      - name: FEXT GUI tests on the offscreen platform
+        # The FEXT tab's tests once more, on Qt's offscreen platform: it lays out and paints a page in small ways
+        # unlike the minimal one (the tab stops of a page have differed), and the tests must pass on both.
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: src/qt/test/test_ferrite-qt-fext
+        timeout-minutes: 10
+
       - name: Symbols of the programs
         run: contrib/devtools/fext-symbol-check.sh
 
@@ -350,4 +358,12 @@ jobs:
         run: |
           src/qt/test/test_ferrite-qt
           src/qt/test/test_ferrite-qt-fext
+        timeout-minutes: 10
+
+      - name: FEXT measurement
+        # How long the FEXT tab takes on the release Qt with a history of a million messages: the first screen,
+        # the frames while scrolling, the memory of a full window, and the longest the GUI thread is busy when a
+        # window of a million rows is read again, loses half its rows, or is emptied. The lines are printed for
+        # comparison between runs; they have no pass mark.
+        run: FEXT_MEASURE=1 FEXT_TEST_CLASS=FextViewTests src/qt/test/test_ferrite-qt-fext largeHistory | grep -F "FEXT measurement"
         timeout-minutes: 10

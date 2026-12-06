@@ -1,0 +1,151 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_FEXT_FEXTPAGE_H
+#define BITCOIN_QT_FEXT_FEXTPAGE_H
+
+#include <amount.h>
+#include <interfaces/handler.h>
+#include <interfaces/opreturn.h>
+#include <qt/fext/fextloader.h>
+
+#include <functional>
+#include <memory>
+#include <set>
+
+#include <QTimer>
+#include <QWidget>
+
+class FextBanner;
+class FextMessageDelegate;
+class FextMessageModel;
+class FextTableView;
+
+namespace Ui {
+class FextPage;
+}
+
+QT_BEGIN_NAMESPACE
+class QPushButton;
+QT_END_NAMESPACE
+
+/**
+ * The FEXT tab: banners about the OP_RETURN index above the list of messages (fextmessagemodel.h).
+ *
+ * Who owns what. The main window owns the page (through the container the GUI extension puts in its middle). The
+ * page owns its model, the loader's handle (fextloader.h), the relay that the loader and the index post through,
+ * the two handles of the index's notifications and a reference to the index. The loader thread shares the relay
+ * and, while a job runs, the index. The node's chain client owns the index and stops it.
+ *
+ * Lifetime, in the order of GuiMain:
+ *  1. The page is made with the main window, before the node is set up: it shows "Opening the FEXT record…", its
+ *     list is empty and it starts no thread.
+ *  2. After the node's base initialization the extension gives it the index (attachRecord): the page listens to
+ *     the index's notifications, starts the loader and reads the newest end of the list.
+ *  3. When the program quits (QCoreApplication::aboutToQuit, while the node still runs), or when the page goes
+ *     first, shutdown() lets go of everything in this order: the relay is cleared, so no notification or result
+ *     reaches the page any more; the handles are released; the loader is stopped, and its thread ends by itself
+ *     after the read it may be in, holding the index until then (the GUI thread does not wait for it); the index
+ *     is let go of. The page never stops the index.
+ *
+ * Threads. Everything here runs on the GUI thread. The page calls only the members of the index that never wait
+ * (getStatus, requestRebuild, the two handle... members, and its model getRemovals); every read is the loader's. The index's
+ * notifications and the loader's results come as queued calls of onRecordChanged, onMempoolChanged and
+ * onLoaderResult. While the index is off or has failed, it sends no notification when the node's state changes, so
+ * the page asks getStatus() once a second then.
+ */
+class FextPage : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit FextPage(QWidget* parent = nullptr);
+    ~FextPage();
+
+    /**
+     * Shows the index: listens to it, starts the loader thread and reads the newest end of the list. Once per
+     * page; a null index, a second call and a call after shutdown() do nothing.
+     */
+    void attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record);
+    //! How the Burned column writes an amount (in libfext_qt.a, which may use the wallet's display unit).
+    void setAmountFormatter(std::function<QString(CAmount)> formatter);
+
+    //! For tests: the list's model and table, and whether a loader thread runs.
+    FextMessageModel* messageModel() const { return m_model; }
+    FextTableView* tableView() const;
+    bool loaderRunning() const { return bool(m_loader); }
+    //! The page has yet to tell the model which rows are on the screen. For tests.
+    bool viewportPending() const { return m_viewport_timer.isActive(); }
+
+public Q_SLOTS:
+    //! Lets go of the index and stops the loader; see the class comment. Idempotent.
+    void shutdown();
+
+    // Queued calls from the relay (fextloader.h), by these names.
+    void onRecordChanged(opreturn::RecordChange change);
+    void onMempoolChanged();
+    void onLoaderResult(FextJobResultPtr result);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void changeEvent(QEvent* event) override;
+    //! The table's viewport resized: the columns follow its width.
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    void setUpTable();
+    //! Shows the banners that the index's state calls for.
+    void updateBanners();
+    //! Tells the model which rows are on the screen.
+    void updateViewport();
+    void showColumnMenu(const QPoint& position);
+    //! Gives every column but the message its default width (the message stretches).
+    void setDefaultWidths();
+    /**
+     * Keeps MESSAGE_SHARE of the table's width for the message: hides Size and Fee while the other columns would
+     * leave it less, then shortens Paid by, and then, unless the user set the widths, narrows the other columns in
+     * proportion; below SHORT_PAYER_WIDTH Paid by is short whatever. The user's choice of columns stays as it is
+     * (saveTableState saves it without these).
+     */
+    void applyColumns();
+    //! Undoes attachRecord: no listener with the index, no loader, no record. Idempotent.
+    void detach();
+    void restoreTableState();
+    void saveTableState();
+    void rebuild();
+
+    Ui::FextPage* const ui;
+    FextMessageModel* const m_model;
+    FextMessageDelegate* const m_delegate;
+
+    std::shared_ptr<interfaces::OpReturnRecord> m_record;
+    std::shared_ptr<FextRelay> m_relay;
+    std::unique_ptr<interfaces::Handler> m_changed_handler;
+    std::unique_ptr<interfaces::Handler> m_mempool_handler;
+    std::unique_ptr<FextLoader> m_loader;
+    QMetaObject::Connection m_quit_connection;
+    bool m_shut_down{false};
+    //! The index's state as last asked.
+    opreturn::RecordStatus m_status;
+    //! Asks getStatus() once a second while the index is off or has failed.
+    QTimer m_status_timer;
+    //! Tells the model the screen's rows once the event that moved them is handled.
+    QTimer m_viewport_timer;
+
+    FextBanner* m_opening_banner;
+    FextBanner* m_failed_banner;
+    QPushButton* m_rebuild_button;
+    FextBanner* m_catching_up_banner;
+
+    //! The columns the user hid, and whether the table's widths are the user's (changed since the page was made, or
+    //! restored from what an earlier page stored).
+    std::set<int> m_hidden_columns;
+    //! Size and Fee are hidden for the message's room (not by the user).
+    bool m_size_fee_hidden{false};
+    bool m_table_changed{false};
+    bool m_applying_columns{false}; //!< the page hides or shows columns itself: not the user's change
+};
+
+#endif // BITCOIN_QT_FEXT_FEXTPAGE_H

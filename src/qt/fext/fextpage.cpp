@@ -1,0 +1,544 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <qt/fext/fextpage.h>
+
+#include <qt/fext/displaytext.h>
+#include <qt/fext/fextbanner.h>
+#include <qt/fext/fextmessagedelegate.h>
+#include <qt/fext/fextmessagemodel.h>
+#include <qt/fext/fextstyle.h>
+#include <qt/fext/fexttableview.h>
+#include <qt/fext/safeconnect.h>
+#include <qt/forms/ui_fextpage.h>
+#include <qt/guiutil.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include <QCoreApplication>
+#include <QEvent>
+#include <QFontMetrics>
+#include <QHeaderView>
+#include <QLocale>
+#include <QMenu>
+#include <QPointer>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QSettings>
+#include <QThread>
+
+namespace {
+
+using fext::GuardPlace;
+using opreturn::State;
+
+//! How often the page asks the index's state while the index sends no notifications (off or failed).
+constexpr int STATUS_POLL_MS{1000};
+//! The share of the table's width (in percent) the message column keeps: Size and Fee are hidden, then Paid by is
+//! shortened, and then the other columns narrow (unless the user set their widths), while they would leave it less.
+constexpr int MESSAGE_SHARE{40};
+//! Below this width Paid by is shortened whatever the columns leave.
+constexpr int SHORT_PAYER_WIDTH{700};
+//! The GUI settings key of the table's columns: their order, widths and which are hidden (QHeaderView::saveState).
+QString TableStateKey()
+{
+    return QStringLiteral("fext/tableState");
+}
+
+//! The default width of each column in pixels, in the order of FextMessageModel::Column; the message stretches.
+constexpr int COLUMN_WIDTHS[FextMessageModel::COLUMN_COUNT]{24, 120, 80, 190, 300, 70, 90, 140, 50, 100};
+static_assert(FextMessageModel::COLUMN_COUNT == 10, "a width for every column");
+//! The room a cell leaves beside its text (the style's margins, 3 pixels on either side), with some to spare.
+constexpr int CELL_PADDING{10};
+
+//! A column's default width: that of COLUMN_WIDTHS, which suits the usual desktop font sizes, or more where the fonts
+//! are larger, so that neither its header nor the widest texts its cells often show are cut. The message stretches
+//! into what is left.
+int DefaultWidth(const QTableView& view, const FextMessageModel& model, int column)
+{
+    int width{std::max(COLUMN_WIDTHS[column], view.horizontalHeader()->sectionSizeHint(column))};
+    if (column == FextMessageModel::STATE_COLUMN || column == FextMessageModel::MESSAGE_COLUMN) return width;
+    // Measured in the font the cells are drawn in: a fixed-pitch column's font takes what it leaves open from the
+    // view's, as the delegate's does.
+    const QFontMetrics metrics{FextMessageModel::FixedPitchColumn(column) ? fext::FixedPitchFont().resolve(view.font()) : view.font()};
+    for (const QString& text : model.widestTexts(column)) width = std::max(width, GUIUtil::TextWidth(metrics, text) + CELL_PADDING);
+    return width;
+}
+
+QString Number(int64_t number)
+{
+    return QLocale().toString(qlonglong(number));
+}
+
+} // namespace
+
+FextPage::FextPage(QWidget* parent)
+    : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this))
+{
+    // The banners are made before the form, so that Tab reaches their buttons before the table, as they lie on the
+    // page (the focus chain follows the order in which widgets are made; moving them into the banner area below
+    // keeps it).
+    m_opening_banner = new FextBanner(this);
+    m_opening_banner->setAccessibleName(tr("Opening the FEXT record"));
+    m_opening_banner->setText(tr("Opening the FEXT record…"));
+    m_failed_banner = new FextBanner(this, /*warning=*/true);
+    m_failed_banner->setAccessibleName(tr("The FEXT record has stopped"));
+    m_rebuild_button = m_failed_banner->addButton(tr("Rebuild…"));
+    m_rebuild_button->setAccessibleName(tr("Rebuild the FEXT record"));
+    fext::SafeConnect(m_rebuild_button, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { rebuild(); });
+    m_catching_up_banner = new FextBanner(this);
+    m_catching_up_banner->setAccessibleName(tr("The node is still catching up"));
+
+    ui->setupUi(this);
+    ui->bannerLayout->addWidget(m_opening_banner);
+    ui->bannerLayout->addWidget(m_failed_banner);
+    ui->bannerLayout->addWidget(m_catching_up_banner);
+
+    m_status_timer.setInterval(STATUS_POLL_MS);
+    fext::SafeConnect(&m_status_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] {
+        if (!m_record || m_shut_down) return;
+        m_status = m_record->getStatus();
+        updateBanners();
+    });
+
+    setUpTable();
+    updateBanners();
+    fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
+}
+
+FextPage::~FextPage()
+{
+    shutdown();
+    // QWidget's destructor runs after this one and makes the page's widgets signal: it hides a page shown as a window
+    // before it deletes them, and the table then lays out its header again (a column just shown or hidden is resized,
+    // and its header sends sectionResized). Nothing of theirs may reach the page once its members are gone.
+    for (QObject* const child : findChildren<QObject*>()) QObject::disconnect(child, nullptr, this, nullptr);
+    delete ui;
+}
+
+FextTableView* FextPage::tableView() const
+{
+    return ui->tableView;
+}
+
+void FextPage::setUpTable()
+{
+    FextTableView* const view{ui->tableView};
+    view->setItemDelegate(m_delegate);
+    view->setMessageModel(m_model);
+    // Every row is one line high and the same height, which keeps a list of millions of rows cheap for Qt.
+    view->verticalHeader()->hide();
+    view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    view->verticalHeader()->setDefaultSectionSize(fext::RowHeight(view->font()));
+    view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view->setAlternatingRowColors(true);
+    view->setShowGrid(false);
+    view->setWordWrap(false);
+    view->setTextElideMode(Qt::ElideRight);
+    view->setTabKeyNavigation(false);
+    // Nothing is dragged out of the list and nothing dropped into it.
+    view->setDragEnabled(false);
+    view->setAcceptDrops(false);
+    view->setDragDropMode(QAbstractItemView::NoDragDrop);
+
+    QHeaderView* const header{view->horizontalHeader()};
+    header->setAccessibleName(tr("Columns of the message list"));
+    header->setHighlightSections(false);
+    header->setStretchLastSection(false);
+    header->setSectionResizeMode(QHeaderView::Interactive);
+    // The style's minimum follows the font's widest glyph, which can be wide indeed: a row's height is enough.
+    header->setMinimumSectionSize(fext::RowHeight(view->font()));
+    setDefaultWidths();
+    header->setSectionResizeMode(FextMessageModel::STATE_COLUMN, QHeaderView::Fixed);
+    header->setSectionResizeMode(FextMessageModel::MESSAGE_COLUMN, QHeaderView::Stretch);
+    m_hidden_columns = {FextMessageModel::TRANSACTION_COLUMN, FextMessageModel::OUTPUT_COLUMN, FextMessageModel::BURNED_COLUMN};
+    restoreTableState();
+    m_model->setIconColor(view->palette().color(QPalette::Text));
+    view->viewport()->installEventFilter(this);
+    applyColumns();
+    // The column menu opens on a right click of the header, or with the menu key once Tab has reached it.
+    header->setFocusPolicy(Qt::TabFocus);
+    header->setContextMenuPolicy(Qt::CustomContextMenu);
+    fext::SafeConnect(header, &QHeaderView::customContextMenuRequested, this, GuardPlace::PAGE,
+                      [this](const QPoint& position) { showColumnMenu(position); });
+    fext::SafeConnect(header, &QHeaderView::sectionResized, this, GuardPlace::PAGE,
+                      [this, header](int column, int, int) {
+                          // The user widened or narrowed a column. The message column follows the page's width and
+                          // the state column the font, by themselves.
+                          if (!m_applying_columns && header->sectionResizeMode(column) == QHeaderView::Interactive) m_table_changed = true;
+                      });
+
+    // The screen's rows are told to the model once the view has laid itself out and kept its place: a change of the
+    // scroll bar's range comes before the view scrolls back to the rows it showed.
+    m_viewport_timer.setSingleShot(true);
+    m_viewport_timer.setInterval(0);
+    fext::SafeConnect(&m_viewport_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { updateViewport(); });
+    fext::SafeConnect(view->verticalScrollBar(), &QScrollBar::valueChanged, this, GuardPlace::PAGE, [this](int) { m_viewport_timer.start(); });
+    fext::SafeConnect(view->verticalScrollBar(), &QScrollBar::rangeChanged, this, GuardPlace::PAGE, [this](int, int) { m_viewport_timer.start(); });
+    // Enter or a double click on a row whose read failed reads it again.
+    fext::SafeConnect(view, &QAbstractItemView::activated, this, GuardPlace::PAGE,
+                      [this](const QModelIndex& index) { m_model->retryRow(index.row()); });
+}
+
+void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
+{
+    if (!record || m_record || m_shut_down) return;
+    fext::RegisterLoaderMetaTypes();
+    try {
+        m_record = std::move(record);
+        // The index calls these on threads of its own, possibly while the page goes: they hold only the relay, which
+        // reaches the page as long as it lives, and they only post. The loader first: it is what can fail to start.
+        m_relay = std::make_shared<FextRelay>(this);
+        const std::shared_ptr<FextRelay> relay{m_relay};
+        m_loader = std::make_unique<FextLoader>(m_record, m_relay);
+        m_changed_handler = m_record->handleChanged([relay](const opreturn::RecordChange& change) {
+            fext::Guard(GuardPlace::NOTIFICATION, [&] { relay->postRecordChange(change); });
+        });
+        m_mempool_handler = m_record->handleMempoolChanged([relay] {
+            fext::Guard(GuardPlace::NOTIFICATION, [&] { relay->postMempoolChange(); });
+        });
+        // When the program quits, before the node is shut down.
+        if (QCoreApplication* const application{QCoreApplication::instance()}) {
+            m_quit_connection = fext::SafeConnect(application, &QCoreApplication::aboutToQuit, this, GuardPlace::PAGE, [this] { shutdown(); });
+        }
+        // Listening first and looking second, so that no change between the two goes unnoticed.
+        m_status = m_record->getStatus();
+        m_model->start(m_loader.get(), m_record.get());
+    } catch (...) {
+        // Nothing of a half-made attachment stays: no listener with the index, no loader, the page as it was.
+        detach();
+        throw;
+    }
+    updateBanners();
+    m_viewport_timer.start();
+}
+
+void FextPage::detach()
+{
+    if (m_relay) m_relay->clear();
+    if (m_changed_handler) m_changed_handler->disconnect();
+    if (m_mempool_handler) m_mempool_handler->disconnect();
+    m_changed_handler.reset();
+    m_mempool_handler.reset();
+    QObject::disconnect(m_quit_connection);
+    m_model->stop();
+    if (m_loader) m_loader->stop();
+    m_loader.reset();
+    m_relay.reset();
+    m_record.reset();
+}
+
+void FextPage::setAmountFormatter(std::function<QString(CAmount)> formatter)
+{
+    m_model->setAmountFormatter(std::move(formatter));
+}
+
+void FextPage::shutdown()
+{
+    if (m_shut_down) return;
+    m_shut_down = true;
+    m_status_timer.stop();
+    // No notification and no result reaches the page from here on; calls already queued find it shut down.
+    detach();
+    saveTableState();
+}
+
+void FextPage::onRecordChanged(opreturn::RecordChange change)
+{
+    // The relay posts here from the index's threads: only as a queued call may it reach the page.
+    assert(QThread::currentThread() == thread());
+    fext::Guard(GuardPlace::PAGE, [&] {
+        if (m_shut_down || !m_record) return;
+        m_status = m_record->getStatus();
+        m_model->applyRecordChange(change);
+        updateBanners();
+    });
+}
+
+void FextPage::onMempoolChanged()
+{
+    assert(QThread::currentThread() == thread());
+    fext::Guard(GuardPlace::PAGE, [&] {
+        if (!m_shut_down) m_model->applyMempoolChange();
+    });
+}
+
+void FextPage::onLoaderResult(FextJobResultPtr result)
+{
+    assert(QThread::currentThread() == thread());
+    fext::Guard(GuardPlace::PAGE, [&] {
+        if (!m_shut_down) m_model->applyResult(result);
+    });
+}
+
+void FextPage::updateBanners()
+{
+    if (m_shut_down) return;
+    const bool attached{bool(m_record)};
+    // Until the extension hands the page the index, and while the index opens.
+    m_opening_banner->setVisible(!attached || m_status.state == State::OPENING);
+
+    const bool failed{attached && m_status.state == State::FAILED};
+    if (failed) {
+        switch (m_status.reason) {
+        case opreturn::FailReason::OPEN_FAILED:
+            m_failed_banner->setText(tr("The FEXT record could not be opened. Your wallet is not affected."));
+            break;
+        case opreturn::FailReason::NEWER_FORMAT:
+            m_failed_banner->setText(tr("The FEXT record was made by a newer version of this program."));
+            break;
+        case opreturn::FailReason::OTHER_CHAIN:
+            m_failed_banner->setText(tr("The FEXT record belongs to another network."));
+            break;
+        case opreturn::FailReason::NONE:
+        case opreturn::FailReason::WRITE_FAILED:
+        case opreturn::FailReason::READ_FAILED:
+        case opreturn::FailReason::INTERNAL:
+            m_failed_banner->setText(tr("The FEXT record stopped after an error. Messages already stored can still be read."));
+            break;
+        }
+    }
+    m_failed_banner->setVisible(failed);
+    // Before init has loaded the index a rebuild would be ignored, so it is offered only once the node is known.
+    m_rebuild_button->setEnabled(failed && m_status.node_known);
+
+    const bool catching_up{attached && m_status.node_known && m_status.initial_download};
+    if (catching_up) {
+        const int64_t behind{std::max<int64_t>(0, int64_t{m_status.header_tip} - m_status.node_tip)};
+        //: How far the node is behind, put into "The node is still catching up (%1 behind)": one block.
+        const QString one_block{tr("1 block")};
+        //: How far the node is behind, put into "The node is still catching up (%1 behind)": %1 is a number of
+        //: blocks, more than one.
+        const QString blocks{behind == 1 ? one_block : tr("%1 blocks").arg(Number(behind))};
+        //: %1 is "1 block" or "%1 blocks", translated on their own.
+        m_catching_up_banner->setText(tr("The node is still catching up (%1 behind). Messages appear as blocks arrive.").arg(blocks));
+    }
+    m_catching_up_banner->setVisible(catching_up);
+
+    // While off or failed the index sends no notification when the node's state changes: the page asks.
+    const bool silent{attached && (m_status.state == State::OFF || m_status.state == State::FAILED)};
+    if (silent && !m_status_timer.isActive()) m_status_timer.start();
+    if (!silent) m_status_timer.stop();
+}
+
+void FextPage::rebuild()
+{
+    if (!m_record || m_shut_down) return;
+    // The state is asked now: the switch is offered only while the index will act on it.
+    m_status = m_record->getStatus();
+    updateBanners();
+    if (!m_status.node_known) return;
+    const QString question{m_status.pruned ?
+        tr("Rebuild the FEXT record? It is deleted and made again from the blocks on this computer. This node keeps only the newest blocks, so the messages of older blocks are lost for good. Your wallet is not affected.") :
+        tr("Rebuild the FEXT record? It is deleted and made again from the blocks on this computer, which can take a while. Your wallet is not affected.")};
+    const QPointer<FextPage> self{this};
+    if (!fext::AskToConfirm(this, question, tr("Rebuild"))) return;
+    // The box ran an event loop: the program may be quitting by now.
+    if (!self || m_shut_down || !m_record) return;
+    // What the rebuild does is seen when the index tells: nothing is assumed here.
+    m_record->requestRebuild();
+}
+
+void FextPage::updateViewport()
+{
+    FextTableView* const view{ui->tableView};
+    // The rows as the view will paint them: a change of the model may have left their layout for later, and the
+    // view keeps its place (the newest end, at first) only when it lays them out.
+    view->layOutNow();
+    const int height{view->viewport()->height()};
+    const int row_height{std::max(1, view->verticalHeader()->defaultSectionSize())};
+    const int first{view->rowAt(0)};
+    int last{view->rowAt(height - 1)};
+    if (first >= 0 && last < 0) last = m_model->rowCount() - 1;
+    m_model->setViewport(first, last, std::max(1, height / row_height));
+}
+
+void FextPage::resizeEvent(QResizeEvent* event)
+{
+    fext::Guard(GuardPlace::PAGE, [&] {
+        QWidget::resizeEvent(event);
+        m_viewport_timer.start();
+    });
+}
+
+bool FextPage::eventFilter(QObject* watched, QEvent* event)
+{
+    return fext::Guard(GuardPlace::PAGE, false, [&] {
+        // The table's width is known only once the page's layout has resized it, after the page's own resize.
+        if (watched == ui->tableView->viewport() && event->type() == QEvent::Resize) applyColumns();
+        return false;
+    });
+}
+
+void FextPage::changeEvent(QEvent* event)
+{
+    fext::Guard(GuardPlace::PAGE, [&] {
+        QWidget::changeEvent(event);
+        // The page's palette: the table's takes it on after the page hears of the change.
+        if (event->type() == QEvent::PaletteChange) m_model->setIconColor(palette().color(QPalette::Text));
+        if (event->type() == QEvent::FontChange) {
+            ui->tableView->verticalHeader()->setDefaultSectionSize(fext::RowHeight(ui->tableView->font()));
+            ui->tableView->horizontalHeader()->setMinimumSectionSize(fext::RowHeight(ui->tableView->font()));
+            if (!m_table_changed) setDefaultWidths();
+            applyColumns();
+        }
+    });
+}
+
+void FextPage::showEvent(QShowEvent* event)
+{
+    fext::Guard(GuardPlace::PAGE, [&] {
+        QWidget::showEvent(event);
+        m_viewport_timer.start();
+    });
+}
+
+void FextPage::showColumnMenu(const QPoint& position)
+{
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
+    QMenu menu(this);
+    for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
+        QAction* const action{menu.addAction(m_model->headerData(column, Qt::Horizontal).toString())};
+        action->setCheckable(true);
+        action->setChecked(!m_hidden_columns.count(column));
+        action->setData(column);
+    }
+    const QAction* const chosen{menu.exec(header->viewport()->mapToGlobal(position))};
+    if (!chosen) return;
+    const int column{chosen->data().toInt()};
+    if (m_hidden_columns.count(column)) {
+        m_hidden_columns.erase(column);
+    } else {
+        m_hidden_columns.insert(column);
+    }
+    m_table_changed = true;
+    applyColumns();
+    saveTableState();
+}
+
+void FextPage::setDefaultWidths()
+{
+    FextTableView* const view{ui->tableView};
+    m_applying_columns = true;
+    for (int column = 0; column < FextMessageModel::COLUMN_COUNT; ++column) {
+        if (column != FextMessageModel::MESSAGE_COLUMN) view->setColumnWidth(column, DefaultWidth(*view, *m_model, column));
+    }
+    m_applying_columns = false;
+}
+
+void FextPage::applyColumns()
+{
+    FextTableView* const view{ui->tableView};
+    QHeaderView* const header{view->horizontalHeader()};
+    m_applying_columns = true;
+    // The width a column takes: its default width while the user has not set the widths (or while it is Size or Fee
+    // and hidden), else its width now; Paid by at its width for the payers' length.
+    const auto width_of = [&](int column, bool short_payers) {
+        if (column == FextMessageModel::PAID_BY_COLUMN && short_payers != m_model->shortPayers()) {
+            const bool was{m_model->shortPayers()};
+            m_model->setShortPayers(short_payers);
+            const int width{DefaultWidth(*view, *m_model, column)};
+            m_model->setShortPayers(was);
+            return width;
+        }
+        const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
+        return !m_table_changed || (size_or_fee && header->isSectionHidden(column)) ? DefaultWidth(*view, *m_model, column) : header->sectionSize(column);
+    };
+    // The width the other shown columns take, with Size and Fee shown or not.
+    const auto others = [&](bool size_and_fee, bool short_payers) {
+        int width{0};
+        for (int column = 0; column < FextMessageModel::COLUMN_COUNT; ++column) {
+            if (column == FextMessageModel::MESSAGE_COLUMN || m_hidden_columns.count(column)) continue;
+            const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
+            if (size_or_fee && !size_and_fee) continue;
+            width += width_of(column, short_payers);
+        }
+        return width;
+    };
+    const int room{view->viewport()->width() * (100 - MESSAGE_SHARE) / 100};
+    bool short_payers{width() < SHORT_PAYER_WIDTH};
+    m_size_fee_hidden = others(true, short_payers) > room;
+    if (m_size_fee_hidden && others(false, short_payers) > room) short_payers = true;
+    for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
+        const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
+        header->setSectionHidden(column, m_hidden_columns.count(column) || (size_or_fee && m_size_fee_hidden));
+    }
+    const bool payers_changed{short_payers != m_model->shortPayers()};
+    if (payers_changed) m_model->setShortPayers(short_payers);
+    if (!m_table_changed) {
+        // The last step: while the columns at their default widths still leave the message less than its share,
+        // they give up width in proportion (their texts then end in an ellipsis); one that would go below the
+        // header's minimum keeps that, and the others give up its part.
+        std::vector<std::pair<int, int>> widths;
+        int pinned{width_of(FextMessageModel::STATE_COLUMN, short_payers)};
+        for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
+            if (column != FextMessageModel::MESSAGE_COLUMN && !header->isSectionHidden(column)) widths.emplace_back(column, DefaultWidth(*view, *m_model, column));
+        }
+        std::vector<bool> at_minimum(widths.size(), false);
+        for (bool again{true}; again;) {
+            again = false;
+            int64_t free_wanted{0};
+            for (size_t i = 0; i < widths.size(); ++i) {
+                if (!at_minimum[i]) free_wanted += widths[i].second;
+            }
+            const int64_t free_room{std::max(0, room - pinned)};
+            if (free_wanted <= free_room) break;
+            for (size_t i = 0; i < widths.size(); ++i) {
+                if (at_minimum[i] || widths[i].second * free_room / free_wanted >= header->minimumSectionSize()) continue;
+                at_minimum[i] = true;
+                pinned += header->minimumSectionSize();
+                again = true;
+            }
+            if (again) continue;
+            for (size_t i = 0; i < widths.size(); ++i) {
+                if (!at_minimum[i]) widths[i].second = int(widths[i].second * free_room / free_wanted);
+            }
+        }
+        for (size_t i = 0; i < widths.size(); ++i) {
+            const int width{at_minimum[i] ? header->minimumSectionSize() : widths[i].second};
+            if (header->sectionSize(widths[i].first) != width) view->setColumnWidth(widths[i].first, width);
+        }
+    } else if (payers_changed) {
+        view->setColumnWidth(FextMessageModel::PAID_BY_COLUMN, DefaultWidth(*view, *m_model, FextMessageModel::PAID_BY_COLUMN));
+    }
+    m_applying_columns = false;
+}
+
+void FextPage::restoreTableState()
+{
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
+    // Anything but the bytes saveState wrote, or bytes it cannot restore, leaves the defaults.
+    const QVariant state{QSettings().value(TableStateKey())};
+    if (state.type() != QVariant::ByteArray || !header->restoreState(state.toByteArray())) return;
+    // Only a table the user changed is stored: its widths are the user's, and applyColumns keeps them.
+    m_table_changed = true;
+    m_hidden_columns.clear();
+    for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
+        if (header->isSectionHidden(column)) m_hidden_columns.insert(column);
+    }
+    // The first column and the message keep their fixed and stretching sizes whatever was saved.
+    header->setSectionHidden(FextMessageModel::STATE_COLUMN, false);
+    header->setSectionResizeMode(FextMessageModel::STATE_COLUMN, QHeaderView::Fixed);
+    header->setSectionResizeMode(FextMessageModel::MESSAGE_COLUMN, QHeaderView::Stretch);
+}
+
+void FextPage::saveTableState()
+{
+    if (!m_table_changed) return;
+    // The user's choice is saved, not the columns hidden only while the message needs the room.
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
+    m_applying_columns = true;
+    for (const int column : {int(FextMessageModel::SIZE_COLUMN), int(FextMessageModel::FEE_RATE_COLUMN)}) {
+        header->setSectionHidden(column, m_hidden_columns.count(column) > 0);
+    }
+    QSettings().setValue(TableStateKey(), header->saveState());
+    m_applying_columns = false;
+    applyColumns();
+}

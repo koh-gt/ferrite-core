@@ -152,6 +152,17 @@ private:
 Mapped DisplayMap(const std::vector<uint32_t>& text, DisplayMode mode);
 
 /**
+ * Whether text that DisplayMap made in MULTI_LINE mode shows nothing a reader can see: it is empty, or each of its
+ * code points is white space (White_Space, line feeds included) or default-ignorable (a direction mark, a joiner, a
+ * variation selector or a tag character that DisplayMap kept, which draw nothing). A format character that is not
+ * default-ignorable, which DisplayMap keeps, is seen: the Arabic number sign and the like are drawn. Such a message
+ * must not look like an empty cell, so the list names it instead. Give it MULTI_LINE text: in ONE_LINE text a line break and a LINE_SYMBOL that the message holds look the
+ * same. For blank text, `spaces` (when given) is set to the number of its white space code points other than line
+ * feeds: the spaces, ideographic spaces and the like a reader would count. One pass over the text.
+ */
+bool IsBlank(const Mapped& text, size_t* spaces = nullptr);
+
+/**
  * The extended grapheme clusters of text by UAX #29 of the tables' Unicode version (rules GB1 to GB13 and GB999,
  * with GB9c), as boundaries: 0, every position between two clusters, and text.size(). For empty text, {0}.
  */
