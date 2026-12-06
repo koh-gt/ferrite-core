@@ -66,7 +66,8 @@ jobs:
             mweb_p2p_mutated_block_submitblock.py mweb_p2p_mutated_block_unlinked_dup.py \
             mweb_p2p_mutated_compactblock.py mweb_pegout_all.py mweb_pre_activation_hogex_marker.py \
             mweb_reorg.py mweb_wallet_basic.py mweb_weight.py mweb_wtxid_recentrejects.py \
-            feature_generated_config.py feature_opreturn_index.py feature_opreturn_off.py mempool_datacarrier.py \
+            feature_generated_config.py feature_opreturn_backfill.py feature_opreturn_index.py feature_opreturn_off.py \
+            feature_opreturn_pruned.py mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
             rpc_misc.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
@@ -75,10 +76,11 @@ jobs:
       - name: Functional tests with the OP_RETURN index on
         # The functional tests of the step above, run again with ferrited keeping the OP_RETURN index, so that each
         # of them also passes with the index on: every node is started with -opreturnindex=1 before the test's own
-        # arguments. The two tests of the index itself are left out, and the step fails if the list does not hold
-        # exactly them: they switch the index on and off themselves and run in the step above. Afterwards every start
-        # of every node must have had the option on (no test of the list starts a node without it, so there is no
-        # exception), must show the index running, and no node may show that it failed
+        # arguments. The four tests of the index itself are left out, and the step fails if the list does not hold
+        # exactly them: they switch the index on and off themselves (a node that connects blocks with the index off is
+        # what two of them test the index's reading of older blocks with) and run in the step above. Afterwards every
+        # start of every node must have had the option on (no test of the list starts a node without it, so there is
+        # no exception), must show the index running, and no node may show that it failed
         # (contrib/devtools/fext-node-logs.py --option-at-every-start).
         timeout-minutes: 60
         env:
@@ -95,7 +97,7 @@ jobs:
           left_out=()
           while IFS= read -r test; do
             case "${test%% *}" in
-              feature_opreturn_index.py|feature_opreturn_off.py) left_out+=("$test") ;;
+              feature_opreturn_index.py|feature_opreturn_off.py|feature_opreturn_backfill.py|feature_opreturn_pruned.py) left_out+=("$test") ;;
               *) tests+=("$test") ;;
             esac
           done < <(python3 -I -c '
@@ -104,9 +106,9 @@ jobs:
           tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
           print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
           echo "Left out: ${left_out[*]}"
-          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_opreturn_index.py feature_opreturn_off.py" ] ||
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_opreturn_backfill.py feature_opreturn_index.py feature_opreturn_off.py feature_opreturn_pruned.py" ] ||
              [ "${#tests[@]}" = 0 ]; then
-            echo "::error::The list does not hold the two tests of the OP_RETURN index, or no test is left to run"
+            echo "::error::The list does not hold the four tests of the OP_RETURN index, or no test is left to run"
             exit 1
           fi
           python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 --nocleanup \

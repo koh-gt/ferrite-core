@@ -92,6 +92,7 @@ BASE_SCRIPTS = [
     'wallet_backup.py',
     'wallet_backup.py --descriptors',
     # vv Tests less than 5m vv
+    'feature_opreturn_pruned.py',
     'mining_getblocktemplate_longpoll.py',
     'feature_maxuploadtarget.py',
     'feature_block.py',
@@ -291,6 +292,7 @@ BASE_SCRIPTS = [
     'feature_filelock.py',
     'feature_loadblock.py',
     'feature_opreturn_index.py',
+    'feature_opreturn_backfill.py',
     'p2p_dos_header_tree.py',
     'p2p_unrequested_blocks.py',
     'p2p_blockfilters.py',

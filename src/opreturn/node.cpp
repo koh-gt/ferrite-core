@@ -4,6 +4,7 @@
 
 #include <opreturn/node.h>
 
+#include <chainparams.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <node/context.h>
@@ -20,6 +21,7 @@
 #include <validation.h>
 #include <warnings.h>
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <memory>
@@ -30,6 +32,30 @@ namespace opreturn {
 namespace {
 
 std::atomic<bool> g_gui_host{false};
+
+// Two options for the functional tests of the index, read on regtest only and shown in no help: the free space, in
+// MiB, that the index takes the disk to have, and the lowest height its backfill reads (it waits there, as during
+// the node's initial download). They let a test pause the index for lack of disk space, and stop the backfill in the
+// middle, without filling a disk or racing the backfill. Every chain accepts them; on any but regtest they do
+// nothing.
+constexpr const char* TEST_FREE_SPACE_OPTION{"-opreturntestfreespace"};
+constexpr const char* TEST_BACKFILL_LOW_OPTION{"-opreturntestbackfilllow"};
+
+//! What the two test options ask for, as the index's test hooks; nothing outside regtest.
+RecordTestHooks TestHooks(const ArgsManager& args)
+{
+    RecordTestHooks hooks;
+    if (!Params().MineBlocksOnDemand()) return hooks;
+    if (args.IsArgSet(TEST_FREE_SPACE_OPTION)) {
+        const uint64_t free = uint64_t(std::max<int64_t>(args.GetArg(TEST_FREE_SPACE_OPTION, 0), 0)) << 20;
+        hooks.free_space = [free] { return free; };
+    }
+    if (args.IsArgSet(TEST_BACKFILL_LOW_OPTION)) {
+        const int64_t low = args.GetArg(TEST_BACKFILL_LOW_OPTION, 0);
+        hooks.backfill_gate = [low](int32_t height) { return height >= low; };
+    }
+    return hooks;
+}
 
 //! The index's noun at the start of a sentence.
 std::string CapitalizedNoun()
@@ -160,7 +186,7 @@ void MakeClient(NodeContext& node, const ArgsManager& args)
         if (!options.record) return;
     }
     // In the GUI host `options` are placeholders until setStartOptions replaces them, before load() reads them.
-    auto record = std::make_shared<Record>(GetDataDir() / "indexes" / INDEX_DIR_NAME, options);
+    auto record = std::make_shared<Record>(GetDataDir() / "indexes" / INDEX_DIR_NAME, options, TestHooks(args));
     node.chain_clients.push_back(MakeUnique<RecordClient>(record, args, gui_host));
     SetRecord(record);
 }
@@ -176,6 +202,9 @@ void AddArgs(ArgsManager& args)
         const std::string help{HelpText(option) + strprintf(". %s is another name for it", OptionAlias(option))};
         args.AddArg(option == Option::MAX_SIZE ? name + "=<n>" : name, help, ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
         args.AddArg(OptionAlias(option), "", ArgsManager::ALLOW_ANY, OptionsCategory::HIDDEN);
+    }
+    for (const char* name : {TEST_FREE_SPACE_OPTION, TEST_BACKFILL_LOW_OPTION}) {
+        args.AddArg(std::string{name} + "=<n>", "", ArgsManager::ALLOW_INT, OptionsCategory::HIDDEN);
     }
 }
 

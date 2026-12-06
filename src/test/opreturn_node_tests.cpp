@@ -300,6 +300,8 @@ BOOST_AUTO_TEST_CASE(options_registered)
             for (size_t at = text.find(alias); at != std::string::npos; at = text.find(alias, at + 1)) ++count;
             BOOST_CHECK_MESSAGE(count == 1 && text.find(". " + alias + " is another name for it ") != std::string::npos, alias);
         }
+        // Nor the two options of the functional tests.
+        BOOST_CHECK(text.find("-opreturntest") == std::string::npos);
         BOOST_CHECK(text.find(std::string("Keep ") + RECORD_NOUN + ": every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext.") != std::string::npos);
         BOOST_CHECK(text.find(std::string("Keep ") + RECORD_NOUN + " under <n> MiB") != std::string::npos);
         BOOST_CHECK(text.find(std::string("Delete ") + RECORD_NOUN + " at start") != std::string::npos);
