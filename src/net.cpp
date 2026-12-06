@@ -57,6 +57,10 @@ static_assert (MAX_BLOCK_RELAY_ONLY_ANCHORS <= static_cast<size_t>(MAX_BLOCK_REL
 static_assert(
     MAX_BLOCK_MESSAGE_LENGTH > MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB,
     "MAX_BLOCK_MESSAGE_LENGTH must exceed MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB.");
+// Otherwise no inbound peer could ever send a block message of the maximum length, even with no other peer counted
+static_assert(
+    MAX_INBOUND_LARGE_MESSAGES_TOTAL >= MAX_BLOCK_MESSAGE_LENGTH,
+    "MAX_INBOUND_LARGE_MESSAGES_TOTAL must hold at least one message of MAX_BLOCK_MESSAGE_LENGTH.");
 /** Anchor IP address database file name */
 const char* const ANCHORS_DATABASE_FILENAME = "anchors.dat";
 
@@ -753,14 +757,8 @@ int V1TransportDeserializer::readHeader(const char *pch, unsigned int nBytes)
         return -1;
     }
 
-    // count a message over MAX_PROTOCOL_MESSAGE_LENGTH against the budget for this peer's large messages
-    if (m_large_message_budget && hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
-        if (!m_large_message_budget->Reserve(hdr.nMessageSize)) {
-            LogPrint(BCLog::NET, "HEADER ERROR - LARGE MESSAGES TOTAL (%s, %u bytes), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, m_node_id);
-            return -1;
-        }
-        m_large_message_length = hdr.nMessageSize;
-    }
+    // A message over MAX_PROTOCOL_MESSAGE_LENGTH counts against this peer's large message budget only as its bytes
+    // arrive (readData), not for the length announced here, so a peer cannot hold budget it has not used
 
     // switch state to reading message data
     in_data = true;
@@ -773,6 +771,8 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
 
+    if (!CountLargeMessageBytes(nCopy)) return -1;
+
     if (vRecv.size() < nDataPos + nCopy) {
         // Allocate up to 256 KiB ahead, but never more than the total message size.
         vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
@@ -783,6 +783,25 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     nDataPos += nCopy;
 
     return nCopy;
+}
+
+/**
+ * Count the next bytes of the message being received against this peer's large message budget, before they are
+ * stored (see LargeMessageBudget). Only messages over MAX_PROTOCOL_MESSAGE_LENGTH of a peer that has a budget count.
+ *
+ * @param[in] bytes  The number of payload bytes about to be stored.
+ * @return  False if they would take the budget's total over its limit: nothing is counted, and the caller must
+ *          refuse the input. True otherwise, also when the message does not count.
+ */
+bool V1TransportDeserializer::CountLargeMessageBytes(unsigned int bytes)
+{
+    if (m_large_message_budget == nullptr || hdr.nMessageSize <= MAX_PROTOCOL_MESSAGE_LENGTH) return true;
+    if (!m_large_message_budget->Reserve(bytes)) {
+        LogPrint(BCLog::NET, "LARGE MESSAGES TOTAL (%s, %u bytes, %u received), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, nDataPos, m_node_id);
+        return false;
+    }
+    m_large_message_counted += bytes;
+    return true;
 }
 
 const uint256& V1TransportDeserializer::GetMessageHash() const

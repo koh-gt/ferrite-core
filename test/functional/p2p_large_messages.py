@@ -13,8 +13,13 @@ MWEB block, may be up to 32 MB (MAX_BLOCK_MESSAGE_LENGTH). Check that:
 - after the handshake, any other message over 4 MB disconnects the peer, and
   a block or compact block message over 32 MB does too, while one of 32 MB is
   received and processed;
+- inbound peers that send messages of 32 MB slowly hold only the part they
+  have sent: meanwhile another inbound peer's valid block, in a block message
+  of 32 MB, is received and connected, and afterwards the slow peers finish
+  their messages, which are received and processed;
 - the messages over 4 MB that inbound peers are still sending count against
-  a total of 128 MB: a peer whose message would take the total over it is
+  a total of 128 MB with the bytes received so far, not with the length their
+  header announces: a peer whose next bytes would take the total over it is
   disconnected; a completed message and the message of a peer that has
   disconnected stop counting; messages up to 4 MB and messages from outbound
   peers are not counted.
@@ -22,6 +27,7 @@ MWEB block, may be up to 32 MB (MAX_BLOCK_MESSAGE_LENGTH). Check that:
 
 import struct
 
+from test_framework.blocktools import create_block, create_coinbase
 from test_framework.messages import (
     MAX_BLOCK_MESSAGE_LENGTH,
     MAX_PROTOCOL_MESSAGE_LENGTH,
@@ -32,6 +38,8 @@ from test_framework.util import assert_equal
 
 HEADER_SIZE = 24
 MAX_INBOUND_LARGE_MESSAGES_TOTAL = 128 * 1000 * 1000
+# The part of its message that each slow peer sends before the others send theirs
+SLOW_PEER_PART = 1000 * 1000
 
 
 class msg_raw:
@@ -80,6 +88,7 @@ class LargeMessagesTest(BitcoinTestFramework):
     def run_test(self):
         self.test_before_handshake()
         self.test_after_handshake()
+        self.test_slow_and_honest_peers()
         self.test_inbound_total()
 
     def newest_peer_id(self):
@@ -92,7 +101,7 @@ class LargeMessagesTest(BitcoinTestFramework):
         return None
 
     def send_accepted(self, conn, peer_id, data):
-        """Send data and wait until the node has read it, without a header error for it."""
+        """Send data and wait until the node has read it, without refusing it."""
         before = self.peer_bytesrecv(peer_id)
 
         def read_by_node():
@@ -100,7 +109,7 @@ class LargeMessagesTest(BitcoinTestFramework):
             assert bytesrecv is not None, "peer={} disconnected".format(peer_id)
             return bytesrecv >= before + len(data)
 
-        with self.nodes[0].assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR']):
+        with self.nodes[0].assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR', 'LARGE MESSAGES TOTAL']):
             conn.send_raw_message(data)
             self.wait_until(read_by_node)
         assert conn.is_connected
@@ -147,24 +156,72 @@ class LargeMessagesTest(BitcoinTestFramework):
             assert_equal(node.getpeerinfo()[-1]['bytesrecv_per_msg'][msgtype.decode()], HEADER_SIZE + MAX_BLOCK_MESSAGE_LENGTH)
         node.disconnect_p2ps()
 
-    def test_inbound_total(self):
-        node = self.nodes[0]
-        refused_log = 'HEADER ERROR - LARGE MESSAGES TOTAL (block, {} bytes)'.format(MAX_PROTOCOL_MESSAGE_LENGTH + 1)
-        over_4mb = MAX_PROTOCOL_MESSAGE_LENGTH + 1
+    def padded_block_message(self, conn, length):
+        """A block message of the given length that carries a valid new block on the node's tip.
 
-        self.log.info("Four inbound peers start messages of 32 MB, which reach the total of 128 MB")
-        assert_equal(4 * MAX_BLOCK_MESSAGE_LENGTH, MAX_INBOUND_LARGE_MESSAGES_TOTAL)
-        peers = []
-        for msgtype in [b'cmpctblock', b'block', b'block', b'block']:
+        The block is followed by zero bytes up to the given length, so that the message has the size of a
+        block of that length: the node reads the block from the start of the payload and does not use the
+        bytes after it."""
+        node = self.nodes[0]
+        tip = node.getblock(node.getbestblockhash())
+        block = create_block(int(tip['hash'], 16), create_coinbase(tip['height'] + 1), tip['time'] + 1, version=0x20000000)
+        block.solve()
+        payload = block.serialize()
+        return block, conn.build_message(msg_raw(b'block', payload + b'\x00' * (length - len(payload))))
+
+    def test_slow_and_honest_peers(self):
+        node = self.nodes[0]
+        self.log.info("Four inbound peers start messages of 32 MB and send only their first part")
+        slow_peers = []
+        for msgtype in [b'block', b'cmpctblock', b'block', b'cmpctblock']:
             conn = node.add_p2p_connection(QuietPeer())
             peer_id = self.newest_peer_id()
-            message = junk_message(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH) if not peers else None
-            self.send_accepted(conn, peer_id, header_only(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH) if message is None else message[:HEADER_SIZE])
-            peers.append((conn, peer_id, message))
+            self.send_accepted(conn, peer_id, junk_message(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH)[:HEADER_SIZE + SLOW_PEER_PART])
+            slow_peers.append((conn, msgtype))
 
-        self.log.info("A fifth inbound peer starting a message over 4 MB is disconnected")
+        self.log.info("Meanwhile another inbound peer sends a valid block in a block message of 32 MB: it is received and connected")
+        conn = node.add_p2p_connection(P2PInterface())
+        block, message = self.padded_block_message(conn, MAX_BLOCK_MESSAGE_LENGTH)
+        self.send_accepted(conn, self.newest_peer_id(), message)
+        conn.sync_with_ping()
+        assert_equal(node.getbestblockhash(), block.hash)
+
+        self.log.info("The slow peers then finish their messages, which are received and processed")
+        for conn, msgtype in slow_peers:
+            message = junk_message(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH)
+            with node.assert_debug_log(['ProcessMessages({}, {} bytes): Exception'.format(msgtype.decode(), MAX_BLOCK_MESSAGE_LENGTH)]):
+                conn.send_raw_message(message[HEADER_SIZE + SLOW_PEER_PART:])
+                conn.sync_with_ping()
+        node.disconnect_p2ps()
+
+    def send_all_but_last_byte(self, msgtype):
+        """Connect an inbound peer that sends all of a message of 32 MB but its last byte."""
+        node = self.nodes[0]
         conn = node.add_p2p_connection(QuietPeer())
-        self.send_refused(conn, header_only(conn, b'block', over_4mb), refused_log)
+        peer_id = self.newest_peer_id()
+        self.send_accepted(conn, peer_id, junk_message(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH)[:-1])
+        return conn, peer_id, msgtype
+
+    def check_total_reached(self):
+        """With 4 bytes left before the total, check that a new inbound peer's message over 4 MB is received up to
+        the total, and that its next byte disconnects it."""
+        over_4mb = MAX_PROTOCOL_MESSAGE_LENGTH + 1
+        conn = self.nodes[0].add_p2p_connection(QuietPeer())
+        message = junk_message(conn, b'block', over_4mb)
+        self.send_accepted(conn, self.newest_peer_id(), message[:HEADER_SIZE + 4])
+        self.send_refused(conn, message[HEADER_SIZE + 4:HEADER_SIZE + 5],
+                          'LARGE MESSAGES TOTAL (block, {} bytes, 4 received)'.format(over_4mb))
+
+    def test_inbound_total(self):
+        node = self.nodes[0]
+        over_4mb = MAX_PROTOCOL_MESSAGE_LENGTH + 1
+
+        self.log.info("Four inbound peers send all but the last byte of messages of 32 MB, 4 bytes short of the total of 128 MB")
+        assert_equal(4 * MAX_BLOCK_MESSAGE_LENGTH, MAX_INBOUND_LARGE_MESSAGES_TOTAL)
+        peers = [self.send_all_but_last_byte(msgtype) for msgtype in [b'cmpctblock', b'block', b'block', b'block']]
+
+        self.log.info("A fifth inbound peer's message over 4 MB is received up to the total, and its next byte disconnects it")
+        self.check_total_reached()
 
         self.log.info("Messages up to 4 MB are not counted")
         conn = node.add_p2p_connection(P2PInterface())
@@ -174,28 +231,24 @@ class LargeMessagesTest(BitcoinTestFramework):
 
         self.log.info("Messages from outbound peers are not counted")
         conn = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=0)
-        with node.assert_debug_log(['ProcessMessages(block, {} bytes): Exception'.format(over_4mb)], unexpected_msgs=['HEADER ERROR']):
+        with node.assert_debug_log(['ProcessMessages(block, {} bytes): Exception'.format(over_4mb)], unexpected_msgs=['HEADER ERROR', 'LARGE MESSAGES TOTAL']):
             conn.send_raw_message(junk_message(conn, b'block', over_4mb))
             conn.sync_with_ping()
 
         self.log.info("A completed message stops counting")
-        conn, peer_id, message = peers.pop(0)
-        with node.assert_debug_log(['ProcessMessages(cmpctblock, {} bytes): Exception'.format(MAX_BLOCK_MESSAGE_LENGTH)]):
-            conn.send_raw_message(message[HEADER_SIZE:])
+        conn, peer_id, msgtype = peers.pop(0)
+        with node.assert_debug_log(['ProcessMessages({}, {} bytes): Exception'.format(msgtype.decode(), MAX_BLOCK_MESSAGE_LENGTH)]):
+            conn.send_raw_message(junk_message(conn, msgtype, MAX_BLOCK_MESSAGE_LENGTH)[-1:])
             conn.sync_with_ping()
-        conn = node.add_p2p_connection(QuietPeer())
-        self.send_accepted(conn, self.newest_peer_id(), header_only(conn, b'block', MAX_BLOCK_MESSAGE_LENGTH))
-        conn = node.add_p2p_connection(QuietPeer())
-        self.send_refused(conn, header_only(conn, b'block', over_4mb), refused_log)
+        peers.append(self.send_all_but_last_byte(b'block'))
+        self.check_total_reached()
 
         self.log.info("The message of a peer that disconnects stops counting")
         conn, peer_id, _ = peers.pop(0)
         with node.assert_debug_log(['Cleared nodestate for peer={}'.format(peer_id)]):
             conn.peer_disconnect()
-        conn = node.add_p2p_connection(QuietPeer())
-        self.send_accepted(conn, self.newest_peer_id(), header_only(conn, b'block', MAX_BLOCK_MESSAGE_LENGTH))
-        conn = node.add_p2p_connection(QuietPeer())
-        self.send_refused(conn, header_only(conn, b'block', over_4mb), refused_log)
+        peers.append(self.send_all_but_last_byte(b'block'))
+        self.check_total_reached()
         node.disconnect_p2ps()
 
 
