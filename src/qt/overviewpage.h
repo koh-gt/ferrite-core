@@ -55,11 +55,23 @@ private:
     TxViewDelegate *txdelegate;
     std::unique_ptr<TransactionFilterProxy> filter;
 
+    //! Whether the wallet keeps watch-only addresses beside its private keys, so that the page has a second column
+    //! for their balances. A wallet without private keys shows its watch-only balances in its one column instead,
+    //! and a descriptor wallet has no watch-only addresses. Needs the wallet model; briefly locks the wallet's key
+    //! store (setBalance asks at most once per balance update).
+    bool hasWatchOnlyColumn() const;
+    //! Whether that second column is shown: the wallet has it and the option "Show watch-only balances separately"
+    //! (OptionsModel::ShowWatchOnlyBalances) is on. As hasWatchOnlyColumn.
+    bool watchOnlyColumnShown() const;
+
 private Q_SLOTS:
     void updateDisplayUnit();
     void handleTransactionClicked(const QModelIndex &index);
     void updateAlerts(const QString &warnings);
     void updateWatchOnlyLabels(bool showWatchOnly);
+    //! Shows or hides the watch-only column, the Immature row and the hint under Total, after the wallet's
+    //! watch-only addresses or the option changed.
+    void updateWatchOnlyColumn();
     void handleOutOfSyncWarningClicks();
     void setMonospacedFont(bool use_embedded_font);
 };

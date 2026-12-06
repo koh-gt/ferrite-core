@@ -5,6 +5,7 @@
 #include <qt/test/fexthooktests.h>
 
 #include <chainparamsbase.h>
+#include <consensus/consensus.h>
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <interfaces/opreturn.h>
@@ -26,6 +27,7 @@
 #include <qt/guiextension.h>
 #include <qt/networkstyle.h>
 #include <qt/optionsmodel.h>
+#include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
 #include <qt/qvalidatedlineedit.h>
 #include <qt/rpcconsole.h>
@@ -235,8 +237,9 @@ bool SkipOnMacMinimal()
     return false;
 }
 
-//! A legacy wallet that holds the key the test chain's coinbases pay, scanned up to the tip.
-std::shared_ptr<CWallet> MakeWallet(TestChain100Setup& test, const std::string& name)
+//! A legacy wallet that holds the key the test chain's coinbases pay and watches the given scripts, scanned up to the
+//! tip.
+std::shared_ptr<CWallet> MakeWallet(TestChain100Setup& test, const std::string& name, const std::vector<CScript>& watched = {})
 {
     const int tip_height{::ChainActive().Height()};
     const uint256 tip_hash{::ChainActive().Tip()->GetBlockHash()};
@@ -248,6 +251,10 @@ std::shared_ptr<CWallet> MakeWallet(TestChain100Setup& test, const std::string& 
         LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
         wallet->SetAddressBook(GetDestinationForKey(test.coinbaseKey.GetPubKey(), wallet->m_default_address_type, spk_man->GetScanSecret()), "", "receive");
         spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+        for (const CScript& script : watched) {
+            const bool added{spk_man->AddWatchOnly(script, 1 /* creation time: unknown */)};
+            assert(added);
+        }
         wallet->SetLastBlockProcessed(tip_height, tip_hash);
     }
     WalletRescanReserver reserver(*wallet);
@@ -1171,6 +1178,80 @@ void FextHookTests::recordConstructedForGuiHost()
     QCOMPARE(int(host.node.chain_clients.size()), 1);
     QVERIFY(host.Start());
     QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
+}
+
+//! ferrite-qt-fext's main window shows the Overview page of ferrite-qt: for a wallet with private keys and
+//! watch-only funds, one column and the line under Total that says the watch-only balances are hidden, until "Show
+//! watch-only balances separately" is turned on (it is off on a first start); privacy mode hides the line.
+void FextHookTests::watchOnlyBalances()
+{
+    if (SkipOnMacMinimal()) return;
+    const QString key{"fShowWatchOnlyBalances"};
+    QSettings{}.remove(key);
+    TestChain100Setup test;
+    CKey watched_key;
+    watched_key.MakeNewKey(true);
+    const CScript watched_script{GetScriptForDestination(PKHash(watched_key.GetPubKey()))};
+    // The first of these coinbases is mature, the others are not.
+    for (int i = 0; i <= COINBASE_MATURITY; ++i) {
+        test.CreateAndProcessBlock({}, watched_script);
+    }
+    node().setContext(&test.m_node);
+    OptionsModel options_model;
+    QVERIFY(QSettings{}.contains(key));
+    QCOMPARE(QSettings{}.value(key).toBool(), false);
+    ClientModel client_model{node(), &options_model};
+    const std::shared_ptr<CWallet> wallet{MakeWallet(test, "watching", {watched_script})};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, platformStyle()};
+    RemoveWallet(wallet, nullopt);
+    const interfaces::WalletBalances balances{wallet_model.wallet().getBalances()};
+    QVERIFY(balances.watch_only_balance > 0 && balances.immature_watch_only_balance > 0);
+
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    WalletFrame* frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(&client_model);
+    window.addWallet(&wallet_model);
+    QCOMPARE(window.windowTitle(), Title("Ferrite Core FEXT", "watching"));
+    const OverviewPage* page{window.findChild<OverviewPage*>()};
+    QVERIFY(page);
+    const QStringList column{"labelSpendable", "labelWatchonly", "labelWatchAvailable", "labelWatchPending",
+                             "labelWatchImmature", "labelWatchTotal", "lineWatchBalance"};
+    const auto shown = [page](const QString& name) { return page->findChild<QWidget*>(name)->isVisibleTo(page); };
+    const auto shown_column = [&] {
+        QStringList shown_widgets;
+        for (const QString& name : column) {
+            if (shown(name)) shown_widgets << name;
+        }
+        return shown_widgets;
+    };
+    QCOMPARE(shown_column(), QStringList{});
+    QVERIFY(shown("labelWatchHidden"));
+
+    for (const bool show : {true, false}) {
+        QVERIFY(options_model.setData(options_model.index(OptionsModel::ShowWatchOnlyBalances), show));
+        QCOMPARE(shown_column(), show ? column : QStringList{});
+        QCOMPARE(shown("labelWatchHidden"), !show);
+        QCOMPARE(QSettings{}.value(key).toBool(), show);
+    }
+
+    // Settings > Mask values.
+    QAction* mask_values{nullptr};
+    for (QAction* action : window.findChildren<QAction*>()) {
+        if (action->text() == "&Mask values") mask_values = action;
+    }
+    QVERIFY(mask_values);
+    mask_values->setChecked(true);
+    QVERIFY(!shown("labelWatchHidden"));
+    mask_values->setChecked(false);
+    QVERIFY(shown("labelWatchHidden"));
+
+    // The window outlives the models.
+    window.removeWallet(&wallet_model);
+    frame->setClientModel(nullptr);
+    QSettings{}.remove(key);
 }
 
 int GuiMainReportingAttachNode(int argc, char* argv[], const char* settings_dir)

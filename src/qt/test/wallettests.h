@@ -23,6 +23,16 @@ class WalletTests : public QObject
 private Q_SLOTS:
     void walletTests();
     void opReturnOutputs();
+    void watchOnlyHiddenByDefault();
+    void watchOnlyHiddenAfterUpgrade();
+    void watchOnlyShownWhenEnabled();
+    void immatureRowFollows();
+    void hintWhenHidden();
+    void watchOnlyWalletUnchanged();
+    void noWatchOnlyNoColumn();
+    void optionsDialogMaps();
+    void columnFollowsWatchOnlyAddresses();
+    void transactionsTabUnchanged();
 };
 
 #endif // BITCOIN_QT_TEST_WALLETTESTS_H

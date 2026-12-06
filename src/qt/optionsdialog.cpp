@@ -230,6 +230,7 @@ void OptionsDialog::setMapper()
     mapper->addMapping(ui->spendZeroConfChange, OptionsModel::SpendZeroConfChange);
     mapper->addMapping(ui->coinControlFeatures, OptionsModel::CoinControlFeatures);
     mapper->addMapping(ui->mwebFeatures, OptionsModel::MWEBFeatures);
+    mapper->addMapping(ui->showWatchOnlyBalances, OptionsModel::ShowWatchOnlyBalances);
 
     /* Network */
     mapper->addMapping(ui->mapPortUpnp, OptionsModel::MapPortUPnP);

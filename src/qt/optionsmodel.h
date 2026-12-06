@@ -67,6 +67,7 @@ public:
         DatabaseCache,          // int
         SpendZeroConfChange,    // bool
         Listen,                 // bool
+        ShowWatchOnlyBalances,  // bool
         OptionIDRowCount,
     };
 
@@ -88,6 +89,7 @@ public:
     bool getUseEmbeddedMonospacedFont() const { return m_use_embedded_monospaced_font; }
     bool getCoinControlFeatures() const { return fCoinControlFeatures; }
     bool getMWEBFeatures() const { return fMWEBFeatures; }
+    bool getShowWatchOnlyBalances() const { return m_show_watch_only_balances; }
     const QString& getOverriddenByCommandLine() { return strOverriddenByCommandLine; }
 
     /* Explicit setters */
@@ -113,6 +115,8 @@ private:
     bool m_use_embedded_monospaced_font;
     bool fCoinControlFeatures;
     bool fMWEBFeatures;
+    //! Whether the Overview page shows the balances of watch-only addresses in a second column (off by default).
+    bool m_show_watch_only_balances;
     /* settings that were overridden by command-line */
     QString strOverriddenByCommandLine;
 
@@ -125,6 +129,7 @@ Q_SIGNALS:
     void displayUnitChanged(int unit);
     void coinControlFeaturesChanged(bool);
     void mwebFeaturesChanged(bool);
+    void showWatchOnlyBalancesChanged(bool);
     void hideTrayIconChanged(bool);
     void useEmbeddedMonospacedFontChanged(bool);
 };

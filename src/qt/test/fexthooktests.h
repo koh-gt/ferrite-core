@@ -55,6 +55,7 @@ private Q_SLOTS:
     void pageWithoutRecord();
     void destroyWithoutAboutToQuit();
     void recordConstructedForGuiHost();
+    void watchOnlyBalances();
     void cleanupTestCase();
 
 private:

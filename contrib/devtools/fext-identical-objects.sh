@@ -26,8 +26,12 @@
 #   - in qt/libbitcoinqt.a, the GUI's extension points (guiextension.o, new) and the four files that call them
 #     (bitcoin.o, bitcoingui.o, utilitydialog.o, sendcoinsdialog.o); the transaction list and the notification of
 #     new transactions, which name OP_RETURN outputs (transactiontablemodel.o, walletview.o), and the GUI's
-#     translations, whose English catalogue holds the singular and plural of that name (qrc_bitcoin_locale.o); and
-#     the GUI's resources, which hold the smaller FEXT letter icon (qrc_bitcoin.o).
+#     translations, whose English catalogue holds the singular and plural of that name (qrc_bitcoin_locale.o); the
+#     GUI's resources, which hold the smaller FEXT letter icon (qrc_bitcoin.o); and the option that hides the
+#     Overview page's watch-only balances unless the user asks for them, a change of both GUI programs: the options
+#     model, its dialog and the Overview page (optionsmodel.o, optionsdialog.o, overviewpage.o, and moc_optionsmodel.o
+#     and moc_overviewpage.o for their new signal and slot). Its lines in optionsmodel.h also move the line number
+#     that the assert in OptionsModel::setNode records, which bitcoin.o holds.
 # The plain programs' own objects (ferrited's, ferrite-cli's, ferrite-tx's, ferrite-wallet's and ferrite-qt's, and
 # ferrite-node's and ferrite-gui's when they are built) are all the same. No other object may be added or missing
 # from the tip, and no library or program may appear or disappear. The FEXT GUI's own libraries and program are not
@@ -137,6 +141,9 @@ may_differ() {
             src/qt/libbitcoinqt_a-transactiontablemodel.o|src/qt/libbitcoinqt_a-walletview.o) return 0 ;;
             src/qt/libbitcoinqt_a-qrc_bitcoin_locale.o) return 0 ;;
             src/qt/libbitcoinqt_a-qrc_bitcoin.o) return 0 ;;
+            src/qt/libbitcoinqt_a-optionsmodel.o|src/qt/libbitcoinqt_a-moc_optionsmodel.o) return 0 ;;
+            src/qt/libbitcoinqt_a-optionsdialog.o) return 0 ;;
+            src/qt/libbitcoinqt_a-overviewpage.o|src/qt/libbitcoinqt_a-moc_overviewpage.o) return 0 ;;
         esac
     fi
     return 1

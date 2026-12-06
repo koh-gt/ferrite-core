@@ -84,6 +84,12 @@ void OptionsModel::Init(bool resetSettings)
         settings.setValue("fMWEBFeatures", false);
     fMWEBFeatures = settings.value("fMWEBFeatures", false).toBool() && gArgs.IsArgSet("-debug");
 
+    // Off until the user ticks it, also when the settings were stored by a version without this option, so that the
+    // Overview page shows only the balances the wallet can spend.
+    if (!settings.contains("fShowWatchOnlyBalances"))
+        settings.setValue("fShowWatchOnlyBalances", false);
+    m_show_watch_only_balances = settings.value("fShowWatchOnlyBalances", false).toBool();
+
     // These are shared with the core or have a command-line parameter
     // and we want command-line parameters to overwrite the GUI settings.
     //
@@ -324,6 +330,8 @@ QVariant OptionsModel::data(const QModelIndex & index, int role) const
             return fCoinControlFeatures;
         case MWEBFeatures:
             return fMWEBFeatures;
+        case ShowWatchOnlyBalances:
+            return m_show_watch_only_balances;
         case UseEmbeddedMonospacedFont:
             return m_use_embedded_monospaced_font;
         case Prune:
@@ -463,6 +471,11 @@ bool OptionsModel::setData(const QModelIndex & index, const QVariant & value, in
             fMWEBFeatures = value.toBool();
             settings.setValue("fMWEBFeatures", fMWEBFeatures);
             Q_EMIT mwebFeaturesChanged(fMWEBFeatures);
+            break;
+        case ShowWatchOnlyBalances:
+            m_show_watch_only_balances = value.toBool();
+            settings.setValue("fShowWatchOnlyBalances", m_show_watch_only_balances);
+            Q_EMIT showWatchOnlyBalancesChanged(m_show_watch_only_balances);
             break;
         case Prune:
             if (settings.value("bPrune") != value) {

@@ -19,8 +19,13 @@
 #include <qt/test/wallettests.h>
 #endif // ENABLE_WALLET
 
+#include <cstdlib>
+
 #include <QApplication>
+#include <QDir>
 #include <QObject>
+#include <QSettings>
+#include <QTemporaryDir>
 #include <QTest>
 
 #if defined(QT_STATICPLUGIN)
@@ -64,6 +69,22 @@ int main(int argc, char* argv[])
         if (getenv("QT_QPA_PLATFORM") == nullptr) _putenv_s("QT_QPA_PLATFORM", "minimal");
     #else
         setenv("QT_QPA_PLATFORM", "minimal", /* overwrite */ 0);
+    #endif
+
+    // The GUI settings that the tests read, write and remove are kept in a directory of their own, which outlives the
+    // application and is removed at the end, so that the tests never read or change the user's settings, and two runs
+    // at the same time do not share them.
+    const QTemporaryDir settings_dir{QDir::tempPath() + "/test_ferrite-qt-settings-XXXXXX"};
+    if (!settings_dir.isValid()) {
+        qCritical("No directory for the GUI settings: %s", qPrintable(settings_dir.errorString()));
+        return EXIT_FAILURE;
+    }
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings_dir.path());
+    // The Options dialog's OK, which a test presses, and Options > Reset write or remove the entry that starts the
+    // program at login; on Linux it is looked for under XDG_CONFIG_HOME, so it goes to the same directory.
+    #if !defined(WIN32)
+        setenv("XDG_CONFIG_HOME", qPrintable(settings_dir.path()), /* overwrite */ 1);
     #endif
 
     // Don't remove this, it's needed to access

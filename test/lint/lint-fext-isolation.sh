@@ -30,7 +30,8 @@
 #
 # Given a commit range (FEXT_ISOLATION_RANGE='<base>..<tip>', or a base commit as the argument, checked up to
 # HEAD), it also checks that the range adds only the files of the record and of the FEXT GUI and changes no
-# existing file but the ones they need, that src/init.cpp gains and loses only the lines above, and that the four
+# existing file but the ones they need and those of the option that hides the Overview page's watch-only balances
+# (a change of both GUI programs), that src/init.cpp gains and loses only the lines above, and that the four
 # files with the GUI's calls gain only those lines and lose only the two lines that two of them replace. The base
 # is the commit before the record's first one: a range that starts later finds the record's own files changed, not
 # added, and fails. The range is not read from COMMIT_RANGE, which the tree's other lints take as the commits of any
@@ -123,9 +124,13 @@ NEW_FILES+='|src/qt/guiextension\.(h|cpp)|src/fext/[^ ]+|src/qt/fext/[^ ]+|src/q
 # Existing files a commit range may change: the record's, then the FEXT GUI's (the build files and .gitignore, the
 # four files with the GUI's calls, the FEXT letter icon, the files that name OP_RETURN outputs in the transaction
 # list and the English catalogue that holds the plural of that name, the tests of the plain GUI, and the
-# description of the unit tests' data, which names the licence of the Unicode data file).
+# description of the unit tests' data, which names the licence of the Unicode data file), then those of the option
+# that hides the Overview page's watch-only balances unless the user asks for them, which both GUI programs have (the
+# options model and dialog, the Overview page, their forms, and the plain GUI's test program, which keeps its
+# settings apart from the user's).
 CHANGED_FILES='^(src/init\.cpp|src/rpc/client\.cpp|src/Makefile\.am|src/Makefile\.test\.include|src/Makefile\.test_util\.include|src/Makefile\.bench\.include|test/lint/check-rpc-mappings\.py|test/functional/test_runner\.py|\.github/workflows/ci\.yml|doc/[^ ]+'
-CHANGED_FILES+='|configure\.ac|Makefile\.am|\.gitignore|src/Makefile\.qt\.include|src/Makefile\.qttest\.include|share/setup\.nsi\.in|contrib/devtools/gen-manpages\.sh|src/qt/(bitcoin|bitcoingui|utilitydialog|sendcoinsdialog)\.cpp|src/qt/res/icons/fext_letter\.png|src/qt/transactiontablemodel\.(h|cpp)|src/qt/walletview\.cpp|src/qt/locale/bitcoin_en\.ts|src/qt/test/(apptests|rpcnestedtests)\.cpp|src/qt/test/wallettests\.(h|cpp)|src/test/data/README\.md)$'
+CHANGED_FILES+='|configure\.ac|Makefile\.am|\.gitignore|src/Makefile\.qt\.include|src/Makefile\.qttest\.include|share/setup\.nsi\.in|contrib/devtools/gen-manpages\.sh|src/qt/(bitcoin|bitcoingui|utilitydialog|sendcoinsdialog)\.cpp|src/qt/res/icons/fext_letter\.png|src/qt/transactiontablemodel\.(h|cpp)|src/qt/walletview\.cpp|src/qt/locale/bitcoin_en\.ts|src/qt/test/(apptests|rpcnestedtests)\.cpp|src/qt/test/wallettests\.(h|cpp)|src/test/data/README\.md'
+CHANGED_FILES+='|src/qt/(optionsmodel|overviewpage)\.(h|cpp)|src/qt/optionsdialog\.cpp|src/qt/forms/(optionsdialog|overviewpage)\.ui|src/qt/test/test_main\.cpp)$'
 
 trim() {
     sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
