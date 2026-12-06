@@ -21,6 +21,11 @@ second peer as a compact block:
    the first peer's answer completes the block;
 4. with the right MWEB data, before node 0 has the block's parent: the request
    to the first peer stays in place until the block connects, and ends then.
+
+5. A peer that answers a request with a compact block for a block whose data
+   node 0 already has (from another peer, not connected because a competing
+   block of the same height came first) ends its own request; a compact block
+   for it from a peer that holds no request leaves the request in place.
 """
 
 import copy
@@ -213,6 +218,29 @@ class MWEBP2PMutatedCompactBlockInflightTest(BitcoinTestFramework):
         assert_equal(node.getbestblockhash(), child2_hash)
         # The request for a block ends when the block connects, in a callback that runs after the message.
         node.syncwithvalidationinterfacequeue()
+        assert_equal(self.heights_in_flight(node, first_id), [])
+
+        self.log.info("Part 5: a compact block that answers a request for a block that node 0 already has "
+                      "ends that request")
+        # Two blocks of the same height: node 0 connects the competing one, which comes first, and only
+        # stores the other one.
+        block5_hash = source.generatetoaddress(1, self.miner.getnewaddress())[0]
+        source.invalidateblock(block5_hash)
+        competitor_hash = source.generatetoaddress(1, self.miner.getnewaddress())[0]
+        block5 = self.get_block(source, block5_hash)
+        competitor = self.get_block(source, competitor_hash)
+        # Node 0 requests a single block whose parent has connected as a compact block.
+        first.send_and_ping(msg_headers([CBlockHeader(block5)]))
+        assert_equal(self.heights_in_flight(node, first_id), [tip_height + 7])
+        second.send_and_ping(msg_block(competitor))
+        assert_equal(node.getbestblockhash(), competitor_hash)
+        second.send_and_ping(msg_block(block5))
+        assert_equal(node.getbestblockhash(), competitor_hash)
+        assert_equal(self.heights_in_flight(node, first_id), [tip_height + 7])
+        # A compact block from a peer that does not hold the request leaves the request in place.
+        second.send_compact_block(block5)
+        assert_equal(self.heights_in_flight(node, first_id), [tip_height + 7])
+        first.send_compact_block(block5)
         assert_equal(self.heights_in_flight(node, first_id), [])
 
 
