@@ -34,18 +34,21 @@ enum class SynchronizationState;
 
 namespace opreturn {
 
-//! The most bytes of blocks with rows the record queues for its worker; a block that would pass it is left out
-//! and becomes a hole.
+//! The queue of the record's worker holds at most MAX_QUEUE_BYTES of blocks' rows and at most MAX_QUEUE_ITEMS
+//! items (blocks with rows, blocks without, blocks that left the chain, notes of blocks left out: about 60 bytes
+//! each, 6 MB in all). A block that would pass either bound is left out and becomes a hole: a note stands for it,
+//! and the last queued note stands for every later block left out (the newest one), so the queue never holds more
+//! than the bounds and one note, also while the worker writes nothing (PAUSED_LOW_DISK). QUEUE_NOTE_BYTES is what an
+//! item without rows counts towards the bytes.
 static constexpr size_t MAX_QUEUE_BYTES{64 << 20};
+static constexpr size_t MAX_QUEUE_ITEMS{100000};
+static constexpr size_t QUEUE_NOTE_BYTES{64};
 //! The cache of the record's database.
 static constexpr size_t DB_CACHE_BYTES{8 << 20};
 //! How long stop() lets the worker write queued blocks; what is left after that becomes holes.
 static constexpr std::chrono::seconds STOP_DEADLINE{5};
 //! How long flush() waits for the worker to finish the step it is in.
 static constexpr std::chrono::seconds FLUSH_WAIT{1};
-//! Listeners hear of changes at most this often; a change of the state that ends a run (to OFF, STOPPING, FAILED
-//! or STOPPED) is sent at once.
-static constexpr std::chrono::milliseconds NOTIFY_INTERVAL{250};
 //! A hold of cs_main by the worker longer than this is logged, and the worker then waits twice as long before
 //! its next one.
 static constexpr std::chrono::milliseconds CS_MAIN_SLICE{20};
@@ -63,6 +66,54 @@ static constexpr std::chrono::seconds OWNER_CHECK_INTERVAL{1};
 static constexpr size_t READ_RANGE_ROWS{64};
 static constexpr size_t READ_BLOCK_ENTRIES{256};
 static constexpr int32_t READ_FIRST_SPAN{64};
+
+// The reading of older blocks (the backfill). One step of the worker reads at most BACKFILL_STEP_BLOCKS blocks, for
+// at most BACKFILL_STEP_TIME, holding at most BACKFILL_STEP_BYTES of what it read (one larger block alone), and only
+// one block whose transactions need the coins they spend, with that block's undo data. A step that finds heights
+// whose blocks the node no longer has looks at the status of at most BACKFILL_WALK_HEIGHTS of them in one hold of
+// cs_main. The first three are the budgets of a worker step (BACKFILL_STEP_TIME is CS_MAIN_SLICE, so that the step
+// is as short as the hold the worker allows itself); the walk's bound keeps a hold to about a millisecond.
+static constexpr size_t BACKFILL_STEP_BLOCKS{64};
+static constexpr std::chrono::milliseconds BACKFILL_STEP_TIME{CS_MAIN_SLICE};
+static constexpr size_t BACKFILL_STEP_BYTES{8 << 20};
+static constexpr int32_t BACKFILL_WALK_HEIGHTS{10000};
+//! While older blocks are being read, a line in the log says how far the record has come at most this often.
+static constexpr std::chrono::seconds BACKFILL_PROGRESS_INTERVAL{30};
+//! On a node that prunes, a batch with rows of older blocks is synced at most once in this time (a block that is
+//! deleted within it and lost in a power cut shows as a gap); the next write after it is synced.
+static constexpr std::chrono::seconds PRUNED_SYNC_INTERVAL{1};
+//! Undo data that the node has and that could not be read is tried once more in the same run after this long; when
+//! it fails again, the coins of its block's transactions are taken as not available (as for undo data the node
+//! deleted), and its rows are final.
+static constexpr std::chrono::minutes UNDO_RETRY_DELAY{5};
+
+// The size of the record's files, and the free space of the disk. The worker measures both every MEASURE_INTERVAL
+// and after every MEASURE_AFTER_BYTES it wrote, and while it is paused for lack of disk space every
+// PAUSED_CHECK_INTERVAL.
+static constexpr std::chrono::seconds MEASURE_INTERVAL{60};
+static constexpr uint64_t MEASURE_AFTER_BYTES{64 << 20};
+static constexpr std::chrono::seconds PAUSED_CHECK_INTERVAL{10};
+//! The free space the node itself keeps on the volume of its data directory (CheckDiskSpace in util/system.cpp).
+static constexpr uint64_t NODE_MIN_FREE_BYTES{50 << 20};
+//! What the record leaves free beyond what the node needs: it stops writing this long before the node would stop.
+static constexpr uint64_t DISK_MARGIN_BYTES{uint64_t{1} << 30};
+//! What the node's next flush of its coins cache may write, per coin in the cache (FlushStateToDisk in
+//! validation.cpp: about 48 bytes a coin, written twice, with a safety factor of 2).
+static constexpr uint64_t FLUSH_BYTES_PER_COIN{48 * 2 * 2};
+
+// The size limit (record.cpp, "The size limit"). When the files pass it, the worker removes the oldest heights until
+// the record's own count of its bytes (Stats::logical_bytes) is at most TRIM_TARGET_PERCENT of the limit, scaled by
+// how much larger the files are than that count: it finds the floor that leaves that much, writes it in one batch
+// (the removal counter rises once), erases the heights below it in slices of at most BACKFILL_STEP_TIME and
+// TRIM_SLICE_BYTES, and then compacts the database in pieces of at most COMPACT_PIECE_BYTES as the database
+// estimates them (or of one height, or of the transactions' keys under one two-byte txid prefix).
+static constexpr uint64_t TRIM_TARGET_PERCENT{90};
+static constexpr size_t TRIM_SLICE_BYTES{8 << 20};
+static constexpr uint64_t COMPACT_PIECE_BYTES{16 << 20};
+//! The most estimates of the database one step of the compaction's plan makes. An estimate walks every table file of
+//! the database (LevelDB's ApproximateOffsetOf), so its cost grows with the index's size, and the number of estimates
+//! a prefix needs grows with it too; the bound keeps a step's cost to that of this many walks.
+static constexpr size_t PLAN_ESTIMATES_A_STEP{16};
 
 /**
  * What the record stores of one block with rows: the block's facts and proof, its rows (each with the script head,
@@ -98,23 +149,45 @@ std::shared_ptr<BlockRows> ReadBlockRows(const CBlock& block, const uint256& has
  */
 void ResolveSpentCoins(TxRecord& tx, TxBrief& brief, const std::vector<Coin>* coins);
 
+/**
+ * The pieces in which the record compacts the keys of a range of heights: consecutive ranges, in height order, that
+ * together are `heights`, each of at most `max_bytes` as `estimate` gives its size (the database's estimate), or of
+ * a single height. Bisects the range; one call of `estimate` for each range it looks at.
+ */
+std::vector<HeightRange> CompactionPieces(HeightRange heights, uint64_t max_bytes, const std::function<uint64_t(HeightRange)>& estimate);
+/**
+ * The same, a part at a time: looks at the ranges `left` still holds (the lowest last), adds the pieces it finds to
+ * `pieces` and the halves of a range too large to `left`, and stops after `max_estimates` calls of `estimate`.
+ * Returns the calls it made.
+ */
+size_t CompactionPiecesStep(std::vector<HeightRange>& left, uint64_t max_bytes, const std::function<uint64_t(HeightRange)>& estimate,
+                            size_t max_estimates, std::vector<HeightRange>& pieces);
+
 //! What a batch of the worker does, for tests.
 struct BatchInfo {
     enum class Kind : uint8_t {
-        FIRST,   //!< the first batch of a new or opened record: what the record stores about itself
-        ITEMS,   //!< blocks the node connected or disconnected
-        PENDING, //!< the coins of a block's transactions
-        LAST,    //!< the last batch before the record stops
+        FIRST,    //!< the first batch of a new or opened record: what the record stores about itself
+        ITEMS,    //!< blocks the node connected or disconnected
+        PENDING,  //!< the coins of a block's transactions
+        LAST,     //!< the last batch before the record stops
+        BACKFILL, //!< older blocks the record read
+        TRIM,     //!< the oldest heights, removed for the size limit
+        STALE,     //!< rows of heights the record does not cover, erased
+        SYNC,      //!< nothing but the tip locator, written to sync what was written before
+        TRIM_DONE, //!< a trim's compaction has ended: the mark that it was owed is taken away
     };
     Kind kind{Kind::ITEMS};
-    bool erases{false};   //!< it erases rows
-    bool uncovers{false}; //!< it takes a height out of coverage
+    bool erases{false};        //!< it erases rows that the published snapshot shows
+    bool erases_hidden{false}; //!< it erases rows that the published snapshot does not show (below the floor, or
+                               //!< at a height it does not cover)
+    bool uncovers{false};      //!< it takes covered heights out of coverage, or raises the floor
     uint64_t removals{0}; //!< the removal counter as it is written
     HeightSet coverage;   //!< the coverage it writes
     int32_t floor{-1};
     const CBlockIndex* tip{nullptr}; //!< the record's tip block after it
     size_t bytes{0};                 //!< about the bytes it writes
     bool sync{false};                //!< it is written with sync
+    uint64_t logical_bytes{0};       //!< the record's count of its bytes after it (Stats::logical_bytes)
 };
 
 //! Thrown by a test's hook before or after a write: the worker stops as if the process had ended there, and the
@@ -129,6 +202,7 @@ class WorkerHold
     std::condition_variable m_cv;
     bool m_closed GUARDED_BY(m_mutex){false};
     bool m_waiting GUARDED_BY(m_mutex){false};
+    uint64_t m_passes GUARDED_BY(m_mutex){0};
 
 public:
     //! The worker stops before its next step.
@@ -137,13 +211,24 @@ public:
     void Open();
     //! Waits until the worker waits at the hold; false after `timeout`.
     bool WaitUntilHeld(std::chrono::milliseconds timeout);
+    //! How many times the worker came to the hold, held or not: each time begins a round of its work (the node's
+    //! blocks, then the upkeep).
+    uint64_t Passes();
+    //! Waits until the worker has come to the hold `count` times in all; false after `timeout`.
+    bool WaitUntilPasses(uint64_t count, std::chrono::milliseconds timeout);
     //! Called by the worker.
     void Pass();
 };
 
-//! What a test can change in a record. Only the test constructor takes it.
+//! What a test can change in a record; a record made without them has these defaults. The node gives its record
+//! the hooks of two regtest options (node.cpp); the tests give their own.
 struct RecordTestHooks {
     size_t queue_bound{MAX_QUEUE_BYTES};
+    size_t queue_items{MAX_QUEUE_ITEMS};
+    //! Called in Push after an item was queued (or joined to the last note), with the items and bytes queued.
+    std::function<void(size_t items, size_t bytes)> queued;
+    //! The longest a step of the backfill reads; a test lengthens it, so that the step's other bounds end it.
+    std::chrono::milliseconds backfill_step_time{BACKFILL_STEP_TIME};
     std::shared_ptr<WorkerHold> hold;
     //! Called before each batch is written; may throw dbwrapper_error (a failed write) or TestCrash.
     std::function<void(const BatchInfo&)> before_write;
@@ -156,6 +241,36 @@ struct RecordTestHooks {
     std::function<void()> in_block_connected;
     //! Called by the worker while it holds cs_main to read a block's undo data, after the read.
     std::function<void()> in_cs_main;
+    //! Called by the backfill while it reads an older block's file, with whether it holds cs_main (it does exactly
+    //! on a node that prunes).
+    std::function<void(bool holds_cs_main)> reading_block;
+    //! How often a line says how far the backfill has come.
+    std::chrono::milliseconds backfill_progress_interval{BACKFILL_PROGRESS_INTERVAL};
+    //! After this many bytes written the files are measured again.
+    uint64_t measure_after_bytes{MEASURE_AFTER_BYTES};
+    //! The most bytes of a piece the database compacts after a trim (as its estimate gives them).
+    uint64_t compact_piece_bytes{COMPACT_PIECE_BYTES};
+    //! Called after each step of the compaction's plan, with the estimates it made.
+    std::function<void(size_t estimates)> planned;
+    //! Whether the backfill may read this height now; null: always. A height it may not read waits, as during the
+    //! node's initial block download.
+    std::function<bool(int32_t height)> backfill_gate;
+    //! Asked instead of the node whether its initial block download goes on, when the worker asks again (see
+    //! Maintain); null: the node is asked.
+    std::function<bool()> initial_download;
+    //! Called by the backfill after it read a block, holding no lock, before the block is written.
+    std::function<void(int32_t height)> backfill_read;
+    //! How long unreadable undo data waits for its second try.
+    std::chrono::milliseconds undo_retry_delay{UNDO_RETRY_DELAY};
+    //! The free bytes of the data directory's volume; null: the volume's own.
+    std::function<uint64_t()> free_space;
+    //! The size of the record's files; null: measured.
+    std::function<uint64_t()> file_size;
+    //! Called after each snapshot is published, with it, holding no lock.
+    std::function<void(const VisibilityRef&)> published;
+    //! Called before a piece of the database is compacted, with its first key, the key after its last and the size
+    //! the database estimates for it.
+    std::function<void(const std::vector<unsigned char>&, const std::vector<unsigned char>&, uint64_t)> compacting;
 };
 
 /**
@@ -168,6 +283,13 @@ struct RecordTestHooks {
  * the node's tip when it started; every covered height at or below it holds exactly the rows of the tip block's
  * ancestor at that height. A failure stops the record alone, never the node.
  *
+ * Between the node's blocks the worker does the upkeep, one bounded step at a time: it reads the blocks below its
+ * tip that it does not hold, newest first (the backfill), and gives every height it cannot read a reason; it keeps
+ * its files under the size limit by removing its oldest heights (the floor rises) and compacting what it removed;
+ * it writes nothing while the disk has less free space than the node needs plus DISK_MARGIN_BYTES
+ * (PAUSED_LOW_DISK); and once a run it erases rows left at heights it does not cover. A step takes about
+ * BACKFILL_STEP_TIME and holds cs_main for at most one block at a time; record.cpp says where and how long.
+ *
  * Made with std::make_shared. The record registers for the validation callbacks an object that holds it weakly: a
  * callback that runs keeps the record alive, and the registration never keeps alive a record that its owners have let
  * go of. The worker holds its record while it runs, so the record is never destroyed under it: when its owners let go
@@ -178,7 +300,7 @@ class Record final : public interfaces::OpReturnRecord, public std::enable_share
 {
 public:
     Record(fs::path path, const Options& options);
-    //! For tests.
+    //! With hooks (RecordTestHooks): the node's two regtest options, or a test's.
     Record(fs::path path, const Options& options, RecordTestHooks hooks);
     ~Record() override;
 
@@ -216,6 +338,7 @@ public:
     bool waitForTip(int timeout_ms) override;
     void setStartOptions(const Options& options) override;
     void setRecordEnabled(bool enabled) override;
+    bool setMaxSize(uint64_t max_size_bytes) override;
     void requestRebuild() override;
     std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const RecordChange&)> fn) override;
 
@@ -230,6 +353,7 @@ public:
     void BlockDisconnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex);
 
     struct Item;
+    struct BackfillRead;
     struct WorkerState;
     struct Signals;
     class Batch;
@@ -281,11 +405,44 @@ private:
     bool WriteFirstBatch();
     bool ApplyItems(std::deque<std::unique_ptr<Item>>& items);
     bool ResolvePending();
+    bool ResolveHeight(int32_t height, const CBlockUndo* undo);
+    bool UndoUnreadable(int32_t height);
     bool WriteBatch(Batch& batch);
+    void WriteBlockRows(Batch& batch, int32_t height, const BlockRows& rows);
+    //! For a height covered as it is (it holds these rows already): writes again the location of each transaction
+    //! with rows that is gone or names another place.
+    void KeepLocations(Batch& batch, int32_t height, const BlockRows& rows);
     void MoveTip(Batch& batch, const CBlockIndex* to);
     void EraseHeight(Batch& batch, int32_t height, const BlockMeta& meta);
     void Uncover(Batch& batch, HeightRange range);
     void Cover(Batch& batch, int32_t height);
+    bool Maintain(bool idle);
+
+    // The backfill: reading the blocks below the record's tip that it does not hold. Only the worker calls these.
+    bool BackfillAllowed(int32_t height);
+    Optional<int32_t> HighestPending(HeightRange within, const HeightSet& taken) const;
+    Optional<int32_t> NextPending(const HeightSet& taken) const;
+    HeightRange RunAround(int32_t height) const;
+    void ResetRun(int32_t height);
+    void SkipRun(int32_t height);
+    void ClassifyUnreadable(int32_t height);
+    bool WalkMissing(int32_t height);
+    bool ReadOlderBlocks();
+    bool WriteOlderBlocks();
+    void LogBackfill();
+
+    // The size limit, the disk guard and the other upkeep (record.cpp, "The size limit"). Only the worker calls
+    // these. A step returns true when it did work (the worker then looks for more before it waits), false when it
+    // had nothing to do; a step that writes fails the record itself when the write fails.
+    bool Measure(bool now);
+    void StartTrim(uint64_t size, uint64_t cap);
+    bool TrimStep();
+    bool EraseBelowFloorStep();
+    bool PlanCompactionStep();
+    bool CompactStep();
+    bool EraseStaleStep();
+    bool SyncIfOwed();
+    void Pause(bool paused);
 
     // Reads. Each read is made by one function for the readers' calls and for the worker, which makes again a read
     // that failed; the function throws on a failure.
@@ -376,6 +533,11 @@ private:
     int64_t m_header_tip_time GUARDED_BY(m_mutex){0};
     //! A wait for the tip ran out: later waits return at once until a call finds the record caught up.
     bool m_stalled GUARDED_BY(m_mutex){false};
+
+    //! The size limit in bytes, 0 for none: the start options' until setMaxSize changes it.
+    uint64_t m_cap GUARDED_BY(m_mutex){0};
+    //! setMaxSize changed the limit: the worker measures the files at once.
+    bool m_cap_changed GUARDED_BY(m_mutex){false};
 
     //! The state changes not yet written to the debug log, each with the fail reason at the change.
     std::vector<std::pair<State, FailReason>> m_state_lines GUARDED_BY(m_mutex);

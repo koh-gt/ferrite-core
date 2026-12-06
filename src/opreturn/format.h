@@ -125,7 +125,7 @@ static constexpr uint32_t TX_FLAGS_ALL{0x7f};
 enum class PaidByKind : uint8_t {
     PENDING = 0,     //!< not looked up yet
     SCRIPT = 1,      //!< the coin is known; its script is kept
-    UNAVAILABLE = 2, //!< the block's undo data was deleted before the coin was looked up
+    UNAVAILABLE = 2, //!< the block's undo data was deleted before the coin was looked up, or could not be read twice
     COINBASE = 3,    //!< new coins
     HOGEX = 4,       //!< the transaction is the block's MWEB integrating transaction
 };
@@ -380,11 +380,18 @@ struct TxidDbKey {
 
 //! What the record is ('V'). The format number is its first field, in this format and in every later one. A record
 //! of another format number is not read further: the rest of the value is that format's, and is skipped.
+//! Facts about the whole record, in RecordMeta::flags.
+enum RecordFlag : uint32_t {
+    //! A trim has written its floor and its clean-up (erasing the heights below the floor, compacting them) has not
+    //! ended: the next start finishes it before it may trim again.
+    RECORD_TRIM_OWED = 0x01,
+};
+
 struct RecordMeta {
     uint32_t format{FORMAT_VERSION};
     uint256 genesis_hash;
-    //! No bit is defined yet. A bit this program does not know is kept as it is and means nothing to it, so that a
-    //! later version can add an optional fact without a new format.
+    //! RecordFlag bits. A bit this program does not know is kept as it is and means nothing to it, so that a later
+    //! version can add an optional fact without a new format.
     uint32_t flags{0};
     int64_t created_time{0};
     std::string created_by; //!< the version of the program that created the record

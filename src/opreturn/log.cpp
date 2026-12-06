@@ -19,7 +19,16 @@ const LogEventFormat FORMATS[LOG_EVENT_COUNT]{
     {LogEvent::FAILED, "state FAILED (%s)", LogArg::REASON, LogArg::NONE, LogArg::NONE, false},
     {LogEvent::BLOCK, "block %s, %s rows, %s us", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, true},
     {LogEvent::CS_MAIN_HELD, "cs_main held %s ms", LogArg::INTEGER, LogArg::NONE, LogArg::NONE, true},
-    {LogEvent::COVERAGE_FULL, "the list of covered ranges is full at %s ranges, so %s heights are to be read again", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::COVERAGE_FULL, "the list of covered ranges is full at %s ranges, so %s heights are left unread in this run; they are tried again at the next start", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::OLDER_BLOCK, "older block %s, %s rows, %s us", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, true},
+    {LogEvent::BACKFILL_PROGRESS, "reading older blocks: at height %s, %s heights to read", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::BACKFILL_DONE, "older blocks read: %s heights pruned, %s unreadable, %s left unread", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, false},
+    {LogEvent::DISK_LOW, "the disk has %s MiB free and the index needs %s MiB free to write, so it waits", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::TRIMMED, "removed the heights below %s: its files held %s bytes, over the size limit of %s bytes", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, false},
+    {LogEvent::STALE_ERASED, "erased the rows it held at %s heights it does not cover", LogArg::INTEGER, LogArg::NONE, LogArg::NONE, false},
+    {LogEvent::UNDO_UNREADABLE, "the undo data of block %s could not be read (try %s of 2); after the second its coins are taken as not available", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::UNREADABLE_FULL, "the list of unreadable ranges is full at %s ranges, so %s heights are left unread in this run; they are tried again at the next start", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
+    {LogEvent::GAPS_RESET, "the list of gaps would hold %s ranges, so the heights not read yet are left unread in this run; they are tried again at the next start", LogArg::INTEGER, LogArg::NONE, LogArg::NONE, false},
 };
 
 const char* const STATE_NAMES[STATE_COUNT]{"OFF", "OPENING", "RUNNING", "BACKFILLING", "PAUSED_LOW_DISK", "STOPPING", "STOPPED", "FAILED"};

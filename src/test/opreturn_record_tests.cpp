@@ -18,8 +18,10 @@
 #include <opreturn/format.h>
 #include <opreturn/log.h>
 #include <opreturn/names.h>
+#include <opreturn/options.h>
 #include <opreturn/script.h>
 #include <pow.h>
+#include <shutdown.h>
 #include <script/interpreter.h>
 #include <streams.h>
 #include <test/data/opreturn_mweb_blocks.json.h>
@@ -105,6 +107,20 @@ public:
 };
 
 //! Holds the queue of validation callbacks: no callback queued after it is delivered until Release().
+//! Stops the record a variable holds when the guard goes: declared after what a case's hooks use, it ends the
+//! record's worker before those go, also when the case ends early.
+class StopAtEnd
+{
+    std::shared_ptr<opreturn::Record>& m_record;
+
+public:
+    explicit StopAtEnd(std::shared_ptr<opreturn::Record>& record) : m_record(record) {}
+    ~StopAtEnd()
+    {
+        if (m_record) m_record->stop();
+    }
+};
+
 class QueueHold
 {
     std::promise<void> m_release;
@@ -140,6 +156,11 @@ struct RecordSetup : public TestChain100Setup {
     //! Block index entries made by the test, which are in no block index; freed after the records.
     std::vector<std::unique_ptr<CBlockIndex>> m_fake;
     std::vector<std::unique_ptr<uint256>> m_fake_hashes;
+    //! Whether the records the fixture makes read older blocks. Off unless a case turns it on, so that the cases of
+    //! the live path see exactly the batches and heights their blocks make; the cases of the backfill turn it on.
+    std::atomic<bool> m_backfill{false};
+    //! Every record a case made through Make or Own.
+    std::vector<std::weak_ptr<Record>> m_records;
 
     RecordSetup()
     {
@@ -251,10 +272,12 @@ struct RecordSetup : public TestChain100Setup {
         return index;
     }
 
+    //! The node leaves the block's branch; its callbacks have been delivered when this returns.
     void Invalidate(const CBlockIndex* index)
     {
         BlockValidationState state;
         BOOST_REQUIRE(InvalidateBlock(state, Params(), const_cast<CBlockIndex*>(index)));
+        SyncWithValidationInterfaceQueue();
     }
 
     void Reconsider(const CBlockIndex* index)
@@ -265,6 +288,7 @@ struct RecordSetup : public TestChain100Setup {
         }
         BlockValidationState state;
         BOOST_REQUIRE(ActivateBestChain(state, Params()));
+        SyncWithValidationInterfaceQueue();
     }
 
     Options RecordOptions(bool reindex = false) const
@@ -278,7 +302,20 @@ struct RecordSetup : public TestChain100Setup {
 
     std::shared_ptr<Record> Make(RecordTestHooks hooks = {}, bool reindex = false)
     {
-        return std::make_shared<Record>(m_path, RecordOptions(reindex), std::move(hooks));
+        if (!hooks.backfill_gate) hooks.backfill_gate = [this](int32_t) { return m_backfill.load(); };
+        // The cases tell a record of the node's initial download by notifications (NotifyBlockTip) only: the node of
+        // the tests has left it, and the worker's own look would end what a case began.
+        if (!hooks.initial_download) hooks.initial_download = [] { return true; };
+        return Own(std::make_shared<Record>(m_path, RecordOptions(reindex), std::move(hooks)));
+    }
+
+    //! Notes a record the case made, so that the fixture stops it before its own members go, if it still runs: a
+    //! case that ends early (a failed BOOST_REQUIRE, an exception) is reported as failed and leaves no worker reading
+    //! the fixture. The note does not keep the record alive (a case may let go of one without stop()).
+    std::shared_ptr<Record> Own(std::shared_ptr<Record> record)
+    {
+        m_records.push_back(record);
+        return record;
     }
 
     std::shared_ptr<Record> Start(RecordTestHooks hooks = {}, bool reindex = false)
@@ -287,6 +324,33 @@ struct RecordSetup : public TestChain100Setup {
         record->load();
         record->start();
         return record;
+    }
+
+    //! Writes `bytes` over the start of a block's undo data and returns what was there.
+    static std::string UndoBytes(const CBlockIndex* index, const std::string& bytes)
+    {
+        std::string path;
+        {
+            LOCK(cs_main);
+            BOOST_REQUIRE(index->nStatus & BLOCK_HAVE_UNDO);
+            path = GetBlockPosFilename(FlatFilePos(index->nFile, 0)).string();
+        }
+        path.replace(path.rfind("blk"), 3, "rev");
+        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+        BOOST_REQUIRE(file.good());
+        std::string kept(bytes.size(), '\0');
+        file.seekg(index->nUndoPos);
+        file.read(&kept[0], kept.size());
+        file.seekp(index->nUndoPos);
+        file.write(bytes.data(), bytes.size());
+        return kept;
+    }
+
+    //! Waits until the worker of a record made with this hold has gone round `rounds` whole times from where it is,
+    //! so that what it would do in those rounds is done (or found not to happen) when this returns.
+    static void Rounds(WorkerHold& hold, int rounds = 3)
+    {
+        BOOST_REQUIRE(hold.WaitUntilPasses(hold.Passes() + rounds + 1, Ms{20000}));
     }
 
     //! Waits until the record's tip block is `tip` (the node's tip when none is given).
@@ -373,7 +437,11 @@ struct RecordSetup : public TestChain100Setup {
 
     ~RecordSetup()
     {
-        // The records were stopped by the cases; the entries they pointed to go last.
+        // The records were stopped by the cases, unless a case ended early; the entries they pointed to go last.
+        for (const std::weak_ptr<Record>& weak : m_records) {
+            if (const std::shared_ptr<Record> record = weak.lock()) record->stop();
+        }
+        m_records.clear();
         SyncWithValidationInterfaceQueue();
     }
 };
@@ -706,6 +774,13 @@ public:
             if (!reported) return false;
         }
         return true;
+    }
+    //! The rows of the blocks the node connected, as the notifications counted them.
+    uint32_t NewRows()
+    {
+        uint32_t rows = 0;
+        for (const RecordChange& change : List()) rows += change.new_rows;
+        return rows;
     }
     //! Whether the heights lo to hi were reported, together, as `kind`.
     bool Reported(RecordChange::Kind kind, int32_t lo, int32_t hi)
@@ -1092,58 +1167,6 @@ BOOST_AUTO_TEST_CASE(removals_counter)
     for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
 }
 
-BOOST_AUTO_TEST_CASE(state_lines_outside_mutex)
-{
-    // The record writes the line of each state change to the debug log after it has let go of its mutex: a cheap
-    // member called while the line is written does not wait. After a failure the status gives the reason while the
-    // state is FAILED, and NONE once the record has stopped.
-    std::weak_ptr<Record> weak;
-    std::atomic<int> lines{0}, waited{0};
-    const auto finished = std::make_shared<std::atomic<int>>(0);
-    struct Callback {
-        std::list<std::function<void(const std::string&)>>::iterator it;
-        ~Callback() { LogInstance().DeleteCallback(it); }
-    } callback{LogInstance().PushBackCallback([&](const std::string& line) {
-        if (line.find(std::string(LOG_PREFIX) + " state ") == std::string::npos) return;
-        const std::shared_ptr<Record> record = weak.lock();
-        if (!record) return;
-        ++lines;
-        // Another thread asks for the status while the line is written; it holds the record, so it may end later.
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread([record, done, finished] {
-            record->getStatus();
-            *done = true;
-            ++*finished;
-        }).detach();
-        if (!WaitUntil([&] { return done->load(); }, Ms{2000})) ++waited;
-    })};
-    std::atomic<bool> fail_next{false};
-    RecordTestHooks hooks;
-    hooks.before_write = [&](const BatchInfo&) {
-        if (fail_next.exchange(false)) throw dbwrapper_error("a write that fails");
-    };
-    std::shared_ptr<Record> record = Make(hooks);
-    weak = record;
-    record->load();
-    record->start();
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
-    record->setRecordEnabled(false);
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
-    record->setRecordEnabled(true);
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
-    fail_next = true;
-    Mine({}, {CTxOut(0, OpReturn("a block whose write fails"))});
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::FAILED; }));
-    BOOST_CHECK(record->getStatus().reason == FailReason::WRITE_FAILED);
-    record->stop();
-    BOOST_CHECK(record->getStatus().state == State::STOPPED);
-    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
-    // OPENING, BACKFILLING, OFF, OPENING, BACKFILLING, FAILED, STOPPED.
-    BOOST_CHECK(lines >= 7);
-    BOOST_CHECK_EQUAL(waited.load(), 0);
-    BOOST_CHECK(WaitUntil([&] { return *finished == lines; }));
-}
-
 BOOST_AUTO_TEST_CASE(invariant_after_every_batch)
 {
     Problems problems;
@@ -1354,6 +1377,7 @@ BOOST_AUTO_TEST_CASE(tip_move_rule_on_start)
     RecordTestHooks hooks;
     hooks.after_write = [&](const BatchInfo& info) { CheckHolds(*raw, raw->getVisibility(), info.tip, problems); };
     std::shared_ptr<Record> record = Make(hooks);
+    const StopAtEnd stop_at_end(record);
     raw = record.get();
     record->load();
     const CBlockIndex* b1 = Mine({Message({OpReturn("b1")})});
@@ -1385,8 +1409,15 @@ BOOST_AUTO_TEST_CASE(tip_move_rule_on_start)
         record->start();
         BOOST_CHECK(*record->getVisibility()->coverage == std::vector<HeightRange>({{b1->nHeight, b2->nHeight}}));
         CheckHolds(*record, record->getVisibility(), b3, problems);
+        // The record's tip is b3 already; what the case waits for is the worker's answer to the callbacks held
+        // back: the tip move rule cuts (the counter rises), and the tip is b3 again with B's blocks covered.
+        const uint64_t removals = record->getRemovals();
         hold.Release();
-        Catch(*record, b3);
+        BOOST_REQUIRE(WaitUntil([&] {
+            const VisibilityRef v = record->getVisibility();
+            return record->getRemovals() > removals && v->live_tip_hash == b3->GetBlockHash() && v->IsVisible(b1->nHeight) &&
+                   v->IsVisible(b3->nHeight);
+        }));
     }
     BOOST_CHECK_EQUAL(RowsAt(*record, b1->nHeight).size(), 1U);
     BOOST_CHECK(RowsAt(*record, b1->nHeight).at(0).tx.txid == WITH_LOCK(m_blocks_mutex, return m_blocks.at(b1->GetBlockHash()))->vtx[1]->GetHash());
@@ -1452,7 +1483,7 @@ BOOST_AUTO_TEST_CASE(tip_locator_every_batch)
                 }
                 if (batches == at) ended = true;
             };
-            auto record = std::make_shared<Record>(path, RecordOptions(), hooks);
+            auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
             record->load();
             for (const Step& step : steps) {
                 const std::shared_ptr<const CBlock> block = block_of(step.index);
@@ -1489,7 +1520,7 @@ BOOST_AUTO_TEST_CASE(tip_locator_every_batch)
             }
             // The next start holds exactly the active chain's rows wherever it covers.
             Problems problems;
-            auto again = std::make_shared<Record>(path, RecordOptions());
+            auto again = Own(std::make_shared<Record>(path, RecordOptions()));
             again->load();
             CheckHolds(*again, again->getVisibility(), Tip(), problems);
             again->stop();
@@ -1649,17 +1680,23 @@ BOOST_AUTO_TEST_CASE(paid_by_sources)
     BOOST_CHECK(view.vin[0].spent.fCoinBase);
     BOOST_CHECK_EQUAL(view.fee, 5000);
 
-    // Undo data that cannot be read: the coins are not available.
+    // Undo data that cannot be read: the coins stay to be looked up, once more after UNDO_RETRY_DELAY in this run
+    // (undo_tried_twice_in_a_run) or at a start before that (below).
+    LogLines lines;
     hooks.hold->Close();
     BOOST_REQUIRE(WaitUntil([&] { return hooks.hold->WaitUntilHeld(Ms{10}); }));
     const CBlockIndex* b = Mine({Message({OpReturn("unreadable")})});
+    std::string rev_path;
+    std::string kept_undo(16, '\0');
     {
         LOCK(cs_main);
         BOOST_REQUIRE(b->nStatus & BLOCK_HAVE_UNDO);
-        std::string path = GetBlockPosFilename(FlatFilePos(b->nFile, 0)).string();
-        path.replace(path.rfind("blk"), 3, "rev");
-        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+        rev_path = GetBlockPosFilename(FlatFilePos(b->nFile, 0)).string();
+        rev_path.replace(rev_path.rfind("blk"), 3, "rev");
+        std::fstream file(rev_path, std::ios::in | std::ios::out | std::ios::binary);
         BOOST_REQUIRE(file.good());
+        file.seekg(b->nUndoPos);
+        file.read(&kept_undo[0], kept_undo.size());
         file.seekp(b->nUndoPos);
         const std::string junk(16, '\xee');
         file.write(junk.data(), junk.size());
@@ -1667,14 +1704,31 @@ BOOST_AUTO_TEST_CASE(paid_by_sources)
     SyncWithValidationInterfaceQueue();
     hooks.hold->Open();
     Catch(*record, b);
+    const std::string undo_line = strprintf("%s the undo data of block %d could not be read", LOG_PREFIX, b->nHeight);
+    BOOST_REQUIRE(WaitUntil([&] { return !lines.Containing(undo_line).empty(); }));
+    BOOST_REQUIRE(record->readRow({b->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(row.tx.paid_by_kind == PaidByKind::PENDING);
+    BOOST_CHECK(row.tx.tx_flags & TX_SPENT_PENDING);
+    view = first_tx(b);
+    BOOST_CHECK(view.vin[0].spent_state == SpentState::PENDING);
+
+    // The unreadable undo data was read once, not again for every round of the worker.
+    Rounds(*hooks.hold);
+    BOOST_CHECK_EQUAL(lines.Containing(undo_line).size(), 1U);
+    record->stop();
+
+    // At the next start the coins of that block are looked up again; the undo data reads now.
+    {
+        std::fstream file(rev_path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(b->nUndoPos);
+        file.write(kept_undo.data(), kept_undo.size());
+    }
+    record = Start(hooks);
     BOOST_REQUIRE(settled(b));
     BOOST_REQUIRE(record->readRow({b->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
-    BOOST_CHECK(row.tx.paid_by_kind == PaidByKind::UNAVAILABLE);
-    BOOST_CHECK(row.tx.paid_by.empty());
-    BOOST_CHECK_EQUAL(row.tx.fee, -1);
-    BOOST_CHECK_EQUAL(row.tx.n_other, N_OTHER_UNKNOWN);
-    view = first_tx(b);
-    BOOST_CHECK(view.vin[0].spent_state == SpentState::UNAVAILABLE);
+    BOOST_CHECK(row.tx.paid_by_kind == PaidByKind::SCRIPT);
+    BOOST_CHECK(row.tx.paid_by == m_script);
+    BOOST_CHECK_EQUAL(lines.Containing(undo_line).size(), 1U);
 
     // Undo data deleted by pruning before the coins were looked up: not available either.
     hooks.hold->Close();
@@ -1693,6 +1747,7 @@ BOOST_AUTO_TEST_CASE(paid_by_sources)
     BOOST_CHECK(row.tx.paid_by_kind == PaidByKind::UNAVAILABLE);
     record->stop();
 }
+
 
 BOOST_AUTO_TEST_CASE(damaged_and_foreign)
 {
@@ -1914,6 +1969,16 @@ BOOST_AUTO_TEST_CASE(coverage_limit)
     BOOST_CHECK(!v->IsVisible(51));
     BOOST_CHECK_EQUAL(v->coverage->front().lo, 51 + 2 * 3);
     BOOST_CHECK(!lines.Containing(strprintf("%s the list of covered ranges is full at 10000 ranges", LOG_PREFIX)).empty());
+    // The run each of them joined is left unread until the next start: one SKIPPED gap from height 0 up to the first
+    // covered range, which the backfill does not read.
+    BOOST_REQUIRE(!v->gaps->empty());
+    BOOST_CHECK(v->gaps->front() == GapRange({0, 51 + 2 * 3 - 1, GapReason::SKIPPED}));
+    BOOST_CHECK(v->gaps->size() <= MAX_GAP_RANGES);
+    BOOST_CHECK_EQUAL(record->getStatus().backfill_height, prev->nHeight);
+    m_backfill = true;
+    const uint64_t generation = v->generation;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->generation > generation + 100; }, Ms{60000}));
+    BOOST_CHECK(record->getVisibility()->gaps->front() == GapRange({0, 51 + 2 * 3 - 1, GapReason::SKIPPED}));
     record->stop();
     {
         CDBWrapper db(m_path, 1 << 20, false, false, true);
@@ -2019,7 +2084,7 @@ BOOST_AUTO_TEST_CASE(failures_stop_only_record)
         hooks.on_read = [&](uint8_t, bool worker) {
             if (fail && worker) throw dbwrapper_error("injected");
         };
-        auto record = std::make_shared<Record>(GetDataDir() / "read", RecordOptions(), hooks);
+        auto record = Own(std::make_shared<Record>(GetDataDir() / "read", RecordOptions(), hooks));
         record->load();
         record->start();
         fail = true;
@@ -2061,7 +2126,7 @@ BOOST_AUTO_TEST_CASE(format_bounds)
     // One past a bound, in a block given to the record: the format refuses the value, the record fails, and the
     // callback does not throw.
     const auto refused = [&](const std::shared_ptr<const CBlock>& block, bool expect_failure, const std::string& name) {
-        auto r = std::make_shared<Record>(GetDataDir() / name, RecordOptions());
+        auto r = Own(std::make_shared<Record>(GetDataDir() / name, RecordOptions()));
         r->load();
         const CBlockIndex* fake = Fake(Tip(), InsecureRand256());
         BOOST_CHECK_NO_THROW(r->BlockConnected(block, fake));
@@ -2079,7 +2144,7 @@ BOOST_AUTO_TEST_CASE(format_bounds)
     refused(LooseBlock({CTxOut(0, Script(MakeScript(MAX_OUTPUT_SCRIPT_SIZE + 1, 0x63)))}), true, "big");
     // The largest output a block can hold is stored and read back whole.
     const std::shared_ptr<const CBlock> largest = LooseBlock({CTxOut(0, Script(MakeScript(MAX_OUTPUT_SCRIPT_SIZE, 0x64)))});
-    auto r = std::make_shared<Record>(GetDataDir() / "largest", RecordOptions());
+    auto r = Own(std::make_shared<Record>(GetDataDir() / "largest", RecordOptions()));
     r->load();
     const CBlockIndex* fake = Fake(Tip(), InsecureRand256());
     r->BlockConnected(largest, fake);
@@ -2977,7 +3042,7 @@ BOOST_AUTO_TEST_CASE(queue_bound_counts_taken_items)
             released.wait_for(std::chrono::seconds{20});
         }
     };
-    auto record = std::make_shared<Record>(GetDataDir() / "taken", RecordOptions(), hooks);
+    auto record = Own(std::make_shared<Record>(GetDataDir() / "taken", RecordOptions(), hooks));
     record->load();
     std::vector<const CBlockIndex*> indexes;
     const CBlockIndex* prev = Tip();
@@ -4453,7 +4518,9 @@ BOOST_AUTO_TEST_CASE(off_heard_at_once)
     // and no later round would send it.
     Options off = RecordOptions();
     off.record = false;
-    std::shared_ptr<Record> record = std::make_shared<Record>(m_path, off);
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [](int32_t) { return true; };
+    std::shared_ptr<Record> record = Own(std::make_shared<Record>(m_path, off, hooks));
     Record* const raw = record.get();
     std::atomic<int> offs{0}, added{0};
     std::unique_ptr<interfaces::Handler> handler = record->handleChanged([&](const RecordChange& change) {
@@ -4493,12 +4560,2500 @@ BOOST_AUTO_TEST_CASE(any_key_is_a_record)
             };
             BOOST_REQUIRE(db.Write(Key{key_prefix}, NoValue()));
         }
-        auto record = std::make_shared<Record>(path, RecordOptions());
+        auto record = Own(std::make_shared<Record>(path, RecordOptions()));
         record->load();
         BOOST_CHECK_MESSAGE(record->getStatus().state == State::FAILED && record->getStatus().reason == FailReason::OPEN_FAILED,
                             "prefix " << char(key_prefix));
         record->stop();
     }
+}
+
+// ---- Older blocks, pruning, the size limit and the disk guard ----
+
+namespace {
+
+//! Says that the node has pruned, so that its checks of the block index allow blocks without their data, and sets it
+//! back at the end.
+class HavePruned
+{
+    const bool m_have_pruned{fHavePruned};
+
+public:
+    HavePruned() { fHavePruned = true; }
+    ~HavePruned() { fHavePruned = m_have_pruned; }
+};
+
+//! Sets the node's prune mode for the records a case makes (a record reads it when it is made), and the mode it had
+//! again at the end. Made after the case has mined its blocks: the node itself would prune while it connects them.
+class PruneMode
+{
+    const bool m_mode{fPruneMode};
+    HavePruned m_have_pruned;
+
+public:
+    PruneMode() { fPruneMode = true; }
+    ~PruneMode() { fPruneMode = m_mode; }
+};
+
+//! The lines of the record's log events of one kind, as numbers: the integer arguments of each line.
+std::vector<std::vector<int64_t>> Numbers(const LogLines& lines, LogEvent event)
+{
+    std::string text{GetLogEventFormat(event).text};
+    const std::string head = std::string(LOG_PREFIX) + " " + text.substr(0, text.find("%s"));
+    std::vector<std::vector<int64_t>> out;
+    for (const std::string& line : lines.Containing(head)) {
+        std::vector<int64_t> numbers;
+        const std::string tail = line.substr(line.find(head) + head.size());
+        int64_t value = 0;
+        bool in_number = false;
+        for (const char c : tail) {
+            if (c >= '0' && c <= '9') {
+                value = value * 10 + (c - '0');
+                in_number = true;
+            } else if (in_number) {
+                numbers.push_back(value);
+                value = 0;
+                in_number = false;
+            }
+        }
+        if (in_number) numbers.push_back(value);
+        out.push_back(numbers);
+    }
+    return out;
+}
+
+//! A block whose coinbase has `rows` OP_RETURN outputs of `size` bytes made from `seed`, for the record's callbacks
+//! only: its rows need no coins.
+std::shared_ptr<const CBlock> RowsBlock(uint32_t seed, size_t rows, size_t size)
+{
+    CMutableTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].scriptSig = CScript() << OP_0 << ToByteVector(ArithToUint256(arith_uint256(seed)));
+    for (size_t i = 0; i < rows; ++i) coinbase.vout.emplace_back(0, Script(MakeScript(size, -1, seed * 1000 + uint32_t(i))));
+    auto block = std::make_shared<CBlock>();
+    block->vtx.push_back(MakeTransactionRef(coinbase));
+    block->hashMerkleRoot = BlockMerkleRoot(*block);
+    return block;
+}
+
+//! The record's totals and the logical bytes of its block entries, read from a database the record has closed.
+std::pair<Stats, uint64_t> StoredTotals(const fs::path& path)
+{
+    CDBWrapper db(path, 1 << 20, false, false, true);
+    Stats stats;
+    BOOST_REQUIRE(db.Read(uint8_t{prefix::STATS}, stats));
+    uint64_t entries = 0;
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (it->Seek(uint8_t{prefix::BLOCK}); it->Valid(); it->Next()) {
+        RawKey key;
+        BOOST_REQUIRE(it->GetKey(key));
+        if (key.bytes.empty() || key.bytes[0] != prefix::BLOCK) break;
+        BlockMeta meta;
+        BOOST_REQUIRE(it->GetValue(meta));
+        entries += meta.logical_bytes;
+    }
+    return {stats, entries};
+}
+
+//! Replaces one byte of a block's data in its file and gives back the byte it held.
+uint8_t ChangeBlockByte(const CBlockIndex* index, uint32_t offset, uint8_t value)
+{
+    LOCK(cs_main);
+    std::fstream file(GetBlockPosFilename(index->GetBlockPos()).string(), std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file.good());
+    char old = 0;
+    file.seekg(index->nDataPos + offset);
+    file.read(&old, 1);
+    file.seekp(index->nDataPos + offset);
+    const char c = char(value);
+    file.write(&c, 1);
+    return uint8_t(old);
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(backfill_newest_first)
+{
+    // Blocks the node connected before the record existed are read newest first, and on a node that does not prune
+    // only once the node's initial download has ended. Their rows are added, but not counted as new.
+    LogInstance().EnableCategory(BCLog::BENCH);
+    LogLines lines;
+    for (int i = 0; i < 6; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("old %d", i)))});
+    const CBlockIndex* tip = Tip();
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    std::shared_ptr<Record> record = Start(hooks);
+    Changes changes(*record);
+    Catch(*record);
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, tip);
+    m_backfill = true;
+    Rounds(*hooks.hold);
+    BOOST_CHECK(Numbers(lines, LogEvent::OLDER_BLOCK).empty());
+    RecordStatus status = record->getStatus();
+    BOOST_CHECK(status.state == State::BACKFILLING);
+    // A new record covers nothing yet: every height up to its tip is to be read.
+    BOOST_CHECK_EQUAL(status.backfill_height, tip->nHeight);
+    BOOST_CHECK_EQUAL(record->getVisibility()->GapHeights(GapReason::PENDING), uint64_t(tip->nHeight) + 1);
+
+    uiInterface.NotifyBlockTip(SynchronizationState::POST_INIT, tip);
+    // The record writes a batch's lines after it publishes the batch, and the line that every height was read after
+    // the lines of the last batch.
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && !Numbers(lines, LogEvent::BACKFILL_DONE).empty(); }));
+    std::vector<int64_t> heights;
+    int64_t rows = 0;
+    for (const std::vector<int64_t>& line : Numbers(lines, LogEvent::OLDER_BLOCK)) {
+        heights.push_back(line.at(0));
+        rows += line.at(1);
+    }
+    BOOST_REQUIRE_EQUAL(heights.size(), size_t(tip->nHeight) + 1);
+    for (size_t i = 0; i < heights.size(); ++i) BOOST_CHECK_EQUAL(heights[i], tip->nHeight - int64_t(i));
+    BOOST_CHECK_EQUAL(rows, 6);
+    status = record->getStatus();
+    BOOST_CHECK_EQUAL(status.backfill_height, -1);
+    BOOST_CHECK_EQUAL(status.rows, 6U);
+    BOOST_CHECK_EQUAL(status.blocks, 6U);
+    BOOST_CHECK_EQUAL(status.oldest_visible, 0);
+    BOOST_CHECK(record->getVisibility()->gaps->empty());
+    BOOST_CHECK_EQUAL(AllRows(*record, false).size(), 6U);
+    BOOST_CHECK(WaitUntil([&] { return changes.ReportedAll(RecordChange::ROWS_ADDED, 0, tip->nHeight); }));
+    BOOST_CHECK_EQUAL(changes.NewRows(), 0U);
+    BOOST_CHECK_EQUAL(Numbers(lines, LogEvent::BACKFILL_DONE).size(), 1U);
+
+    // A block the node connects now counts as new.
+    Mine({}, {CTxOut(0, OpReturn("new"))});
+    Catch(*record);
+    BOOST_CHECK(WaitUntil([&] { return changes.NewRows() == 1; }));
+    record->stop();
+    LogInstance().DisableCategory(BCLog::BENCH);
+}
+
+BOOST_AUTO_TEST_CASE(pruned_gaps)
+{
+    // On a node that prunes, heights whose blocks are gone are gaps with the reason PRUNED: the record reads what
+    // is on disk and is RUNNING, with the oldest visible height and its block's time.
+    HavePruned have_pruned;
+    LogLines lines;
+    std::vector<const CBlockIndex*> gone;
+    for (int i = 0; i < 3; ++i) gone.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("gone %d", i)))}));
+    {
+        LOCK(cs_main);
+        ::g_chainman.m_blockman.PruneOneBlockFile(gone.back()->nFile);
+    }
+    const CBlockIndex* last_gone = gone.back();
+    std::vector<const CBlockIndex*> kept;
+    for (int i = 0; i < 4; ++i) kept.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("kept %d", i)))}));
+    PruneMode pruned;
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start();
+    // The line that counts the gaps comes after the state RUNNING.
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && !Numbers(lines, LogEvent::BACKFILL_DONE).empty(); }));
+    const VisibilityRef v = record->getVisibility();
+    BOOST_CHECK(*v->gaps == std::vector<GapRange>({{0, last_gone->nHeight, GapReason::PRUNED}}));
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::PRUNED), uint64_t(last_gone->nHeight) + 1);
+    const RecordStatus status = record->getStatus();
+    BOOST_CHECK(status.pruned);
+    BOOST_CHECK_EQUAL(status.oldest_visible, kept.front()->nHeight);
+    BOOST_CHECK_EQUAL(status.oldest_visible_time, kept.front()->GetBlockTime());
+    BOOST_CHECK_EQUAL(AllRows(*record, false).size(), 4U);
+    const std::vector<std::vector<int64_t>> done = Numbers(lines, LogEvent::BACKFILL_DONE);
+    BOOST_REQUIRE_EQUAL(done.size(), 1U);
+    BOOST_CHECK(done[0] == std::vector<int64_t>({last_gone->nHeight + 1, 0, 0}));
+    record->stop();
+
+    // The next start: every height left to read is gone, and the worker's first step walks them all. The line that
+    // sums the reading up is written all the same.
+    LogLines again;
+    record = Start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && !Numbers(again, LogEvent::BACKFILL_DONE).empty(); }));
+    BOOST_CHECK(Numbers(again, LogEvent::BACKFILL_DONE).at(0) == std::vector<int64_t>({last_gone->nHeight + 1, 0, 0}));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(prune_during_backfill)
+{
+    // The node deletes the block files while the record reads them. No read throws, the node is not stopped, the
+    // blocks read before are written and the rest are PRUNED gaps. (On Linux a file can be deleted while it is open;
+    // the read under cs_main that keeps this from failing on Windows is checked by hand.)
+    for (int i = 0; i < 8; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    PruneMode pruned;
+    const CBlockIndex* tip = Tip();
+    std::atomic<int32_t> pruned_after{-1};
+    RecordTestHooks hooks;
+    hooks.backfill_read = [&](int32_t height) {
+        if (height != tip->nHeight - 3 || pruned_after >= 0) return;
+        LOCK(cs_main);
+        const int file = tip->nFile;
+        ::g_chainman.m_blockman.PruneOneBlockFile(file);
+        UnlinkPrunedFiles({file});
+        pruned_after = height;
+    };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    BOOST_CHECK(!ShutdownRequested());
+    BOOST_REQUIRE_EQUAL(pruned_after.load(), tip->nHeight - 3);
+    const VisibilityRef v = record->getVisibility();
+    // The blocks read before the files went are covered; every height below them is a gap whose block is gone.
+    BOOST_CHECK(*v->coverage == std::vector<HeightRange>({{tip->nHeight - 3, tip->nHeight}}));
+    BOOST_CHECK(*v->gaps == std::vector<GapRange>({{0, tip->nHeight - 4, GapReason::PRUNED}}));
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(unreadable_block)
+{
+    // A block whose bytes no longer hash to its header, or whose transactions no longer give its merkle root, is
+    // unreadable: a gap with that reason, stored, and read again at the next start.
+    for (int i = 0; i < 5; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    const CBlockIndex* tip = Tip();
+    const CBlockIndex* header_bad = tip->GetAncestor(tip->nHeight - 1);
+    const CBlockIndex* body_bad = tip->GetAncestor(tip->nHeight - 3);
+    const uint32_t body_size = uint32_t(::GetSerializeSize(*WITH_LOCK(m_blocks_mutex, return m_blocks.at(body_bad->GetBlockHash())), PROTOCOL_VERSION));
+    // The block's version (its first byte), and the last byte of its last transaction (its lock time).
+    const uint8_t header_byte = ChangeBlockByte(header_bad, 0, 0x7e);
+    const uint8_t body_byte = ChangeBlockByte(body_bad, body_size - 1, 0x7e);
+    LogLines lines;
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start();
+    // The line that counts the gaps comes after the state RUNNING.
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && !Numbers(lines, LogEvent::BACKFILL_DONE).empty(); }));
+    VisibilityRef v = record->getVisibility();
+    BOOST_CHECK(*v->gaps == std::vector<GapRange>({{body_bad->nHeight, body_bad->nHeight, GapReason::UNREADABLE},
+                                                   {header_bad->nHeight, header_bad->nHeight, GapReason::UNREADABLE}}));
+    BOOST_CHECK(!v->IsVisible(body_bad->nHeight) && v->IsVisible(body_bad->nHeight + 1));
+    const std::vector<std::vector<int64_t>> done = Numbers(lines, LogEvent::BACKFILL_DONE);
+    BOOST_REQUIRE_EQUAL(done.size(), 1U);
+    BOOST_CHECK(done[0] == std::vector<int64_t>({0, 2, 0}));
+    record->stop();
+    {
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        StoredCoverage stored;
+        BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+        BOOST_CHECK(stored.unreadable == std::vector<HeightRange>({{body_bad->nHeight, body_bad->nHeight}, {header_bad->nHeight, header_bad->nHeight}}));
+    }
+
+    // Repaired, the blocks are read at the next start, and the record holds their rows.
+    ChangeBlockByte(header_bad, 0, header_byte);
+    ChangeBlockByte(body_bad, body_size - 1, body_byte);
+    record = Start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && record->getVisibility()->gaps->empty(); }));
+    BOOST_CHECK_EQUAL(RowsAt(*record, body_bad->nHeight).size(), 1U);
+    BOOST_CHECK_EQUAL(RowsAt(*record, header_bad->nHeight).size(), 1U);
+    Problems problems;
+    CheckHolds(*record, record->getVisibility(), Tip(), problems);
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+    record->stop();
+    {
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        StoredCoverage stored;
+        BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+        BOOST_CHECK(stored.unreadable.empty());
+    }
+}
+
+namespace {
+
+constexpr uint64_t MIB{uint64_t{1} << 20};
+
+//! Whether a piece the record compacts holds the keys of one height, or of one two-byte txid prefix: the smallest
+//! piece it makes (CompactionPieces).
+bool OneKeyPiece(const std::vector<unsigned char>& begin, const std::vector<unsigned char>& end)
+{
+    const auto number = [](const std::vector<unsigned char>& key, size_t from) {
+        uint64_t n = 0;
+        for (size_t i = from; i < key.size(); ++i) n = (n << 8) | key[i];
+        return n;
+    };
+    if (end.size() == 1) return false; // up to the end of the prefix
+    return begin.size() == end.size() && begin.size() > 1 && begin[0] == end[0] && number(end, 1) == number(begin, 1) + 1;
+}
+
+//! The size of the files of a record's directory.
+uint64_t FilesSize(const fs::path& path)
+{
+    uint64_t size = 0;
+    for (fs::directory_iterator it(path), end; it != end; ++it) {
+        boost::system::error_code error;
+        const uintmax_t file = fs::file_size(it->path(), error);
+        if (!error) size += file;
+    }
+    return size;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(cap_trim)
+{
+    // 200,000 rows over 20,000 heights, then a size limit of half the files. The record removes its oldest heights
+    // until its count of its bytes is at the target (TRIM_TARGET_PERCENT of the limit, scaled by how much larger the
+    // files are than that count) and no further, and tells its listeners which heights went: one batch raises the
+    // floor and the removal counter, and the batches after it erase the heights below the floor without raising
+    // the counter. Then it compacts in pieces of at most the bound (made 256 KiB here, so that the pieces must be
+    // split: every prefix of keys, the transactions' keys too, as the database estimates them; a piece above it is
+    // one height or one two-byte txid prefix), after which the files are within the limit. The newest tenth of the
+    // heights all stay, and a higher limit brings nothing back. The files are taken to be `scale` times their size,
+    // so that the smallest limit setMaxSize takes is half of them.
+    constexpr int HEIGHTS{20000};
+    std::atomic<double> scale{1.0};
+    Mutex mutex;
+    std::vector<uint64_t> sizes;                   // what the record measured
+    std::vector<std::pair<int32_t, uint64_t>> trims; // the floor and the record's count of its bytes after each trim
+    uint64_t logical_before = 0;                   // that count before the first trim
+    size_t trims_before_compaction = 0;
+    constexpr uint64_t PIECE_BOUND{256 << 10};
+    size_t pieces = 0;
+    std::map<uint8_t, size_t> pieces_by_prefix;
+    std::vector<std::string> oversized;
+    std::atomic<int> floor_batches{0}, erase_batches{0};
+    int floor_batches_before_compaction = 0, erase_batches_before_compaction = 0;
+    Problems problems;
+    Record* raw = nullptr;
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    hooks.compact_piece_bytes = PIECE_BOUND;
+    // The steps of the compaction's plan, and the most estimates one made.
+    std::atomic<size_t> plan_steps{0}, most_estimates{0};
+    hooks.planned = [&](size_t estimates) {
+        ++plan_steps;
+        if (estimates > most_estimates) most_estimates = estimates;
+    };
+    hooks.file_size = [&] {
+        const uint64_t size = uint64_t(double(FilesSize(m_path)) * scale);
+        LOCK(mutex);
+        sizes.push_back(size);
+        return size;
+    };
+    hooks.before_write = [&](const BatchInfo& info) {
+        if (info.kind != BatchInfo::Kind::TRIM) return;
+        const VisibilityRef v = raw->getVisibility();
+        const uint64_t published = v->removals;
+        // What the batch does, from what it writes and not from its own flags: it raises the floor, or it keeps the
+        // published floor and coverage.
+        if ((info.floor > v->floor) != info.uncovers) problems.Add("a batch of a trim that raises the floor says otherwise");
+        if (info.floor == v->floor && info.coverage.Ranges() != *v->coverage) problems.Add("an erase batch changed the coverage");
+        if (info.uncovers) {
+            // The batch of the floor: the removal counter is raised before it reaches the files, and it erases nothing.
+            ++floor_batches;
+            if (info.removals != published + 1) problems.Add("the floor was written before the counter rose");
+            if (info.erases || info.erases_hidden) problems.Add("the batch of the floor erased rows");
+        } else {
+            // The heights below the published floor, which no reader's snapshot shows: the counter stays.
+            ++erase_batches;
+            if (!info.erases_hidden || info.erases) problems.Add("a batch of a trim erased rows that a reader sees");
+            if (info.removals != published) problems.Add("erasing below the floor raised the counter");
+        }
+    };
+    hooks.after_write = [&](const BatchInfo& info) {
+        LOCK(mutex);
+        if (info.kind == BatchInfo::Kind::TRIM) {
+            trims.emplace_back(info.floor, info.logical_bytes);
+        } else if (trims.empty()) {
+            logical_before = info.logical_bytes;
+        }
+    };
+    hooks.compacting = [&](const std::vector<unsigned char>& begin, const std::vector<unsigned char>& end, uint64_t estimate) {
+        LOCK(mutex);
+        if (pieces++ == 0) {
+            trims_before_compaction = trims.size();
+            floor_batches_before_compaction = floor_batches;
+            erase_batches_before_compaction = erase_batches;
+        }
+        ++pieces_by_prefix[begin.at(0)];
+        // (The estimate when the piece is compacted, after the pieces before it, differs a little from the one its
+        // plan took.)
+        if (estimate > 2 * PIECE_BOUND && !OneKeyPiece(begin, end)) {
+            oversized.push_back(strprintf("prefix %c, %u bytes", char(begin.at(0)), estimate));
+        }
+    };
+    std::shared_ptr<Record> record = Make(hooks);
+    raw = record.get();
+    record->load();
+    record->start();
+    Changes changes(*record);
+    const CBlockIndex* prev = Tip();
+    const int32_t first = prev->nHeight + 1;
+    for (int i = 0; i < HEIGHTS; ++i) {
+        const CBlockIndex* index = Fake(prev, ArithToUint256(arith_uint256(i + 1) << 128));
+        record->BlockConnected(RowsBlock(uint32_t(i + 1), 10, 200), index);
+        prev = index;
+        // In bursts the queue's bound never reaches, so that no block is left out.
+        if (i % 1000 == 999) BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == prev->nHeight; }, Ms{120000}));
+    }
+    const int32_t tip = prev->nHeight;
+    BOOST_REQUIRE_EQUAL(record->getStatus().rows, uint64_t{HEIGHTS} * 10);
+
+    const uint64_t cap = 100 * MIB;
+    scale = 2.0 * double(cap) / double(FilesSize(m_path));
+    BOOST_REQUIRE(record->setMaxSize(cap));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, cap);
+    // Done when the files, measured after the compaction, are within the limit.
+    BOOST_REQUIRE(WaitUntil([&] { LOCK(mutex); return pieces > 0 && !sizes.empty() && sizes.back() <= cap; }, Ms{120000}));
+    const VisibilityRef v = record->getVisibility();
+    BOOST_CHECK(!record->setMaxSize(cap - 1)); // the record's state is as it was
+    {
+        LOCK(mutex);
+        BOOST_REQUIRE(!trims.empty() && trims_before_compaction > 0);
+        // One floor, then the heights below it in slices; the compaction brought the files within the limit, so
+        // that no other trim followed.
+        BOOST_CHECK_EQUAL(floor_batches_before_compaction, 1);
+        BOOST_CHECK(erase_batches_before_compaction >= 2);
+        BOOST_CHECK_EQUAL(floor_batches.load(), 1);
+        // The target the first trim took: from the size measured when the limit was set.
+        uint64_t trigger = 0;
+        for (const uint64_t size : sizes) {
+            if (size > cap) {
+                trigger = size;
+                break;
+            }
+        }
+        BOOST_REQUIRE(trigger > 0);
+        const double target = double(cap) * TRIM_TARGET_PERCENT / 100.0 * double(logical_before) / double(trigger);
+        const std::pair<int32_t, uint64_t> first_trim = trims.at(trims_before_compaction - 1);
+        const double per_height = double(logical_before) / HEIGHTS;
+        // It stops at the target, not further: the last height it removed was needed.
+        BOOST_CHECK(double(first_trim.second) <= target);
+        BOOST_CHECK(double(first_trim.second) + 2 * per_height > target);
+        // The floor stops within 2 % of the height that the target predicts.
+        const double predicted = first + (double(logical_before) - target) / per_height;
+        BOOST_CHECK_MESSAGE(std::abs(double(first_trim.first) - predicted) <= 0.02 * HEIGHTS,
+                            "floor " << first_trim.first << ", predicted " << predicted);
+        // Every prefix of keys is compacted, none in a piece larger than the bound but for one height or one txid
+        // prefix; the rows' and the transactions' keys had to be split (how many pieces there are depends on what
+        // the database has compacted by itself meanwhile: CompactionPieces).
+        for (const uint8_t p : {prefix::BLOCK, prefix::PROOF, prefix::ROW, prefix::PIECE, prefix::TX, prefix::SPENT, prefix::PENDING, prefix::TXID}) {
+            BOOST_CHECK_MESSAGE(pieces_by_prefix[p] >= 1, "no piece of prefix " << char(p));
+        }
+        BOOST_CHECK(pieces_by_prefix[prefix::ROW] > 1);
+        BOOST_CHECK(pieces_by_prefix[prefix::TXID] > 1);
+        // A step of the plan makes at most PLAN_ESTIMATES_A_STEP estimates; the plan took more steps than prefixes.
+        BOOST_CHECK(most_estimates <= PLAN_ESTIMATES_A_STEP);
+        BOOST_CHECK(plan_steps > 8U);
+        for (const std::string& piece : oversized) BOOST_ERROR("a piece above the bound: " << piece);
+    }
+    // The newest tenth of the heights all stay; the heights below the floor are gone, and listeners heard of them.
+    BOOST_CHECK(v->floor > first);
+    for (int32_t h = tip - HEIGHTS / 10; h <= tip; ++h) {
+        if (!v->IsVisible(h)) {
+            BOOST_ERROR("height " << h << " of the newest tenth is not visible");
+            break;
+        }
+    }
+    BOOST_CHECK_EQUAL(RowsAt(*record, tip - HEIGHTS / 10).size(), 10U);
+    BOOST_CHECK(!v->IsVisible(v->floor - 1));
+    BOOST_CHECK(v->gaps->empty() || v->gaps->front().lo >= v->floor);
+    BOOST_CHECK(WaitUntil([&] { return changes.ReportedAll(RecordChange::ROWS_REMOVED, first, v->floor - 1); }));
+    BOOST_CHECK_EQUAL(record->getStatus().rows, uint64_t(tip - v->floor + 1) * 10);
+
+    // A higher limit, or none, brings nothing back.
+    BOOST_REQUIRE(record->setMaxSize(0));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().cap_bytes == 0; }));
+    Rounds(*hooks.hold);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, v->floor);
+    BOOST_CHECK(!record->getVisibility()->IsVisible(v->floor - 1));
+    record->stop();
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+    // The record's count of its bytes is the sum of its block entries' counts.
+    const std::pair<Stats, uint64_t> totals = StoredTotals(m_path);
+    BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+}
+
+BOOST_AUTO_TEST_CASE(compaction_pieces)
+{
+    // The heights a trim removed are compacted in consecutive pieces that together are the whole range, each of at
+    // most the bound by the database's estimate, or of a single height; the range is halved until they are.
+    const auto estimate = [](HeightRange range) { return uint64_t(int64_t{range.hi} - range.lo + 1) * 1000; };
+    for (const HeightRange heights : {HeightRange{0, 0}, HeightRange{10, 9999}, HeightRange{5, 5004}, HeightRange{0, 16383}}) {
+        const std::vector<HeightRange> pieces = CompactionPieces(heights, 2000000, estimate);
+        BOOST_REQUIRE(!pieces.empty());
+        BOOST_CHECK_EQUAL(pieces.front().lo, heights.lo);
+        BOOST_CHECK_EQUAL(pieces.back().hi, heights.hi);
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            BOOST_CHECK(estimate(pieces[i]) <= 2000000 || pieces[i].lo == pieces[i].hi);
+            if (i > 0) BOOST_CHECK_EQUAL(pieces[i].lo, pieces[i - 1].hi + 1);
+        }
+        // Halving stops as soon as a piece fits: never below half the bound, apart from the range's own size.
+        if (estimate(heights) > 2000000) {
+            for (const HeightRange& piece : pieces) BOOST_CHECK(estimate(piece) > 1000000 - 1000);
+        } else {
+            BOOST_CHECK_EQUAL(pieces.size(), 1U);
+        }
+    }
+    // A single height larger than the bound is one piece; an empty range none.
+    BOOST_CHECK(CompactionPieces({7, 7}, 10, estimate) == std::vector<HeightRange>({{7, 7}}));
+    BOOST_CHECK(CompactionPieces({8, 7}, 10, estimate).empty());
+}
+
+BOOST_AUTO_TEST_CASE(max_size_switch)
+{
+    // setMaxSize takes 0 or a limit from MIN_MAX_SIZE_MIB to MAX_MAX_SIZE_MIB mebibytes, in bytes, and returns false,
+    // changing nothing, for any other value, before init has loaded the record and after it stopped. A limit the files
+    // are at removes nothing; one byte under their size removes the oldest heights at once. While the record is off
+    // the limit is kept, and it applies when the record runs again.
+    std::atomic<uint64_t> files{0}; // the size the files are taken to have at the next measurement; 0: their own
+    std::atomic<uint64_t> sticky{0}; // the size they are taken to have at every measurement; 0: as `files`
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    hooks.file_size = [&] {
+        if (sticky) return sticky.load();
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    LogLines lines;
+    std::shared_ptr<Record> record = Make(hooks);
+    const StopAtEnd stop_at_end(record);
+    BOOST_CHECK(!record->setMaxSize(100 * MIB));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 0U);
+    record->load();
+    record->start();
+    for (const uint64_t refused : {uint64_t{1}, 100 * MIB - 1, uint64_t(MAX_MAX_SIZE_MIB) * MIB + 1, std::numeric_limits<uint64_t>::max()}) {
+        BOOST_CHECK(!record->setMaxSize(refused));
+        BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 0U);
+    }
+    for (const uint64_t taken : {100 * MIB, uint64_t(MAX_MAX_SIZE_MIB) * MIB, uint64_t{0}}) {
+        BOOST_CHECK(record->setMaxSize(taken));
+        BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, taken);
+    }
+    std::vector<const CBlockIndex*> mined;
+    for (int i = 0; i < 6; ++i) mined.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))}));
+    Catch(*record);
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    const size_t trimmed_lines = Numbers(lines, LogEvent::TRIMMED).size();
+
+    // At the limit: measured at once, nothing goes.
+    files = 100 * MIB;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().size_bytes == 100 * MIB; }));
+    Rounds(*hooks.hold);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, -1);
+    BOOST_CHECK_EQUAL(Numbers(lines, LogEvent::TRIMMED).size(), trimmed_lines);
+
+    // One byte over it: the oldest heights go at once.
+    files = 100 * MIB + 1;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > 0; }));
+    const int32_t floor = record->getVisibility()->floor;
+    BOOST_CHECK(floor > mined.front()->nHeight);
+    BOOST_CHECK(record->getVisibility()->IsVisible(mined.back()->nHeight));
+
+    // Off: the limit is kept and taken; switched on, the record measures its files and applies it. The status shows
+    // what the snapshot shows: no floor while the record is off.
+    record->setRecordEnabled(false);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
+    BOOST_CHECK_EQUAL(record->getStatus().floor, -1);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, -1);
+    BOOST_CHECK(record->setMaxSize(200 * MIB));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 200 * MIB);
+    // (Switched off right after its trim, the record may owe the trim's compaction: it does that first, and the
+    // measurement that counts comes after it. So the files are taken to be over the limit until the floor rises.)
+    sticky = 200 * MIB + 1;
+    record->setRecordEnabled(true);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > floor; }));
+    sticky = 0;
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 200 * MIB);
+    BOOST_CHECK_EQUAL(record->getStatus().floor, record->getVisibility()->floor);
+    record->stop();
+    BOOST_CHECK_EQUAL(record->getStatus().floor, -1);
+    BOOST_CHECK(!record->setMaxSize(100 * MIB));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 200 * MIB);
+}
+
+BOOST_AUTO_TEST_CASE(trim_stops_when_limit_raised)
+{
+    // A trim first finds its floor, then writes it, then erases the heights below it. When the limit is taken away
+    // while the floor is being found, nothing is removed. When it is taken away after the floor was written, the
+    // heights below the floor are erased all the same: no reader can see them any more.
+    for (const bool before_floor : {true, false}) {
+        const fs::path path = GetDataDir() / strprintf("trim-stops-%d", int(before_floor));
+        std::atomic<uint64_t> files{0};
+        std::atomic<bool> armed{false};
+        std::atomic<int> trims{0};
+        std::atomic<int32_t> floor_written{-1};
+        Record* raw = nullptr;
+        RecordTestHooks hooks;
+        hooks.hold = std::make_shared<WorkerHold>();
+        hooks.file_size = [&] {
+            const uint64_t size = files.exchange(0);
+            return size ? size : FilesSize(path);
+        };
+        // The worker's first look at a block entry after the limit was set is the trim finding its floor.
+        hooks.on_read = [&](uint8_t prefix_byte, bool worker) {
+            if (before_floor && worker && prefix_byte == prefix::BLOCK && armed.exchange(false)) BOOST_CHECK(raw->setMaxSize(0));
+        };
+        hooks.after_write = [&](const BatchInfo& info) {
+            if (info.kind != BatchInfo::Kind::TRIM) return;
+            ++trims;
+            if (!info.uncovers) return;
+            floor_written = info.floor;
+            if (!before_floor) BOOST_CHECK(raw->setMaxSize(0));
+        };
+        LogLines lines;
+        auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
+        raw = record.get();
+        record->load();
+        record->start();
+        const CBlockIndex* prev = Tip();
+        for (int i = 0; i < 3000; ++i) {
+            const CBlockIndex* index = Fake(prev, ArithToUint256(arith_uint256(i + 1) << 128));
+            record->BlockConnected(RowsBlock(uint32_t(i + 1), 10, 200), index);
+            prev = index;
+            if (i % 1000 == 999) BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == prev->nHeight; }, Ms{120000}));
+        }
+        const uint64_t rows = record->getStatus().rows;
+        // Files taken to be a hundred times over the limit: the trim would remove nearly every height.
+        files = 100 * 100 * MIB;
+        armed = true;
+        BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+        if (before_floor) {
+            BOOST_REQUIRE(WaitUntil([&] { return !armed && record->getStatus().cap_bytes == 0; }));
+            // The worker has given the trim up when it looks at the limit again: rounds in which it would write a
+            // floor.
+            Rounds(*hooks.hold);
+            BOOST_CHECK_EQUAL(trims.load(), 0);
+            BOOST_CHECK_EQUAL(record->getVisibility()->floor, -1);
+            BOOST_CHECK_EQUAL(record->getStatus().rows, rows);
+            BOOST_CHECK(Numbers(lines, LogEvent::TRIMMED).empty());
+        } else {
+            BOOST_REQUIRE(WaitUntil([&] { return floor_written > 0; }));
+            // Every height below the floor goes, and the floor stays where it was written.
+            BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().rows == uint64_t(prev->nHeight - floor_written + 1) * 10; }));
+            BOOST_CHECK_EQUAL(record->getVisibility()->floor, floor_written.load());
+            BOOST_CHECK(floor_written > prev->nHeight - 100);
+            BOOST_CHECK_EQUAL(Numbers(lines, LogEvent::TRIMMED).size(), 1U);
+        }
+        BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 0U);
+        record->stop();
+        const std::pair<Stats, uint64_t> totals = StoredTotals(path);
+        BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(pruned_default_cap_kept)
+{
+    // The default limit of a pruned node is the prune target when that is larger than 1 GiB, and so can be above the
+    // largest limit setMaxSize takes: the record starts with it and reports it, and setMaxSize does not take it.
+    NodeFacts facts;
+    facts.prune_mode = true;
+    facts.prune_target_bytes = 10000000 * MIB;
+    Options options = RecordOptions();
+    options.max_size_bytes = DefaultMaxSizeBytes(facts);
+    BOOST_REQUIRE_EQUAL(options.max_size_bytes, 10000000 * MIB);
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [](int32_t) { return true; };
+    auto record = Own(std::make_shared<Record>(m_path, options, hooks));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 10000000 * MIB);
+    record->load();
+    record->start();
+    Mine({}, {CTxOut(0, OpReturn("kept"))});
+    Catch(*record);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    BOOST_CHECK(!record->setMaxSize(10000000 * MIB));
+    BOOST_CHECK_EQUAL(record->getStatus().cap_bytes, 10000000 * MIB);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, -1);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(disk_guard)
+{
+    // With less free space than it needs (the node's own minimum, DISK_MARGIN_BYTES and the node's next flush) the
+    // record writes nothing at all: PAUSED_LOW_DISK, with the space it needs; no batch, neither of the node's blocks
+    // nor of the upkeep (the backfill is opened while paused, with heights to read); what it holds stays readable and
+    // its tip stays behind the node's. When the space is back, found at the next look, the state is BACKFILLING while
+    // a height is still to read and RUNNING when none is, and the blocks that waited are written.
+    std::atomic<uint64_t> free_bytes{std::numeric_limits<uint64_t>::max()};
+    std::atomic<int> measured{0};
+    std::atomic<bool> paused{false};
+    Problems problems;
+    RecordTestHooks hooks;
+    hooks.free_space = [&] { return free_bytes.load(); };
+    hooks.file_size = [&] { ++measured; return FilesSize(m_path); };
+    hooks.before_write = [&](const BatchInfo& info) {
+        if (paused) problems.Add(strprintf("a batch of kind %d was written while paused", int(info.kind)));
+    };
+    LogLines lines;
+    std::shared_ptr<Record> record = Start(hooks);
+    // The record measures at once when its limit is set; two measurements in a row show that the first, and what it
+    // decided, has ended.
+    const auto measure = [&] {
+        for (int i = 0; i < 2; ++i) {
+            const int before = measured;
+            BOOST_REQUIRE(record->setMaxSize(0));
+            BOOST_REQUIRE(WaitUntil([&] { return measured > before; }));
+        }
+    };
+    const CBlockIndex* a = Mine({}, {CTxOut(0, OpReturn("before"))});
+    Catch(*record, a);
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().disk_needed_bytes >= NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES; }));
+    // The heights below its first tip are still to be read (the backfill waits): BACKFILLING.
+    BOOST_REQUIRE(record->getStatus().state == State::BACKFILLING);
+
+    // Paused, and back with nothing queued and a height to read: BACKFILLING again.
+    free_bytes = 3 * MIB;
+    measure();
+    BOOST_REQUIRE(record->getStatus().state == State::PAUSED_LOW_DISK);
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    measure();
+    BOOST_CHECK(record->getStatus().state == State::BACKFILLING);
+
+    free_bytes = 3 * MIB;
+    measure();
+    BOOST_REQUIRE(record->getStatus().state == State::PAUSED_LOW_DISK);
+    paused = true;
+    const RecordStatus status = record->getStatus();
+    BOOST_CHECK(status.disk_needed_bytes >= NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES);
+    const std::vector<std::vector<int64_t>> low = Numbers(lines, LogEvent::DISK_LOW);
+    BOOST_REQUIRE_EQUAL(low.size(), 2U);
+    BOOST_CHECK(low[1] == std::vector<int64_t>({3, int64_t(status.disk_needed_bytes >> 20)}));
+    // While paused: a block of the node, and the backfill opened with heights to read.
+    m_backfill = true;
+    const CBlockIndex* b = Mine({}, {CTxOut(0, OpReturn("while paused"))});
+    SyncWithValidationInterfaceQueue();
+    measure();
+    BOOST_CHECK_EQUAL(record->getVisibility()->live_tip, a->nHeight);
+    BOOST_CHECK(!record->waitForTip(0));
+    RowView row;
+    BOOST_CHECK(record->readRow({a->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
+
+    paused = false;
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == b->nHeight; }, Ms{3 * PAUSED_CHECK_INTERVAL}));
+    BOOST_CHECK(record->readRow({b->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
+    // The backfill reads what was left; then, paused and back with nothing to read: RUNNING.
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    free_bytes = 3 * MIB;
+    measure();
+    BOOST_REQUIRE(record->getStatus().state == State::PAUSED_LOW_DISK);
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    measure();
+    BOOST_CHECK(record->getStatus().state == State::RUNNING);
+
+    // The space it needs is the node's minimum, the margin and the node's next flush of its coins cache; exactly that
+    // much free is enough, one byte less is not.
+    const uint64_t coins = WITH_LOCK(cs_main, return ::ChainstateActive().CoinsTip().GetCacheSize());
+    const uint64_t needed = NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES + FLUSH_BYTES_PER_COIN * coins;
+    free_bytes = needed;
+    measure();
+    BOOST_CHECK_EQUAL(record->getStatus().disk_needed_bytes, needed);
+    BOOST_CHECK(record->getStatus().state == State::RUNNING);
+    free_bytes = needed - 1;
+    measure();
+    BOOST_CHECK(record->getStatus().state == State::PAUSED_LOW_DISK);
+    record->stop();
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+}
+
+BOOST_AUTO_TEST_CASE(backfill_step_bounded)
+{
+    // A step of the backfill holds at most BACKFILL_STEP_BLOCKS blocks, at most BACKFILL_STEP_BYTES of rows (and one
+    // block more), and at most one block whose coins it read with the block's undo data: the memory of a step. The
+    // step's time is lengthened, so that these bounds and not the machine's speed end the steps.
+    for (int i = 0; i < 2 * int(BACKFILL_STEP_BLOCKS); ++i) Mine();
+    // Ten blocks of about 900 kB of rows each, below them.
+    std::vector<CTxOut> large;
+    for (int i = 0; i < 9; ++i) large.emplace_back(0, Script(MakeScript(99990, -1, i)));
+    const CBlockIndex* below = Tip();
+    for (int i = 0; i < 10; ++i) {
+        for (CTxOut& out : large) out.scriptPubKey.back() = uint8_t(i);
+        Mine({}, large);
+    }
+    // Three blocks whose transactions spend coins, at the top.
+    for (int i = 0; i < 3; ++i) Mine({Message({OpReturn(strprintf("spends %d", i))})});
+    Mutex mutex;
+    std::vector<std::vector<int32_t>> steps(1); // the heights each step read
+    RecordTestHooks hooks;
+    hooks.backfill_step_time = Ms{60000};
+    hooks.backfill_read = [&](int32_t height) { LOCK(mutex); steps.back().push_back(height); };
+    hooks.before_write = [&](const BatchInfo& info) {
+        LOCK(mutex);
+        if (info.kind == BatchInfo::Kind::BACKFILL && !steps.back().empty()) steps.emplace_back();
+    };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    record->stop();
+    LOCK(mutex);
+    size_t largest = 0;
+    bool large_split = false;
+    for (const std::vector<int32_t>& step : steps) {
+        largest = std::max(largest, step.size());
+        int large_blocks = 0;
+        int spending = 0;
+        for (const int32_t height : step) {
+            if (height > below->nHeight && height <= below->nHeight + 10) ++large_blocks;
+            if (height > below->nHeight + 10) ++spending;
+        }
+        // 8 MiB of rows end a step after the ninth large block; one block with undo data ends it at once.
+        BOOST_CHECK(large_blocks <= 9);
+        if (large_blocks > 0 && large_blocks < 10) large_split = true;
+        BOOST_CHECK(spending <= 1);
+    }
+    // The 128 small blocks fill steps of BACKFILL_STEP_BLOCKS.
+    BOOST_CHECK_EQUAL(largest, BACKFILL_STEP_BLOCKS);
+    BOOST_CHECK(large_split);
+}
+
+BOOST_AUTO_TEST_CASE(gap_reasons)
+{
+    // Every uncovered height from the floor to the tip has the reason the worker gave it: PENDING while it is to be
+    // read, PRUNED when its block is gone, UNREADABLE when its block failed its checks. The state is BACKFILLING
+    // exactly while a gap is PENDING, and backfill_height is the highest such height.
+    HavePruned have_pruned;
+    for (int i = 0; i < 3; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("gone %d", i)))});
+    const int32_t last_gone = Tip()->nHeight;
+    {
+        LOCK(cs_main);
+        ::g_chainman.m_blockman.PruneOneBlockFile(Tip()->nFile);
+    }
+    for (int i = 0; i < 7; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("kept %d", i)))});
+    const int32_t tip = Tip()->nHeight;
+    const int32_t bad = tip - 3;
+    ChangeBlockByte(Tip()->GetAncestor(bad), 0, 0x7e);
+    PruneMode pruned;
+    // The backfill reads down to `allowed` only, at first.
+    std::atomic<int32_t> allowed{tip - 4};
+    Problems problems;
+    Record* raw = nullptr;
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [&](int32_t height) { return height >= allowed; };
+    hooks.published = [&](const VisibilityRef& v) {
+        // Each snapshot: the gaps are in height order, apart from each other or of different reasons, and inside
+        // the window; the state agrees with them.
+        int64_t last_hi = -2;
+        GapReason last_reason = GapReason::PENDING;
+        int32_t pending_top = -1;
+        for (const GapRange& gap : *v->gaps) {
+            if (gap.lo > gap.hi || gap.lo <= last_hi || (gap.lo == last_hi + 1 && gap.reason == last_reason) || gap.hi > v->live_tip) {
+                problems.Add(strprintf("gap %d-%d is out of order", gap.lo, gap.hi));
+            }
+            if (v->IsVisible(gap.lo) || v->IsVisible(gap.hi)) problems.Add(strprintf("gap %d-%d is covered", gap.lo, gap.hi));
+            if (gap.reason == GapReason::PENDING) pending_top = gap.hi;
+            last_hi = gap.hi;
+            last_reason = gap.reason;
+        }
+        const RecordStatus status = raw->getStatus();
+        if (status.generation == v->generation) {
+            if ((status.state == State::BACKFILLING) != (pending_top >= 0)) problems.Add("the state does not follow the gaps");
+            if (status.backfill_height != pending_top) problems.Add("backfill_height is not the highest pending height");
+        }
+    };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Make(hooks);
+    raw = record.get();
+    record->load();
+    record->start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->IsVisible(tip - 4) && record->getVisibility()->gaps->size() == 2; }));
+    VisibilityRef v = record->getVisibility();
+    BOOST_CHECK(*v->gaps == std::vector<GapRange>({{0, tip - 5, GapReason::PENDING}, {bad, bad, GapReason::UNREADABLE}}));
+    RecordStatus status = record->getStatus();
+    BOOST_CHECK(status.state == State::BACKFILLING);
+    BOOST_CHECK_EQUAL(status.backfill_height, tip - 5);
+
+    allowed = 0;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    v = record->getVisibility();
+    BOOST_CHECK(*v->gaps == std::vector<GapRange>({{0, last_gone, GapReason::PRUNED}, {bad, bad, GapReason::UNREADABLE}}));
+    BOOST_CHECK_EQUAL(record->getStatus().backfill_height, -1);
+    record->stop();
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+}
+
+BOOST_AUTO_TEST_CASE(gap_list_bounded)
+{
+    // The list of gaps stays within MAX_GAP_RANGES at every snapshot, with the most covered ranges the record keeps
+    // and the most ranges of unreadable heights: 10,000 covered heights, each followed by a run of uncovered heights,
+    // 8,995 of one height whose block is gone, 1,000 of three heights whose middle one is unreadable, and 5 of three
+    // heights whose middle block is on disk. The record is given the blocks itself; the blocks with rows are left out
+    // of its queue and become those runs. Reading a middle block that is on disk would start a covered range of its
+    // own, which the full list cannot take: that run is SKIPPED, the record does not fail.
+    RecordTestHooks hooks;
+    hooks.queue_bound = 0;
+    std::atomic<size_t> largest{0};
+    std::atomic<uint64_t> snapshots{0};
+    hooks.published = [&](const VisibilityRef& v) {
+        size_t size = v->gaps->size();
+        size_t seen = largest.load();
+        while (size > seen && !largest.compare_exchange_weak(seen, size)) {}
+        ++snapshots;
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    const std::shared_ptr<const CBlock> without = LooseBlock({CTxOut(1, CScript() << OP_TRUE)});
+    const std::shared_ptr<const CBlock> with = LooseBlock({CTxOut(0, OpReturn("left out"))});
+    const CBlockIndex* prev = Tip();
+    // A block the node has, whose entry a block index entry of the test copies (its hash and place on disk).
+    const CBlockIndex* on_disk = prev->GetAncestor(10);
+    const unsigned int on_disk_file = WITH_LOCK(cs_main, return on_disk->nFile);
+    const unsigned int on_disk_pos = WITH_LOCK(cs_main, return on_disk->nDataPos);
+    uint64_t n = 0;
+    enum class Data { NONE, UNREADABLE, ON_DISK };
+    const auto add = [&](bool rows, Data data) {
+        const CBlockIndex* index = Fake(prev, data == Data::ON_DISK ? on_disk->GetBlockHash() : ArithToUint256(arith_uint256(++n) << 128));
+        CBlockIndex* changed = const_cast<CBlockIndex*>(index);
+        if (data == Data::UNREADABLE) {
+            // A block the node has, at a position its file does not reach: its read fails.
+            changed->nStatus = BLOCK_HAVE_DATA;
+            changed->nFile = 0;
+            changed->nDataPos = 0x7fffff00;
+        } else if (data == Data::ON_DISK) {
+            changed->nStatus = BLOCK_HAVE_DATA;
+            changed->nFile = on_disk_file;
+            changed->nDataPos = on_disk_pos;
+        }
+        record->BlockConnected(rows ? with : without, index);
+        prev = index;
+    };
+    constexpr int SKIPPED_RUNS{5};
+    for (int i = 0; i < int(MAX_COVERAGE_RANGES); ++i) {
+        add(false, Data::NONE);
+        if (i < int(MAX_UNREADABLE_RANGES) + SKIPPED_RUNS) {
+            add(true, Data::NONE);
+            add(true, i < int(MAX_UNREADABLE_RANGES) ? Data::UNREADABLE : Data::ON_DISK);
+            add(true, Data::NONE);
+        } else {
+            add(true, Data::NONE);
+        }
+    }
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == prev->nHeight; }, Ms{120000}));
+    BOOST_REQUIRE_EQUAL(record->getVisibility()->coverage->size(), MAX_COVERAGE_RANGES);
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }, Ms{300000}));
+    const VisibilityRef v = record->getVisibility();
+    BOOST_CHECK_EQUAL(v->coverage->size(), MAX_COVERAGE_RANGES);
+    BOOST_CHECK_EQUAL(v->gaps->size(), MAX_COVERAGE_RANGES + 2 * MAX_UNREADABLE_RANGES);
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::UNREADABLE), MAX_UNREADABLE_RANGES);
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::SKIPPED), uint64_t{3} * SKIPPED_RUNS);
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::PRUNED), MAX_COVERAGE_RANGES - SKIPPED_RUNS + MAX_UNREADABLE_RANGES);
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    BOOST_CHECK(largest <= MAX_GAP_RANGES);
+    BOOST_CHECK(snapshots > MAX_COVERAGE_RANGES);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(backfill_follows_record_tip)
+{
+    // A height whose block changed between the backfill's read and its write is left out and read again: the node
+    // went to another branch, and the blocks it connected moved the record's tip before the write. The new branch's
+    // block at that height has rows and is left out of the queue, so the height stays uncovered and only the check
+    // at the write can tell; once with rows in the block read, once without.
+    for (const bool read_rows : {true, false}) {
+        const fs::path path = GetDataDir() / strprintf("follows-%d", int(read_rows));
+        const CBlockIndex* a1 = Mine();
+        const CBlockIndex* a2 = Mine({}, read_rows ? std::vector<CTxOut>{CTxOut(0, OpReturn("a2"))} : std::vector<CTxOut>{});
+        const CBlockIndex* a3 = Mine();
+        const CBlockIndex* b2 = Process(MakeBlock(a1, {}, {CTxOut(0, OpReturn("b2"))}));
+        const CBlockIndex* b3 = Process(MakeBlock(b2, {}));
+        BOOST_REQUIRE(Tip() == a3);
+        std::atomic<int> reads_of_a2{0};
+        std::atomic<bool> b2_covered_by_backfill{false};
+        RecordTestHooks hooks;
+        hooks.queue_bound = 0;
+        hooks.backfill_gate = [&](int32_t height) { return height >= a2->nHeight; };
+        hooks.backfill_read = [&](int32_t height) {
+            if (height != a2->nHeight || reads_of_a2++ > 0) return;
+            // Between the read and the write, the node goes to branch b.
+            Invalidate(a2);
+            BlockValidationState state;
+            BOOST_REQUIRE(ActivateBestChain(state, Params()));
+            SyncWithValidationInterfaceQueue();
+        };
+        hooks.after_write = [&](const BatchInfo& info) {
+            if (info.kind == BatchInfo::Kind::BACKFILL && info.coverage.Contains(a2->nHeight)) {
+                b2_covered_by_backfill = info.tip && info.tip->GetAncestor(a2->nHeight) == b2;
+            }
+        };
+        auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
+        record->load();
+        record->start();
+        BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return record->getVisibility()->IsVisible(a2->nHeight); }),
+                              "state " << int(record->getStatus().state) << " reason " << int(record->getStatus().reason)
+                              << " reads " << reads_of_a2 << " tip " << record->getVisibility()->live_tip << " a2 " << a2->nHeight
+                              << " gaps " << record->getVisibility()->gaps->size() << " node tip " << Tip()->nHeight);
+        BOOST_CHECK(Tip() == b3);
+        BOOST_CHECK(b2_covered_by_backfill);
+        Problems problems;
+        CheckHolds(*record, record->getVisibility(), b3, problems);
+        for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+        const std::vector<RowView> rows = RowsAt(*record, a2->nHeight);
+        BOOST_REQUIRE_EQUAL(rows.size(), 1U);
+        BOOST_CHECK(rows[0].tx.txid == WITH_LOCK(m_blocks_mutex, return m_blocks.at(b2->GetBlockHash())->vtx[0]->GetHash()));
+        record->stop();
+        // Back to the first branch for the next round.
+        Reconsider(a2);
+        Invalidate(b2);
+        BlockValidationState state;
+        BOOST_REQUIRE(ActivateBestChain(state, Params()));
+        BOOST_REQUIRE(Tip() == a3);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(logical_bytes_exact)
+{
+    // After batches of every kind (blocks the node connects, older blocks, the coins of both, a height written again,
+    // heights removed for the size limit), the record's count of its bytes is the sum of its
+    // block entries' counts, and each entry counts exactly the bytes of every key and value its height has.
+    std::vector<const CBlockIndex*> old;
+    for (int i = 0; i < 4; ++i) old.push_back(Mine({Message({OpReturn(strprintf("old %d", i)), Script(MakeScript(4500 + i, -1, i))})}));
+    std::atomic<uint64_t> files{0};
+    RecordTestHooks hooks;
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    const CBlockIndex* live = Mine({Message({OpReturn("live")})}, {CTxOut(0, OpReturn("coinbase"))});
+    Catch(*record);
+    // The live block is replaced by another at its height.
+    Invalidate(live);
+    Mine({Message({OpReturn("again")})});
+    Catch(*record);
+    BOOST_REQUIRE(WaitUntil([&] {
+        RowView row;
+        return record->readRow({Tip()->nHeight, 0}, row, nullptr) == ReadResult::FOUND && row.tx.paid_by_kind != PaidByKind::PENDING;
+    }));
+    // The oldest heights go for the size limit.
+    files = 100 * MIB + 1;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > old.front()->nHeight; }));
+    record->stop();
+    const std::pair<Stats, uint64_t> totals = StoredTotals(m_path);
+    BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+    uint64_t measured = 0;
+    for (int32_t h = 0; h <= Tip()->nHeight; ++h) measured += BytesAt(m_path, h).total;
+    BOOST_CHECK_EQUAL(measured, totals.second);
+    BOOST_CHECK(totals.second > 0);
+}
+
+BOOST_AUTO_TEST_CASE(pruned_sync_coalesced)
+{
+    // On a node that prunes, batches with rows of older blocks are synced, at most once a second, and the write that
+    // follows a second without a sync is synced, so that what the backfill wrote is durable within about a second.
+    // (The test chain cannot be mined much higher: past MWEB's activation its block template needs an MWEB part.)
+    for (int i = 0; i < 300; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    PruneMode pruned;
+    Mutex mutex;
+    std::vector<std::pair<Clock::time_point, BatchInfo::Kind>> synced;
+    Clock::time_point last_rows;
+    RecordTestHooks hooks;
+    // Slow enough that the backfill takes a few seconds.
+    hooks.backfill_read = [](int32_t) { std::this_thread::sleep_for(Ms{10}); };
+    size_t backfill_batches = 0;
+    hooks.before_write = [&](const BatchInfo& info) {
+        LOCK(mutex);
+        if (info.sync) synced.emplace_back(Clock::now(), info.kind);
+        if (info.kind == BatchInfo::Kind::BACKFILL) {
+            last_rows = Clock::now();
+            ++backfill_batches;
+        }
+    };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    // The write after the last rows is synced. (The bound waits for it; a loaded machine may take a few seconds.)
+    BOOST_REQUIRE(WaitUntil([&] { LOCK(mutex); return !synced.empty() && synced.back().first >= last_rows; }));
+    record->stop();
+    LOCK(mutex);
+    size_t backfill_synced = 0;
+    for (size_t i = 0; i < synced.size(); ++i) {
+        if (synced[i].second == BatchInfo::Kind::BACKFILL) ++backfill_synced;
+        if (i > 0 && synced[i].second != BatchInfo::Kind::LAST && synced[i].first - synced[i - 1].first < Ms{990}) {
+            BOOST_ERROR("two synced writes " << std::chrono::duration_cast<Ms>(synced[i].first - synced[i - 1].first).count() << " ms apart");
+        }
+    }
+    // Some batches of older blocks were synced, and far fewer than were written.
+    BOOST_CHECK(backfill_synced >= 1);
+    BOOST_CHECK_MESSAGE(3 * synced.size() < backfill_batches, synced.size() << " synced writes, " << backfill_batches << " batches of older blocks");
+}
+
+BOOST_AUTO_TEST_CASE(cheap_members_never_wait)
+{
+    // While another thread holds cs_main for two seconds and the backfill waits for it, the cheap members return at
+    // once: none of them waits for cs_main or for the worker.
+    std::shared_ptr<Record> record = Start();
+    Catch(*record);
+    std::promise<void> locked;
+    std::promise<void> release;
+    std::thread holder([&] {
+        LOCK(cs_main);
+        locked.set_value();
+        release.get_future().wait_for(std::chrono::seconds{2});
+    });
+    locked.get_future().wait();
+    m_backfill = true;
+    std::this_thread::sleep_for(Ms{100}); // the worker now waits for cs_main to read an older block
+    const auto quick = [&](const char* name, const std::function<void()>& call) {
+        const Clock::time_point begun = Clock::now();
+        call();
+        BOOST_CHECK_MESSAGE(Clock::now() - begun < Ms{100}, name << " waited");
+    };
+    quick("getStatus", [&] { record->getStatus(); });
+    quick("getVisibility", [&] { record->getVisibility(); });
+    quick("getRemovals", [&] { record->getRemovals(); });
+    quick("setMaxSize", [&] { BOOST_CHECK(record->setMaxSize(100 * MIB)); });
+    quick("setRecordEnabled", [&] { record->setRecordEnabled(true); });
+    quick("requestRebuild", [&] { record->requestRebuild(); });
+    quick("setRecordEnabled", [&] { record->setRecordEnabled(false); });
+    release.set_value();
+    holder.join();
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(fake_matches_record)
+{
+    // The test double gives what the record gives when a test takes it through the same events, as the readers'
+    // tests do: a backfill that meets a pruned and an unreadable range, a trim, a pause for lack of disk space with
+    // a block that waits, a switch off and on, and a stop. The snapshots (coverage, gaps, floor, tip) and the fields
+    // of the status that readers use agree at each step.
+    HavePruned have_pruned;
+    for (int i = 0; i < 3; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("gone %d", i)))});
+    const int32_t last_gone = Tip()->nHeight;
+    {
+        LOCK(cs_main);
+        ::g_chainman.m_blockman.PruneOneBlockFile(Tip()->nFile);
+    }
+    for (int i = 0; i < 7; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("kept %d", i)))});
+    const CBlockIndex* tip = Tip();
+    const int32_t bad = tip->nHeight - 3;
+    ChangeBlockByte(tip->GetAncestor(bad), 0, 0x7e);
+    std::atomic<uint64_t> files{0};
+    std::atomic<uint64_t> free_bytes{std::numeric_limits<uint64_t>::max()};
+    RecordTestHooks hooks;
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    hooks.free_space = [&] { return free_bytes.load(); };
+    // The record prunes (it reads that when it is made); the node then mines on without pruning.
+    auto pruned = std::make_unique<PruneMode>();
+    std::shared_ptr<Record> record = Start(hooks);
+    pruned.reset();
+    test::FakeRecord fake;
+    const auto compare = [&](const char* step) {
+        const VisibilityRef r = record->getVisibility();
+        const VisibilityRef f = fake.getVisibility();
+        BOOST_CHECK_MESSAGE(*r->coverage == *f->coverage, step << ": coverage");
+        BOOST_CHECK_MESSAGE(*r->gaps == *f->gaps, step << ": gaps");
+        BOOST_CHECK_MESSAGE(r->floor == f->floor && r->live_tip == f->live_tip && r->live_tip_hash == f->live_tip_hash, step << ": floor and tip");
+        const RecordStatus rs = record->getStatus();
+        const RecordStatus fs = fake.getStatus();
+        BOOST_CHECK_MESSAGE(rs.state == fs.state, step << ": state");
+        BOOST_CHECK_MESSAGE(rs.floor == fs.floor && rs.live_tip == fs.live_tip && rs.live_tip_hash == fs.live_tip_hash, step << ": status floor and tip");
+        BOOST_CHECK_MESSAGE(*rs.coverage == *fs.coverage, step << ": status coverage");
+        BOOST_CHECK_MESSAGE(rs.backfill_height == fs.backfill_height, step << ": backfill_height");
+        BOOST_CHECK_MESSAGE(rs.oldest_visible == fs.oldest_visible && rs.oldest_visible_time == fs.oldest_visible_time, step << ": oldest visible");
+        BOOST_CHECK_MESSAGE(rs.rows == fs.rows, step << ": rows");
+    };
+    // The record's rows, given to the fake as they become visible.
+    const auto copy_rows = [&](int32_t lo, int32_t hi) {
+        for (int32_t h = lo; h <= hi; ++h) {
+            fake.SetBlock(h, tip->GetAncestor(h)->GetBlockHash(), tip->GetAncestor(h)->nTime);
+            for (const RowView& row : RowsAt(*record, h)) {
+                std::vector<unsigned char> script;
+                BOOST_REQUIRE(record->readScript(row.key, 0, row.script_size, script, nullptr) == ReadResult::FOUND);
+                fake.AddView(row, script);
+            }
+        }
+    };
+
+    // A new record runs at the node's tip and covers nothing yet: every height is to be read.
+    Catch(*record);
+    fake.SetBlock(tip->nHeight, tip->GetBlockHash(), tip->nTime);
+    fake.Show({}, -1, tip->nHeight);
+    compare("at the tip");
+
+    // The backfill: heights read, one unreadable, the rest gone.
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    copy_rows(last_gone + 1, tip->nHeight);
+    fake.SetGapReason({0, last_gone}, GapReason::PRUNED);
+    fake.SetGapReason({bad, bad}, GapReason::UNREADABLE);
+    fake.Show({{last_gone + 1, bad - 1}, {bad + 1, tip->nHeight}});
+    compare("read");
+
+    // The fake's other reads, from the rows, blocks and transactions the test gave it, answer as the record's do.
+    for (int32_t h = last_gone + 1; h <= tip->nHeight; ++h) {
+        BlockView record_block;
+        BlockView fake_block;
+        const ReadResult found = record->readBlock(h, record_block, nullptr);
+        BOOST_CHECK_MESSAGE(fake.readBlock(h, fake_block, nullptr) == found, "readBlock " << h);
+        if (found != ReadResult::FOUND) continue;
+        BOOST_CHECK(fake_block.hash == record_block.hash && fake_block.time == record_block.time);
+        BOOST_CHECK(fake_block.nrows == record_block.nrows && fake_block.ntx == record_block.ntx);
+        for (const RowView& row : RowsAt(*record, h)) {
+            TxKey record_key;
+            TxKey fake_key;
+            BOOST_REQUIRE(record->findTransaction(row.tx.txid, record_key, nullptr) == ReadResult::FOUND);
+            BOOST_REQUIRE(fake.findTransaction(row.tx.txid, fake_key, nullptr) == ReadResult::FOUND);
+            BOOST_CHECK(record_key == fake_key);
+            // The whole transaction given to the fake; a read with small limits is cut as the record cuts it.
+            TxView whole;
+            BOOST_REQUIRE(record->readTransaction(record_key, SCRIPT_HEAD_SIZE, ALL_SPENT, whole, nullptr) == ReadResult::FOUND);
+            fake.AddTransaction(whole);
+            TxView record_tx;
+            TxView fake_tx;
+            BOOST_REQUIRE(record->readTransaction(record_key, 5, 0, record_tx, nullptr) == ReadResult::FOUND);
+            BOOST_REQUIRE(fake.readTransaction(fake_key, 5, 0, fake_tx, nullptr) == ReadResult::FOUND);
+            BOOST_REQUIRE_EQUAL(record_tx.vout.size(), fake_tx.vout.size());
+            for (size_t i = 0; i < record_tx.vout.size(); ++i) BOOST_CHECK(record_tx.vout[i].script == fake_tx.vout[i].script);
+        }
+        int32_t record_height = -1;
+        int32_t fake_height = -1;
+        const int64_t time = tip->GetAncestor(h)->GetBlockTime();
+        BOOST_CHECK(record->findHeightForTime(time, record_height, nullptr) == fake.findHeightForTime(time, fake_height, nullptr));
+        BOOST_CHECK_EQUAL(record_height, fake_height);
+    }
+
+    // A trim: the oldest heights go.
+    files = 100 * MIB + 1;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > 0; }));
+    const int32_t floor = record->getVisibility()->floor;
+    BOOST_REQUIRE(floor > last_gone + 1 && floor < bad);
+    fake.RaiseRemovals();
+    fake.EraseRows({0, floor - 1});
+    fake.Show({{floor, bad - 1}, {bad + 1, tip->nHeight}}, floor, tip->nHeight);
+    // The rows below the floor are erased in the steps after the floor's batch.
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().rows == AllRows(*record, false).size(); }));
+    compare("trimmed");
+
+    // Paused for lack of disk space; a block of the node waits, and is written as a connected block once the space
+    // is back.
+    free_bytes = 3 * MIB;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::PAUSED_LOW_DISK; }));
+    fake.SetState(State::PAUSED_LOW_DISK);
+    compare("paused");
+    const CBlockIndex* waited = Mine({}, {CTxOut(0, OpReturn("waited"))});
+    SyncWithValidationInterfaceQueue();
+    compare("paused, a block waits");
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == waited->nHeight; }));
+    fake.SetState(State::RUNNING);
+    fake.SetBlock(waited->nHeight, waited->GetBlockHash(), waited->nTime);
+    for (const RowView& row : RowsAt(*record, waited->nHeight)) {
+        std::vector<unsigned char> script;
+        BOOST_REQUIRE(record->readScript(row.key, 0, row.script_size, script, nullptr) == ReadResult::FOUND);
+        fake.AddView(row, script);
+    }
+    fake.Show({{floor, bad - 1}, {bad + 1, waited->nHeight}}, floor, waited->nHeight);
+    compare("cleared");
+
+    // Switched off, and on again: the files are read again, and the unreadable block is found again.
+    record->setRecordEnabled(false);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
+    fake.SetState(State::OFF);
+    compare("off");
+    record->setRecordEnabled(true);
+    BOOST_REQUIRE(WaitUntil([&] {
+        return record->getStatus().state == State::RUNNING && record->getVisibility()->GapHeights(GapReason::UNREADABLE) == 1;
+    }));
+    fake.SetState(State::RUNNING);
+    fake.Show({{floor, bad - 1}, {bad + 1, waited->nHeight}}, floor, waited->nHeight);
+    compare("on again");
+
+    record->stop();
+    fake.SetState(State::STOPPED);
+    compare("stopped");
+}
+
+BOOST_AUTO_TEST_CASE(trim_finished_after_crash)
+{
+    // The process ends right after the floor of a trim was written, before the heights below it were erased. The
+    // next start finds their block entries below the floor and erases them first: the floor stays, and the rows the
+    // record counts are the rows it shows. The tip's block was left out of the record's queue (it is larger than the
+    // queue's bound), so the backfill still has a height to read and the erasing of stale rows, which would erase
+    // them too, does not run. (The bound holds several of the small blocks, which the worker counts until it has
+    // written them, so that none of those is left out.)
+    std::atomic<uint64_t> files{0};
+    std::atomic<bool> crashed{false};
+    std::atomic<int32_t> floor_written{-1};
+    RecordTestHooks hooks;
+    hooks.queue_bound = 12000;
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    hooks.after_write = [&](const BatchInfo& info) {
+        if (info.kind != BatchInfo::Kind::TRIM || !info.uncovers || crashed.exchange(true)) return;
+        floor_written = info.floor;
+        throw TestCrash();
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    for (int i = 0; i < 40; ++i) {
+        std::vector<CTxOut> rows;
+        for (int n = 0; n < 5; ++n) rows.emplace_back(0, OpReturn(strprintf("height %d row %d", i, n)));
+        Mine({}, rows);
+        Catch(*record);
+    }
+    Mine({}, {CTxOut(0, Script(MakeScript(5000, -1, 0))), CTxOut(0, Script(MakeScript(5000, -1, 1))), CTxOut(0, Script(MakeScript(5000, -1, 2)))});
+    Catch(*record);
+    BOOST_REQUIRE(!record->getVisibility()->IsVisible(Tip()->nHeight));
+    const uint64_t rows_before = record->getStatus().rows;
+    BOOST_REQUIRE_EQUAL(rows_before, 200U);
+    files = 100 * 100 * MIB;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return crashed.load(); }));
+    record->stop();
+    BOOST_REQUIRE(floor_written > Tip()->nHeight - 40);
+    BOOST_REQUIRE(floor_written <= Tip()->nHeight);
+
+    record = Start();
+    const int32_t stored_floor = record->getVisibility()->floor;
+    BOOST_CHECK_EQUAL(stored_floor, floor_written.load());
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().rows == AllRows(*record, false).size(); }));
+    BOOST_CHECK_EQUAL(record->getStatus().rows, uint64_t(Tip()->nHeight - stored_floor) * 5);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, stored_floor);
+    BOOST_CHECK(record->getStatus().state == State::BACKFILLING);
+    record->stop();
+    const std::pair<Stats, uint64_t> totals = StoredTotals(m_path);
+    BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+}
+
+BOOST_AUTO_TEST_CASE(history_crash_points)
+{
+    // The process ends before or after any write of the backfill (its blocks and the coins their transactions
+    // spend) or of a trim (its floor, and the erasing below it). The next start finds the record consistent (every
+    // covered height holds its block's rows; the totals are those of the block entries), reads on to the end, and
+    // erases what a trim left below its floor: the rows it counts are then the rows it shows. It reads no height
+    // again that a batch written before the end covered. The ends fall on the backfill's batches and on the trim's.
+    for (int i = 0; i < 6; ++i) {
+        const std::vector<CTxOut> coinbase = i % 2 ? std::vector<CTxOut>{CTxOut(0, OpReturn(strprintf("cb %d", i)))} : std::vector<CTxOut>{};
+        Mine({Message({OpReturn(strprintf("old %d", i)), Script(MakeScript(4100 + i, -1, i))})}, coinbase);
+    }
+    // More heights than one step of the backfill reads.
+    for (int i = 0; i < 70; ++i) Mine();
+    const auto settled = [&](Record& record) {
+        if (record.getStatus().state != State::RUNNING) return false;
+        for (const RowView& row : AllRows(record, false)) {
+            if (row.tx.paid_by_kind == PaidByKind::PENDING) return false;
+        }
+        return true;
+    };
+    enum class End { BEFORE, AFTER };
+    int runs = 0;
+    // The runs by the kind of the batch at which they ended, and whether they ended before or after it.
+    std::map<std::pair<BatchInfo::Kind, End>, int> ends;
+    for (int at = 1; at <= 30; ++at) {
+        for (const End end : {End::BEFORE, End::AFTER}) {
+            const fs::path path = GetDataDir() / strprintf("history-crash-%d-%d", at, int(end));
+            std::atomic<int> batches{0};
+            std::atomic<bool> ended{false};
+            std::atomic<uint64_t> files{0};
+            std::atomic<bool> trimmed{false};
+            BatchInfo::Kind ended_at{BatchInfo::Kind::LAST};
+            HeightSet written; // the coverage of the last batch written before the end (read once the worker ended)
+            RecordTestHooks hooks;
+            hooks.backfill_gate = [](int32_t) { return true; };
+            hooks.file_size = [&] {
+                const uint64_t size = files.exchange(0);
+                return size ? size : FilesSize(path);
+            };
+            hooks.before_write = [&](const BatchInfo& info) {
+                if (ended || info.kind == BatchInfo::Kind::LAST) return;
+                if (++batches == at && end == End::BEFORE) {
+                    ended_at = info.kind;
+                    ended = true;
+                    throw TestCrash();
+                }
+            };
+            hooks.after_write = [&](const BatchInfo& info) {
+                if (ended || info.kind == BatchInfo::Kind::LAST) return;
+                written = info.coverage;
+                if (info.kind == BatchInfo::Kind::TRIM_DONE) trimmed = true;
+                if (batches == at && end == End::AFTER) {
+                    ended_at = info.kind;
+                    ended = true;
+                    throw TestCrash();
+                }
+            };
+            auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
+            record->load();
+            record->start();
+            WaitUntil([&] { return ended || settled(*record); });
+            if (!ended) {
+                // The backfill is done: a trim, to its end.
+                files = 100 * MIB + 1;
+                BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+                WaitUntil([&] { return ended || trimmed; });
+            }
+            record->stop();
+            if (!ended) continue; // fewer writes than `at`
+            ++runs;
+            ++ends[{ended_at, end}];
+            RecordTestHooks reading;
+            reading.backfill_gate = [](int32_t) { return true; };
+            LogLines lines;
+            auto again = Own(std::make_shared<Record>(path, RecordOptions(), reading));
+            again->load();
+            again->start();
+            BOOST_CHECK_MESSAGE(WaitUntil([&] { return settled(*again); }), "write " << at << ": the next start did not read on");
+            BOOST_CHECK_MESSAGE(WaitUntil([&] { return again->getStatus().rows == AllRows(*again, false).size(); }),
+                                "write " << at << ": rows below the floor were left");
+            for (const std::vector<int64_t>& line : Numbers(lines, LogEvent::OLDER_BLOCK)) {
+                BOOST_CHECK_MESSAGE(!written.Contains(int32_t(line.at(0))), "write " << at << ": height " << line.at(0) << " was read again");
+            }
+            Problems problems;
+            CheckHolds(*again, again->getVisibility(), Tip(), problems);
+            again->stop();
+            for (const std::string& problem : problems.List()) BOOST_ERROR(strprintf("write %d, %s: %s", at, end == End::BEFORE ? "before" : "after", problem));
+            const std::pair<Stats, uint64_t> totals = StoredTotals(path);
+            BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+        }
+    }
+    BOOST_CHECK(runs >= 20);
+    for (const BatchInfo::Kind kind : {BatchInfo::Kind::BACKFILL, BatchInfo::Kind::PENDING, BatchInfo::Kind::TRIM, BatchInfo::Kind::TRIM_DONE}) {
+        for (const End end : {End::BEFORE, End::AFTER}) {
+            BOOST_CHECK_MESSAGE(ends[std::make_pair(kind, end)] > 0, "no run ended " << (end == End::BEFORE ? "before" : "after") << " a batch of kind " << int(kind));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(stale_rows_erased)
+{
+    // Rows the record holds at heights it does not cover are erased once every height has been read: here the rows
+    // of two blocks above the record's tip, after the chain became shorter on another branch while the record was not
+    // running. No snapshot shows them, so erasing them does not raise the removal counter.
+    m_backfill = true;
+    LogLines lines;
+    std::shared_ptr<Record> record = Start();
+    const CBlockIndex* fork = Tip();
+    std::vector<const CBlockIndex*> a;
+    for (int i = 0; i < 4; ++i) a.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("a%d", i)))}));
+    Catch(*record);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    record->stop();
+    Invalidate(a[0]);
+    BOOST_REQUIRE(Tip() == fork);
+    for (int i = 0; i < 2; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("b%d", i)))});
+    BOOST_REQUIRE(BytesAt(m_path, a[3]->nHeight).total > 0);
+    record = Start();
+    const uint64_t removals = record->getRemovals();
+    BOOST_REQUIRE(WaitUntil([&] { return !Numbers(lines, LogEvent::STALE_ERASED).empty(); }));
+    BOOST_CHECK(Numbers(lines, LogEvent::STALE_ERASED).back() == std::vector<int64_t>({2}));
+    BOOST_CHECK_EQUAL(record->getRemovals(), removals);
+    const RecordStatus status = record->getStatus();
+    BOOST_CHECK(status.state == State::RUNNING);
+    BOOST_CHECK_EQUAL(status.blocks, 2U);
+    BOOST_CHECK_EQUAL(status.rows, 2U);
+    Problems problems;
+    CheckHolds(*record, record->getVisibility(), Tip(), problems);
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+    record->stop();
+    BOOST_CHECK_EQUAL(BytesAt(m_path, a[2]->nHeight).total, 0U);
+    BOOST_CHECK_EQUAL(BytesAt(m_path, a[3]->nHeight).total, 0U);
+    const std::pair<Stats, uint64_t> totals = StoredTotals(m_path);
+    BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+    BOOST_CHECK_EQUAL(totals.first.blocks, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(unreadable_list_full)
+{
+    // The record keeps at most MAX_UNREADABLE_RANGES ranges of unreadable heights. With that many kept, a block
+    // found unreadable that would start another range is not kept: its run is SKIPPED until the next start, and the
+    // record writes on.
+    // The heights below `bad` still hold their blocks' rows from a run before, uncovered (as after a start that cut
+    // the coverage): the run skipped is not erased as stale, and the next start tries it again.
+    for (int i = 0; i < 7; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    const CBlockIndex* tip = Tip();
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    record->stop();
+    m_backfill = false;
+    {
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        StoredCoverage stored;
+        BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+        stored.ranges.clear();
+        for (int32_t i = 0; i < int32_t(MAX_UNREADABLE_RANGES); ++i) stored.unreadable.push_back({10000 + 3 * i, 10000 + 3 * i});
+        BOOST_REQUIRE(db.Write(uint8_t{prefix::COVERAGE}, stored));
+    }
+    const int32_t bad = tip->nHeight - 3;
+    BOOST_REQUIRE(BytesAt(m_path, bad - 1).total > 0);
+    ChangeBlockByte(tip->GetAncestor(bad), 0, 0x7e);
+    LogLines lines;
+    m_backfill = true;
+    // The erasing of stale rows runs in the first round of the worker that finds nothing left to read: rounds after
+    // RUNNING show that it ran.
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    Rounds(*hooks.hold);
+    BOOST_CHECK(*record->getVisibility()->gaps == std::vector<GapRange>({{0, bad, GapReason::SKIPPED}}));
+    const std::vector<std::vector<int64_t>> full = Numbers(lines, LogEvent::UNREADABLE_FULL);
+    BOOST_REQUIRE_EQUAL(full.size(), 1U);
+    BOOST_CHECK(full[0] == std::vector<int64_t>({int64_t(MAX_UNREADABLE_RANGES), bad + 1}));
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    record->stop();
+    BOOST_CHECK(BytesAt(m_path, bad - 1).total > 0);
+    CDBWrapper db(m_path, 1 << 20, false, false, true);
+    StoredCoverage stored;
+    BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+    BOOST_CHECK_EQUAL(stored.unreadable.size(), MAX_UNREADABLE_RANGES);
+    BOOST_CHECK(stored.unreadable.front() == HeightRange({10000, 10000}));
+}
+
+BOOST_AUTO_TEST_CASE(readers_complete_during_trim)
+{
+    // A reader that reads the visible record in a loop while a trim erases many slices completes every operation it
+    // began after the trim's floor was published: the batch of the floor raises the removal counter, the slices that
+    // erase the heights below it do not. Each operation reads twice with one snapshot, and the worker writes one
+    // slice between the two reads (it waits for the reader before each slice). Reads of rows by the worker are
+    // slowed while it erases, so that a slice of BACKFILL_STEP_TIME holds a few heights.
+    constexpr int HEIGHTS{600};
+    std::atomic<uint64_t> files{0};
+    std::atomic<bool> floor_published{false}, erase_done{false}, reader_mid{false};
+    std::atomic<int> slices{0}, ops_after{0}, failed_after{0};
+    Problems problems;
+    RecordTestHooks hooks;
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    hooks.on_read = [&](uint8_t prefix_byte, bool worker) {
+        if (worker && prefix_byte == prefix::ROW && floor_published && !erase_done) std::this_thread::sleep_for(Ms{1});
+    };
+    hooks.before_write = [&](const BatchInfo& info) {
+        if (info.kind != BatchInfo::Kind::TRIM || info.uncovers) return;
+        if (!WaitUntil([&] { return reader_mid.load(); })) problems.Add("the reader did not come");
+    };
+    hooks.after_write = [&](const BatchInfo& info) {
+        if (info.kind != BatchInfo::Kind::TRIM) return;
+        if (info.uncovers) {
+            floor_published = true;
+        } else {
+            ++slices;
+        }
+    };
+    hooks.compacting = [&](const std::vector<unsigned char>&, const std::vector<unsigned char>&, uint64_t) { erase_done = true; };
+    std::shared_ptr<Record> record = Make(hooks);
+    record->load();
+    record->start();
+    const CBlockIndex* prev = Tip();
+    for (int i = 0; i < HEIGHTS; ++i) {
+        const CBlockIndex* index = Fake(prev, ArithToUint256(arith_uint256(i + 1) << 128));
+        record->BlockConnected(RowsBlock(uint32_t(i + 1), 10, 200), index);
+        prev = index;
+    }
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == prev->nHeight; }, Ms{120000}));
+    std::thread reader([&] {
+        while (!erase_done) {
+            const bool after = floor_published;
+            const VisibilityRef v = record->getVisibility();
+            RowRequest request;
+            request.from = ROW_KEY_AFTER_ALL;
+            request.older = true;
+            request.max_rows = 50;
+            request.visibility = v;
+            const RowBatch first = record->readRows(request);
+            const int seen = slices;
+            reader_mid = true;
+            WaitUntil([&] { return slices > seen || erase_done; });
+            reader_mid = false;
+            request.from = first.next;
+            const RowBatch second = record->readRows(request);
+            const bool complete = !first.failed && !second.failed && !first.rows.empty() && !second.rows.empty() &&
+                                  record->getRemovals() == v->removals;
+            if (after) {
+                ++ops_after;
+                if (!complete) ++failed_after;
+            }
+        }
+    });
+    // About two thirds of the heights go: the files are taken to be 2.7 times the limit once.
+    files = 270 * MIB;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    const bool done = WaitUntil([&] { return erase_done.load(); }, Ms{120000});
+    erase_done = true;
+    reader.join();
+    BOOST_REQUIRE(done);
+    BOOST_CHECK(slices >= 20);
+    BOOST_CHECK(ops_after >= 20);
+    BOOST_CHECK_EQUAL(failed_after.load(), 0);
+    BOOST_CHECK(record->getVisibility()->floor > prev->nHeight - HEIGHTS / 2);
+    record->stop();
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+}
+
+BOOST_AUTO_TEST_CASE(state_lines_outside_mutex)
+{
+    // The record writes the line of each state change to the debug log after it has let go of its mutex: a cheap
+    // member called while the line is written does not wait. After a failure the status gives the reason while the
+    // state is FAILED, and NONE once the record has stopped.
+    std::weak_ptr<Record> weak;
+    std::atomic<int> lines{0}, waited{0};
+    const auto finished = std::make_shared<std::atomic<int>>(0);
+    struct Callback {
+        std::list<std::function<void(const std::string&)>>::iterator it;
+        ~Callback() { LogInstance().DeleteCallback(it); }
+    } callback{LogInstance().PushBackCallback([&](const std::string& line) {
+        if (line.find(std::string(LOG_PREFIX) + " state ") == std::string::npos) return;
+        const std::shared_ptr<Record> record = weak.lock();
+        if (!record) return;
+        ++lines;
+        // Another thread asks for the status while the line is written; it holds the record, so it may end later.
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread([record, done, finished] {
+            record->getStatus();
+            *done = true;
+            ++*finished;
+        }).detach();
+        if (!WaitUntil([&] { return done->load(); }, Ms{2000})) ++waited;
+    })};
+    std::atomic<bool> fail_next{false};
+    RecordTestHooks hooks;
+    hooks.before_write = [&](const BatchInfo&) {
+        if (fail_next.exchange(false)) throw dbwrapper_error("a write that fails");
+    };
+    std::shared_ptr<Record> record = Make(hooks);
+    weak = record;
+    record->load();
+    record->start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
+    record->setRecordEnabled(false);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
+    record->setRecordEnabled(true);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
+    fail_next = true;
+    Mine({}, {CTxOut(0, OpReturn("a block whose write fails"))});
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::FAILED; }));
+    BOOST_CHECK(record->getStatus().reason == FailReason::WRITE_FAILED);
+    record->stop();
+    BOOST_CHECK(record->getStatus().state == State::STOPPED);
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    // OPENING, BACKFILLING, OFF, OPENING, BACKFILLING, FAILED, STOPPED.
+    BOOST_CHECK(lines >= 7);
+    BOOST_CHECK_EQUAL(waited.load(), 0);
+    BOOST_CHECK(WaitUntil([&] { return *finished == lines; }));
+}
+
+BOOST_AUTO_TEST_CASE(gap_reason_change_notified)
+{
+    // The last step of a backfill may only give heights their reason: no row is added or removed, the gaps go from
+    // PENDING to PRUNED, and listeners hear of it with STATUS alone. The snapshot of the notification shows the new
+    // reason. The blocks below the record's tip are gone; the blocks after it are covered as they come.
+    HavePruned have_pruned;
+    std::vector<const CBlockIndex*> gone;
+    for (int i = 0; i < 3; ++i) gone.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("gone %d", i)))}));
+    {
+        LOCK(cs_main);
+        ::g_chainman.m_blockman.PruneOneBlockFile(gone.back()->nFile);
+    }
+    const CBlockIndex* last_gone = gone.back();
+    std::shared_ptr<Record> record = Start();
+    Changes changes(*record);
+    for (int i = 0; i < 2; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("kept %d", i)))});
+    Catch(*record);
+    // Every change so far was heard.
+    BOOST_REQUIRE(WaitUntil([&] {
+        const std::vector<RecordChange> list = changes.List();
+        return !list.empty() && list.back().generation == record->getVisibility()->generation;
+    }));
+    BOOST_CHECK_EQUAL(record->getVisibility()->GapHeights(GapReason::PENDING), uint64_t(last_gone->nHeight) + 1);
+    const size_t heard = changes.List().size();
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->GapHeights(GapReason::PRUNED) == uint64_t(last_gone->nHeight) + 1; }));
+    const uint64_t generation = record->getVisibility()->generation;
+    BOOST_CHECK(*record->getVisibility()->gaps == std::vector<GapRange>({{0, last_gone->nHeight, GapReason::PRUNED}}));
+    BOOST_REQUIRE(WaitUntil([&] {
+        const std::vector<RecordChange> list = changes.List();
+        return list.size() > heard && list.back().generation >= generation;
+    }));
+    const std::vector<RecordChange> list = changes.List();
+    for (size_t i = heard; i < list.size(); ++i) BOOST_CHECK_EQUAL(int(list[i].kinds), int(RecordChange::STATUS));
+    BOOST_CHECK(record->getStatus().state == State::RUNNING);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(gaps_with_scattered_pruning)
+{
+    // Near the prune boundary the node's block files are not in height order, so the heights whose blocks are gone
+    // need not be contiguous: here one run of 2,400 uncovered heights in which blocks on disk, gone and unreadable
+    // alternate. At every snapshot no height in a gap with the reason PRUNED lies below one with the reason PENDING
+    // in the same run of uncovered heights, at most one run has both, and the list of gaps holds at most one gap per
+    // run, two more per gap of unreadable heights and one (MAX_GAP_RANGES). At the end every height whose block is
+    // gone is PRUNED and every unreadable one UNREADABLE; each block on disk was read.
+    Problems problems;
+    std::atomic<uint64_t> snapshots{0};
+    RecordTestHooks hooks;
+    hooks.queue_bound = 0;
+    hooks.published = [&](const VisibilityRef& v) {
+        ++snapshots;
+        const std::vector<HeightRange>& coverage = *v->coverage;
+        size_t unreadable = 0, mixed = 0;
+        // The gaps of one run, lowest first: the run is told by the number of covered ranges below it.
+        std::map<size_t, std::vector<GapReason>> runs;
+        for (const GapRange& gap : *v->gaps) {
+            if (gap.reason == GapReason::UNREADABLE) ++unreadable;
+            const size_t run = std::lower_bound(coverage.begin(), coverage.end(), gap.lo,
+                                                [](const HeightRange& range, int32_t h) { return range.hi < h; }) - coverage.begin();
+            runs[run].push_back(gap.reason);
+        }
+        for (const auto& run : runs) {
+            bool classified_below = false, pending = false, classified = false;
+            for (const GapReason reason : run.second) {
+                if (reason == GapReason::PENDING) {
+                    pending = true;
+                    if (classified_below) problems.Add("a PRUNED or SKIPPED height below a PENDING one in a run");
+                } else if (reason == GapReason::PRUNED || reason == GapReason::SKIPPED) {
+                    classified = true;
+                    if (!pending) classified_below = true;
+                }
+            }
+            if (pending && classified) ++mixed;
+        }
+        if (mixed > 1) problems.Add("more than one run with heights read and heights to read");
+        if (v->gaps->size() > coverage.size() + 1 + 2 * unreadable + 1) {
+            problems.Add(strprintf("%u gaps with %u covered ranges and %u unreadable gaps", v->gaps->size(), coverage.size(), unreadable));
+        }
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    const std::shared_ptr<const CBlock> with = LooseBlock({CTxOut(0, OpReturn("left out"))});
+    const std::shared_ptr<const CBlock> without = LooseBlock({CTxOut(1, CScript() << OP_TRUE)});
+    const CBlockIndex* prev = Tip();
+    // A block the node has, whose entry the test's block index entries copy (its hash and place on disk).
+    const CBlockIndex* on_disk = prev->GetAncestor(10);
+    const unsigned int on_disk_file = WITH_LOCK(cs_main, return on_disk->nFile);
+    const unsigned int on_disk_pos = WITH_LOCK(cs_main, return on_disk->nDataPos);
+    // D: on disk, N: gone, U: unreadable.
+    const std::string pattern{"DNDNNDUNDDNN"};
+    uint64_t n = 0, gone = 0, bad = 0;
+    for (int i = 0; i < 2400; ++i) {
+        const char data = pattern[i % pattern.size()];
+        const CBlockIndex* index = Fake(prev, data == 'D' ? on_disk->GetBlockHash() : ArithToUint256(arith_uint256(++n) << 128));
+        CBlockIndex* changed = const_cast<CBlockIndex*>(index);
+        if (data == 'U') {
+            // A block the node has, at a position its file does not reach: its read fails.
+            changed->nStatus = BLOCK_HAVE_DATA;
+            changed->nFile = 0;
+            changed->nDataPos = 0x7fffff00;
+            ++bad;
+        } else if (data == 'D') {
+            changed->nStatus = BLOCK_HAVE_DATA;
+            changed->nFile = on_disk_file;
+            changed->nDataPos = on_disk_pos;
+        } else {
+            ++gone;
+        }
+        // With rows, so that the full queue leaves it out and its height stays uncovered.
+        record->BlockConnected(with, index);
+        prev = index;
+    }
+    // A covered tip above the run.
+    const CBlockIndex* top = Fake(prev, ArithToUint256(arith_uint256(++n) << 128));
+    record->BlockConnected(without, top);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == top->nHeight; }, Ms{120000}));
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }, Ms{300000}));
+    const VisibilityRef v = record->getVisibility();
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::PRUNED), gone);
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::UNREADABLE), bad);
+    BOOST_CHECK_EQUAL(v->GapHeights(GapReason::PENDING) + v->GapHeights(GapReason::SKIPPED), 0U);
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    BOOST_CHECK(snapshots > 100);
+    record->stop();
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+}
+
+BOOST_AUTO_TEST_CASE(connect_below_floor_writes_nothing)
+{
+    // A block that connects below the floor (here the node goes back below it and forward again; a reindex does the
+    // same) writes nothing: its height was removed for the size limit and stays so, so that no row lies below the
+    // floor that a trim could not remove and the count of the record's bytes holds visible heights only.
+    std::atomic<uint64_t> files{0};
+    RecordTestHooks hooks;
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    std::vector<const CBlockIndex*> mined;
+    for (int i = 0; i < 20; ++i) mined.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("height %d", i)))}));
+    Catch(*record);
+    files = 100 * 100 * MIB;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > mined.front()->nHeight + 5; }));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().rows == AllRows(*record, false).size(); }));
+    BOOST_REQUIRE(record->setMaxSize(0));
+    const int32_t floor = record->getVisibility()->floor;
+    const CBlockIndex* below = mined.back()->GetAncestor(floor - 3);
+    BOOST_REQUIRE(below);
+    // Back to below the floor, and forward again on the same blocks.
+    Invalidate(below);
+    Catch(*record);
+    Reconsider(below);
+    Catch(*record);
+    BOOST_CHECK_EQUAL(record->getVisibility()->floor, floor);
+    for (int32_t h = floor - 3; h < floor; ++h) BOOST_CHECK(!record->getVisibility()->IsVisible(h));
+    BOOST_CHECK_EQUAL(record->getStatus().rows, AllRows(*record, false).size());
+    record->stop();
+    for (int32_t h = mined.front()->nHeight; h < floor; ++h) BOOST_CHECK_MESSAGE(BytesAt(m_path, h).total == 0, "height " << h);
+    const std::pair<Stats, uint64_t> totals = StoredTotals(m_path);
+    BOOST_CHECK_EQUAL(totals.first.logical_bytes, totals.second);
+}
+
+BOOST_AUTO_TEST_CASE(txid_kept_when_block_returns)
+{
+    // A block whose rows the record still holds, uncovered (a start cut the coverage), comes back to the chain after
+    // its transaction was written one block higher on the other branch and that branch left again. The height is
+    // covered as it is, and the transaction's location, which the other branch's erasing took away, is written
+    // again: findTransaction finds what the snapshot shows.
+    std::atomic<int32_t> lowest{std::numeric_limits<int32_t>::max()};
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [&](int32_t height) { return height >= lowest.load(); };
+    std::shared_ptr<Record> record = Start(hooks);
+    const CBlockIndex* fork = Tip();
+    const CMutableTransaction t = Message({OpReturn("moves")});
+    const CBlockIndex* a1 = Mine({t});
+    Catch(*record, a1);
+    TxKey key;
+    BOOST_REQUIRE(record->findTransaction(t.GetHash(), key, nullptr) == ReadResult::FOUND);
+    BOOST_REQUIRE_EQUAL(key.height, a1->nHeight);
+    record->stop();
+    // While the record does not run, the node leaves a1 for a branch whose second block holds the transaction.
+    Invalidate(a1);
+    const CBlockIndex* b1 = Process(MakeBlock(fork, {}));
+    const CBlockIndex* b2 = Process(MakeBlock(b1, {t}));
+    BOOST_REQUIRE(Tip() == b2);
+    // The next start cuts the coverage at the fork; the backfill reads b2 only, for now.
+    lowest = b2->nHeight;
+    record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->IsVisible(b2->nHeight); }));
+    BOOST_REQUIRE(record->findTransaction(t.GetHash(), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK_EQUAL(key.height, b2->nHeight);
+    BOOST_REQUIRE(!record->getVisibility()->IsVisible(a1->nHeight));
+    // The node goes back to a1 before the backfill reads b1's height.
+    Invalidate(b1);
+    {
+        LOCK(cs_main);
+        ResetBlockFailureFlags(const_cast<CBlockIndex*>(a1));
+    }
+    BlockValidationState state;
+    BOOST_REQUIRE(ActivateBestChain(state, Params()));
+    SyncWithValidationInterfaceQueue();
+    BOOST_REQUIRE(Tip() == a1);
+    Catch(*record, a1);
+    BOOST_CHECK(record->getVisibility()->IsVisible(a1->nHeight));
+    BOOST_CHECK_EQUAL(RowsAt(*record, a1->nHeight).size(), 1U);
+    const ReadResult found = record->findTransaction(t.GetHash(), key, nullptr);
+    BOOST_CHECK_MESSAGE(found == ReadResult::FOUND, "findTransaction of the visible transaction gave " << int(found));
+    if (found == ReadResult::FOUND) BOOST_CHECK_EQUAL(key.height, a1->nHeight);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(unchanged_heights_not_written_again)
+{
+    // A height that already holds the rows of the block that is connected there (a reindex connects every block
+    // again) or that the backfill reads there (a start that cut the coverage) is covered again without writing them
+    // again: the batches stay small, and the record's count of its bytes and its rows do not change.
+    std::vector<const CBlockIndex*> mined;
+    std::shared_ptr<Record> record = Start();
+    for (int i = 0; i < 6; ++i) mined.push_back(Mine({}, {CTxOut(0, Script(MakeScript(4000, -1, uint32_t(i))))}));
+    Catch(*record);
+    const uint64_t rows = record->getStatus().rows;
+    BOOST_REQUIRE_EQUAL(rows, 6U);
+    record->stop();
+    const uint64_t logical_before = StoredTotals(m_path).first.logical_bytes;
+    const auto forget_tip = [&] {
+        // The stored tip is a block the node does not know, as after the node's block index was built again: the
+        // next start covers nothing, and the rows stay stored.
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        CBlockLocator locator;
+        locator.vHave.push_back(uint256S("0123"));
+        BOOST_REQUIRE(db.Write(uint8_t{prefix::TIP}, locator));
+    };
+    Mutex mutex;
+    size_t largest = 0;
+    uint64_t logical = 0;
+    RecordTestHooks hooks;
+    hooks.before_write = [&](const BatchInfo& info) {
+        LOCK(mutex);
+        if (info.kind == BatchInfo::Kind::ITEMS || info.kind == BatchInfo::Kind::BACKFILL) largest = std::max(largest, info.bytes);
+        logical = info.logical_bytes;
+    };
+    const auto check = [&](const char* how) {
+        BOOST_CHECK_MESSAGE(WaitUntil([&] { return AllRows(*record, false).size() == rows; }), how << ": rows visible again");
+        BOOST_CHECK_EQUAL(record->getStatus().rows, rows);
+        LOCK(mutex);
+        BOOST_CHECK_MESSAGE(largest < 2000, how << ": a batch of " << largest << " bytes");
+        largest = 0;
+    };
+
+    // The node connects the blocks again, as a reindex does.
+    forget_tip();
+    record = Start(hooks);
+    BOOST_REQUIRE(record->getVisibility()->coverage->empty());
+    for (const CBlockIndex* index : mined) {
+        record->BlockConnected(WITH_LOCK(m_blocks_mutex, return m_blocks.at(index->GetBlockHash())), index);
+    }
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == mined.back()->nHeight; }));
+    check("connected again");
+    BOOST_CHECK_EQUAL(WITH_LOCK(mutex, return logical), logical_before);
+    record->stop();
+
+    // The backfill reads them again.
+    forget_tip();
+    m_backfill = true;
+    record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    check("read again");
+    BOOST_CHECK_EQUAL(WITH_LOCK(mutex, return logical), logical_before);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(trim_not_repeated_after_restart)
+{
+    // A trim has written its floor and erased the heights below it; the program ends while its compaction has done
+    // one piece (stopped, or crashed), so the files still hold the erased rows. The next start, with the same limit
+    // and nothing new, finishes the compaction before it measures for another trim: no second trim, the floor and
+    // the rows stay.
+    for (int i = 0; i < 250; ++i) {
+        std::vector<CTxOut> rows;
+        for (int n = 0; n < 5; ++n) rows.emplace_back(0, Script(MakeScript(900, -1, uint32_t(i * 8 + n))));
+        Mine({}, rows);
+    }
+    const uint64_t cap = 100 * MIB;
+    for (const bool crash : {false, true}) {
+        const fs::path path = GetDataDir() / strprintf("trim-restart-%d", int(crash));
+        std::atomic<double> scale{1.0};
+        std::atomic<bool> hold{true}, reached{false};
+        RecordTestHooks hooks;
+        hooks.backfill_gate = [](int32_t) { return true; };
+        hooks.file_size = [&] { return uint64_t(double(FilesSize(path)) * scale); };
+        hooks.compacting = [&](const std::vector<unsigned char>&, const std::vector<unsigned char>&, uint64_t) {
+            if (reached.exchange(true)) return;
+            if (crash) throw TestCrash();
+            WaitUntil([&] { return !hold.load(); }, Ms{60000});
+        };
+        auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
+        record->load();
+        record->start();
+        BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }, Ms{120000}));
+        // The files are taken to be 10 % over the limit.
+        scale = 1.1 * double(cap) / double(FilesSize(path));
+        BOOST_REQUIRE(record->setMaxSize(cap));
+        BOOST_REQUIRE(WaitUntil([&] { return reached.load(); }, Ms{120000}));
+        const int32_t floor = record->getVisibility()->floor;
+        BOOST_REQUIRE(floor > 0);
+        const uint64_t rows = record->getStatus().rows;
+        std::thread stopper([&] { record->stop(); });
+        hold = false;
+        stopper.join();
+
+        std::atomic<int> floors{0}, done{0};
+        RecordTestHooks next;
+        next.backfill_gate = [](int32_t) { return true; };
+        next.file_size = [&] { return uint64_t(double(FilesSize(path)) * scale); };
+        next.before_write = [&](const BatchInfo& info) {
+            if (info.kind == BatchInfo::Kind::TRIM && info.uncovers) ++floors;
+            if (info.kind == BatchInfo::Kind::TRIM_DONE) ++done;
+        };
+        Options options = RecordOptions();
+        options.max_size_bytes = cap;
+        auto again = Own(std::make_shared<Record>(path, options, next));
+        again->load();
+        again->start();
+        // The mark of the owed clean-up goes once the compaction has ended; the files are then measured, within the
+        // limit.
+        BOOST_REQUIRE_MESSAGE(WaitUntil([&] { return done > 0 && again->getStatus().size_bytes <= cap; }), "crash " << crash);
+        BOOST_CHECK_MESSAGE(floors == 0, "crash " << crash << ": a second trim");
+        BOOST_CHECK_EQUAL(again->getVisibility()->floor, floor);
+        BOOST_CHECK_EQUAL(again->getStatus().rows, rows);
+        again->stop();
+    }
+}
+
+BOOST_AUTO_TEST_CASE(disk_low_at_start)
+{
+    // The disk is measured before the run's first write: a record whose disk is low from the start writes nothing,
+    // not even its first batch, and waits PAUSED_LOW_DISK. Once the space is back it writes.
+    std::atomic<uint64_t> free_bytes{3 * MIB};
+    std::atomic<int> batches{0};
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    hooks.free_space = [&] { return free_bytes.load(); };
+    hooks.before_write = [&](const BatchInfo&) { ++batches; };
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::PAUSED_LOW_DISK; }));
+    Rounds(*hooks.hold);
+    BOOST_CHECK_EQUAL(batches.load(), 0);
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    BOOST_REQUIRE(record->setMaxSize(0)); // measured at once
+    BOOST_CHECK(WaitUntil([&] {
+        const State state = record->getStatus().state;
+        return batches > 0 && (state == State::RUNNING || state == State::BACKFILLING);
+    }));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(paused_queue_bounded)
+{
+    // While the record is paused for lack of disk space it takes nothing from its queue, which stays within its
+    // bounds and one note: the blocks left out are joined into the last note, which stands for the newest. Once the
+    // space is back, the record's tip is the node's newest block, the blocks that were queued are written as
+    // connected blocks, and the heights left out are PENDING.
+    std::atomic<uint64_t> free_bytes{0};
+    std::atomic<size_t> most_items{0}, most_bytes{0};
+    RecordTestHooks hooks;
+    hooks.queue_items = 8;
+    hooks.free_space = [&] { return free_bytes.load(); };
+    hooks.queued = [&](size_t items, size_t bytes) {
+        size_t seen = most_items;
+        while (items > seen && !most_items.compare_exchange_weak(seen, items)) {}
+        seen = most_bytes;
+        while (bytes > seen && !most_bytes.compare_exchange_weak(seen, bytes)) {}
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::PAUSED_LOW_DISK; }));
+    const std::shared_ptr<const CBlock> with = LooseBlock({CTxOut(0, OpReturn("waited"))});
+    const std::shared_ptr<const CBlock> without = LooseBlock({CTxOut(1, CScript() << OP_TRUE)});
+    const CBlockIndex* prev = Tip();
+    std::vector<const CBlockIndex*> given;
+    for (int i = 0; i < 5000; ++i) {
+        const CBlockIndex* index = Fake(prev, ArithToUint256(arith_uint256(i + 1) << 128));
+        record->BlockConnected(i % 3 == 0 ? with : without, index);
+        given.push_back(index);
+        prev = index;
+    }
+    BOOST_CHECK_EQUAL(most_items.load(), 9U);
+    BOOST_CHECK(record->getStatus().state == State::PAUSED_LOW_DISK);
+    free_bytes = std::numeric_limits<uint64_t>::max();
+    BOOST_REQUIRE(record->setMaxSize(0));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == prev->nHeight; }));
+    const VisibilityRef v = record->getVisibility();
+    // The first eight blocks were queued and are written; the rest are one hole up to the newest.
+    BOOST_CHECK(v->IsVisible(given[0]->nHeight) && v->IsVisible(given[7]->nHeight));
+    BOOST_CHECK(!v->IsVisible(given[8]->nHeight));
+    BOOST_CHECK(v->live_tip_hash == prev->GetBlockHash());
+    BOOST_REQUIRE(!v->gaps->empty());
+    BOOST_CHECK(v->gaps->back() == GapRange({given[8]->nHeight, prev->nHeight, GapReason::PENDING}));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(unreadable_range_split)
+{
+    // The stored list of unreadable heights holds MAX_UNREADABLE_RANGES ranges, one of them three heights whose
+    // middle block reads now: covering it splits the range, and the list, one range over its bound, forgets its
+    // highest. The record runs at both starts, with the middle height visible.
+    for (int i = 0; i < 7; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    const CBlockIndex* tip = Tip();
+    std::shared_ptr<Record> record = Start();
+    record->stop();
+    const int32_t mid = tip->nHeight - 3;
+    {
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        StoredCoverage stored;
+        BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+        stored.unreadable.push_back({mid - 1, mid + 1});
+        for (int32_t i = 0; i < int32_t(MAX_UNREADABLE_RANGES) - 1; ++i) stored.unreadable.push_back({10000 + 3 * i, 10000 + 3 * i});
+        BOOST_REQUIRE(db.Write(uint8_t{prefix::COVERAGE}, stored));
+    }
+    ChangeBlockByte(tip->GetAncestor(mid - 1), 0, 0x7e);
+    ChangeBlockByte(tip->GetAncestor(mid + 1), 0, 0x7e);
+    m_backfill = true;
+    for (int start = 1; start <= 2; ++start) {
+        record = Start();
+        BOOST_CHECK_MESSAGE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }), "start " << start);
+        BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+        BOOST_CHECK(record->getVisibility()->IsVisible(mid));
+        record->stop();
+        CDBWrapper db(m_path, 1 << 20, false, false, true);
+        StoredCoverage stored;
+        BOOST_REQUIRE(db.Read(uint8_t{prefix::COVERAGE}, stored));
+        BOOST_CHECK_EQUAL(stored.unreadable.size(), MAX_UNREADABLE_RANGES);
+        BOOST_CHECK(stored.unreadable.front() == HeightRange({mid - 1, mid - 1}));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(pruned_reads_block_under_cs_main)
+{
+    // On a node that prunes, the block's file is read while cs_main is held, so that the node cannot delete the
+    // file meanwhile (deleting an open file fails on Windows, and the node stops on that failure): another thread
+    // cannot take cs_main while the file is read. On a node that does not prune the file is read without it.
+    HavePruned have_pruned;
+    for (int i = 0; i < 4; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+    for (const bool prune : {true, false}) {
+        std::unique_ptr<PruneMode> mode;
+        if (prune) mode = std::make_unique<PruneMode>();
+        std::atomic<int> reads{0}, locked_out{0};
+        RecordTestHooks hooks;
+        hooks.backfill_gate = [](int32_t) { return true; };
+        hooks.reading_block = [&](bool) {
+            ++reads;
+            bool got = false;
+            std::thread other([&] {
+                // A thread of the node that would delete the file: it tries a few times, in case another holds the
+                // lock for a moment.
+                for (int i = 0; i < 100 && !got; ++i) {
+                    TRY_LOCK(cs_main, lock);
+                    got = lock;
+                    if (!got) std::this_thread::sleep_for(Ms{1});
+                }
+            });
+            other.join();
+            if (!got) ++locked_out;
+        };
+        const fs::path path = GetDataDir() / strprintf("under-cs-main-%d", int(prune));
+        auto record = Own(std::make_shared<Record>(path, RecordOptions(), hooks));
+        record->load();
+        record->start();
+        BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+        record->stop();
+        BOOST_CHECK(reads > 4);
+        BOOST_CHECK_EQUAL(locked_out.load(), prune ? reads.load() : 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(stale_rows_wait_for_initial_download)
+{
+    // Rows left at heights the record does not cover are erased only after the node's initial download, also on
+    // a node that prunes, whose backfill does not wait for it: here rows above the record's tip after the chain
+    // became shorter while the record was not running.
+    HavePruned have_pruned;
+    LogLines lines;
+    std::shared_ptr<Record> record = Start();
+    const CBlockIndex* fork = Tip();
+    std::vector<const CBlockIndex*> a;
+    for (int i = 0; i < 3; ++i) a.push_back(Mine({}, {CTxOut(0, OpReturn(strprintf("a%d", i)))}));
+    Catch(*record);
+    record->stop();
+    Invalidate(a[0]);
+    BOOST_REQUIRE(Tip() == fork);
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [](int32_t) { return true; };
+    hooks.hold = std::make_shared<WorkerHold>();
+    PruneMode pruned;
+    record = Make(hooks);
+    record->load();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    record->start();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && record->getStatus().initial_download; }));
+    // Rounds of the worker with nothing left to read: the rows above the tip are still held.
+    Rounds(*hooks.hold, 5);
+    BOOST_CHECK(Numbers(lines, LogEvent::STALE_ERASED).empty());
+    BOOST_CHECK(record->getStatus().rows > AllRows(*record, false).size());
+    uiInterface.NotifyBlockTip(SynchronizationState::POST_INIT, Tip());
+    BOOST_CHECK(WaitUntil([&] { return !Numbers(lines, LogEvent::STALE_ERASED).empty(); }));
+    BOOST_CHECK_EQUAL(record->getStatus().rows, AllRows(*record, false).size());
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(download_end_without_block)
+{
+    // The node leaves its initial download without a notification when no block comes: the record asks the node
+    // again now and then, and a node that does not prune then reads its older blocks, with no new block.
+    for (int i = 0; i < 3; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("old %d", i)))});
+    std::atomic<bool> download{true};
+    RecordTestHooks hooks;
+    hooks.initial_download = [&] { return download.load(); };
+    m_backfill = true;
+    std::shared_ptr<Record> record = Make(hooks);
+    record->load();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    record->start();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().initial_download; }));
+    BOOST_CHECK(record->getStatus().state == State::BACKFILLING);
+    download = false;
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    BOOST_CHECK(!record->getStatus().initial_download);
+    BOOST_CHECK_EQUAL(AllRows(*record, false).size(), 3U);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(no_progress_line_while_waiting)
+{
+    // The line that says how far the backfill has come is written only while it may read: a node that does not
+    // prune waits for the end of its initial download, and says nothing meanwhile.
+    LogLines lines;
+    std::atomic<int> asked{0};
+    RecordTestHooks hooks;
+    hooks.backfill_progress_interval = Ms{20};
+    hooks.backfill_gate = [&](int32_t) { ++asked; return true; };
+    // Slow, so that the reading lasts many intervals.
+    hooks.backfill_read = [](int32_t) { std::this_thread::sleep_for(Ms{10}); };
+    std::shared_ptr<Record> record = Make(hooks);
+    record->load();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    record->start();
+    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().initial_download; }));
+    // Many intervals of 20 ms pass while the backfill waits.
+    const int after = asked;
+    BOOST_REQUIRE(WaitUntil([&] { return asked > after + 30; }));
+    BOOST_CHECK(Numbers(lines, LogEvent::BACKFILL_PROGRESS).empty());
+    BOOST_CHECK(Numbers(lines, LogEvent::OLDER_BLOCK).empty());
+    uiInterface.NotifyBlockTip(SynchronizationState::POST_INIT, Tip());
+    BOOST_CHECK(WaitUntil([&] { return !Numbers(lines, LogEvent::BACKFILL_PROGRESS).empty(); }));
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(undo_tried_twice_in_a_run)
+{
+    // Undo data the node has and that cannot be read is tried once more in the same run, after UNDO_RETRY_DELAY
+    // (made short here). When the second try reads it, the coins are found. When it fails too, the coins are taken
+    // as not available, as for undo data the node deleted: the rows are final, and a reader sees the record RUNNING
+    // with nothing pending. A later start does not make a final row pending again, even when the undo data reads.
+    LogLines lines;
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    hooks.undo_retry_delay = Ms{300};
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    // Mines a block of one paid message while the worker waits, and spoils its undo data before the worker reads it.
+    const auto spoiled = [&](const std::string& text, std::string& kept) {
+        hooks.hold->Close();
+        BOOST_REQUIRE(WaitUntil([&] { return hooks.hold->WaitUntilHeld(Ms{10}); }));
+        const CBlockIndex* index = Mine({Message({OpReturn(text)})});
+        kept = UndoBytes(index, std::string(16, '\xee'));
+        SyncWithValidationInterfaceQueue();
+        hooks.hold->Open();
+        Catch(*record, index);
+        return index;
+    };
+    const auto line = [&](const CBlockIndex* index, int attempt) {
+        return strprintf("%s the undo data of block %d could not be read (try %d of 2)", LOG_PREFIX, index->nHeight, attempt);
+    };
+    const auto paid_by = [&](const CBlockIndex* index) {
+        RowView row;
+        BOOST_REQUIRE(record->readRow({index->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
+        return row.tx;
+    };
+
+    // The second try reads the undo data.
+    std::string kept_a;
+    const CBlockIndex* a = spoiled("tried again", kept_a);
+    BOOST_REQUIRE(WaitUntil([&] { return !lines.Containing(line(a, 1)).empty(); }));
+    BOOST_CHECK(paid_by(a).paid_by_kind == PaidByKind::PENDING);
+    UndoBytes(a, kept_a);
+    BOOST_CHECK(WaitUntil([&] { return paid_by(a).paid_by_kind == PaidByKind::SCRIPT; }));
+    BOOST_CHECK(lines.Containing(line(a, 2)).empty());
+
+    // The second try fails too: final, not available.
+    std::string kept_b;
+    const CBlockIndex* b = spoiled("unreadable twice", kept_b);
+    BOOST_REQUIRE(WaitUntil([&] { return !lines.Containing(line(b, 2)).empty(); }));
+    BOOST_CHECK(WaitUntil([&] { return paid_by(b).paid_by_kind == PaidByKind::UNAVAILABLE; }));
+    BOOST_CHECK(!(paid_by(b).tx_flags & TX_SPENT_PENDING));
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    BOOST_CHECK(record->getVisibility()->gaps->empty());
+    Rounds(*hooks.hold);
+    BOOST_CHECK_EQUAL(lines.Containing(line(b, 1)).size(), 1U);
+    BOOST_CHECK_EQUAL(lines.Containing(line(b, 2)).size(), 1U);
+    record->stop();
+
+    // A later start, with the undo data readable again: the row stays final.
+    UndoBytes(b, kept_b);
+    record = Start(hooks);
+    Catch(*record);
+    Rounds(*hooks.hold);
+    BOOST_CHECK(paid_by(b).paid_by_kind == PaidByKind::UNAVAILABLE);
+    BOOST_CHECK(paid_by(a).paid_by_kind == PaidByKind::SCRIPT);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(backfill_undo_unreadable)
+{
+    // A block the backfill reads whose undo data cannot be read: its coins stay to be looked up (not given up at the
+    // first failure), and a start before the second try, when the undo data reads again, finds them.
+    LogLines lines;
+    const TestCoin coin = Take();
+    const CMutableTransaction paid = Spend({coin}, {CTxOut(0, OpReturn("paid")), CTxOut(coin.value - 12000, m_script)});
+    const CBlockIndex* b = Mine({paid});
+    for (int i = 0; i < 3; ++i) Mine();
+    std::string rev_path;
+    std::string kept_undo(16, '\0');
+    {
+        LOCK(cs_main);
+        rev_path = GetBlockPosFilename(FlatFilePos(b->nFile, 0)).string();
+        rev_path.replace(rev_path.rfind("blk"), 3, "rev");
+        std::fstream file(rev_path, std::ios::in | std::ios::out | std::ios::binary);
+        BOOST_REQUIRE(file.good());
+        file.seekg(b->nUndoPos);
+        file.read(&kept_undo[0], kept_undo.size());
+        file.seekp(b->nUndoPos);
+        const std::string junk(16, '\xee');
+        file.write(junk.data(), junk.size());
+    }
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start();
+    const std::string undo_line = strprintf("%s the undo data of block %d could not be read", LOG_PREFIX, b->nHeight);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && !lines.Containing(undo_line).empty(); }));
+    RowView row;
+    BOOST_REQUIRE(record->readRow({b->nHeight, 0}, row, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(row.tx.paid_by_kind == PaidByKind::PENDING);
+    BOOST_CHECK(row.tx.tx_flags & TX_SPENT_PENDING);
+    record->stop();
+    BOOST_CHECK_EQUAL(lines.Containing(undo_line).size(), 1U);
+    {
+        std::fstream file(rev_path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(b->nUndoPos);
+        file.write(kept_undo.data(), kept_undo.size());
+    }
+    record = Start();
+    BOOST_CHECK(WaitUntil([&] {
+        RowView again;
+        return record->readRow({b->nHeight, 0}, again, nullptr) == ReadResult::FOUND && again.tx.paid_by_kind == PaidByKind::SCRIPT;
+    }));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(walk_bounded)
+{
+    // A run of more heights whose blocks are gone than one walk looks at: each walk classifies at most
+    // BACKFILL_WALK_HEIGHTS of them in one hold of cs_main, so the PRUNED heights grow by at most that much from one
+    // snapshot to the next, and at the end all of them are PRUNED.
+    const int GONE{BACKFILL_WALK_HEIGHTS + 2500};
+    std::atomic<uint64_t> largest_step{0};
+    std::atomic<uint64_t> last_pruned{0};
+    RecordTestHooks hooks;
+    hooks.queue_bound = 0;
+    hooks.published = [&](const VisibilityRef& v) {
+        const uint64_t pruned = v->GapHeights(GapReason::PRUNED);
+        if (pruned > last_pruned) {
+            const uint64_t step = pruned - last_pruned;
+            if (step > largest_step) largest_step = step;
+        }
+        last_pruned = pruned;
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    const std::shared_ptr<const CBlock> with = LooseBlock({CTxOut(0, OpReturn("left out"))});
+    const std::shared_ptr<const CBlock> without = LooseBlock({CTxOut(1, CScript() << OP_TRUE)});
+    const CBlockIndex* prev = Tip();
+    for (int i = 0; i < GONE; ++i) {
+        // Blocks with rows that the full queue leaves out, whose data the node does not have.
+        const CBlockIndex* index = Fake(prev, ArithToUint256(arith_uint256(i + 1) << 128));
+        record->BlockConnected(with, index);
+        prev = index;
+    }
+    const CBlockIndex* top = Fake(prev, ArithToUint256(arith_uint256(GONE + 1) << 128));
+    record->BlockConnected(without, top);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->live_tip == top->nHeight; }, Ms{120000}));
+    m_backfill = true;
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }, Ms{120000}));
+    BOOST_CHECK(record->getVisibility()->GapHeights(GapReason::PRUNED) >= uint64_t(GONE));
+    BOOST_CHECK(largest_step <= uint64_t(BACKFILL_WALK_HEIGHTS));
+    BOOST_CHECK(largest_step > 0);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(status_counts_blocks)
+{
+    // `blocks` counts the blocks with rows, `rows` their rows and `txs` the transactions with rows: one block with
+    // two rows in one transaction and one in another.
+    std::shared_ptr<Record> record = Start();
+    const CBlockIndex* index = Mine({Message({OpReturn("one"), OpReturn("two")}), Message({OpReturn("three")})});
+    Catch(*record, index);
+    const RecordStatus status = record->getStatus();
+    BOOST_CHECK_EQUAL(status.blocks, 1U);
+    BOOST_CHECK_EQUAL(status.rows, 3U);
+    BOOST_CHECK_EQUAL(status.txs, 2U);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(measured_after_bytes_written)
+{
+    // The files are measured again after MEASURE_AFTER_BYTES written (here made 16 KiB), not only once a minute.
+    std::atomic<int> measured{0};
+    RecordTestHooks hooks;
+    hooks.measure_after_bytes = 16 << 10;
+    hooks.file_size = [&] { ++measured; return FilesSize(m_path); };
+    std::shared_ptr<Record> record = Start(hooks);
+    BOOST_REQUIRE(WaitUntil([&] { return measured > 0; }));
+    const int first = measured;
+    // Small blocks: under the threshold together.
+    for (int i = 0; i < 3; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("small %d", i)))});
+    Catch(*record);
+    BOOST_CHECK_EQUAL(measured.load(), first);
+    // Then more than 16 KiB.
+    for (int i = 0; i < 4; ++i) Mine({}, {CTxOut(0, Script(MakeScript(9000, -1, uint32_t(i))))});
+    Catch(*record);
+    BOOST_CHECK(WaitUntil([&] { return measured > first; }));
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(failure_snapshot_carries_counter)
+{
+    // A batch that raises the removal counter and then fails to be written changes nothing in the files: when the
+    // record fails, its current snapshot carries the counter's value, so a reader's check passes, and the rows it
+    // shows are still read.
+    std::atomic<bool> fail{false};
+    RecordTestHooks hooks;
+    hooks.before_write = [&](const BatchInfo& info) {
+        if (fail && info.uncovers) throw dbwrapper_error("a write that fails");
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    const CBlockIndex* a = Mine({Message({OpReturn("a")})});
+    const CBlockIndex* b = Mine({Message({OpReturn("b")})});
+    Catch(*record, b);
+    const VisibilityRef before = record->getVisibility();
+    fail = true;
+    Invalidate(b);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::FAILED; }));
+    const VisibilityRef v = record->getVisibility();
+    BOOST_CHECK(record->getRemovals() > before->removals);
+    BOOST_CHECK_EQUAL(v->removals, record->getRemovals());
+    BOOST_CHECK(v->generation > before->generation);
+    BOOST_CHECK(*v->coverage == *before->coverage);
+    BOOST_CHECK_EQUAL(RowsAt(*record, a->nHeight).size(), 1U);
+    BOOST_CHECK_EQUAL(RowsAt(*record, b->nHeight).size(), 1U);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(readers_during_history)
+{
+    // While the record reads older blocks, follows a reorganisation and removes old heights for the size limit, what
+    // a reader sees is written: just before each batch, the published snapshot holds exactly the rows of its tip's
+    // chain, and a batch that erases rows it shows or uncovers heights raises the removal counter before it is
+    // written, and no other batch raises it.
+    // Readers on another thread never see a row their snapshot does not show.
+    for (int i = 0; i < 8; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("old %d", i)))});
+    Problems problems;
+    Record* raw = nullptr;
+    std::atomic<const CBlockIndex*> published_tip{nullptr};
+    std::atomic<int> checked{0};
+    std::atomic<uint64_t> files{0};
+    RecordTestHooks hooks;
+    hooks.backfill_gate = [](int32_t) { return true; };
+    // Slow, so that the reorganisation and the readers meet the backfill.
+    hooks.backfill_read = [](int32_t) { std::this_thread::sleep_for(Ms{2}); };
+    hooks.file_size = [&] {
+        const uint64_t size = files.exchange(0);
+        return size ? size : FilesSize(m_path);
+    };
+    hooks.before_write = [&](const BatchInfo& info) {
+        const VisibilityRef v = raw->getVisibility();
+        CheckHolds(*raw, v, published_tip, problems);
+        if ((info.erases || info.uncovers) && info.removals <= v->removals) problems.Add("a batch removed rows before the counter rose");
+        if (!info.erases && !info.uncovers && info.removals != v->removals) problems.Add("a batch that removes nothing a reader sees raised the counter");
+        ++checked;
+    };
+    hooks.after_write = [&](const BatchInfo& info) { published_tip = info.tip; };
+    std::shared_ptr<Record> record = Make(hooks);
+    raw = record.get();
+    published_tip = Tip();
+    record->load();
+    record->start();
+    Watcher watcher(*record);
+    const CBlockIndex* top = Tip();
+    Invalidate(top);
+    for (int i = 0; i < 2; ++i) Mine({}, {CTxOut(0, OpReturn(strprintf("new %d", i)))});
+    Catch(*record);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    files = 100 * MIB + 1;
+    BOOST_REQUIRE(record->setMaxSize(100 * MIB));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getVisibility()->floor > 0; }));
+    watcher.Stop();
+    record->stop();
+    BOOST_CHECK(checked > 3);
+    BOOST_CHECK(watcher.reads > 0);
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+    for (const std::string& problem : watcher.problems.List()) BOOST_ERROR(problem);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

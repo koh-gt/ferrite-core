@@ -112,6 +112,20 @@ BOOST_AUTO_TEST_CASE(arguments_from_tables)
     BOOST_CHECK(GetLogEventFormat(LogEvent::CS_MAIN_HELD).bench);
     BOOST_CHECK(!GetLogEventFormat(LogEvent::STATE).bench);
     BOOST_CHECK(!GetLogEventFormat(LogEvent::FAILED).bench);
+    // The lines the functional tests and operators read of the older blocks, the size limit and the disk: an older
+    // block's line only with -debug=bench, as a connected block's; the others always.
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::OLDER_BLOCK, 7, 2, 30), strprintf("%s older block 7, 2 rows, 30 us", LOG_PREFIX));
+    BOOST_CHECK(GetLogEventFormat(LogEvent::OLDER_BLOCK).bench);
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::BACKFILL_DONE, 10, 1, 0),
+                      strprintf("%s older blocks read: 10 heights pruned, 1 unreadable, 0 left unread", LOG_PREFIX));
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::TRIMMED, 500, 104857601, 104857600),
+                      strprintf("%s removed the heights below 500: its files held 104857601 bytes, over the size limit of 104857600 bytes", LOG_PREFIX));
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::DISK_LOW, 3, 1100),
+                      strprintf("%s the disk has 3 MiB free and the index needs 1100 MiB free to write, so it waits", LOG_PREFIX));
+    for (const LogEvent event : {LogEvent::BACKFILL_PROGRESS, LogEvent::BACKFILL_DONE, LogEvent::DISK_LOW, LogEvent::TRIMMED,
+                                 LogEvent::STALE_ERASED, LogEvent::UNDO_UNREADABLE, LogEvent::UNREADABLE_FULL, LogEvent::GAPS_RESET}) {
+        BOOST_CHECK(!GetLogEventFormat(event).bench);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(no_input_in_log)

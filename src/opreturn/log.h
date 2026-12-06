@@ -31,13 +31,24 @@ enum class LogEvent : uint8_t {
     STORED_CHOICE_IGNORED = 1, //!< a: an Option whose choice stored by the GUI is out of range
     STATE = 2,                 //!< a: the State the record has entered (not FAILED)
     FAILED = 3,                //!< a: the FailReason with which the record failed
-    BLOCK = 4,                 //!< a: the height of a block written, b: its rows, c: the microseconds it took
+    BLOCK = 4,                 //!< a: the height of a block the node connected, covered (written, or kept when the
+                               //!< height held it already), b: its rows, c: the microseconds it took
     CS_MAIN_HELD = 5,          //!< a: the milliseconds the record held cs_main, when that was long
-    COVERAGE_FULL = 6,         //!< a: the most ranges the record covers, b: the heights it takes out of coverage
+    COVERAGE_FULL = 6,         //!< a: the most ranges the record covers, b: the heights it leaves unread
+    OLDER_BLOCK = 7,           //!< a: the height of an older block covered (written, or kept when the height held it
+                               //!< already), b: its rows, c: the microseconds it took
+    BACKFILL_PROGRESS = 8,     //!< a: the highest height still to read, b: the heights still to read
+    BACKFILL_DONE = 9,         //!< a: the heights whose blocks are gone, b: those unreadable, c: those left unread
+    DISK_LOW = 10,             //!< a: the MiB free on the disk, b: the MiB the record needs free to write
+    TRIMMED = 11,              //!< a: the new floor, b: the size of the files, c: the size limit
+    STALE_ERASED = 12,         //!< a: the heights whose stale rows were erased
+    UNDO_UNREADABLE = 13,      //!< a: the height of a block whose undo data could not be read, b: the try (1 or 2)
+    UNREADABLE_FULL = 14,      //!< a: the most ranges of unreadable heights the record keeps, b: the heights left unread
+    GAPS_RESET = 15,           //!< a: the ranges the list of gaps would have held
 };
 
 //! The number of events; every value below it is a LogEvent.
-static constexpr size_t LOG_EVENT_COUNT{7};
+static constexpr size_t LOG_EVENT_COUNT{16};
 
 //! The most arguments a line takes.
 static constexpr size_t LOG_MAX_ARGUMENTS{3};

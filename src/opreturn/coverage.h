@@ -32,7 +32,8 @@ enum class GapReason : uint8_t {
     PENDING = 0,    //!< not read yet; the record reads it in this run
     PRUNED = 1,     //!< its block was deleted before the record read it
     UNREADABLE = 2, //!< its block could not be read, or failed its checks; it is tried again at the next start
-    SKIPPED = 3,    //!< left unread in this run because the list of covered ranges is full
+    SKIPPED = 3,    //!< left unread in this run because a list of the record's (covered ranges, unreadable ranges)
+                    //!< is full; tried again at the next start
 };
 
 //! A range of heights the record does not hold, and why.
