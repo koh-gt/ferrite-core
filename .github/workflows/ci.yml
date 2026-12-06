@@ -72,6 +72,47 @@ jobs:
             rpc_misc.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
             "wallet_import_rescan.py --legacy-wallet" wallet_inactive_hdchains.py
 
+      - name: Functional tests with the OP_RETURN index on
+        # The functional tests of the step above, run again with ferrited keeping the OP_RETURN index, so that each
+        # of them also passes with the index on: every node is started with -opreturnindex=1 before the test's own
+        # arguments. The two tests of the index itself are left out, and the step fails if the list does not hold
+        # exactly them: they switch the index on and off themselves and run in the step above. Afterwards every start
+        # of every node must have had the option on (no test of the list starts a node without it, so there is no
+        # exception), must show the index running, and no node may show that it failed
+        # (contrib/devtools/fext-node-logs.py --option-at-every-start).
+        timeout-minutes: 60
+        env:
+          INDEX_PROGRAM: ${{ github.workspace }}/src/ferrited
+        run: |
+          mkdir -p "$RUNNER_TEMP/index-bin"
+          cat > "$RUNNER_TEMP/index-bin/ferrited" <<'EOF'
+          #!/bin/sh
+          exec "$INDEX_PROGRAM" -opreturnindex=1 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/index-bin/ferrited"
+          export BITCOIND="$RUNNER_TEMP/index-bin/ferrited"
+          tests=()
+          left_out=()
+          while IFS= read -r test; do
+            case "${test%% *}" in
+              feature_opreturn_index.py|feature_opreturn_off.py) left_out+=("$test") ;;
+              *) tests+=("$test") ;;
+            esac
+          done < <(python3 -I -c '
+          import re, shlex
+          step = open(".github/workflows/ci.yml").read().split("      - name: Functional tests\n", 1)[1]
+          tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
+          print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
+          echo "Left out: ${left_out[*]}"
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_opreturn_index.py feature_opreturn_off.py" ] ||
+             [ "${#tests[@]}" = 0 ]; then
+            echo "::error::The list does not hold the two tests of the OP_RETURN index, or no test is left to run"
+            exit 1
+          fi
+          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 --nocleanup \
+            --tmpdirprefix="$RUNNER_TEMP/index-node" "${tests[@]}"
+          python3 contrib/devtools/fext-node-logs.py --option-at-every-start "$RUNNER_TEMP/index-node"
+
   gui:
     name: Linux GUI build and tests (ferrite-qt, ferrite-qt-fext)
     runs-on: ubuntu-24.04

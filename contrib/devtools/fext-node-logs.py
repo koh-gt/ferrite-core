@@ -2,23 +2,27 @@
 # Copyright (c) 2026 The Ferrite Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Check the OP_RETURN index in the debug logs of regtest nodes that ran ferrite-qt-fext.
+"""Check the OP_RETURN index in the debug logs of regtest nodes that ran ferrite-qt-fext, or another node program
+started with -opreturnindex at every start.
 
-Usage: contrib/devtools/fext-node-logs.py <directory>
+Usage: contrib/devtools/fext-node-logs.py [--option-at-every-start] <directory>
 
 Reads every regtest/debug.log below the directory, such as the data directories that the functional tests kept with
 --nocleanup. A node's log holds one part for each time the node started, from the version line that each start logs
-first. From the options that a start logged, the check works out whether the index was on in it, as the program
+first. From the options that a start logged, the check works out whether the index was on in it, as ferrite-qt-fext
 decides: the value of -opreturnindex, or of its second name -fextindex, where one is set; otherwise on unless
 -disablewallet is set. (The choices that the FEXT tab stores in the GUI settings are not in the log, so the nodes
-checked must have none stored.) The check fails, naming the log and the start, when
+checked must have none stored. ferrited and ferrite-qt keep the index off where neither name is set, which is why
+their nodes must have the option at every start; --option-at-every-start checks that they have.) The check fails,
+naming the log and the start, when
 
   - it finds no log, or a log without a start;
   - a start logged no options;
   - a log shows that the index failed (a "state FAILED" line), that the GUI could not make the index, or that one of
     the GUI's hooks caught an error;
   - in a start with the index on, the index never ran (no RUNNING or BACKFILLING state line), or in a start with the
-    index off, it ran.
+    index off, it ran;
+  - with --option-at-every-start, a start did not set -opreturnindex or -fextindex on.
 
 Other lines of the index and of the FEXT GUI do not count. Exit status 0 when every start passed, 1 when one did not,
 2 on wrong usage.
@@ -75,6 +79,13 @@ class Start:
             return after[0] if source in SOURCES[2:] else after[-1]
         return None
 
+    def option_on(self):
+        """Whether the start set the index's option, under either name, to on."""
+        index = self.setting('opreturnindex')
+        if index is None:
+            index = self.setting('fextindex')
+        return index is not None and as_bool(index)
+
     def index_on(self):
         index = self.setting('opreturnindex')
         if index is None:
@@ -95,7 +106,7 @@ def as_bool(value):
     return str(value) == '' or (number is not None and int(number.group(1)) != 0)
 
 
-def check_log(path, errors):
+def check_log(path, errors, option_at_every_start):
     """Checks one node's log, adding what fails to errors; the number of starts and of those with the index on."""
     starts = []
     with open(path, encoding='utf-8', errors='replace') as f:
@@ -136,7 +147,10 @@ def check_log(path, errors):
         where = '{}:{}: start {}'.format(path, start.line_number, number)
         if not start.logged_options:
             errors.append('{}: logged no options'.format(where))
-        elif start.index_on():
+            continue
+        if option_at_every_start and not start.option_on():
+            errors.append('{}: the option of the OP_RETURN index is not on in this start'.format(where))
+        if start.index_on():
             on += 1
             if not start.running:
                 errors.append('{}: the OP_RETURN index is on, but it never ran'.format(where))
@@ -146,21 +160,26 @@ def check_log(path, errors):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
+    arguments = sys.argv[1:]
+    option_at_every_start = arguments[:1] == ['--option-at-every-start']
+    if option_at_every_start:
+        arguments = arguments[1:]
+    if len(arguments) != 1 or not os.path.isdir(arguments[0]):
         print(__doc__, file=sys.stderr)
         return 2
+    top = arguments[0]
     logs = []
-    for directory, _, files in os.walk(sys.argv[1]):
+    for directory, _, files in os.walk(top):
         if os.path.basename(directory) == 'regtest' and 'debug.log' in files:
             logs.append(os.path.join(directory, 'debug.log'))
     errors = []
     starts = on = 0
     for path in sorted(logs):
-        log_starts, log_on = check_log(path, errors)
+        log_starts, log_on = check_log(path, errors, option_at_every_start)
         starts += log_starts
         on += log_on
     if not logs:
-        errors.append('{}: no regtest/debug.log below it'.format(sys.argv[1]))
+        errors.append('{}: no regtest/debug.log below it'.format(top))
     for error in errors:
         print('::error::{}'.format(error))
     print('{} logs, {} starts of a node, {} of them with the OP_RETURN index on: {}'.format(
