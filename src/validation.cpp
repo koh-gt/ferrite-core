@@ -2331,6 +2331,22 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         setDirtyBlockIndex.insert(pindex);
     }
 
+    // Note in the block index which of the newer soft-fork rules were in force for this block, so that a later
+    // start can tell the blocks that a version without those rules connected (softfork_upgrade.h). The values are
+    // the ones the checks above used. Nothing that decides validity or the best chain reads these bits.
+    // Keep this behind the fJustCheck return and behind the last step that can fail: a block template is checked
+    // with a temporary index entry (TestBlockValidity), which must never enter setDirtyBlockIndex, and a block
+    // that failed must not be marked.
+    uint32_t rules_checked = 0;
+    if (flags & SCRIPT_VERIFY_P2MR) rules_checked |= BLOCK_CHECKED_P2MR;
+    if (coinbase_maturity_activation_height != COINBASE_MATURITY_NOT_ACTIVE) rules_checked |= BLOCK_CHECKED_COINBASE_MATURITY;
+    if ((pindex->nStatus & rules_checked) != rules_checked) {
+        pindex->nStatus |= rules_checked;
+        // Nothing else may have made the entry dirty: a block connected again with -reindex-chainstate already
+        // has its undo data and its validity level.
+        setDirtyBlockIndex.insert(pindex);
+    }
+
     assert(pindex->phashBlock);
     // add this block to the view's block chain
     view.SetBestBlock(pindex->GetBlockHash());

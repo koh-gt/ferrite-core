@@ -137,7 +137,17 @@ enum BlockStatus: uint32_t {
     BLOCK_HAVE_MWEB         =   (1 << 28),
 
     //! A mutated serialization was discarded, but validated transaction metadata is retained.
-    BLOCK_DISCARDED_MUTATED_DATA = (1 << 29)
+    BLOCK_DISCARDED_MUTATED_DATA = (1 << 29),
+
+    //! ConnectBlock accepted this block while the p2mr deployment was active for it. A version that does not
+    //! know the deployment never sets this, which is how a later start tells that such a version connected the
+    //! block (see softfork_upgrade.h). Only that check reads the bit; it says nothing about validity.
+    //! Stored in block index entries on disk: never give this value another meaning, and give a rule that changes
+    //! what it checks a new bit (softfork_upgrade.h).
+    BLOCK_CHECKED_P2MR = (1 << 27),
+
+    //! The same for the coinbasematurity deployment.
+    BLOCK_CHECKED_COINBASE_MATURITY = (1 << 26)
 };
 
 /** The block chain is a tree shaped structure starting with the

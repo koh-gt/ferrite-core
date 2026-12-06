@@ -46,6 +46,7 @@
 #include <script/sigcache.h>
 #include <script/standard.h>
 #include <shutdown.h>
+#include <softfork_upgrade.h>
 #include <sync.h>
 #include <timedata.h>
 #include <torcontrol.h>
@@ -1914,6 +1915,13 @@ bool AppInitMain(const util::Ref& context, NodeContext& node, interfaces::BlockA
     if (ShutdownRequested()) {
         LogPrintf("Shutdown requested. Exiting.\n");
         return false;
+    }
+
+    // Tell the operator if this data directory was used without soft-fork rules that are active now. The GUI reads
+    // the warnings when it sets up its windows, after init.
+    {
+        LOCK(cs_main);
+        WarnAboutSoftForkUpgrade(::ChainActive().Tip(), chainparams.GetConsensus(), fHavePruned);
     }
 
     fs::path est_path = GetDataDir() / FEE_ESTIMATES_FILENAME;
