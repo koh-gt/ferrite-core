@@ -9,7 +9,8 @@
 #  - Only the record's own files, the FEXT GUI's files and their tests include a header of src/opreturn/ or name
 #    the namespace opreturn. The one exception is src/init.cpp, which may hold exactly these lines, each at most
 #    once: the include of opreturn/node.h, the call that registers the record's options, and the call that makes
-#    the record.
+#    the record, with their comments. The registration stands right after the options of the block filter index,
+#    and the construction is the last statement of AppInitInterfaces, right after the wallet's.
 #  - src/Makefile.am lists the record's files only among the node's headers (BITCOIN_CORE_H) and the sources of
 #    the server library (libbitcoin_server_a_SOURCES).
 #  - Only the FEXT GUI's files and their tests include a header of src/fext/ or src/qt/fext/ or name the namespace
@@ -52,11 +53,20 @@ FEXT_OWN_FILES='^src/(fext/[^:]+|qt/fext/[^:]+|test/fext_[a-z0-9_]+\.cpp|test/ut
 # Files that may name the GUI's extension points freely, as git grep prints them.
 EXTENSION_OWN_FILES='^src/(qt/guiextension\.(h|cpp)|qt/fext/[^:]+|qt/test/fext[a-z0-9_]*\.(h|cpp)):'
 
-# The lines src/init.cpp may hold, without their indentation.
+# The lines src/init.cpp may hold, without their indentation: the three lines and their comments.
+INCLUDE_LINE="#include <opreturn/node.h> // The OP_RETURN index; all of its code is in src/opreturn/"
+ADD_ARGS_COMMENT="// The OP_RETURN index's options, beside the other indexes' (src/opreturn/node.h)."
+ADD_ARGS_LINE="opreturn::AddArgs(argsman);"
+CONSTRUCT_COMMENT_1="// The OP_RETURN index's chain client, after the wallet's. It makes nothing while the index is off (the default"
+CONSTRUCT_COMMENT_2="// except in ferrite-qt-fext), and returns false only after showing an error (src/opreturn/node.h)."
+CONSTRUCT_LINE="return opreturn::Construct(node);"
 INIT_LINES=(
-    "#include <opreturn/node.h>"
-    "opreturn::AddArgs(argsman);"
-    "return opreturn::Construct(node);"
+    "${INCLUDE_LINE}"
+    "${ADD_ARGS_COMMENT}"
+    "${ADD_ARGS_LINE}"
+    "${CONSTRUCT_COMMENT_1}"
+    "${CONSTRUCT_COMMENT_2}"
+    "${CONSTRUCT_LINE}"
 )
 
 # The files of the plain GUI that call the extension points, and the lines each holds, without their indentation.
@@ -181,7 +191,7 @@ plain_file() {
 }
 
 # 1. Includes of the record's headers.
-OUTPUT=$(git grep -n -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]opreturn/' -- '*.cpp' '*.h' '*.mm' | grep -v -E "${OWN_FILES}" | grep -v -E '^src/init\.cpp:[0-9]+:#include <opreturn/node\.h>$')
+OUTPUT=$(git grep -n -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]opreturn/' -- '*.cpp' '*.h' '*.mm' | grep -v -E "${OWN_FILES}" | grep -v -F -x "src/init.cpp:$(grep -n -x -F -e "${INCLUDE_LINE}" src/init.cpp | cut -d: -f1):${INCLUDE_LINE}")
 if [ -n "${OUTPUT}" ]; then
     echo "Only the OP_RETURN record's own files may include its headers (src/init.cpp only opreturn/node.h):"
     echo "${OUTPUT}"
@@ -211,6 +221,36 @@ while IFS= read -r numbered; do
     fi
     SEEN="${SEEN}${line}"$'\n'
 done < <(grep -n -i 'opreturn' src/init.cpp)
+
+# 3b. Where the two calls stand, when src/init.cpp holds them: the registration with its comment right after the
+#     options of the block filter index (the nearest option before it), and the construction with its comment as the
+#     last statement of AppInitInterfaces, right after the wallet's. Moved elsewhere, a call would not run where the
+#     record's code expects it (src/opreturn/node.h).
+INIT_TEXT=$(trim < src/init.cpp)
+line_number() {
+    grep -n -x -F -e "$1" <<< "${INIT_TEXT}" | head -n 1 | cut -d: -f1
+}
+line_at() {
+    sed -n "$1p" <<< "${INIT_TEXT}"
+}
+N=$(line_number "${ADD_ARGS_LINE}")
+if [ -n "${N}" ]; then
+    OPTION=$(head -n "$((N - 1))" <<< "${INIT_TEXT}" | grep -F 'argsman.AddArg(' | tail -n 1)
+    if [ "$(line_at "$((N - 1))")" != "${ADD_ARGS_COMMENT}" ] || ! grep -q -F '"-blockfilterindex=<type>"' <<< "${OPTION}"; then
+        echo "src/init.cpp: the registration of the record's options must follow its comment, right after the options of the block filter index (line ${N})"
+        EXIT_CODE=1
+    fi
+fi
+N=$(line_number "${CONSTRUCT_LINE}")
+if [ -n "${N}" ]; then
+    FUNCTION=$(head -n "${N}" <<< "${INIT_TEXT}" | grep -E '^bool [A-Za-z]+\(' | tail -n 1)
+    if [ "$(line_at "$((N - 3))")" != "g_wallet_init_interface.Construct(node);" ] ||
+       [ "$(line_at "$((N - 2))")" != "${CONSTRUCT_COMMENT_1}" ] || [ "$(line_at "$((N - 1))")" != "${CONSTRUCT_COMMENT_2}" ] ||
+       [ "$(line_at "$((N + 1))")" != "}" ] || [ "${FUNCTION}" != "bool AppInitInterfaces(NodeContext& node)" ]; then
+        echo "src/init.cpp: the call that makes the record must be the last statement of AppInitInterfaces, after the wallet's and its comment (line ${N})"
+        EXIT_CODE=1
+    fi
+fi
 
 # 4. The build lists the record's files among the node's headers and the server library's sources only.
 OUTPUT=$(awk '

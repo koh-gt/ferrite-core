@@ -80,4 +80,9 @@ void Log(LogEvent event, int64_t a, int64_t b, int64_t c)
     LogPrintf("%s\n", FormatLogLine(event, a, b, c));
 }
 
+void LogNotMade(const std::string& system_text)
+{
+    LogPrintf("%s could not be made: %s\n", LOG_PREFIX, system_text);
+}
+
 } // namespace opreturn

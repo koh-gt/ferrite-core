@@ -1,0 +1,17 @@
+  -opreturnindex
+       Keep the OP_RETURN index: every OP_RETURN output of the chain, for the
+       FEXT tab of ferrite-qt-fext. It works on pruned nodes and keeps
+       outputs after their blocks are deleted, up to -opreturnmaxsize
+       (default: 0). -fextindex is another name for it
+
+  -opreturnmaxsize=<n>
+       Keep the OP_RETURN index under <n> MiB by removing its oldest outputs: 0
+       for no limit, or from 100 to 4194304 (default: on a pruned node
+       the larger of the prune target and 1024, and 1024 with manual
+       pruning; otherwise 0). -fextmaxsize is another name for it
+
+  -opreturnreindex
+       Delete the OP_RETURN index at start and build it again from the blocks
+       on disk. On a pruned node the outputs of deleted blocks are lost
+       (default: 0). -fextreindex is another name for it
+

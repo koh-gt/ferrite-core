@@ -213,9 +213,14 @@ public:
     ReadResult findTransaction(const uint256& txid, TxKey& out, const VisibilityRef& visibility) override;
     ReadResult findHeightForTime(int64_t time, int32_t& out, const VisibilityRef& visibility) override;
     bool waitForTip(int timeout_ms) override;
+    void setStartOptions(const Options& options) override;
     void setRecordEnabled(bool enabled) override;
     void requestRebuild() override;
     std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const RecordChange&)> fn) override;
+
+    //! Whether setStartOptions has given the record its options. For the chain client of the GUI host, which works
+    //! them out itself at verify() when the GUI did not. Any thread.
+    bool HasStartOptions() const;
 
     // The validation callbacks, called on the scheduler thread through the registered object (or by a test). They
     // copy what the record needs from the block and queue it; they never touch the disk, take no node lock and never
@@ -298,7 +303,8 @@ private:
     bool CaughtUp(const CBlockIndex* target) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 
     const fs::path m_path;
-    const Options m_options;
+    //! The options it starts with: those it was made with, or those setStartOptions gave it, until load() fixes them.
+    Options m_options GUARDED_BY(m_mutex);
     const RecordTestHooks m_hooks;
     const bool m_pruned;
 
@@ -333,6 +339,10 @@ private:
     bool m_worker_running GUARDED_BY(m_mutex){false};
     //! load() has run: a switch or a rebuild asked before it does nothing.
     bool m_loaded GUARDED_BY(m_mutex){false};
+    //! load() has begun: setStartOptions does nothing (nor does it once m_stopping is set).
+    bool m_options_fixed GUARDED_BY(m_mutex){false};
+    //! setStartOptions has given the options.
+    bool m_start_options_given GUARDED_BY(m_mutex){false};
     bool m_crashed GUARDED_BY(m_mutex){false};
     std::thread m_worker GUARDED_BY(m_mutex);
     //! Reads that readers saw fail, for the worker to make again.

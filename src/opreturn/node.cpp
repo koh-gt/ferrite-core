@@ -5,18 +5,23 @@
 #include <opreturn/node.h>
 
 #include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <node/context.h>
 #include <node/ui_interface.h>
+#include <opreturn/log.h>
 #include <opreturn/names.h>
 #include <opreturn/record.h>
 #include <opreturn/registry.h>
 #include <tinyformat.h>
 #include <util/memory.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <util/translation.h>
 #include <validation.h>
+#include <warnings.h>
 
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -26,13 +31,22 @@ namespace {
 
 std::atomic<bool> g_gui_host{false};
 
+//! The index's noun at the start of a sentence.
+std::string CapitalizedNoun()
+{
+    std::string noun{RECORD_NOUN};
+    if (!noun.empty()) noun[0] = ToUpper(noun[0]);
+    return noun;
+}
+
 std::string HelpText(Option option)
 {
     switch (option) {
     case Option::INDEX:
-        return strprintf("Keep %s: every OP_RETURN output of the chain, for the FEXT tab. It works on pruned nodes and "
-                         "keeps outputs after their blocks are deleted, up to %s (default: 1; 0 with -disablewallet)",
-                         RECORD_NOUN, OptionName(Option::MAX_SIZE));
+        // The help is made after SetGuiHost, so it states the default of the program that prints it.
+        return strprintf("Keep %s: every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext. It works on "
+                         "pruned nodes and keeps outputs after their blocks are deleted, up to %s (default: %s)",
+                         RECORD_NOUN, OptionName(Option::MAX_SIZE), g_gui_host ? "1; 0 with -disablewallet" : "0");
     case Option::MAX_SIZE:
         return strprintf("Keep %s under <n> MiB by removing its oldest outputs: 0 for no limit, or from %d to %d "
                          "(default: on a pruned node the larger of the prune target and %u, and %u with manual "
@@ -47,23 +61,63 @@ std::string HelpText(Option option)
 }
 
 /**
- * The record's chain client: init calls it as it calls the wallet's, and it passes each call to the record. Without
- * a record it only reports, at verify(), why there is none.
+ * Sets the node's warning once the index has failed: a node program shows the index nowhere else, so an operator who
+ * does not read the log would not learn that the index stopped. The node shows it in the "warnings" field of
+ * getnetworkinfo, getblockchaininfo and getmininginfo, and ferrite-qt on its Overview page and in its debug window.
+ * The node keeps one such warning (SetMiscWarning): this one replaces an earlier one, a later one (the clock check,
+ * unknown new rules) replaces it, and a fork warning hides it in the RPC fields; it is not set again.
+ * Called by the index on the thread that changed its state, never under the index's lock; it waits for nothing.
+ */
+void WarnWhenFailed(interfaces::OpReturnRecord& record, std::atomic<bool>& warned)
+{
+    if (record.getStatus().state != State::FAILED || warned.exchange(true)) return;
+    SetMiscWarning(Untranslated(strprintf("%s has failed and is no longer updated.", CapitalizedNoun())));
+    uiInterface.NotifyAlertChanged();
+}
+
+/**
+ * The index's chain client: init calls it as it calls the wallet's, and it passes each call to the index. A client
+ * made for an option value that may not be set holds no index and only reports the error at verify().
  */
 class RecordClient final : public interfaces::ChainClient
 {
 public:
-    RecordClient(std::shared_ptr<Record> record, std::string error) : m_record(std::move(record)), m_error(std::move(error)) {}
+    //! A client whose verify() stops start-up with `error`.
+    explicit RecordClient(std::string error) : m_error(std::move(error)) {}
+
+    //! The client of `record`. In a program that is not the GUI host it sets the node's warning when the index fails.
+    RecordClient(std::shared_ptr<Record> record, const ArgsManager& args, bool gui_host)
+        : m_record(std::move(record)), m_args(&args), m_gui_host(gui_host)
+    {
+        if (m_gui_host) return;
+        // The index calls this on its own threads. A call can be running while init lets go of the client (letting
+        // go does not stop the index), so the function holds nothing of the client: the index it is given is the one
+        // that calls it, and the flag is shared. Once the client is gone, a later failure sets no warning.
+        interfaces::OpReturnRecord* const index = m_record.get();
+        std::shared_ptr<std::atomic<bool>> warned = std::make_shared<std::atomic<bool>>(false);
+        m_failure_handler = m_record->handleChanged([index, warned](const RecordChange&) { WarnWhenFailed(*index, *warned); });
+    }
 
     void registerRpcs() override {}
     bool verify() override
     {
-        if (m_error.empty()) return true;
-        return InitError(Untranslated(m_error));
+        if (!m_error.empty()) return InitError(Untranslated(m_error));
+        // The GUI's extension resolves the options of the GUI host with the tab's stored choices and hands them over
+        // after the node's base initialization. When it did not (its hook failed), they are resolved here, from the
+        // arguments alone, so that the program always starts with a decision.
+        if (m_gui_host && !m_record->HasStartOptions()) {
+            Options options;
+            std::string error;
+            if (!ResolveOptions(*m_args, StoredChoices{}, ReadNodeFacts(*m_args), /*gui_host=*/true, options, error)) {
+                return InitError(Untranslated(error));
+            }
+            m_record->setStartOptions(options);
+        }
+        return true;
     }
     bool load() override
     {
-        // A record that fails stops alone, never the node.
+        // An index that fails stops alone, never the node.
         if (m_record) m_record->load();
         return true;
     }
@@ -83,8 +137,33 @@ public:
 
 private:
     const std::shared_ptr<Record> m_record;
+    //! The node's arguments, which live as long as the process; null in a client without an index.
+    const ArgsManager* const m_args{nullptr};
+    const bool m_gui_host{false};
     const std::string m_error;
+    //! Declared after m_record, so that it is let go of first.
+    std::unique_ptr<interfaces::Handler> m_failure_handler;
 };
+
+//! Makes the index and its chain client as Construct describes. It throws only when the system fails it (no memory,
+//! a data directory that cannot be read); Construct catches that.
+void MakeClient(NodeContext& node, const ArgsManager& args)
+{
+    const bool gui_host = g_gui_host;
+    Options options;
+    if (!gui_host) {
+        std::string error;
+        if (!ResolveOptions(args, StoredChoices{}, ReadNodeFacts(args), /*gui_host=*/false, options, error)) {
+            node.chain_clients.push_back(MakeUnique<RecordClient>(std::move(error)));
+            return;
+        }
+        if (!options.record) return;
+    }
+    // In the GUI host `options` are placeholders until setStartOptions replaces them, before load() reads them.
+    auto record = std::make_shared<Record>(GetDataDir() / "indexes" / INDEX_DIR_NAME, options);
+    node.chain_clients.push_back(MakeUnique<RecordClient>(record, args, gui_host));
+    SetRecord(record);
+}
 
 } // namespace
 
@@ -92,7 +171,10 @@ void AddArgs(ArgsManager& args)
 {
     for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX}) {
         const std::string name{OptionName(option)};
-        args.AddArg(option == Option::MAX_SIZE ? name + "=<n>" : name, HelpText(option), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+        // Each text names the second spelling, which -help does not list, so that an operator who finds it in an older
+        // ferrite.conf can look it up.
+        const std::string help{HelpText(option) + strprintf(". %s is another name for it", OptionAlias(option))};
+        args.AddArg(option == Option::MAX_SIZE ? name + "=<n>" : name, help, ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
         args.AddArg(OptionAlias(option), "", ArgsManager::ALLOW_ANY, OptionsCategory::HIDDEN);
     }
 }
@@ -113,27 +195,21 @@ NodeFacts ReadNodeFacts(const ArgsManager& args)
     return facts;
 }
 
-bool Construct(NodeContext& node, const StoredChoices& stored)
+bool Construct(NodeContext& node)
 {
-    if (!node.args) return false;
     try {
-        const ArgsManager& args = *node.args;
-        const bool gui_host = g_gui_host;
-        const NodeFacts facts = ReadNodeFacts(args);
-        Options options;
-        std::string error;
-        if (!ResolveOptions(args, stored, facts, gui_host, options, error)) {
-            node.chain_clients.push_back(MakeUnique<RecordClient>(nullptr, std::move(error)));
+        if (node.args) {
+            MakeClient(node, *node.args);
             return true;
         }
-        if (!options.record && !gui_host) return true;
-        auto record = std::make_shared<Record>(GetDataDir() / "indexes" / INDEX_DIR_NAME, options);
-        node.chain_clients.push_back(MakeUnique<RecordClient>(record, ""));
-        SetRecord(record);
-        return true;
+    } catch (const std::exception& e) {
+        // The text is the system's (no memory, a data directory that cannot be read), never data of the chain or of a
+        // caller, so it is logged as it is: the one line of the index that carries a free text.
+        LogNotMade(e.what());
     } catch (...) {
-        return false;
+        // Nothing else is thrown here; start-up stops below all the same, rather than go on without the decision.
     }
+    return InitError(Untranslated(strprintf("%s could not be made.", CapitalizedNoun())));
 }
 
 } // namespace opreturn

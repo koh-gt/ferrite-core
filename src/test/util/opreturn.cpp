@@ -400,6 +400,8 @@ bool FakeRecord::waitForTip(int)
     return false;
 }
 
+void FakeRecord::setStartOptions(const Options&) {}
+
 void FakeRecord::setRecordEnabled(bool) {}
 
 void FakeRecord::requestRebuild() {}

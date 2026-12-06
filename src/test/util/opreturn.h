@@ -115,6 +115,7 @@ public:
     ReadResult findTransaction(const uint256& txid, TxKey& out, const VisibilityRef& visibility) override;
     ReadResult findHeightForTime(int64_t time, int32_t& out, const VisibilityRef& visibility) override;
     bool waitForTip(int timeout_ms) override;
+    void setStartOptions(const Options& options) override;
     void setRecordEnabled(bool enabled) override;
     void requestRebuild() override;
     std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const RecordChange&)> fn) override;

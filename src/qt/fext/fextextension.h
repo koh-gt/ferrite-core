@@ -17,11 +17,12 @@ class QSettings;
 QT_END_NAMESPACE
 
 /**
- * What ferrite-qt-fext adds to the GUI of ferrite-qt. For now that is the OP_RETURN record, which attachNode makes
- * for the node with the FEXT tab's stored choices, and the program's name, in the window title and in the usage line
- * of the command-line help; every other hook leaves the program as ferrite-qt is, and the Send page builds its
- * transaction with WalletModel::prepareTransaction, as ferrite-qt does. The record belongs to the node's chain
- * client, which init starts and stops; the extension holds no reference to it.
+ * What ferrite-qt-fext adds to the GUI of ferrite-qt. For now that is the start options of the OP_RETURN index,
+ * which attachNode works out with the FEXT tab's stored choices and hands to the index that init has made, and the
+ * program's name, in the window title and in the usage line of the command-line help; every other hook leaves the
+ * program as ferrite-qt is, and the Send page builds its transaction with WalletModel::prepareTransaction, as
+ * ferrite-qt does. The index belongs to the node's chain client, which init starts and stops; the extension holds no
+ * reference to it.
  *
  * No exception leaves a hook: each body runs inside a guard that catches every exception, writes one line to the
  * log and then gives what ferrite-qt would have: the bare wallet frame, the title or usage line it was given,

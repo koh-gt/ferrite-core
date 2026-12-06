@@ -9,6 +9,7 @@
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <interfaces/opreturn.h>
+#include <interfaces/wallet.h>
 #include <key.h>
 #include <key_io.h>
 #include <logging.h>
@@ -141,8 +142,9 @@ private:
     int m_thrown{0};
 };
 
-//! The extension of ferrite-qt-fext, with an attachNode that writes to stdout where GuiMain calls it and the stored
-//! choice for the record that it reads there, and then ends the program at once, so that the node is never started.
+//! The extension of ferrite-qt-fext, with an attachNode that writes to stdout where GuiMain calls it, the stored
+//! choice for the index that it reads there, and whether init has made the index and its chain client by then, and
+//! then ends the program at once, so that the node is never started.
 class AttachNodeReporter : public FextExtension
 {
 public:
@@ -154,10 +156,14 @@ public:
         const bool base_initialized{node.args == &gArgs && node.chain && node.wallet_client};
         const bool not_started{!node.scheduler && !node.mempool && !node.connman && !node.chainman};
         const opreturn::StoredChoices stored{ReadStoredChoices(QSettings{})};
-        std::printf("attachNode: %s, %s, %s\nthe stored choice for the record: %s\n", gui_thread ? "on the GUI thread" : "NOT on the GUI thread",
+        // Two chain clients: the wallet's first, then the index's.
+        const bool index_made{opreturn::GetRecord() && node.chain_clients.size() == 2 &&
+                              node.chain_clients.front().get() == node.wallet_client};
+        std::printf("attachNode: %s, %s, %s\nthe stored choice for the record: %s\nthe index: %s\n", gui_thread ? "on the GUI thread" : "NOT on the GUI thread",
             base_initialized ? "after the base initialization" : "NOT after the base initialization",
             not_started ? "before the node starts" : "NOT before the node starts",
-            !stored.record ? "none" : *stored.record ? "on" : "off");
+            !stored.record ? "none" : *stored.record ? "on" : "off",
+            index_made ? "made by init, with its client after the wallet's" : "NOT made by init");
         std::fflush(stdout);
         std::_Exit(EXIT_SUCCESS);
     }
@@ -476,17 +482,13 @@ CTransactionRef WalletTx(CWallet& wallet, const uint256& txid)
     return wtx ? wtx->tx : nullptr;
 }
 
-//! Sets the program up as its main does while it lives: the program is the record's GUI host, and the record's options
-//! are registered in `args`. The program is no longer the GUI host after. The options stay in `args`, as an
-//! ArgsManager cannot drop an option, so a scope on gArgs lives inside a testing setup, which clears gArgs as it ends.
+//! Sets the program up as its main does while it lives: the program is the index's GUI host. It is no longer the GUI
+//! host after. Made before a testing setup, so that SetupServerArgs registers the index's options with this program's
+//! help texts.
 class ProgramScope
 {
 public:
-    explicit ProgramScope(ArgsManager& args)
-    {
-        opreturn::SetGuiHost();
-        opreturn::AddArgs(args);
-    }
+    ProgramScope() { opreturn::SetGuiHost(); }
     ~ProgramScope() { opreturn::SetGuiHost(false); }
 };
 
@@ -520,10 +522,11 @@ private:
 };
 
 /**
- * A node as GuiMain gives it to the extension's attachNode, with arguments of its own: the record's options, registered
- * as the program's main registers them (or, in a program that is not the record's GUI host, only registered), and this
- * command line. The chain clients that the hook adds are driven as init drives them, and are flushed, stopped and let
- * go of when it ends, as Shutdown does.
+ * A node as GuiMain gives it to the extension's attachNode, with arguments of its own: the index's options, registered
+ * as SetupServerArgs registers them, and this command line, in the index's GUI host (or, with gui_host false, in a
+ * program that is not). As the node's base initialization does, it has made the index's chain client
+ * (opreturn::Construct) before the hook. The chain clients are driven as init drives them, and are flushed, stopped
+ * and let go of when it ends, as Shutdown does.
  */
 class HookNode
 {
@@ -544,6 +547,8 @@ public:
         assert(parsed);
         if (disable_wallet) m_args.ForceSetArg("-disablewallet", "1");
         node.args = &m_args;
+        const bool constructed{opreturn::Construct(node)};
+        assert(constructed);
     }
     ~HookNode()
     {
@@ -589,21 +594,13 @@ bool WaitFor(Condition condition)
     return condition();
 }
 
-//! The record's options as the help dialog shows them: for each, the texts of its two cells, its name and its help
-//! text on one line.
-std::vector<std::pair<QString, QString>> RecordOptionCells()
+//! The lines of the command-line help as the help dialog shows them, without the spaces around them. The dialog shows
+//! each option's name on a line and its text on the next.
+QStringList HelpLines()
 {
-    ArgsManager args;
-    opreturn::AddArgs(args);
-    std::vector<std::pair<QString, QString>> cells;
-    for (const QString& line : QString::fromStdString(args.GetHelpMessage()).split('\n')) {
-        if (line.startsWith("  -")) {
-            cells.emplace_back(line.trimmed(), QString{});
-        } else if (line.startsWith("   ") && !cells.empty()) {
-            cells.back().second += (cells.back().second.isEmpty() ? QString{} : QString{" "}) + line.trimmed();
-        }
-    }
-    return cells;
+    QStringList lines;
+    for (const QString& line : HelpText().split('\n')) lines << line.trimmed();
+    return lines;
 }
 } // namespace
 
@@ -639,94 +636,90 @@ void FextHookTests::cleanupTestCase()
 }
 
 //! The window title starts "Ferrite Core FEXT" and the usage line of the command-line help names ferrite-qt-fext,
-//! with any wallet current and with none; nothing else of the window, the help or the About box changes.
+//! with any wallet current and with none. Both programs' help holds the index's options; it differs only in the usage
+//! line and in the default that the help of -opreturnindex states. Nothing else of the window, the help or the About
+//! box changes.
 void FextHookTests::titleAndUsage()
 {
     if (SkipOnMacMinimal()) return;
-    // The program's main registers the record's options in gArgs; the test does so inside the fixture's testing
-    // setup, which clears gArgs as it ends.
+    // The help as each program shows it. SetupServerArgs registers the node's options in gArgs, inside a testing
+    // setup, which clears gArgs as it ends; in ferrite-qt-fext the program's main has made it the index's GUI host
+    // before.
+    QStringList plain_help;
     {
-        WalletFixture fixture(*this, {"w1", "w2"});
-
-        // As ferrite-qt shows them.
-        const QString plain_help{HelpText()};
-        const QString plain_about{AboutText()};
-        const QStringList plain_windows{WindowStates(*this, fixture)};
-        const QString plain{PACKAGE_NAME};
-        QCOMPARE(plain_windows, (QStringList{
-            Title(plain) + " | " + PLAIN_WINDOW,
-            Title(plain, "w1") + " | " + PLAIN_WINDOW,
-            Title(plain, "w2") + " | " + PLAIN_WINDOW,
-            Title(plain, "w1") + " | " + PLAIN_WINDOW,
-            Title(plain) + " | " + PLAIN_WINDOW,
-        }));
-
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        plain_help = HelpLines();
+    }
+    QStringList fext_help;
+    {
+        const ProgramScope program;
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
         FextExtension extension;
         ExtensionScope scope{&extension};
-
-        // The help differs in its usage line and in the record's options, which the program's main registers: each option
-        // is in the help once, with its help text, and every other line is ferrite-qt's.
-        const ProgramScope program{gArgs};
-        const QStringList help_lines{HelpText().split('\n')};
-        const QStringList plain_help_lines{plain_help.split('\n')};
-        const std::vector<std::pair<QString, QString>> options{RecordOptionCells()};
-        QCOMPARE(int(options.size()), 3);
-        std::vector<int> shown(options.size(), 0);
-        int usage{0};
-        int i{0};
-        int j{0};
-        while (i < help_lines.size()) {
-            if (j < plain_help_lines.size() && help_lines[i] == plain_help_lines[j]) {
-                ++i;
-                ++j;
-                continue;
-            }
-            const auto option = std::find_if(options.begin(), options.end(), [&](const std::pair<QString, QString>& cells) { return help_lines[i].trimmed() == cells.first; });
-            if (option != options.end()) {
-                QVERIFY(i + 1 < help_lines.size());
-                QCOMPARE(help_lines[i + 1].trimmed(), option->second);
-                ++shown[option - options.begin()];
-                i += 2;
-                continue;
-            }
-            QVERIFY(j < plain_help_lines.size());
-            QCOMPARE(plain_help_lines[j].trimmed(), QString{"Usage:  ferrite-qt [command-line options]"});
-            QCOMPARE(help_lines[i].trimmed(), QString{"Usage:  ferrite-qt-fext [command-line options]"});
-            ++usage;
-            ++i;
-            ++j;
-        }
-        QCOMPARE(j, plain_help_lines.size());
-        QCOMPARE(usage, 1);
-        QVERIFY(shown == std::vector<int>(options.size(), 1));
-        QCOMPARE(options[0].first, QString{"-opreturnindex"});
-        QCOMPARE(options[1].first, QString{"-opreturnmaxsize=<n>"});
-        QCOMPARE(options[2].first, QString{"-opreturnreindex"});
-        QCOMPARE(AboutText(), plain_about);
-
-        // Each title is ferrite-qt's with "FEXT" after the program's name, and the window is otherwise the same.
-        const QString fext{"Ferrite Core FEXT"};
-        QCOMPARE(WindowStates(*this, fixture), (QStringList{
-            Title(fext) + " | " + PLAIN_WINDOW,
-            Title(fext, "w1") + " | " + PLAIN_WINDOW,
-            Title(fext, "w2") + " | " + PLAIN_WINDOW,
-            Title(fext, "w1") + " | " + PLAIN_WINDOW,
-            Title(fext) + " | " + PLAIN_WINDOW,
-        }));
-
-        // Under -disablewallet the window has no wallet frame and no toolbar, as ferrite-qt's has not, and the title
-        // still names the program. The later tests have the wallet again whether or not these checks pass.
-        {
-            const WalletDisabled disabled;
-            BitcoinGUI& window{makeWindow()};
-            QCOMPARE(window.windowTitle(), Title(fext));
-            QCOMPARE(Describe(window), QString{"central widget: RPCConsole; exclusive group: &Overview, &Send, &Receive, &Transactions"});
-        }
+        fext_help = HelpLines();
     }
-    // So the test leaves none of the options registered, and the process can register them again (AddArg stops at a
-    // second registration of an option).
-    for (const char* name : {"-opreturnindex", "-opreturnmaxsize", "-opreturnreindex", "-fextindex", "-fextmaxsize", "-fextreindex"}) {
-        QVERIFY2(!gArgs.GetArgFlags(name), name);
+    QCOMPARE(fext_help.size(), plain_help.size());
+    int usage{0};
+    int index_default{0};
+    for (int i = 0; i < plain_help.size(); ++i) {
+        if (fext_help[i] == plain_help[i]) continue;
+        if (plain_help[i] == "Usage:  ferrite-qt [command-line options]") {
+            QCOMPARE(fext_help[i], QString{"Usage:  ferrite-qt-fext [command-line options]"});
+            ++usage;
+            continue;
+        }
+        // The text of -opreturnindex, which follows its name.
+        QVERIFY(i > 0);
+        QCOMPARE(plain_help[i - 1], QString{"-opreturnindex"});
+        const QString plain_end{" (default: 0). -fextindex is another name for it"};
+        QVERIFY2(plain_help[i].endsWith(plain_end), qPrintable(plain_help[i]));
+        QCOMPARE(fext_help[i], plain_help[i].left(plain_help[i].size() - plain_end.size()) +
+                                   " (default: 1; 0 with -disablewallet). -fextindex is another name for it");
+        ++index_default;
+    }
+    QCOMPARE(usage, 1);
+    QCOMPARE(index_default, 1);
+    // Each of the index's options is in the help once, under its first name only.
+    for (const QString& name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnreindex"}) {
+        QCOMPARE(int(plain_help.count(name)), 1);
+    }
+    for (const QString& line : plain_help) QVERIFY2(!line.startsWith("-fext"), qPrintable(line));
+
+    WalletFixture fixture(*this, {"w1", "w2"});
+
+    // As ferrite-qt shows them.
+    const QString plain_about{AboutText()};
+    const QStringList plain_windows{WindowStates(*this, fixture)};
+    const QString plain{PACKAGE_NAME};
+    QCOMPARE(plain_windows, (QStringList{
+        Title(plain) + " | " + PLAIN_WINDOW,
+        Title(plain, "w1") + " | " + PLAIN_WINDOW,
+        Title(plain, "w2") + " | " + PLAIN_WINDOW,
+        Title(plain, "w1") + " | " + PLAIN_WINDOW,
+        Title(plain) + " | " + PLAIN_WINDOW,
+    }));
+
+    FextExtension extension;
+    ExtensionScope scope{&extension};
+    QCOMPARE(AboutText(), plain_about);
+
+    // Each title is ferrite-qt's with "FEXT" after the program's name, and the window is otherwise the same.
+    const QString fext{"Ferrite Core FEXT"};
+    QCOMPARE(WindowStates(*this, fixture), (QStringList{
+        Title(fext) + " | " + PLAIN_WINDOW,
+        Title(fext, "w1") + " | " + PLAIN_WINDOW,
+        Title(fext, "w2") + " | " + PLAIN_WINDOW,
+        Title(fext, "w1") + " | " + PLAIN_WINDOW,
+        Title(fext) + " | " + PLAIN_WINDOW,
+    }));
+
+    // Under -disablewallet the window has no wallet frame and no toolbar, as ferrite-qt's has not, and the title
+    // still names the program. The later tests have the wallet again whether or not these checks pass.
+    {
+        const WalletDisabled disabled;
+        BitcoinGUI& window{makeWindow()};
+        QCOMPARE(window.windowTitle(), Title(fext));
+        QCOMPARE(Describe(window), QString{"central widget: RPCConsole; exclusive group: &Overview, &Send, &Receive, &Transactions"});
     }
 }
 
@@ -910,9 +903,10 @@ void FextHookTests::throwingHooks()
     }
 }
 
-//! GuiMain, run as a program of its own with a data directory of its own, calls the extension's attachNode on the GUI
-//! thread once the node's base initialization has succeeded and before it starts the node. It has made the options
-//! model by then, so with -resetguisettings the choice that the FEXT tab stored is gone when attachNode reads it.
+//! GuiMain, run as a program of its own with a data directory of its own and as the index's GUI host, calls the
+//! extension's attachNode on the GUI thread once the node's base initialization has succeeded and before it starts the
+//! node. By then init has made the index and its chain client, after the wallet's, and GuiMain has made the options
+//! model, so with -resetguisettings the choice that the FEXT tab stored is gone when attachNode reads it.
 void FextHookTests::attachNodeCall()
 {
     if (SkipOnMacMinimal()) return;
@@ -950,43 +944,60 @@ void FextHookTests::attachNodeCall()
         const QString output{QString::fromLocal8Bit(program.readAllStandardOutput()).trimmed()};
         QVERIFY2(finished, qPrintable("the program did not end; it wrote: " + output));
         QCOMPARE(program.exitStatus(), QProcess::NormalExit);
-        QCOMPARE(output, "attachNode: on the GUI thread, after the base initialization, before the node starts\nthe stored choice for the record: " + c.read);
+        QCOMPARE(output, "attachNode: on the GUI thread, after the base initialization, before the node starts\nthe stored choice for the record: " + c.read +
+                             "\nthe index: made by init, with its client after the wallet's");
         QCOMPARE(program.exitCode(), EXIT_SUCCESS);
     }
 }
 
-//! The program's main registers the record's options before GuiMain parses the arguments, and makes the program the
-//! record's GUI host. The help shows the options under their first names only; the second names work as the first.
+//! SetupServerArgs registers the index's options in every program; in ferrite-qt-fext, whose main makes it the index's
+//! GUI host first, the help of -opreturnindex states that program's default. The help lists the options under their
+//! first names only, each text naming the second name, which works as the first. As the GUI host the program gets the
+//! index's client from init also while the index is off.
 void FextHookTests::optionsRegistered()
 {
-    // A data directory of the test's own for the record that the last check makes.
-    const BasicTestingSetup setup{CBaseChainParams::REGTEST};
-    ArgsManager args;
-    const ProgramScope program{args};
-    const std::string help{args.GetHelpMessage()};
-    for (const char* name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnreindex"}) {
-        QVERIFY2(help.find(std::string{"\n  "} + name + "\n") != std::string::npos, name);
+    for (const bool gui_host : {false, true}) {
+        // ferrite-qt-fext's main makes the program the GUI host before GuiMain; ferrite-qt's does not.
+        std::unique_ptr<const ProgramScope> program;
+        if (gui_host) program = std::make_unique<const ProgramScope>();
+        // SetupServerArgs registers the node's options in gArgs, and the setup gives the index a data directory of
+        // the test's own.
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        const std::string help{gArgs.GetHelpMessage()};
+        for (const char* name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnreindex"}) {
+            QVERIFY2(help.find(std::string{"\n  "} + name + "\n") != std::string::npos, name);
+        }
+        for (const char* name : {"-fextindex", "-fextmaxsize", "-fextreindex"}) {
+            QVERIFY2(help.find(std::string{"\n  "} + name) == std::string::npos, name);
+        }
+        // The help of -opreturnindex ends with the program's default and the option's second name.
+        const size_t begin{help.find("\n  -opreturnindex\n")};
+        QVERIFY(begin != std::string::npos);
+        const QString index_help{QString::fromStdString(help.substr(begin, help.find("\n\n", begin + 1) - begin)).simplified()};
+        QVERIFY2(index_help.endsWith(QString{gui_host ? "(default: 1; 0 with -disablewallet)" : "(default: 0)"} + ". -fextindex is another name for it"),
+                 qPrintable(index_help));
+
+        const char* argv[]{"ferrite-qt-fext", "-opreturnindex=0", "-fextmaxsize=2048", "-noopreturnreindex", "-nofextreindex"};
+        std::string error;
+        QVERIFY2(gArgs.ParseParameters(5, argv, error), error.c_str());
+        // A second name works as the first.
+        QVERIFY(gArgs.IsArgSet(opreturn::OptionAlias(opreturn::Option::MAX_SIZE)));
+        // The GUI host gets the index's client also while the index is off; another program gets nothing then.
+        NodeContext node;
+        node.args = &gArgs;
+        QVERIFY(opreturn::Construct(node));
+        QCOMPARE(int(node.chain_clients.size()), gui_host ? 1 : 0);
+        QCOMPARE(bool(opreturn::GetRecord()), gui_host);
+        for (const auto& client : node.chain_clients) client->stop();
+        node.chain_clients.clear();
+        QVERIFY(!opreturn::GetRecord());
     }
-    QVERIFY(help.find("-fext") == std::string::npos);
-    const char* argv[]{"ferrite-qt-fext", "-opreturnindex=0", "-fextmaxsize=2048", "-noopreturnreindex", "-nofextreindex"};
-    std::string error;
-    QVERIFY2(args.ParseParameters(5, argv, error), error.c_str());
-    QVERIFY(args.IsArgSet("-fextmaxsize"));
-    // As the GUI host, the program gets the record's client also while the record is off.
-    NodeContext node;
-    node.args = &args;
-    QVERIFY(opreturn::Construct(node, {}));
-    QCOMPARE(int(node.chain_clients.size()), 1);
-    QVERIFY(opreturn::GetRecord());
-    for (const auto& client : node.chain_clients) client->stop();
-    node.chain_clients.clear();
-    QVERIFY(!opreturn::GetRecord());
 }
 
-//! At the hook after the node's base initialization the extension makes the record with the options the user set and,
-//! where none is set, the choices the FEXT tab stored. A stored choice of another type counts as none; a stored size
-//! limit that may not be set is ignored with a line in the log; an option value that may not be set stops start-up at
-//! verify().
+//! At the hook after the node's base initialization the extension hands the index that init made the options the user
+//! set and, where none is set, the choices the FEXT tab stored. A stored choice of another type counts as none; a
+//! stored size limit that may not be set is ignored with a line in the log; an option value that may not be set stops
+//! start-up at verify(), and the index is never loaded.
 void FextHookTests::resolveAtH2()
 {
     TestChain100Setup test;
@@ -1025,8 +1036,8 @@ void FextHookTests::resolveAtH2()
              {{}, none, QVariant{2048}, true, 0, 0},
          }) {
         const StoredChoicesScope stored{c.record, c.max_size};
-        HookNode host{c.command_line};
         LogCapture log;
+        HookNode host{c.command_line};
         extension.attachNode(host.node);
         QCOMPARE(int(host.node.chain_clients.size()), 1);
         QVERIFY(host.Start());
@@ -1054,7 +1065,8 @@ void FextHookTests::resolveAtH2()
         QVERIFY(!choices.record && !choices.max_size_mib);
     }
 
-    // A value that may not be set stops start-up, with the error, and there is no record, also while the record is off.
+    // A value that may not be set stops start-up, with the error, also while the index is off; the index is never
+    // loaded.
     for (const auto& c : std::vector<std::pair<std::vector<std::string>, std::string>>{
              {{"-opreturnmaxsize=50"}, "-opreturnmaxsize must be 0 (no limit) or from 100 to 4194304 MiB"},
              {{"-opreturnindex=0", "-opreturnmaxsize=50"}, "-opreturnmaxsize must be 0 (no limit) or from 100 to 4194304 MiB"},
@@ -1066,7 +1078,8 @@ void FextHookTests::resolveAtH2()
         extension.attachNode(host.node);
         QCOMPARE(int(host.node.chain_clients.size()), 1);
         QVERIFY(!host.Start());
-        QVERIFY(!opreturn::GetRecord());
+        QVERIFY(opreturn::GetRecord());
+        QVERIFY(opreturn::GetRecord()->getStatus().state == opreturn::State::OFF);
         QCOMPARE(log.count("Error: " + c.second + "\n"), 1);
     }
 }
@@ -1092,8 +1105,8 @@ void FextHookTests::noTabWithoutWallet()
     QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
 }
 
-//! A window made with the extension and never given the node has no record, and stays ferrite-qt's; when the hook
-//! cannot make the record, the program goes on without one, and the log says so.
+//! A window made with the extension and never given the node has no index, and stays ferrite-qt's; when the hook finds
+//! no index, the program goes on without one, and the log says so.
 void FextHookTests::pageWithoutRecord()
 {
     if (SkipOnMacMinimal()) return;
@@ -1104,7 +1117,7 @@ void FextHookTests::pageWithoutRecord()
     BitcoinGUI& window{makeWindow()};
     QCOMPARE(Describe(window), PLAIN_WINDOW);
     QVERIFY(!opreturn::GetRecord());
-    // The node's base initialization gave no arguments: the record cannot be made.
+    // The node's base initialization gave no arguments, so init made no index.
     NodeContext node;
     LogCapture log;
     extension.attachNode(node);
@@ -1115,8 +1128,8 @@ void FextHookTests::pageWithoutRecord()
     QCOMPARE(Describe(window), PLAIN_WINDOW);
 }
 
-//! The record that the hook makes belongs to the node's chain client, not to the extension: when the extension goes
-//! without aboutToQuit, as on GuiMain's early exits, the record runs on, and init's shutdown stops it through its
+//! The index that init makes belongs to the node's chain client, not to the extension: when the extension goes
+//! without aboutToQuit, as on GuiMain's early exits, the index runs on, and init's shutdown stops it through its
 //! client.
 void FextHookTests::destroyWithoutAboutToQuit()
 {
@@ -1150,31 +1163,33 @@ void FextHookTests::destroyWithoutAboutToQuit()
     QVERIFY(weak.expired());
 }
 
-//! As the record's GUI host the program gets the record's client also while the record is off, so that the tab can
-//! switch it on; a program that is not the GUI host would get nothing at that hook while the record is off.
+//! As the index's GUI host the program gets the index's client from init also while the index is off, so that the tab
+//! can switch it on, and its hook hands that index the options; a program that is not the GUI host gets nothing while
+//! the index is off, and the index with its client when the option is set.
 void FextHookTests::recordConstructedForGuiHost()
 {
     TestChain100Setup test;
     FextExtension extension;
     {
         HookNode host{{"-opreturnindex=0"}};
-        extension.attachNode(host.node);
         QCOMPARE(int(host.node.chain_clients.size()), 1);
-        QVERIFY(host.Start());
         const std::shared_ptr<interfaces::OpReturnRecord> record{opreturn::GetRecord()};
         QVERIFY(record);
+        QCOMPARE(int(record->getStatus().explicit_options), 0);
+        extension.attachNode(host.node);
+        QCOMPARE(int(host.node.chain_clients.size()), 1);
+        QCOMPARE(int(record->getStatus().explicit_options), int(opreturn::EXPLICIT_RECORD));
+        QVERIFY(host.Start());
         QVERIFY(record->getStatus().state == opreturn::State::OFF);
         record->setRecordEnabled(true);
         QVERIFY(WaitFor([&] { return Kept(record); }));
     }
     {
         HookNode host{{"-opreturnindex=0"}, /*gui_host=*/false};
-        extension.attachNode(host.node);
         QVERIFY(host.node.chain_clients.empty());
         QVERIFY(!opreturn::GetRecord());
     }
     HookNode host{{"-opreturnindex=1"}, /*gui_host=*/false};
-    extension.attachNode(host.node);
     QCOMPARE(int(host.node.chain_clients.size()), 1);
     QVERIFY(host.Start());
     QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
@@ -1261,5 +1276,7 @@ int GuiMainReportingAttachNode(int argc, char* argv[], const char* settings_dir)
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QString::fromLocal8Bit(settings_dir));
     static AttachNodeReporter reporter;
     g_gui_extension = &reporter;
+    // As ferrite-qt-fext's main.
+    opreturn::SetGuiHost();
     return GuiMain(argc, argv);
 }

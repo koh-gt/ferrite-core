@@ -821,15 +821,21 @@ void Record::Unregister()
 
 void Record::load()
 {
+    Options options;
+    {
+        LOCK(m_mutex);
+        m_options_fixed = true;
+        options = m_options;
+    }
     ConnectNodeState();
-    if (!m_options.record) {
+    if (!options.record) {
         LOCK(m_mutex);
         SetState(State::OFF);
         m_loaded = true;
         return;
     }
     try {
-        const bool opened = Open(m_options.reindex);
+        const bool opened = Open(options.reindex);
         LOCK(m_mutex);
         m_loaded = true;
         if (!opened || m_state == State::FAILED || m_stopping) return;
@@ -1759,6 +1765,21 @@ void Record::start()
         m_change.kinds |= RecordChange::STATUS;
     }
     m_tip_cv.notify_all();
+}
+
+void Record::setStartOptions(const Options& options)
+{
+    LOCK(m_mutex);
+    if (m_options_fixed || m_stopping) return;
+    m_options = options;
+    m_start_options_given = true;
+    m_status.explicit_options = options.explicit_options;
+}
+
+bool Record::HasStartOptions() const
+{
+    LOCK(m_mutex);
+    return m_start_options_given;
 }
 
 void Record::setRecordEnabled(bool enabled)

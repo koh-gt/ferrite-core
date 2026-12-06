@@ -30,11 +30,10 @@ static FextExtension g_fext_extension;
 int main(int argc, char* argv[])
 {
     g_gui_extension = &g_fext_extension;
-    // The program shows the OP_RETURN record. It is the record's GUI host, so that the record is kept by default, and
-    // the record's options are registered before GuiMain parses the arguments, so that the command line, the settings
-    // file and ferrite.conf can set them and -help shows them.
+    // The program shows the OP_RETURN index in its FEXT tab: it is the index's GUI host, so that the index is kept by
+    // default and its chain client is made also while it is off. Set before GuiMain registers the node's options,
+    // so that -help states this program's default.
     opreturn::SetGuiHost();
-    opreturn::AddArgs(gArgs);
     Q_INIT_RESOURCE(fext);
     return GuiMain(argc, argv);
 }

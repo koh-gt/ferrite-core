@@ -12,7 +12,8 @@
 /**
  * The only way the OP_RETURN record writes to the debug log. A line is the record's prefix, the fixed text of an
  * event, and arguments that are numbers or names from fixed tables. So no script byte, address or other value a
- * stranger can choose, and nothing a caller typed, reaches the log.
+ * stranger can choose, and nothing a caller typed, reaches the log. (One line, LogNotMade, carries the text of a
+ * system error instead.)
  */
 namespace opreturn {
 
@@ -63,6 +64,11 @@ std::string FormatLogLine(LogEvent event, int64_t a = 0, int64_t b = 0, int64_t 
 
 //! Writes the line of an event to the debug log.
 void Log(LogEvent event, int64_t a = 0, int64_t b = 0, int64_t c = 0);
+
+//! Writes why the record could not be made at start-up. This is the one line that carries a free text, so
+//! `system_text` must be the system's own words (the what() of an exception: no memory, a data directory that
+//! cannot be read), never data of the chain or of a caller.
+void LogNotMade(const std::string& system_text);
 
 } // namespace opreturn
 

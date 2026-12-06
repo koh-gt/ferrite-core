@@ -2,19 +2,21 @@
 # Copyright (c) 2026 The Ferrite Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test the OP_RETURN index of the node program that keeps one.
+"""Test the OP_RETURN index of a node program.
 
-The test runs when the node program is ferrite-qt-fext, which keeps the index
-by default while it has a wallet, and requires its help to name
--opreturnindex. It checks the index through the lines it writes to the debug
-log, one for each state it enters and, with -debug=bench, one for each block
-it writes, with the block's height and its number of OP_RETURN outputs.
+ferrite-qt-fext keeps the index by default while it has a wallet; ferrited and
+ferrite-qt keep it when -opreturnindex is set, which the test then sets in
+ferrite.conf, as an operator would. The test checks the index through the
+lines it writes to the debug log, one for each state it enters and, with
+-debug=bench, one for each block it writes, with the block's height and its
+number of OP_RETURN outputs.
 
 It mines blocks with OP_RETURN outputs, replaces one of them in a
 reorganisation, kills the node and starts it again, deletes the index at start
-and builds it again, and checks the index's options in ferrite.conf and on the
-command line, under both of their names, and without a wallet. The index never
-fails, and no RPC call names it.
+and builds it again, checks the index's options in ferrite.conf and on the
+command line, under both of their names, without a wallet, and the default the
+program's help states, and restarts the node with -reindex-chainstate, with
+-reindex and with pruning. The index never fails, and no RPC call names it.
 """
 
 import os
@@ -22,9 +24,14 @@ import re
 import subprocess
 import time
 
-from test_framework.test_framework import BitcoinTestFramework, SkipTest
-from test_framework.util import assert_equal
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import append_config, assert_equal, get_datadir_path
 
+# The index's names, as src/opreturn/names.h spells them.
+INDEX_OPTION = 'opreturnindex'
+INDEX_ALIAS = 'fextindex'
+REINDEX_OPTION = 'opreturnreindex'
+INDEX_DIR = os.path.join('indexes', 'opreturn')
 BLOCK_LINE = re.compile(r'OP_RETURN index: block (\d+), (\d+) rows, \d+ us')
 RUNNING_LINE = re.compile(r'OP_RETURN index: state (RUNNING|BACKFILLING)$', re.MULTILINE)
 FAILED_LINE = 'OP_RETURN index: state FAILED'
@@ -33,16 +40,18 @@ WIPE_LINE = re.compile(r'Wiping LevelDB in .*[/\\]indexes[/\\]opreturn$', re.MUL
 
 
 def is_fext_program(binary):
-    """Whether the node program is ferrite-qt-fext, the one program that keeps an OP_RETURN index."""
+    """Whether the node program is ferrite-qt-fext, which keeps the OP_RETURN index by default."""
     return os.path.basename(binary).startswith('ferrite-qt-fext')
 
 
-def names_index_option(binary):
-    """Whether a node program's help names the OP_RETURN index's option."""
+def index_option_help(binary):
+    """The help of the index's option in a node program's help, on one line."""
     result = subprocess.run([binary, '-help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     if result.returncode != 0:
         raise AssertionError('{} -help failed: {}'.format(binary, result.stderr.decode(errors='replace')))
-    return b'\n  -opreturnindex\n' in result.stdout
+    text = result.stdout.decode()
+    begin = text.index('\n  -{}\n'.format(INDEX_OPTION))
+    return ' '.join(text[begin:text.index('\n\n', begin + 1)].split())
 
 
 class OpReturnIndexTest(BitcoinTestFramework):
@@ -51,8 +60,12 @@ class OpReturnIndexTest(BitcoinTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
-        if not is_fext_program(self.options.bitcoind):
-            raise SkipTest("the node program is not ferrite-qt-fext, so it keeps no OP_RETURN index")
+
+    def setup_chain(self):
+        super().setup_chain()
+        # The lines of ferrite.conf that keep the index on: none where it is on by default.
+        self.on_conf = [] if is_fext_program(self.options.bitcoind) else ['{}=1'.format(INDEX_OPTION)]
+        append_config(get_datadir_path(self.options.tmpdir, 0), self.on_conf)
 
     def debug_log(self):
         with open(os.path.join(self.nodes[0].datadir, self.chain, 'debug.log'), encoding='utf-8') as f:
@@ -84,7 +97,7 @@ class OpReturnIndexTest(BitcoinTestFramework):
         return position
 
     def set_conf(self, lines):
-        """Replaces the lines this test added to the node's ferrite.conf."""
+        """Replaces the lines of the index's options in the node's ferrite.conf."""
         path = os.path.join(self.nodes[0].datadir, 'ferrite.conf')
         with open(path, encoding='utf-8') as f:
             kept = [line for line in f.read().splitlines() if not line.startswith(('opreturn', 'fext'))]
@@ -116,9 +129,13 @@ class OpReturnIndexTest(BitcoinTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        assert names_index_option(self.options.bitcoind)
+        gui_host = is_fext_program(self.options.bitcoind)
 
-        self.log.info("The index is on by default, and writes every block it is told of")
+        self.log.info("The program's help states its default and the option's second name")
+        default = '(default: 1; 0 with -disablewallet)' if gui_host else '(default: 0)'
+        assert index_option_help(self.options.bitcoind).endswith('{}. -{} is another name for it'.format(default, INDEX_ALIAS))
+
+        self.log.info("The index is on, by default in ferrite-qt-fext and by its option elsewhere, and writes every block it is told of")
         self.wait_until(lambda: RUNNING_LINE.search(self.debug_log()) is not None)
         position = len(self.debug_log())
         height = node.getblockcount()
@@ -154,7 +171,7 @@ class OpReturnIndexTest(BitcoinTestFramework):
         self.check_on(position)
 
         self.log.info("-opreturnreindex deletes the index at start and builds it again from the blocks that connect")
-        index_dir = os.path.join(node.datadir, self.chain, 'indexes', 'opreturn')
+        index_dir = os.path.join(node.datadir, self.chain, INDEX_DIR)
         # When LevelDB opens a database it keeps a file named LOG in the database's directory, and it deletes that file
         # with the database: one that the test leaves there stays after a restart and is gone once the index is deleted.
         marker = os.path.join(index_dir, 'LOG')
@@ -166,7 +183,7 @@ class OpReturnIndexTest(BitcoinTestFramework):
         self.check_on(position)
         assert WIPE_LINE.search(self.log_since(position)) is None
         assert os.path.exists(marker)
-        position = self.restart(['-opreturnreindex'])
+        position = self.restart(['-{}'.format(REINDEX_OPTION)])
         self.check_on(position)
         assert WIPE_LINE.search(self.log_since(position)) is not None
         assert not os.path.exists(marker)
@@ -174,18 +191,31 @@ class OpReturnIndexTest(BitcoinTestFramework):
         assert not os.path.exists(os.path.join(node.datadir, self.chain, 'indexes', 'fext'))
 
         self.log.info("ferrite.conf can switch the index off, under either name of its option")
-        for line in ['opreturnindex=0', 'fextindex=0']:
-            self.set_conf([line])
+        for name in [INDEX_OPTION, INDEX_ALIAS]:
+            self.set_conf(['{}=0'.format(name)])
             self.check_off(self.restart())
         self.log.info("... and an option on the command line wins over ferrite.conf")
-        self.set_conf(['opreturnindex=0'])
-        self.check_on(self.restart(['-opreturnindex=1']))
+        self.set_conf(['{}=0'.format(INDEX_OPTION)])
+        self.check_on(self.restart(['-{}=1'.format(INDEX_OPTION)]))
         self.set_conf([])
+        if gui_host:
+            self.log.info("Without a wallet the index is off by default")
+            self.check_off(self.restart(['-disablewallet']))
+        else:
+            self.log.info("Without its option the index is off")
+            self.check_off(self.restart())
+        self.log.info("With its option the index is on also without a wallet")
+        self.check_on(self.restart(['-disablewallet', '-{}=1'.format(INDEX_OPTION)]), message=False)
+        self.set_conf(self.on_conf)
+        self.check_on(self.restart())
 
-        self.log.info("Without a wallet the index is off, unless its option is set")
-        self.check_off(self.restart(['-disablewallet']))
-        self.check_on(self.restart(['-disablewallet', '-opreturnindex=1']), message=False)
-        self.restart()
+        self.log.info("The index runs on when the node rebuilds its chain state or its block index, and when it prunes")
+        # The block filter index, on by default, does not allow pruning.
+        for args in [['-reindex-chainstate'], ['-reindex'], ['-prune=550', '-blockfilterindex=0', '-peerblockfilters=0']]:
+            height = node.getblockcount()
+            position = self.restart(args)
+            self.wait_until(lambda: node.getblockcount() == height)
+            self.check_on(position)
 
         self.log.info("No RPC call names the index, it never failed, and only -opreturnreindex deleted it")
         assert 'opreturn' not in node.help().lower()

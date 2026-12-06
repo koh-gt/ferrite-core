@@ -33,6 +33,7 @@
 #include <netbase.h>
 #include <node/context.h>
 #include <node/ui_interface.h>
+#include <opreturn/node.h> // The OP_RETURN index; all of its code is in src/opreturn/
 #include <policy/feerate.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
@@ -443,6 +444,8 @@ void SetupServerArgs(NodeContext& node)
                  strprintf("Maintain an index of compact filters by block (default: %s, values: %s).", DEFAULT_BLOCKFILTERINDEX, ListBlockFilterTypes()) +
                  " If <type> is not supplied or if <type> = 1, indexes for all known types are enabled.",
                  ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    // The OP_RETURN index's options, beside the other indexes' (src/opreturn/node.h).
+    opreturn::AddArgs(argsman);
 
     argsman.AddArg("-addnode=<ip>", "Add a node to connect to and attempt to keep the connection open (see the `addnode` RPC command help for more info). This option can be specified multiple times to add multiple nodes.", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-asmap=<file>", strprintf("Specify asn mapping used for bucketing of the peers (default: %s). Relative paths will be prefixed by the net-specific datadir location.", DEFAULT_ASMAP_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1325,7 +1328,9 @@ bool AppInitInterfaces(NodeContext& node)
     // the interfaces, it doesn't load wallet data. Wallets actually get loaded
     // when load() and start() interface methods are called below.
     g_wallet_init_interface.Construct(node);
-    return true;
+    // The OP_RETURN index's chain client, after the wallet's. It makes nothing while the index is off (the default
+    // except in ferrite-qt-fext), and returns false only after showing an error (src/opreturn/node.h).
+    return opreturn::Construct(node);
 }
 
 bool AppInitMain(const util::Ref& context, NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)

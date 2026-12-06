@@ -26,6 +26,10 @@ namespace interfaces {
 class Handler;
 } // namespace interfaces
 
+namespace opreturn {
+struct Options;
+} // namespace opreturn
+
 /**
  * What the OP_RETURN record offers its readers: its state, the snapshot of what a reader may see, and reads of its
  * rows, scripts, transactions and blocks. The value types are plain structures.
@@ -314,6 +318,16 @@ public:
      * lock; never a validation callback.
      */
     virtual bool waitForTip(int timeout_ms) = 0;
+
+    /**
+     * For the program that shows the record in a GUI (opreturn::SetGuiHost): the options the record starts with, which
+     * the GUI works out from the node's arguments and the choices its tab stored (opreturn::ResolveOptions). Called
+     * after the node's base initialization has made the record and before init calls its chain client's verify(),
+     * which otherwise works them out from the arguments alone. A second call replaces them; from the start of init's
+     * load() on, and once the record stops, a call does nothing. Another program must not call it (nothing there
+     * does). Any thread; never waits.
+     */
+    virtual void setStartOptions(const opreturn::Options& options) = 0;
 
     //! For a program that shows the record in a GUI. Any thread; never waits: the record's worker does the work.
     //! Switching off stops the record and keeps its files; switching on opens them again. Asked while the worker

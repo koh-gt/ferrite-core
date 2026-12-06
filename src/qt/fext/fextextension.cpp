@@ -4,13 +4,18 @@
 
 #include <qt/fext/fextextension.h>
 
+#include <interfaces/opreturn.h>
 #include <logging.h>
+#include <node/context.h>
 #include <opreturn/names.h>
 #include <opreturn/node.h>
+#include <opreturn/registry.h>
 #include <qt/walletframe.h>
 #include <qt/walletmodel.h>
 
 #include <limits>
+#include <memory>
+#include <string>
 
 #include <QSettings>
 #include <QString>
@@ -105,11 +110,21 @@ opreturn::StoredChoices FextExtension::ReadStoredChoices(const QSettings& settin
 void FextExtension::attachNode(NodeContext& node)
 {
     guarded(Hook::ATTACH_NODE, [&node] {
-        // The record and its chain client, with the tab's stored choices under the options set explicitly. A value of
-        // an option that may not be set stops start-up at the client's verify(), which init calls next.
-        if (!opreturn::Construct(node, ReadStoredChoices(QSettings{}))) {
+        // The node's base initialization has made the index (opreturn::Construct, from init), unless that failed. It
+        // starts with the options set explicitly and, where none is set, the tab's stored choices.
+        const std::shared_ptr<interfaces::OpReturnRecord> record{opreturn::GetRecord()};
+        if (!record || !node.args) {
             LogPrintf("FEXT: %s could not be made\n", opreturn::RECORD_NOUN);
+            return;
         }
+        opreturn::Options options;
+        std::string error;
+        if (opreturn::ResolveOptions(*node.args, ReadStoredChoices(QSettings{}), opreturn::ReadNodeFacts(*node.args),
+                                     /*gui_host=*/true, options, error)) {
+            record->setStartOptions(options);
+        }
+        // Otherwise an option has a value that may not be set: the index's chain client works the options out from
+        // the arguments at verify(), which init calls next, and stops start-up with the error.
     });
 }
 

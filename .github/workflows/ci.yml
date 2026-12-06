@@ -66,7 +66,7 @@ jobs:
             mweb_p2p_mutated_block_submitblock.py mweb_p2p_mutated_block_unlinked_dup.py \
             mweb_p2p_mutated_compactblock.py mweb_pegout_all.py mweb_pre_activation_hogex_marker.py \
             mweb_reorg.py mweb_wallet_basic.py mweb_weight.py mweb_wtxid_recentrejects.py \
-            feature_fext_plain_programs.py feature_fext_record.py feature_generated_config.py mempool_datacarrier.py \
+            feature_generated_config.py feature_opreturn_index.py feature_opreturn_off.py mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
             rpc_misc.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
@@ -119,9 +119,11 @@ jobs:
         run: contrib/devtools/fext-symbol-check.sh
 
       - name: Help of the two GUI programs
-        # ferrite-qt-fext prints the help of ferrite-qt with its own name in the usage line and with the options of the
-        # OP_RETURN index, each once. Without those options' lines (an option's name, its text and the empty line
-        # after it) the two are the same, so no other option differs, and the index's second names are not shown.
+        # Both programs list the options of the OP_RETURN index, each once, and name their second names only in the
+        # texts of the first. ferrite-qt prints them exactly as contrib/devtools/fext-help-lines.txt holds them (as
+        # ferrited does). ferrite-qt-fext prints the help of ferrite-qt with its own name in the usage line and with
+        # the default of -opreturnindex that it has as the index's GUI host: with those two put back, and each
+        # option's text on one line, the two are the same, so no other line differs.
         env:
           QT_QPA_PLATFORM: minimal
         run: |
@@ -129,12 +131,35 @@ jobs:
           src/qt/ferrite-qt-fext -help > ferrite-qt-fext.help
           grep -x 'Usage:  ferrite-qt \[command-line options\] *' ferrite-qt.help
           grep -x 'Usage:  ferrite-qt-fext \[command-line options\] *' ferrite-qt-fext.help
-          for option in -opreturnindex '-opreturnmaxsize=<n>' -opreturnreindex; do
-            test "$(grep -c -x -F -e "  $option" ferrite-qt-fext.help)" = 1
+          for help in ferrite-qt.help ferrite-qt-fext.help; do
+            for option in -opreturnindex '-opreturnmaxsize=<n>' -opreturnreindex; do
+              test "$(grep -c -x -F -e "  $option" "$help")" = 1
+            done
+            test "$(grep -c -E '^  -fext' "$help")" = 0
           done
-          awk '/^  -opreturn(index|maxsize=<n>|reindex)$/ { skip = 1 } !skip { print } skip && /^$/ { skip = 0 }' \
-            ferrite-qt-fext.help > ferrite-qt-fext-without-index.help
-          diff ferrite-qt.help <(sed 's/^Usage:  ferrite-qt-fext /Usage:  ferrite-qt /' ferrite-qt-fext-without-index.help)
+          python3 -I - ferrite-qt.help ferrite-qt-fext.help contrib/devtools/fext-help-lines.txt <<'EOF'
+          import sys
+
+          def paragraphs(text):
+              """The help with each option's name and text on one line."""
+              lines = []
+              for line in text.split('\n'):
+                  if line.startswith('       ') and lines:
+                      lines[-1] += ' ' + line.strip()
+                  else:
+                      lines.append(line.rstrip())
+              return lines
+
+          plain_text, fext_text, committed = (open(path, encoding='utf-8').read() for path in sys.argv[1:4])
+          if plain_text.count(committed) != 1:
+              sys.exit('ferrite-qt does not print the lines of fext-help-lines.txt once')
+          plain, fext = paragraphs(plain_text), paragraphs(fext_text)
+          expected = [p.replace('Usage:  ferrite-qt ', 'Usage:  ferrite-qt-fext ') if p.startswith('Usage:') else
+                      p.replace('(default: 0).', '(default: 1; 0 with -disablewallet).') if p.startswith('  -opreturnindex ') else
+                      p for p in plain]
+          if fext != expected or sum(e != p for e, p in zip(expected, plain)) != 2:
+              sys.exit('the help of ferrite-qt-fext differs from the help of ferrite-qt in more than its usage line and its default')
+          EOF
 
       - name: Lints of the OP_RETURN record and the FEXT GUI
         # The isolation lint also checks the files and lines that the record and the FEXT GUI change, given the range
@@ -162,10 +187,10 @@ jobs:
         # passes with the OP_RETURN index on. A test that expects an error or a warning at start-up cannot run here,
         # as the GUI shows them in a box that waits for a click. Two such tests are left out, and the step fails if the
         # list holds any other: feature_generated_config.py, whose start-up warning about a section of ferrite.conf is
-        # part of what it checks, and feature_fext_plain_programs.py, which checks the programs that keep no index and
-        # skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every start of
-        # every node must show the index running where it is on and not where it is off, and no node may show that
-        # the index failed (contrib/devtools/fext-node-logs.py).
+        # part of what it checks, and feature_opreturn_off.py, which checks the programs that keep the index off by
+        # default and skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every
+        # start of every node must show the index running where it is on and not where it is off, and no node may
+        # show that the index failed (contrib/devtools/fext-node-logs.py).
         timeout-minutes: 60
         env:
           FEXT_PROGRAM: ${{ github.workspace }}/src/qt/ferrite-qt-fext
@@ -200,7 +225,7 @@ jobs:
           tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
           print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
           echo "Left out: ${left_out[*]}"
-          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_fext_plain_programs.py feature_generated_config.py" ] ||
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_generated_config.py feature_opreturn_off.py" ] ||
              [ "${#tests[@]}" = 0 ]; then
             echo "::error::The tests to leave out are not the two that the step names, or no test is left to run"
             exit 1
