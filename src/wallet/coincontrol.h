@@ -57,6 +57,7 @@ public:
     //! for example because the transparent coins do not pay the outputs and coin selection adds MWEB coins. For the
     //! callers that keep only the transparent part: CWallet::FundTransaction (fundrawtransaction,
     //! walletcreatefundedpsbt, send) and psbtbumpfee, whose PSBT cannot carry an MWEB part.
+    //! The GUI's send dialog sets it to false as well for a wallet without private keys, which makes a PSBT.
     bool m_allow_mweb_tx;
 
     CCoinControl()
