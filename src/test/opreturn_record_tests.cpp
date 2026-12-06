@@ -995,8 +995,15 @@ BOOST_AUTO_TEST_CASE(removals_counter)
 {
     Problems problems;
     std::atomic<int> raised{0}, kept{0}, pending{0}, uncover_only{0};
+    // A reader's read that the test holds (the close schedule at the end).
+    std::atomic<bool> hold_next_read{false}, read_held{false}, release_read{false};
     Record* raw = nullptr;
     RecordTestHooks hooks;
+    hooks.on_read = [&](uint8_t, bool worker) {
+        if (worker || !hold_next_read.exchange(false)) return;
+        read_held = true;
+        while (!release_read) std::this_thread::sleep_for(Ms{1});
+    };
     hooks.before_write = [&](const BatchInfo& info) {
         // Compared with the snapshot readers still see: the one published after the batch before.
         const uint64_t published = raw->getVisibility()->removals;
@@ -1044,6 +1051,36 @@ BOOST_AUTO_TEST_CASE(removals_counter)
     record->setRecordEnabled(true);
     BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
     BOOST_CHECK(record->getRemovals() > old->removals + 1);
+
+    // Closing the files: the counter rises before the database is taken away. Reader A is held in a read while the
+    // record is switched off, so that the worker waits for it with the database already gone; reader B, which takes
+    // the snapshot of before meanwhile, reads nothing, and its check of the counter must tell it so.
+    BOOST_REQUIRE(WaitUntil([&] { return !AllRows(*record, false).empty(); }));
+    hold_next_read = true;
+    std::thread reader_a([&] {
+        RowRequest request;
+        request.max_rows = 10;
+        record->readRows(request);
+    });
+    BOOST_REQUIRE(WaitUntil([&] { return read_held.load(); }));
+    record->setRecordEnabled(false);
+    bool window_seen = false;
+    for (const auto end = std::chrono::steady_clock::now() + Ms{20000}; !window_seen && std::chrono::steady_clock::now() < end;) {
+        const VisibilityRef v = record->getVisibility();
+        RowRequest request;
+        request.max_rows = 10;
+        request.visibility = v;
+        const RowBatch batch = record->readRows(request);
+        if (!v->coverage->empty() && batch.rows.empty() && !batch.failed) {
+            // The snapshot shows rows and the read found none: the database is gone.
+            window_seen = true;
+            BOOST_CHECK_MESSAGE(record->getRemovals() != v->removals, "reader B read nothing and its check passed");
+        }
+    }
+    BOOST_CHECK(window_seen);
+    release_read = true;
+    reader_a.join();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
     record->stop();
     // Only counts that do not depend on how the worker joins queued blocks into batches: the two disconnections
     // above may be one batch or two, and the disconnection without rows is one; the first batch and those of the

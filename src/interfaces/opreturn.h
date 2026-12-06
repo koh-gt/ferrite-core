@@ -271,8 +271,8 @@ public:
     //! Cheap; any thread. The snapshot the next read would use.
     virtual opreturn::VisibilityRef getVisibility() = 0;
     //! Cheap; any thread. The removal counter: the record raises it before it writes any batch that erases rows or
-    //! takes a height out of coverage. A reader that made its reads with a snapshot whose `removals` still equals
-    //! it afterwards read the state that snapshot describes.
+    //! takes a height out of coverage, and before it closes its files. A reader that made its reads with a snapshot
+    //! whose `removals` still equals it afterwards read the state that snapshot describes.
     virtual uint64_t getRemovals() = 0;
 
     virtual opreturn::RowBatch readRows(const opreturn::RowRequest& request) = 0;

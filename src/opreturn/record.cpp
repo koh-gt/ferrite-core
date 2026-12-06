@@ -1673,11 +1673,14 @@ void Record::CloseDatabase()
     std::shared_ptr<CDBWrapper> db;
     {
         WAIT_LOCK(m_mutex, lock);
+        // Raised before the database is taken away: a reader that takes the old snapshot while the reads in progress
+        // end reads nothing, and its check of the counter tells it so.
+        const uint64_t removals = ++m_removals;
         db = std::move(m_db);
         m_db.reset();
         // Reads in progress end first; new ones find no database.
         m_state_cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_readers == 0; });
-        m_visibility = EmptyVisibility(++m_generation, ++m_removals);
+        m_visibility = EmptyVisibility(++m_generation, removals);
         m_tip_index = nullptr;
         m_status.live_tip = -1;
         m_status.live_tip_hash.SetNull();
