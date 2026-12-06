@@ -43,7 +43,8 @@ static constexpr size_t DB_CACHE_BYTES{8 << 20};
 static constexpr std::chrono::seconds STOP_DEADLINE{5};
 //! How long flush() waits for the worker to finish the step it is in.
 static constexpr std::chrono::seconds FLUSH_WAIT{1};
-//! Listeners hear of changes at most this often; a change to FAILED or STOPPED is sent at once.
+//! Listeners hear of changes at most this often; a change of the state that ends a run (to OFF, STOPPING, FAILED
+//! or STOPPED) is sent at once.
 static constexpr std::chrono::milliseconds NOTIFY_INTERVAL{250};
 //! A hold of cs_main by the worker longer than this is logged, and the worker then waits twice as long before
 //! its next one.
@@ -268,6 +269,8 @@ private:
     void CloseDatabase();
     void Fail(FailReason reason);
     void SetState(State state) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Writes the lines of the state changes to the debug log; never under m_mutex.
+    void LogStates() LOCKS_EXCLUDED(m_mutex, m_log_mutex);
     void Register();
     void Unregister();
     void Push(std::unique_ptr<Item> item);
@@ -374,9 +377,13 @@ private:
     //! A wait for the tip ran out: later waits return at once until a call finds the record caught up.
     bool m_stalled GUARDED_BY(m_mutex){false};
 
+    //! The state changes not yet written to the debug log, each with the fail reason at the change.
+    std::vector<std::pair<State, FailReason>> m_state_lines GUARDED_BY(m_mutex);
+    //! Held while LogStates writes the lines, so that they reach the log in order; taken before m_mutex.
+    Mutex m_log_mutex;
+
     // Changes not yet sent to the listeners.
     RecordChange m_change GUARDED_BY(m_mutex);
-    bool m_change_now GUARDED_BY(m_mutex){false};
     std::chrono::steady_clock::time_point m_last_notify GUARDED_BY(m_mutex);
 
     //! Only the worker (and load() before it starts the worker) uses it.

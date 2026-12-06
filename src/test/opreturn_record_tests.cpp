@@ -39,6 +39,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <list>
 #include <map>
 #include <memory>
 #include <set>
@@ -1089,6 +1090,58 @@ BOOST_AUTO_TEST_CASE(removals_counter)
     BOOST_CHECK(uncover_only >= 1);
     BOOST_CHECK(kept >= 3);
     for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+}
+
+BOOST_AUTO_TEST_CASE(state_lines_outside_mutex)
+{
+    // The record writes the line of each state change to the debug log after it has let go of its mutex: a cheap
+    // member called while the line is written does not wait. After a failure the status gives the reason while the
+    // state is FAILED, and NONE once the record has stopped.
+    std::weak_ptr<Record> weak;
+    std::atomic<int> lines{0}, waited{0};
+    const auto finished = std::make_shared<std::atomic<int>>(0);
+    struct Callback {
+        std::list<std::function<void(const std::string&)>>::iterator it;
+        ~Callback() { LogInstance().DeleteCallback(it); }
+    } callback{LogInstance().PushBackCallback([&](const std::string& line) {
+        if (line.find(std::string(LOG_PREFIX) + " state ") == std::string::npos) return;
+        const std::shared_ptr<Record> record = weak.lock();
+        if (!record) return;
+        ++lines;
+        // Another thread asks for the status while the line is written; it holds the record, so it may end later.
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread([record, done, finished] {
+            record->getStatus();
+            *done = true;
+            ++*finished;
+        }).detach();
+        if (!WaitUntil([&] { return done->load(); }, Ms{2000})) ++waited;
+    })};
+    std::atomic<bool> fail_next{false};
+    RecordTestHooks hooks;
+    hooks.before_write = [&](const BatchInfo&) {
+        if (fail_next.exchange(false)) throw dbwrapper_error("a write that fails");
+    };
+    std::shared_ptr<Record> record = Make(hooks);
+    weak = record;
+    record->load();
+    record->start();
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
+    record->setRecordEnabled(false);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::OFF; }));
+    record->setRecordEnabled(true);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING; }));
+    fail_next = true;
+    Mine({}, {CTxOut(0, OpReturn("a block whose write fails"))});
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::FAILED; }));
+    BOOST_CHECK(record->getStatus().reason == FailReason::WRITE_FAILED);
+    record->stop();
+    BOOST_CHECK(record->getStatus().state == State::STOPPED);
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+    // OPENING, BACKFILLING, OFF, OPENING, BACKFILLING, FAILED, STOPPED.
+    BOOST_CHECK(lines >= 7);
+    BOOST_CHECK_EQUAL(waited.load(), 0);
+    BOOST_CHECK(WaitUntil([&] { return *finished == lines; }));
 }
 
 BOOST_AUTO_TEST_CASE(invariant_after_every_batch)
@@ -4392,6 +4445,37 @@ BOOST_AUTO_TEST_CASE(height_for_time)
     BOOST_CHECK_EQUAL(record->getStatus().read_errors, errors + 2);
     record->stop();
     BOOST_CHECK(record->findHeightForTime(base, out, nullptr) == ReadResult::NOT_FOUND);
+}
+
+BOOST_AUTO_TEST_CASE(off_heard_at_once)
+{
+    // The change to OFF is sent at once, however soon it follows the notification before it: the run ends with it,
+    // and no later round would send it.
+    Options off = RecordOptions();
+    off.record = false;
+    std::shared_ptr<Record> record = std::make_shared<Record>(m_path, off);
+    Record* const raw = record.get();
+    std::atomic<int> offs{0}, added{0};
+    std::unique_ptr<interfaces::Handler> handler = record->handleChanged([&](const RecordChange& change) {
+        if (change.kinds & RecordChange::ROWS_ADDED) ++added;
+        if ((change.kinds & RecordChange::STATUS) && raw->getStatus().state == State::OFF) ++offs;
+    });
+    record->load();
+    record->start();
+    for (int i = 0; i < 3; ++i) {
+        record->setRecordEnabled(true);
+        BOOST_REQUIRE(WaitUntil([&] {
+            const State state = record->getStatus().state;
+            return state == State::RUNNING || state == State::BACKFILLING;
+        }));
+        const int before = added;
+        Mine({}, {CTxOut(0, OpReturn(strprintf("row %d", i)))});
+        BOOST_REQUIRE(WaitUntil([&] { return added > before; }));
+        record->setRecordEnabled(false);
+        BOOST_CHECK_MESSAGE(WaitUntil([&] { return offs == i + 1; }, Ms{5000}), "switch off " << i << " was not heard");
+    }
+    handler->disconnect();
+    record->stop();
 }
 
 BOOST_AUTO_TEST_CASE(any_key_is_a_record)

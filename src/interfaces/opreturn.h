@@ -96,7 +96,7 @@ using VisibilityRef = std::shared_ptr<const Visibility>;
 //! The record's state for its readers. Copies of snapshots: making it takes no node lock and waits for nothing.
 struct RecordStatus {
     State state{State::OFF};
-    FailReason reason{FailReason::NONE};
+    FailReason reason{FailReason::NONE}; //!< why, while state is FAILED; NONE otherwise
     bool pruned{false};          //!< the node prunes blocks
     uint8_t explicit_options{0}; //!< ExplicitOption bits
     //! The node's state from its notifications; node_known stays false until start() has read it.
@@ -235,7 +235,7 @@ struct BlockView {
 };
 
 //! What changed, for the record's listeners. Changes are joined to at most one notification each NOTIFY_INTERVAL,
-//! except that a change to FAILED or STOPPED is sent at once.
+//! except that a change of the state that ends a run (to OFF, STOPPING, FAILED or STOPPED) is sent at once.
 struct RecordChange {
     enum Kind : uint8_t { STATUS = 1, ROWS_ADDED = 2, ROWS_REMOVED = 4, ROWS_UPDATED = 8 };
     uint8_t kinds{0};

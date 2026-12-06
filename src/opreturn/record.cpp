@@ -765,16 +765,33 @@ void Record::SetState(State state)
 {
     if (m_state == state) return;
     m_state = state;
-    if (state == State::FAILED) {
-        Log(LogEvent::FAILED, int64_t(m_reason));
-    } else {
-        Log(LogEvent::STATE, int64_t(state));
-    }
+    // The line goes to the debug log once the caller has let go of m_mutex (LogStates): no thread holds the mutex
+    // while it writes to a file.
+    m_state_lines.emplace_back(state, m_reason);
+    // A change of the state that ends a run (OFF, STOPPING, FAILED, STOPPED) is sent at once: whoever makes it calls
+    // SendChanges(true) once it has let go of the mutex (NOTIFY_INTERVAL).
     m_change.kinds |= RecordChange::STATUS;
-    if (state == State::FAILED || state == State::STOPPED) m_change_now = true;
     m_state_cv.notify_all();
     // A wait for the tip ends when the record leaves RUNNING and BACKFILLING.
     m_tip_cv.notify_all();
+}
+
+void Record::LogStates()
+{
+    // m_log_mutex keeps the lines in the order of the changes when two threads write them.
+    LOCK(m_log_mutex);
+    std::vector<std::pair<State, FailReason>> lines;
+    {
+        LOCK(m_mutex);
+        lines.swap(m_state_lines);
+    }
+    for (const auto& line : lines) {
+        if (line.first == State::FAILED) {
+            Log(LogEvent::FAILED, int64_t(line.second));
+        } else {
+            Log(LogEvent::STATE, int64_t(line.first));
+        }
+    }
 }
 
 void Record::Fail(FailReason reason)
@@ -788,6 +805,7 @@ void Record::Fail(FailReason reason)
         m_queue.clear();
         m_queue_bytes = 0;
     }
+    LogStates();
     Unregister();
     m_work_cv.notify_all();
     m_tip_cv.notify_all();
@@ -829,9 +847,12 @@ void Record::load()
     }
     ConnectNodeState();
     if (!options.record) {
-        LOCK(m_mutex);
-        SetState(State::OFF);
-        m_loaded = true;
+        {
+            LOCK(m_mutex);
+            SetState(State::OFF);
+            m_loaded = true;
+        }
+        LogStates();
         return;
     }
     try {
@@ -855,6 +876,7 @@ bool Record::Open(bool wipe)
         m_reason = FailReason::NONE;
         SetState(State::OPENING);
     }
+    LogStates();
     SendChanges(false);
     bool open;
     {
@@ -1130,6 +1152,7 @@ void Record::Loop(const std::shared_ptr<Record>& self)
                 m_queue_bytes = 0;
                 if (!rebuild) SetState(State::OFF);
             }
+            LogStates();
             SendChanges(true);
             // Switched off: the end of WorkerMain acts on what was asked meanwhile.
             if (!rebuild) return;
@@ -1648,21 +1671,22 @@ void Record::Publish(Batch* batch)
             m_change.new_rows += batch->new_rows;
         }
     }
+    LogStates();
     m_tip_cv.notify_all();
 }
 
 void Record::SendChanges(bool now)
 {
+    LogStates();
     RecordChange change;
     {
         LOCK(m_mutex);
         if (m_change.kinds == 0) return;
         const Clock::time_point time = Clock::now();
-        if (!now && !m_change_now && time < m_last_notify + NOTIFY_INTERVAL) return;
+        if (!now && time < m_last_notify + NOTIFY_INTERVAL) return;
         change = m_change;
         change.generation = m_generation;
         m_change = RecordChange();
-        m_change_now = false;
         m_last_notify = time;
     }
     m_signals->changed(change);
@@ -1716,6 +1740,7 @@ void Record::stop()
         if (m_deadline == Clock::time_point{}) m_deadline = Clock::now() + STOP_DEADLINE;
         if (m_state != State::FAILED && m_state != State::OFF) SetState(State::STOPPING);
     }
+    LogStates();
     Unregister();
     DisconnectNodeState();
     if (m_hooks.hold) m_hooks.hold->Open();
@@ -1736,6 +1761,7 @@ void Record::stop()
         m_queue.clear();
         m_queue_bytes = 0;
     }
+    LogStates();
     m_tip_cv.notify_all();
     SendChanges(true);
 }
@@ -1835,7 +1861,8 @@ RecordStatus Record::getStatus()
         LOCK(m_mutex);
         status = m_status;
         status.state = m_state;
-        status.reason = m_reason;
+        // The reason stays known after a failure (the log line has it), but the status gives it while FAILED only.
+        status.reason = m_state == State::FAILED ? m_reason : FailReason::NONE;
         status.node_known = m_node_known;
         status.initial_download = m_initial_download;
         status.node_tip = m_node_tip_height;
