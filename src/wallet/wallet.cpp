@@ -2167,9 +2167,12 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
             }
 
             if (!block.mweb_block.IsNull()) {
+                // The wallet transactions that this block holds, found by their kernels.
+                std::set<uint256> txs_in_block;
                 for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
                     const CWalletTx* wtx = FindWalletTxByKernelId(kernel.GetKernelID());
                     if (wtx) {
+                        txs_in_block.insert(wtx->GetHash());
                         SyncTransaction(
                             wtx->tx,
                             wtx->mweb_wtx_info,
@@ -2204,18 +2207,31 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
                 for (const mw::Hash& spent_id : block.mweb_block.GetSpentIDs()) {
                     if (IsMine(CTxInput(spent_id))) {
-                        auto spend_iter = mapTxSpends.find(spent_id);
-                        if (spend_iter != mapTxSpends.end()) {
-                            auto tx_iter = mapWallet.find(spend_iter->second);
-                            if (tx_iter != mapWallet.end()) {
-                                SyncTransaction(
-                                    tx_iter->second.tx,
-                                    tx_iter->second.mweb_wtx_info,
-                                    {CWalletTx::Status::CONFIRMED, block_height, block_hash, tx_iter->second.m_confirm.nIndex},
-                                    fUpdate
-                                );
-                            }
+                        // Confirm only an entry that records this block's spend (see FindMWEBSpendInBlock()); its
+                        // SyncTransaction() marks any other wallet transaction that spends the coin as conflicted.
+                        // Without such an entry, a transaction that the wallet does not have spent the coin: record
+                        // that spend. A wallet transaction that spends the coin too was never mined or was abandoned.
+                        // It conflicts with this block, as it would for a transparent coin, and so do its descendants.
+                        const CWalletTx* spend = FindMWEBSpendInBlock(spent_id, txs_in_block);
+                        if (spend != nullptr) {
+                            SyncTransaction(
+                                spend->tx,
+                                spend->mweb_wtx_info,
+                                {CWalletTx::Status::CONFIRMED, block_height, block_hash, spend->m_confirm.nIndex},
+                                fUpdate
+                            );
                         } else {
+                            // The record is added with AddToWallet(), which marks no conflict, hence this loop.
+                            // SyncTransaction() adds an entry only where the wallet's debit is above 0, so it would not
+                            // record the spend of a coin of value 0.
+                            const auto range = mapTxSpends.equal_range(spent_id);
+                            for (auto it = range.first; it != range.second; ++it) {
+                                if (mapWallet.count(it->second) == 0) {
+                                    continue;
+                                }
+                                WalletLogPrintf("MWEB output %s, spent in block %s, conflicts with wallet transaction %s\n", spent_id.ToHex(), block_hash.ToString(), it->second.ToString());
+                                MarkConflicted(block_hash, block_height, it->second);
+                            }
                             AddToWallet(
                                 MakeTransactionRef(),
                                 boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
@@ -4775,4 +4791,28 @@ CWalletTx* CWallet::FindPrevTx(const CTxInput& input)
     }
 
     return nullptr;
+}
+
+const CWalletTx* CWallet::FindMWEBSpendInBlock(const mw::Hash& spent_id, const std::set<uint256>& txs_in_block) const
+{
+    AssertLockHeld(cs_wallet);
+    // The wallet's own transaction comes first. An entry for a spend by a transaction that the wallet does not have
+    // can record the same spend, made while the wallet's transaction was abandoned; confirming that entry instead
+    // would mark the wallet's transaction, which the block holds, as conflicted.
+    const CWalletTx* spend_entry = nullptr;
+    const auto range = mapTxSpends.equal_range(spent_id);
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto wtx_it = mapWallet.find(it->second);
+        if (wtx_it == mapWallet.end()) {
+            continue;
+        }
+        const CWalletTx& wtx = wtx_it->second;
+        if (txs_in_block.count(wtx.GetHash()) > 0) {
+            return &wtx;
+        }
+        if (spend_entry == nullptr && wtx.IsPartialMWEB()) {
+            spend_entry = &wtx;
+        }
+    }
+    return spend_entry;
 }

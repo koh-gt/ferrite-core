@@ -1451,6 +1451,16 @@ public:
     const CWalletTx* FindPrevTx(const CTxInput& input) const;
     CWalletTx* FindPrevTx(const CTxInput& input);
 
+    /**
+     * The wallet entry that records a block's spend of the wallet's MWEB coin @p spent_id, for a rescan of that block:
+     * the wallet transaction that spends the coin and is in the block, else an entry for a spend by a transaction that
+     * the wallet does not have, else nullptr. Any other wallet transaction that spends the coin is not in the block and
+     * conflicts with it.
+     * @param[in] txs_in_block  the hashes of the wallet transactions whose kernels the block holds
+     * Cost: one lookup in mapWallet for each wallet entry that spends the coin.
+     */
+    const CWalletTx* FindMWEBSpendInBlock(const mw::Hash& spent_id, const std::set<uint256>& txs_in_block) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     const std::shared_ptr<MWEB::Wallet>& GetMWWallet() const noexcept { return mweb_wallet; }
     // MWEB: END
 };

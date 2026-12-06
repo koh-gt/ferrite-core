@@ -15,6 +15,7 @@
 #include <rpc/server.h>
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
+#include <test_framework/TxBuilder.h>
 #include <util/ref.h>
 #include <util/translation.h>
 #include <validation.h>
@@ -895,6 +896,45 @@ BOOST_AUTO_TEST_CASE(MWEBSpendOwnHashValue)
     BOOST_CHECK(spend.HasOwnSpendHash());
     BOOST_CHECK_EQUAL(spend.hash, uint256S("9f3fa711160d173166247c10d32b43d92b88429374eb6285553bd8ddeea6b5ec"));
     BOOST_CHECK(!MWEB::WalletTxInfo(spent_id).HasOwnSpendHash());
+}
+
+// For a block that spends one of the wallet's MWEB coins, a rescan confirms the wallet transaction that the block
+// holds, else the entry for a spend by a transaction that the wallet does not have, and never a wallet transaction
+// that spends the coin but is not in the block. The entries are added in the order in which the first spend of the
+// coin is the wrong choice at every step.
+BOOST_AUTO_TEST_CASE(MWEBSpendInBlock)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const test::Tx funding = test::Tx::CreatePegIn(10'000);
+    const mw::Hash spent_id = funding.GetOutputs().front().GetOutputID();
+    const auto spend_of_coin = [&funding](CAmount fee) {
+        CMutableTransaction mtx;
+        mtx.mweb_tx = MWEB::Tx{test::TxBuilder()
+            .AddInput(funding.GetOutputs().front())
+            .AddOutput(10'000 - fee)
+            .AddPlainKernel(fee)
+            .Build()
+            .GetTransaction()};
+        return MakeTransactionRef(std::move(mtx));
+    };
+    const CWalletTx::Confirmation unconfirmed;
+    // An earlier version's rescan could leave a transaction that is not in the block marked as confirmed.
+    const CWalletTx::Confirmation confirmed_by_mistake{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+
+    LOCK(wallet.cs_wallet);
+    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == nullptr);
+    const CWalletTx* not_in_block = wallet.AddToWallet(spend_of_coin(1'000), boost::none, confirmed_by_mistake);
+    BOOST_REQUIRE(not_in_block != nullptr);
+    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == nullptr);
+
+    const CWalletTx* spend_entry = wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo::SpendWithOwnHash(spent_id), unconfirmed);
+    BOOST_REQUIRE(spend_entry != nullptr);
+    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
+
+    const CWalletTx* in_block = wallet.AddToWallet(spend_of_coin(2'000), boost::none, unconfirmed);
+    BOOST_REQUIRE(in_block != nullptr);
+    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {in_block->GetHash()}) == in_block);
+    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
