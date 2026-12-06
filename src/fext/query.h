@@ -5,6 +5,7 @@
 #ifndef BITCOIN_FEXT_QUERY_H
 #define BITCOIN_FEXT_QUERY_H
 
+#include <fext/matcher.h>
 #include <interfaces/opreturn.h>
 #include <optional.h>
 #include <script/script.h>
@@ -49,12 +50,6 @@ static constexpr size_t SCAN_MAX_FOUND{2048};
 static constexpr size_t CANCEL_INTERVAL{65536};
 //! The highest minimum fee rate a view takes, in atoms per 1,000 virtual bytes.
 static constexpr int64_t MAX_MIN_FEE_RATE{100000000};
-
-enum class MatchResult : uint8_t {
-    NO_MATCH = 0,
-    MATCH = 1,
-    CANCELLED = 2, //!< the cancel flag was set before the search could decide
-};
 
 /**
  * What a text search looks for: the text the user typed, decoded and folded as the text of every message is

@@ -23,6 +23,7 @@ bench_bench_ferrite_SOURCES = \
   bench/data.cpp \
   bench/duplicate_inputs.cpp \
   bench/examples.cpp \
+  bench/fext_matcher.cpp \
   bench/rollingbloom.cpp \
   bench/chacha20.cpp \
   bench/chacha_poly_aead.cpp \
@@ -50,6 +51,7 @@ nodist_bench_bench_ferrite_SOURCES = $(GENERATED_BENCH_FILES)
 bench_bench_ferrite_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(EVENT_CFLAGS) $(EVENT_PTHREADS_CFLAGS) -I$(builddir)/bench/
 bench_bench_ferrite_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 bench_bench_ferrite_LDADD = \
+  $(LIBFEXT_NODE) \
   $(LIBBITCOIN_SERVER) \
   $(LIBBITCOIN_WALLET) \
   $(LIBBITCOIN_COMMON) \

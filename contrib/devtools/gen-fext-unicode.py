@@ -4,8 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Write the Unicode tables of the FEXT text rules (src/fext/unicode_data.cpp).
 
-The text rules of src/fext/text.cpp decide every property of a code point from these tables, never from the
-character tables of Qt or of the C++ library, so that the rules give the same result whatever the Qt version. The
+The text rules of src/fext/text.cpp and the character classes of the pattern matcher (src/fext/matcher.cpp) decide
+every property of a code point from these tables, never from the character tables of Qt or of the C++ library, so
+that they give the same result whatever the Qt version. The
 tables come from the files of the Unicode Character Database of one version, read from a directory: the content of
 UCD.zip, with emoji/emoji-sequences.txt added from the emoji files of the same version. They are downloaded by hand
 once per Unicode version. Run this script when the Unicode version is raised, and commit what it writes:
@@ -52,6 +53,17 @@ UNIFIED_IDEOGRAPH = 1 << 17
 MONGOLIAN_LETTER = 1 << 18
 EMOJI_VARIATION_BASE = 1 << 19
 FORMAT = 1 << 20
+
+# The groups of general categories that a pattern can name with \p{...} (src/fext/matcher.cpp), in the order of
+# fext::unicode::CategoryGroup: each is the categories whose name starts with its letter.
+CATEGORY_GROUPS = [
+    ('LETTER', 'L'),
+    ('MARK', 'M'),
+    ('NUMBER', 'N'),
+    ('PUNCTUATION', 'P'),
+    ('SYMBOL', 'S'),
+    ('SEPARATOR', 'Z'),
+]
 
 # The files read, in the order of the list in the generated file.
 FILES = [
@@ -285,6 +297,11 @@ def read_case_folding(reader):
             if len(target) != 1:
                 fail('a simple case folding of more than one code point: ' + fields[0])
             folding[int(fields[0], 16)] = int(target[0], 16)
+    # The matcher folds the classes of a case-insensitive pattern by adding the folding of each member, which is
+    # right only when a folded code point folds to itself.
+    for source, folded in folding.items():
+        if folded in folding:
+            fail('U+%04X folds to U+%04X, which folds again' % (source, folded))
     return folding
 
 
@@ -418,6 +435,10 @@ def main():
         ('General_Category=L', ranges_of(lambda c: category[c].startswith('L'))),
         ('General_Category=M', ranges_of(lambda c: category[c].startswith('M'))),
         ('General_Category=Cf', ranges_of(lambda c: category[c] == 'Cf')),
+        ('General_Category=N', ranges_of(lambda c: category[c].startswith('N'))),
+        ('General_Category=P', ranges_of(lambda c: category[c].startswith('P'))),
+        ('General_Category=S', ranges_of(lambda c: category[c].startswith('S'))),
+        ('General_Category=Z', ranges_of(lambda c: category[c].startswith('Z'))),
         ('Canonical_Combining_Class=9', ranges_of(lambda c: combining[c] == 9)),
         ('Unified_Ideograph', ranges_of(lambda c: c in unified)),
         ('Script=Mongolian and General_Category=Lo', ranges_of(lambda c: c in mongolian and category[c] == 'Lo')),
@@ -444,6 +465,7 @@ def main():
     w('#include <fext/unicode_data.h>')
     w('')
     w('#include <algorithm>')
+    w('#include <cassert>')
     w('#include <iterator>')
     w('')
     w('namespace fext {')
@@ -491,9 +513,22 @@ def main():
     w('};')
     w('')
     w('//! Simple case folding (CaseFolding.txt, status C and S): code point and its folding.')
-    w('const Pair CASE_FOLDING[] = {')
+    w('const CaseFolding CASE_FOLDING[] = {')
     for source in sorted(folding):
         w('    {0x%05x, 0x%05x},' % (source, folding[source]))
+    w('};')
+    w('')
+    for name, letter in CATEGORY_GROUPS:
+        w('//! General_Category=%s (UnicodeData.txt), for \\p{%s} in patterns.' % (letter, letter))
+        w('const CodePointRange CATEGORY_%s[] = {' % name)
+        for first, last in ranges_of(lambda c: category[c].startswith(letter)):
+            w('    {0x%06x, 0x%06x},' % (first, last))
+        w('};')
+        w('')
+    w('//! White_Space (PropList.txt), for \\s in patterns.')
+    w('const CodePointRange WHITE_SPACE_RANGES[] = {')
+    for first, last in ranges_of(lambda c: c in white_space):
+        w('    {0x%06x, 0x%06x},' % (first, last))
     w('};')
     w('')
     w('} // namespace')
@@ -517,8 +552,27 @@ def main():
     w('')
     w('uint32_t SimpleCaseFold(uint32_t cp)')
     w('{')
-    w('    const Pair* found = std::lower_bound(std::begin(CASE_FOLDING), std::end(CASE_FOLDING), Pair{cp, 0});')
-    w('    return found != std::end(CASE_FOLDING) && found->first == cp ? found->second : cp;')
+    w('    const CaseFolding* found = std::lower_bound(std::begin(CASE_FOLDING), std::end(CASE_FOLDING), cp, [](const CaseFolding& f, uint32_t c) { return f.code_point < c; });')
+    w('    return found != std::end(CASE_FOLDING) && found->code_point == cp ? found->folded : cp;')
+    w('}')
+    w('')
+    w('Span<const CaseFolding> CaseFoldings()')
+    w('{')
+    w('    return CASE_FOLDING;')
+    w('}')
+    w('')
+    w('Span<const CodePointRange> CategoryRanges(CategoryGroup group)')
+    w('{')
+    w('    switch (group) {')
+    for name, letter in CATEGORY_GROUPS:
+        w('    case CategoryGroup::%s: return CATEGORY_%s;' % (name, name))
+    w('    } // no default case, so the compiler can warn about missing cases')
+    w('    assert(false);')
+    w('}')
+    w('')
+    w('Span<const CodePointRange> WhiteSpaceRanges()')
+    w('{')
+    w('    return WHITE_SPACE_RANGES;')
     w('}')
     w('')
     w('} // namespace unicode')

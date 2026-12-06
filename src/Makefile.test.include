@@ -53,6 +53,7 @@ FUZZ_TARGETS = \
   test/fuzz/fee_rate \
   test/fuzz/fee_rate_deserialize \
   test/fuzz/fees \
+  test/fuzz/fext_matcher \
   test/fuzz/fext_text \
   test/fuzz/flat_file_pos_deserialize \
   test/fuzz/flatfile \
@@ -241,6 +242,7 @@ BITCOIN_TESTS =\
   test/cuckoocache_tests.cpp \
   test/denialofservice_tests.cpp \
   test/descriptor_tests.cpp \
+  test/fext_matcher_tests.cpp \
   test/fext_query_tests.cpp \
   test/fext_text_tests.cpp \
   test/flatfile_tests.cpp \
@@ -687,6 +689,12 @@ test_fuzz_fees_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_fees_LDADD = $(FUZZ_SUITE_LD_COMMON)
 test_fuzz_fees_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
 test_fuzz_fees_SOURCES = test/fuzz/fees.cpp
+
+test_fuzz_fext_matcher_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+test_fuzz_fext_matcher_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_fext_matcher_LDADD = $(LIBFEXT_NODE) $(FUZZ_SUITE_LD_COMMON)
+test_fuzz_fext_matcher_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
+test_fuzz_fext_matcher_SOURCES = test/fuzz/fext_matcher.cpp
 
 test_fuzz_fext_text_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 test_fuzz_fext_text_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)

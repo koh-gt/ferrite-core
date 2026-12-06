@@ -5,13 +5,17 @@
 #ifndef BITCOIN_FEXT_UNICODE_DATA_H
 #define BITCOIN_FEXT_UNICODE_DATA_H
 
+#include <span.h>
+
 #include <cstddef>
 #include <cstdint>
 
 /**
- * The Unicode properties that the text rules of fext/text.h use, from FEXT's own tables of one Unicode version
- * (unicode_data.cpp, written by contrib/devtools/gen-fext-unicode.py from the Unicode Character Database). The rules
- * never take a property from Qt or from the C++ library, whose tables belong to other Unicode versions.
+ * The Unicode properties that the text rules of fext/text.h and the character classes of the pattern matcher
+ * (fext/matcher.h) use, from FEXT's own tables of one Unicode version (unicode_data.cpp, written by
+ * contrib/devtools/gen-fext-unicode.py from the Unicode Character Database). They never take a property from Qt or
+ * from the C++ library, whose tables belong to other Unicode versions. The tables are constant: every function here
+ * may be called from any thread.
  */
 namespace fext {
 namespace unicode {
@@ -110,6 +114,41 @@ bool IsStandardizedVariant(uint32_t base, uint32_t selector);
 
 //! The simple case folding of a code point (CaseFolding.txt, status C and S); the code point itself if it has none.
 uint32_t SimpleCaseFold(uint32_t cp);
+
+//! A code point and its simple case folding.
+struct CaseFolding {
+    uint32_t code_point;
+    uint32_t folded;
+};
+
+/**
+ * Every simple case folding of the tables: the code points whose folding is not themselves, in ascending order. A
+ * folded code point folds to itself (the generator checks it), so folding twice is folding once.
+ */
+Span<const CaseFolding> CaseFoldings();
+
+//! Code points from first to last, both included.
+struct CodePointRange {
+    uint32_t first;
+    uint32_t last;
+};
+
+//! The groups of general categories that a pattern can name (\p{L} and the others, fext/matcher.h). Each holds
+//! every category whose name starts with its letter.
+enum class CategoryGroup : uint8_t {
+    LETTER,      //!< L: Lu, Ll, Lt, Lm, Lo
+    MARK,        //!< M: Mn, Mc, Me
+    NUMBER,      //!< N: Nd, Nl, No
+    PUNCTUATION, //!< P: Pc, Pd, Ps, Pe, Pi, Pf, Po
+    SYMBOL,      //!< S: Sm, Sc, Sk, So
+    SEPARATOR,   //!< Z: Zs, Zl, Zp
+};
+
+//! The code points of a group, as ranges in ascending order with a gap between any two.
+Span<const CodePointRange> CategoryRanges(CategoryGroup group);
+
+//! The White_Space code points (PropList.txt), as ranges in the same form.
+Span<const CodePointRange> WhiteSpaceRanges();
 
 } // namespace unicode
 } // namespace fext
