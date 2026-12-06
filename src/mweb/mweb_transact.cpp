@@ -143,6 +143,16 @@ void Transact::AddMWEBTx(InProcessTx& new_tx)
             throw CreateTxError(_("The transparent (non-MWEB) inputs are worth less than their share of the fee. Send a smaller amount so that small transparent coins are not needed, or use a lower fee rate."));
         }
         pegin_amount = (fec_input_amount - (fec_fee + fec_change));
+
+        // What the transparent inputs leave goes into the peg-in output. Nodes do not relay a transaction whose
+        // peg-in output is below the dust threshold (the node's own rule and -dustrelayfee, as for any output), and
+        // the wallet would keep it unsent with its inputs counted as spent. Only a custom transparent change address
+        // can make the amount negative, which is below the threshold too. The kernel ID that the script will hold is
+        // not known yet, but the threshold depends only on the size of the output.
+        const CTxOut pegin_output(*pegin_amount, GetScriptForPegin(mw::Hash()));
+        if (IsDust(pegin_output, m_wallet.chain().relayDustFee())) {
+            throw CreateTxError(_("The transparent (non-MWEB) inputs leave less than the dust threshold to move into MWEB, so nodes would not relay the transaction. Send a smaller amount so that small transparent coins are not needed, or use a lower fee rate; with a custom change address, choose other coins or none."));
+        }
     }
 
     // Add Change
