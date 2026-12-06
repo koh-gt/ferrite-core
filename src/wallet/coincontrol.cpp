@@ -25,4 +25,5 @@ void CCoinControl::SetNull()
     m_max_depth = DEFAULT_MAX_DEPTH;
     fPegIn = false;
     fPegOut = false;
+    m_allow_mweb_tx = true;
 }

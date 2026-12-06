@@ -3126,6 +3126,8 @@ bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nC
     }
 
     coinControl.fAllowOtherInputs = true;
+    // Only the transparent part of the created transaction is copied into 'tx' below, so it must not have an MWEB part.
+    coinControl.m_allow_mweb_tx = false;
 
     for (const CTxIn& txin : tx.vin) {
         coinControl.Select(txin.prevout);

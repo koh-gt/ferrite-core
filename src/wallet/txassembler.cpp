@@ -240,6 +240,14 @@ void TxAssembler::CreateTransaction_Locked(
         throw CreateTxError(TooManyMWEBInputsError());
     }
 
+    // The caller would drop the MWEB part (see CCoinControl::m_allow_mweb_tx), and what is left would pay the wrong
+    // amounts. Its transaction gets an MWEB part where coin selection had to add MWEB coins because the transparent
+    // coins were not enough, which is what the error says. Refusing before AddTxInputs() and AddMWEBTx() leaves the
+    // wallet as it was.
+    if (new_tx.mweb_type != MWEB::TxType::FEC_TO_FEC && !new_tx.coin_control.m_allow_mweb_tx) {
+        throw CreateTxError(_("This call cannot spend MWEB coins, and the wallet's available transparent (non-MWEB) coins are not enough. Use sendtoaddress or sendmany, or first send MWEB coins to a transparent address of this wallet."));
+    }
+
     AddTxInputs(new_tx);
 
     // Now build the MWEB side of the transaction

@@ -53,6 +53,11 @@ public:
 
     bool fPegIn;
     bool fPegOut;
+    //! If false, creating the transaction fails with an error where it would need an MWEB part (CTransaction::mweb_tx),
+    //! for example because the transparent coins do not pay the outputs and coin selection adds MWEB coins. For the
+    //! callers that keep only the transparent part: CWallet::FundTransaction (fundrawtransaction,
+    //! walletcreatefundedpsbt, send) and psbtbumpfee, whose PSBT cannot carry an MWEB part.
+    bool m_allow_mweb_tx;
 
     CCoinControl()
     {
