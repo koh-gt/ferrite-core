@@ -14,6 +14,8 @@
 #include <consensus/consensus.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
+#include <mw/models/block/Block.h>
+#include <mw/models/block/Header.h>
 #include <node/context.h>
 #include <policy/policy.h>
 #include <rpc/server.h>
@@ -963,43 +965,178 @@ BOOST_AUTO_TEST_CASE(MWEBSpendOwnHashValue)
     BOOST_CHECK(!MWEB::WalletTxInfo(spent_id).HasOwnSpendHash());
 }
 
-// For a block that spends one of the wallet's MWEB coins, a rescan confirms the wallet transaction that the block
-// holds, else the entry for a spend by a transaction that the wallet does not have, and never a wallet transaction
-// that spends the coin but is not in the block. The entries are added in the order in which the first spend of the
+// A block on top of the genesis block whose MWEB data is @p mweb_tx, ending with its HogEx transaction. The wallet does
+// not validate blocks, so only the parts that it reads are meaningful; @p time makes the hashes of two blocks differ.
+static CBlock MWEBBlock(const mw::Transaction::CPtr& mweb_tx, uint32_t time)
+{
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    CBlock block;
+    block.hashPrevBlock = genesis_hash;
+    block.nTime = time;
+    CMutableTransaction hogex;
+    hogex.m_hogEx = true;
+    hogex.vin.emplace_back(COutPoint{genesis_hash, 1000});
+    hogex.vout.emplace_back(0, CScript() << OP_TRUE);
+    block.vtx.push_back(MakeTransactionRef(hogex));
+    auto header = std::make_shared<mw::Header>(1, mw::Hash(), mw::Hash(), mw::Hash(),
+        mweb_tx->GetKernelOffset(), mweb_tx->GetStealthOffset(), 0, 0);
+    block.mweb_block = MWEB::Block{std::make_shared<mw::Block>(header, mweb_tx->GetBody())};
+    return block;
+}
+
+// The wallet's MWEB coin, as the wallet keeps it once it has found the coin with its keychain.
+static void SaveMWEBCoin(CWallet& wallet, const test::TxOutput& output)
+{
+    mw::Coin coin;
+    coin.address_index = 1;
+    coin.amount = output.GetAmount();
+    coin.output_id = output.GetOutputID();
+    wallet.GetMWWallet()->SaveToWallet({coin});
+}
+
+// For a block that spends one of the wallet's MWEB coins, the wallet confirms the wallet transaction that the block
+// holds, else the record of the spend by a transaction that the wallet does not have, which it reuses where it has one
+// already, and never a wallet transaction that spends the coin but is not in the block: that one is conflicted, also
+// where an earlier version marked it as confirmed. The entries are added in the order in which the first spend of the
 // coin is the wrong choice at every step.
 BOOST_AUTO_TEST_CASE(MWEBSpendInBlock)
 {
     CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
     const test::Tx funding = test::Tx::CreatePegIn(10'000);
-    const mw::Hash spent_id = funding.GetOutputs().front().GetOutputID();
-    const auto spend_of_coin = [&funding](CAmount fee) {
+    const test::TxOutput& coin = funding.GetOutputs().front();
+    const mw::Hash spent_id = coin.GetOutputID();
+    const auto spend_of_coin = [&coin](CAmount fee) {
+        return test::TxBuilder().AddInput(coin).AddOutput(10'000 - fee).AddPlainKernel(fee).Build().GetTransaction();
+    };
+    const auto mweb_only = [](const mw::Transaction::CPtr& mweb_tx) {
         CMutableTransaction mtx;
-        mtx.mweb_tx = MWEB::Tx{test::TxBuilder()
-            .AddInput(funding.GetOutputs().front())
-            .AddOutput(10'000 - fee)
-            .AddPlainKernel(fee)
-            .Build()
-            .GetTransaction()};
+        mtx.mweb_tx = MWEB::Tx{mweb_tx};
         return MakeTransactionRef(std::move(mtx));
     };
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
     const CWalletTx::Confirmation unconfirmed;
     // An earlier version's rescan could leave a transaction that is not in the block marked as confirmed.
     const CWalletTx::Confirmation confirmed_by_mistake{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
 
     LOCK(wallet.cs_wallet);
-    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == nullptr);
-    const CWalletTx* not_in_block = wallet.AddToWallet(spend_of_coin(1'000), boost::none, confirmed_by_mistake);
+    wallet.SetLastBlockProcessed(0, genesis_hash);
+    SaveMWEBCoin(wallet, coin);
+    const CWalletTx* not_in_block = wallet.AddToWallet(mweb_only(spend_of_coin(1'000)), boost::none, confirmed_by_mistake);
     BOOST_REQUIRE(not_in_block != nullptr);
-    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == nullptr);
-
-    const CWalletTx* spend_entry = wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo::SpendWithOwnHash(spent_id), unconfirmed);
-    BOOST_REQUIRE(spend_entry != nullptr);
-    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
-
-    const CWalletTx* in_block = wallet.AddToWallet(spend_of_coin(2'000), boost::none, unconfirmed);
+    const CWalletTx* record = wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo::SpendWithOwnHash(spent_id), unconfirmed);
+    BOOST_REQUIRE(record != nullptr);
+    const mw::Transaction::CPtr in_block_body = spend_of_coin(2'000);
+    const CWalletTx* in_block = wallet.AddToWallet(mweb_only(in_block_body), boost::none, unconfirmed);
     BOOST_REQUIRE(in_block != nullptr);
-    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {in_block->GetHash()}) == in_block);
-    BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
+    const size_t entries = wallet.mapWallet.size();
+
+    // A block that holds the wallet's transaction confirms it, and adds no record.
+    const CBlock block = MWEBBlock(in_block_body, 1);
+    wallet.blockConnected(block, 1);
+    BOOST_CHECK(in_block->isConfirmed());
+    BOOST_CHECK_EQUAL(in_block->m_confirm.hashBlock, block.GetHash());
+    BOOST_CHECK(not_in_block->isConflicted());
+    BOOST_CHECK(!record->isConfirmed());
+    BOOST_CHECK_EQUAL(wallet.mapWallet.size(), entries);
+    BOOST_CHECK(wallet.IsSpent(spent_id));
+
+    // That block is replaced by one with a spend that the wallet does not have: the record that the wallet has is
+    // confirmed, no second one is added, and both wallet transactions are conflicted.
+    wallet.blockDisconnected(block, 1);
+    BOOST_CHECK(!in_block->isConfirmed() && !in_block->isConflicted());
+    BOOST_CHECK(!not_in_block->isConfirmed() && !not_in_block->isConflicted());
+    BOOST_CHECK(!record->isConfirmed() && !record->isConflicted());
+    const CBlock other_block = MWEBBlock(spend_of_coin(3'000), 2);
+    wallet.blockConnected(other_block, 1);
+    BOOST_CHECK(record->isConfirmed());
+    BOOST_CHECK_EQUAL(record->m_confirm.hashBlock, other_block.GetHash());
+    BOOST_CHECK(in_block->isConflicted());
+    BOOST_CHECK(not_in_block->isConflicted());
+    BOOST_CHECK_EQUAL(wallet.mapWallet.size(), entries);
+    BOOST_CHECK(wallet.IsSpent(spent_id));
+}
+
+// A wallet restored from its seed knows its MWEB coins from blocks only: it keeps each under the coin's output ID. The
+// spend of such a coin by a transaction that the wallet does not have is recorded under a hash of its own, in a record
+// of its own type in the wallet file, so that it does not fall onto the coin's entry, and the coin is spent. When the
+// block is disconnected, the record is erased from memory and from the file, and the coin is unspent again.
+BOOST_AUTO_TEST_CASE(MWEBSpendOfCoinKnownFromBlock)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const test::Tx funding = test::Tx::CreatePegIn(10'000);
+    const test::TxOutput& coin = funding.GetOutputs().front();
+    const mw::Hash output_id = coin.GetOutputID();
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    const CWalletTx::Confirmation in_genesis{CWalletTx::Status::CONFIRMED, 0, genesis_hash, 0};
+
+    LOCK(wallet.cs_wallet);
+    wallet.SetLastBlockProcessed(0, genesis_hash);
+    SaveMWEBCoin(wallet, coin);
+    mw::Coin found;
+    BOOST_REQUIRE(wallet.GetCoin(output_id, found));
+    const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo(found), in_genesis);
+    BOOST_REQUIRE(entry != nullptr);
+    BOOST_CHECK_EQUAL(wallet.GetBalance().m_mine_trusted, 10'000);
+
+    const CBlock block = MWEBBlock(test::TxBuilder().AddInput(coin).AddOutput(9'000).AddPlainKernel(1'000).Build().GetTransaction(), 1);
+    wallet.blockConnected(block, 1);
+    const uint256 record_hash = MWEB::WalletTxInfo::SpendWithOwnHash(output_id).GetHash();
+    BOOST_REQUIRE_EQUAL(wallet.mapWallet.count(record_hash), 1U);
+    BOOST_CHECK(wallet.mapWallet.at(record_hash).isConfirmed());
+    BOOST_CHECK(wallet.IsSpent(output_id));
+    BOOST_CHECK(entry->isConfirmed());
+    BOOST_CHECK_EQUAL(entry->m_confirm.hashBlock, genesis_hash);
+    BOOST_CHECK_EQUAL(wallet.GetBalance().m_mine_trusted, 0);
+    BOOST_CHECK(wallet.GetDatabase().MakeBatch()->Exists(std::make_pair(std::string("mweb_spend"), record_hash)));
+
+    wallet.blockDisconnected(block, 1);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.count(record_hash), 0U);
+    BOOST_CHECK(!wallet.IsSpent(output_id));
+    BOOST_CHECK_EQUAL(wallet.GetBalance().m_mine_trusted, 10'000);
+    BOOST_CHECK(!wallet.GetDatabase().MakeBatch()->Exists(std::make_pair(std::string("mweb_spend"), record_hash)));
+}
+
+// A wallet that sees one of its MWEB coins for the first time in the block that also spends it, as a wallet restored
+// from its seed can while its node catches up, finds the coin with its keychain among the block's outputs and then
+// the spend among the block's inputs: the coin ends as spent.
+BOOST_AUTO_TEST_CASE(MWEBCoinCreatedAndSpentInOneBlock)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    LOCK(wallet.cs_wallet);
+    wallet.SetMinVersion(WalletFeature::FEATURE_HD_SPLIT);
+    wallet.SetLastBlockProcessed(0, genesis_hash);
+    LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+    keyman.SetHDSeed(keyman.GenerateNewSeed());
+    keyman.TopUp();
+    const mw::Keychain::Ptr keychain = keyman.GetMWEBKeychain();
+    BOOST_REQUIRE(keychain != nullptr);
+
+    const test::Tx funding = test::TxBuilder()
+        .AddPeginKernel(10'000)
+        .AddOutput(10'000, SecretKey::Random(), keychain->GetStealthAddress(2))
+        .Build();
+    const test::TxOutput& coin = funding.GetOutputs().front();
+    const mw::Hash output_id = coin.GetOutputID();
+    const test::Tx spend = test::TxBuilder().AddInput(coin).AddOutput(9'000).AddPlainKernel(1'000).Build();
+    mw::Coin found;
+    BOOST_REQUIRE(!wallet.GetCoin(output_id, found));
+
+    // One block holds the transaction that creates the coin and the one that spends it.
+    std::vector<Output> outputs = funding.GetTransaction()->GetOutputs();
+    for (const Output& output : spend.GetTransaction()->GetOutputs()) outputs.push_back(output);
+    std::vector<Kernel> kernels = funding.GetTransaction()->GetKernels();
+    for (const Kernel& kernel : spend.GetTransaction()->GetKernels()) kernels.push_back(kernel);
+    const mw::Transaction::CPtr both = mw::Transaction::Create(
+        funding.GetKernelOffset(), funding.GetTransaction()->GetStealthOffset(),
+        spend.GetTransaction()->GetInputs(), outputs, kernels);
+    wallet.blockConnected(MWEBBlock(both, 1), 1);
+
+    BOOST_REQUIRE(wallet.GetCoin(output_id, found));
+    BOOST_REQUIRE(wallet.FindWalletTx(output_id) != nullptr);
+    BOOST_CHECK(wallet.FindWalletTx(output_id)->isConfirmed());
+    BOOST_CHECK(wallet.IsSpent(output_id));
+    BOOST_CHECK_EQUAL(wallet.GetBalance().m_mine_trusted, 0);
 }
 
 // The record of a spend of an MWEB coin by a transaction that the wallet does not have counts as a spend only while
@@ -1088,8 +1225,10 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryReplacedByTx)
 }
 
 // The entry for a coin stays while the transaction that creates the coin is not confirmed, whether a block holds the
-// coin (the entry is confirmed) or that block was disconnected (it is not), and it stays the coin's origin. It is
-// replaced once the transaction is confirmed.
+// coin (the entry is confirmed) or that block was disconnected (it is not). Both list the coin, and only one of them,
+// the coin's credit owner, counts it: the entry while a block holds the coin. While neither is confirmed nor in the
+// memory pool the coin counts in no balance, whichever of the two is its owner. The transaction replaces the entry
+// once it is confirmed.
 BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptUntilTxConfirmed)
 {
     const auto tx_and_entry = MWEBTxAndCoinEntry();
@@ -1103,10 +1242,14 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptUntilTxConfirmed)
         LOCK(wallet.cs_wallet);
         const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, entry_confirm);
         BOOST_REQUIRE(entry != nullptr);
-        BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed) != nullptr);
+        const CWalletTx* unconfirmed_tx = wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed);
+        BOOST_REQUIRE(unconfirmed_tx != nullptr);
         BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 1U);
         BOOST_CHECK(HasTxRecord(wallet, entry_hash));
-        BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+        BOOST_CHECK(wallet.IsMWEBOutputCreditOwner(*entry, output_id) != wallet.IsMWEBOutputCreditOwner(*unconfirmed_tx, output_id));
+        if (entry_confirm.status == CWalletTx::Status::CONFIRMED) {
+            BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+        }
 
         const CWalletTx* tx = wallet.AddToWallet(tx_and_entry.first, boost::none, confirmed);
         BOOST_REQUIRE(tx != nullptr);
@@ -1118,7 +1261,8 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptUntilTxConfirmed)
 
 // Another transaction that creates the same output as a coin, which a memory pool can accept while a block holds the
 // coin, does not take the place of the coin's entry while the coin's block is disconnected, nor when the block is back
-// and that transaction is conflicted: the entry stays the coin's origin.
+// and that transaction is conflicted. The coin is counted once throughout: by one of the two while neither is
+// confirmed, and by the entry once its block is back.
 BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptBesideOtherTx)
 {
     CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
@@ -1140,12 +1284,13 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptBesideOtherTx)
     LOCK(wallet.cs_wallet);
     const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed);
     BOOST_REQUIRE(entry != nullptr);
-    BOOST_REQUIRE(wallet.AddToWallet(other_tx, boost::none, unconfirmed) != nullptr);
+    const CWalletTx* other_wtx = wallet.AddToWallet(other_tx, boost::none, unconfirmed);
+    BOOST_REQUIRE(other_wtx != nullptr);
     BOOST_CHECK(HasTxRecord(wallet, entry_hash));
-    BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+    BOOST_CHECK(wallet.IsMWEBOutputCreditOwner(*entry, output_id) != wallet.IsMWEBOutputCreditOwner(*other_wtx, output_id));
 
     BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, confirmed) == entry);
-    BOOST_REQUIRE(wallet.AddToWallet(other_tx, boost::none, conflicted) != nullptr);
+    BOOST_REQUIRE(wallet.AddToWallet(other_tx, boost::none, conflicted) == other_wtx);
     BOOST_CHECK(HasTxRecord(wallet, entry_hash));
     BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
 }
@@ -1186,11 +1331,11 @@ static CTransactionRef MWEBPaymentFrom(const test::Tx& funding)
     return MakeTransactionRef(std::move(payment));
 }
 
-// The entry for a coin that stays beside the unconfirmed transaction that creates the coin is the coin's origin, and
-// that transaction counts the coin in its balance too. A payment from the coin takes the coin out of the balance at
-// once, and abandoning the payment brings it back. The wallet finds that transaction without a walk over its entries;
-// where it does not know the transaction (here: loaded without the walk that loading a wallet makes), it marks every
-// entry dirty. A payment from a coin whose entry is confirmed and stands beside no transaction marks no other entry.
+// The entry for a coin and the unconfirmed transaction that creates the coin both list the coin, so neither keeps its
+// amounts in its cache: the one of them that counts the coin (its credit owner) can change with the state of either,
+// here when the transaction comes back through the memory pool. The coin is counted once. A payment from the coin takes
+// the coin out of the balance at once, and abandoning the payment brings it back, also where the wallet learned the
+// transaction by loading it. A payment from a coin that no other entry lists marks only that coin's entry.
 BOOST_AUTO_TEST_CASE(MWEBCoinSpentBesideTx)
 {
     const test::Tx funding = test::Tx::CreatePegIn(10'000);
@@ -1213,7 +1358,8 @@ BOOST_AUTO_TEST_CASE(MWEBCoinSpentBesideTx)
         wallet.GetMWWallet()->LoadToWallet(other_coin);
         const CWalletTx* other = wallet.AddToWallet(MakeTransactionRef(), other_tx_and_entry.second, confirmed);
         BOOST_REQUIRE(other != nullptr);
-        BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed) != nullptr);
+        const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed);
+        BOOST_REQUIRE(entry != nullptr);
         if (tx_known) {
             BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed) != nullptr);
         } else {
@@ -1223,9 +1369,12 @@ BOOST_AUTO_TEST_CASE(MWEBCoinSpentBesideTx)
             }));
         }
         const CWalletTx& tx = wallet.mapWallet.at(tx_and_entry.first->GetHash());
-        BOOST_REQUIRE(wallet.FindWalletTx(coin.output_id) != &tx);
-        // As after the transaction came back through the memory pool: the balance counts the coin through it.
+        BOOST_CHECK(wallet.HasContestedMWEBOutput(tx));
+        BOOST_CHECK(wallet.HasContestedMWEBOutput(*entry));
+        BOOST_CHECK(!wallet.HasContestedMWEBOutput(*other));
+        // As after the transaction came back through the memory pool: the balance counts the coin through it, once.
         tx.fInMempool = true;
+        BOOST_CHECK(wallet.FindWalletTx(coin.output_id) == &tx);
         const auto balance = [&] {
             const CWallet::Balance balance = wallet.GetBalance();
             return balance.m_mine_trusted + balance.m_mine_untrusted_pending;
@@ -1234,13 +1383,13 @@ BOOST_AUTO_TEST_CASE(MWEBCoinSpentBesideTx)
         BOOST_REQUIRE(!other->m_is_cache_empty);
 
         wallet.CommitTransaction(payment, {}, {});
-        BOOST_CHECK_EQUAL(other->m_is_cache_empty, !tx_known);
+        BOOST_CHECK(!other->m_is_cache_empty);
         BOOST_CHECK_EQUAL(balance(), other_coin.amount);
         BOOST_REQUIRE(wallet.AbandonTransaction(payment->GetHash()));
         BOOST_CHECK_EQUAL(balance(), other_coin.amount + coin.amount);
 
         wallet.CommitTransaction(MWEBPaymentFrom(other_funding), {}, {});
-        BOOST_CHECK(!tx.m_is_cache_empty);
+        BOOST_CHECK(other->m_is_cache_empty);
         BOOST_CHECK_EQUAL(balance(), coin.amount);
     }
 }
