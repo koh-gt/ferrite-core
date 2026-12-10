@@ -2791,8 +2791,7 @@ bool CChainState::DisconnectTip(BlockValidationState& state, const CChainParams&
     if (disconnectpool) {
         // MWEB: For each kernel, lookup kernel's txs in FIFO cache and add them back to the mempool.
         for (const mw::Hash& kernel_id : block.mweb_block.GetKernelIDs()) {
-            if (m_mempool.recentTxsByKernel.Cached(kernel_id)) {
-                CTransactionRef ptx = m_mempool.recentTxsByKernel.Get(kernel_id);
+            if (CTransactionRef ptx = m_mempool.recentTxsByKernel.Get(kernel_id)) {
                 disconnectpool->addTransaction(ptx);
             }
         }
