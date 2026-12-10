@@ -6,6 +6,8 @@
 
 #include <qt/guiutil.h>
 
+#include <algorithm>
+
 #include <QFontMetrics>
 #include <QImage>
 #include <QList>
@@ -17,6 +19,8 @@ namespace fext {
 namespace {
 //! The space a row of the list has around its line of text, in pixels.
 constexpr int ROW_SPACE{6};
+//! The size of a card's header font against the message's.
+constexpr qreal CARD_HEADER_SCALE{5.0 / 6.0};
 } // namespace
 
 int RowHeight(const QFont& font)
@@ -45,6 +49,17 @@ QColor ProgramTextColor(const QPalette& palette, bool selected)
 QFont FixedPitchFont()
 {
     return GUIUtil::fixedPitchFont();
+}
+
+QFont CardHeaderFont(QFont font)
+{
+    // Five sixths of the size, in whichever unit the font was given.
+    if (font.pointSizeF() > 0) {
+        font.setPointSizeF(font.pointSizeF() * CARD_HEADER_SCALE);
+    } else if (font.pixelSize() > 0) {
+        font.setPixelSize(std::max(1, int(font.pixelSize() * CARD_HEADER_SCALE)));
+    }
+    return font;
 }
 
 QIcon ColoredIcon(const QString& name, const QColor& color)

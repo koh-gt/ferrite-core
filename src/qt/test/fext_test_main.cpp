@@ -10,6 +10,7 @@
 #include <interfaces/node.h>
 #include <qt/bitcoin.h>
 #include <qt/test/fexthooktests.h>
+#include <qt/test/fextpagetests.h>
 #include <qt/test/fextsafetytests.h>
 #include <qt/test/fextviewtests.h>
 #include <test/util/setup_common.h>
@@ -95,6 +96,8 @@ int main(int argc, char* argv[])
     };
     FextViewTests view_tests;
     run(view_tests);
+    FextPageTests page_tests;
+    run(page_tests);
     FextSafetyTests safety_tests;
     run(safety_tests);
     FextHookTests hook_tests(app.node());

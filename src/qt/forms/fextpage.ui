@@ -45,10 +45,84 @@
     </widget>
    </item>
    <item>
-    <widget class="FextTableView" name="tableView">
-     <property name="accessibleName">
-      <string>Messages</string>
+    <layout class="QHBoxLayout" name="toolRow">
+     <property name="spacing">
+      <number>4</number>
      </property>
+     <property name="leftMargin">
+      <number>4</number>
+     </property>
+     <property name="rightMargin">
+      <number>4</number>
+     </property>
+     <item>
+      <spacer name="toolRowSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>0</width>
+         <height>0</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QToolButton" name="viewTableButton">
+       <property name="accessibleName">
+        <string>Show the messages as a table</string>
+       </property>
+       <property name="toolTip">
+        <string>Show the messages as a table (Ctrl+Shift+V switches)</string>
+       </property>
+       <property name="text">
+        <string>Table</string>
+       </property>
+       <property name="checkable">
+        <bool>true</bool>
+       </property>
+       <property name="checked">
+        <bool>true</bool>
+       </property>
+       <property name="autoRaise">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QToolButton" name="viewCardsButton">
+       <property name="accessibleName">
+        <string>Show the messages as chat cards</string>
+       </property>
+       <property name="toolTip">
+        <string>Show the messages as chat cards (Ctrl+Shift+V switches)</string>
+       </property>
+       <property name="text">
+        <string>Chat</string>
+       </property>
+       <property name="checkable">
+        <bool>true</bool>
+       </property>
+       <property name="autoRaise">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QStackedWidget" name="listStack">
+     <widget class="FextTableView" name="tableView">
+      <property name="accessibleName">
+       <string>Messages</string>
+      </property>
+     </widget>
+     <widget class="FextTableView" name="cardView">
+      <property name="accessibleName">
+       <string>Messages as chat cards</string>
+      </property>
+     </widget>
     </widget>
    </item>
   </layout>
@@ -61,7 +135,10 @@
   </customwidget>
  </customwidgets>
  <tabstops>
+  <tabstop>viewTableButton</tabstop>
+  <tabstop>viewCardsButton</tabstop>
   <tabstop>tableView</tabstop>
+  <tabstop>cardView</tabstop>
  </tabstops>
  <resources/>
  <connections/>

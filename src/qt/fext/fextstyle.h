@@ -34,6 +34,9 @@ QColor ProgramTextColor(const QPalette& palette, bool selected);
 //! The font of addresses and transaction ids: of fixed pitch, so that a look-alike character shows as different.
 QFont FixedPitchFont();
 
+//! The font of a chat card's header line: smaller than the message's, so that the two are told apart at a glance.
+QFont CardHeaderFont(QFont font);
+
 //! The state of a message, as the first column of the list shows it.
 enum class MessageState {
     CONFIRMED,   //!< in a block the OP_RETURN index has written

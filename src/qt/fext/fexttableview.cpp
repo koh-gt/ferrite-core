@@ -9,6 +9,7 @@
 
 #include <algorithm>
 
+#include <QEvent>
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -25,6 +26,9 @@ void FextTableView::setMessageModel(FextMessageModel* model)
     m_connections.clear();
     m_message_model = model;
     setModel(model);
+    // Qt keeps spans by row number, also while the view has no model and its rows change unseen: they are made anew
+    // from the model below.
+    clearSpans();
     if (!model) return;
     const auto note = [this](const QModelIndex&, int, int) { noteAnchor(); };
     m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsAboutToBeInserted, this, fext::GuardPlace::LIST_VIEW, note);
@@ -41,11 +45,33 @@ void FextTableView::setMessageModel(FextMessageModel* model)
                                        [this](const QModelIndex&, int, int) { layOutNow(); });
     m_connections << fext::SafeConnect(model, &QAbstractItemModel::dataChanged, this, fext::GuardPlace::LIST_VIEW,
                                        [this](const QModelIndex& top_left, const QModelIndex& bottom_right) { updateSpans(top_left.row(), bottom_right.row()); });
+    if (m_span_rows) {
+        for (const int row : model->spanRowNumbers()) updateSpans(row, row);
+    }
 }
 
 void FextTableView::layOutNow()
 {
     executeDelayedItemsLayout();
+}
+
+FextTableView::Place FextTableView::place() const
+{
+    Place place;
+    if (!m_message_model) return place;
+    const QScrollBar* const bar{verticalScrollBar()};
+    place.at_newest_end = m_message_model->reachesNewestEnd() && bar->value() >= bar->maximum();
+    place.anchor = m_message_model->anchorAt(rowAt(0));
+    return place;
+}
+
+void FextTableView::restorePlace(const Place& place)
+{
+    // Applied by the next updateGeometries, as after a change of the model; a change that comes first keeps it.
+    m_anchor = place.anchor;
+    m_anchor_offset = 0;
+    m_follow_newest = place.at_newest_end;
+    m_anchor_pending = true;
 }
 
 void FextTableView::noteAnchor()
@@ -80,9 +106,25 @@ void FextTableView::keyboardSearch(const QString& search)
     // Deliberately nothing: see the class comment.
 }
 
+void FextTableView::setRowHeight(RowHeight height)
+{
+    m_row_height = height;
+    if (m_row_height) verticalHeader()->setDefaultSectionSize(m_row_height(font()));
+}
+
+void FextTableView::changeEvent(QEvent* event)
+{
+    fext::Guard(fext::GuardPlace::LIST_VIEW, [&] {
+        QTableView::changeEvent(event);
+        // A larger font (the user's, or the system's) makes every row higher at once; rows of one height keep the
+        // header from holding a size per row.
+        if (event->type() == QEvent::FontChange && m_row_height) verticalHeader()->setDefaultSectionSize(m_row_height(font()));
+    });
+}
+
 void FextTableView::updateSpans(int first, int last)
 {
-    if (!m_message_model) return;
+    if (!m_message_model || !m_span_rows) return;
     for (int row = std::max(0, first); row <= last; ++row) {
         const int column{m_message_model->spanColumn(row)};
         if (column >= 0) {

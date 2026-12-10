@@ -5,10 +5,9 @@
 #ifndef BITCOIN_QT_FEXT_FEXTMESSAGEDELEGATE_H
 #define BITCOIN_QT_FEXT_FEXTMESSAGEDELEGATE_H
 
-#include <QCache>
-#include <QString>
+#include <qt/fext/fextlinepainter.h>
+
 #include <QStyledItemDelegate>
-#include <QTextLayout>
 
 /**
  * Paints the message column of the FEXT list, and the gap rows. A message is anyone's text, so its cell is drawn
@@ -19,7 +18,8 @@
  * ellipsis that marks a cut message is drawn in a layout of its own too: program text and a message never share a
  * layout. A cut message is drawn up to the last boundary of a grapheme cluster that fits before the ellipsis. The
  * other columns hold program text and numbers, which the style draws. The keyboard focus is not drawn on a cell:
- * the view draws it around the whole row.
+ * the view draws it around the whole row. The lines are drawn by fextlinepainter.h, which the chat cards
+ * (fextcarddelegate.h) use too.
  *
  * GUI thread only. paint() and sizeHint() run inside a guard (safeconnect.h): an exception draws nothing.
  */
@@ -34,23 +34,10 @@ public:
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
 
 private:
-    //! One line of text, laid out alone in the font, with the direction and alignment given.
-    struct LineLayout {
-        LineLayout(const QString& text, const QFont& font, Qt::LayoutDirection direction, qreal width);
-        qreal naturalWidth() const { return line.isValid() ? line.naturalTextWidth() : 0; }
-        QTextLayout layout;
-        QTextLine line;
-    };
-    //! The lines the delegate keeps: a cell's text is laid out at most once per text, width, font and direction, so
-    //! that a screen painted again lays out nothing. At most LAYOUTS_KEPT lines (a few screens), least recently used
-    //! out first.
-    static constexpr int LAYOUTS_KEPT{512};
-
     void paintText(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const;
-    //! The kept line of `text`, laid out now if it is not kept. Valid until the next call.
-    const LineLayout& layoutOf(const QString& text, const QFont& font, Qt::LayoutDirection direction, int width) const;
 
-    mutable QCache<QString, LineLayout> m_layouts;
+    //! The lines of cells laid out, kept so that a screen painted again lays out nothing.
+    mutable fext::LineLayouts m_layouts;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTMESSAGEDELEGATE_H

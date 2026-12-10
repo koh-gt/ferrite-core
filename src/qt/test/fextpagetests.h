@@ -1,0 +1,34 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_TEST_FEXTPAGETESTS_H
+#define BITCOIN_QT_TEST_FEXTPAGETESTS_H
+
+#include <QObject>
+
+/**
+ * The FEXT page around its list, on the test double of the OP_RETURN index: the chat cards and the switch between
+ * the two views. (FextViewTests holds the cases of the list itself: the loader, the model and the table.)
+ *
+ * Every case fails on a Qt warning written while it runs: init() installs a handler that records them, cleanup()
+ * checks that none came. Every case begins and ends with no FEXT setting stored.
+ */
+class FextPageTests : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void initTestCase();
+    void init();
+    void cleanup();
+    void cleanupTestCase();
+
+    void switchKeepsPosition();
+    void viewStoredAndChecked();
+    void cardsShowEveryKindOfRow();
+    void cardsShowFailedReads();
+    void cardHeaderNotFromText();
+};
+
+#endif // BITCOIN_QT_TEST_FEXTPAGETESTS_H

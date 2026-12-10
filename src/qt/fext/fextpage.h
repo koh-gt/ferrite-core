@@ -9,15 +9,18 @@
 #include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextsettings.h>
 
 #include <functional>
 #include <memory>
 #include <set>
 
+#include <QByteArray>
 #include <QTimer>
 #include <QWidget>
 
 class FextBanner;
+class FextCardDelegate;
 class FextMessageDelegate;
 class FextMessageModel;
 class FextTableView;
@@ -27,11 +30,19 @@ class FextPage;
 }
 
 QT_BEGIN_NAMESPACE
+class QButtonGroup;
 class QPushButton;
 QT_END_NAMESPACE
 
 /**
  * The FEXT tab: banners about the OP_RETURN index above the list of messages (fextmessagemodel.h).
+ *
+ * Two views show the list: a table, one line per message (the default), and chat cards, one card of a header line
+ * and the message per message (fextcarddelegate.h). Both are FextTableViews on the same model, in a stack; only
+ * the one shown holds the model (the other has none, so that Qt keeps no data per row for it and it handles no
+ * change of the rows), and the model knows which kind of view it serves (FextMessageModel::setCardsShown). The
+ * buttons Table and Chat, and Ctrl+Shift+V, switch: the view that is shown keeps its place (its first row on the
+ * screen, or the newest end it followed), its selection and its current row, and the choice is stored (fext/view).
  *
  * Who owns what. The main window owns the page (through the container the GUI extension puts in its middle). The
  * page owns its model, the loader's handle (fextloader.h), the relay that the loader and the index post through,
@@ -77,6 +88,13 @@ public:
     bool loaderRunning() const { return bool(m_loader); }
     //! The page has yet to tell the model which rows are on the screen. For tests.
     bool viewportPending() const { return m_viewport_timer.isActive(); }
+    //! For tests: the chat cards' view, and the view shown now.
+    FextTableView* cardView() const;
+    FextTableView* shownView() const { return listView(m_view); }
+
+    //! Shows the list as a table or as chat cards; see the class comment. The choice is stored.
+    void showView(fext::ListView view);
+    fext::ListView view() const { return m_view; }
 
 public Q_SLOTS:
     //! Lets go of the index and stops the loader; see the class comment. Idempotent.
@@ -96,6 +114,12 @@ protected:
 
 private:
     void setUpTable();
+    void setUpCards();
+    void setUpViewSwitch();
+    //! The view of the list of the kind given.
+    FextTableView* listView(fext::ListView view) const;
+    //! Gives a view the model again: the table its columns as they were, the cards their one column.
+    void attachModel(fext::ListView view);
     //! Shows the banners that the index's state calls for.
     void updateBanners();
     //! Tells the model which rows are on the screen.
@@ -119,6 +143,11 @@ private:
     Ui::FextPage* const ui;
     FextMessageModel* const m_model;
     FextMessageDelegate* const m_delegate;
+    FextCardDelegate* const m_card_delegate;
+    QButtonGroup* const m_view_buttons;
+    //! The view shown, and the table's columns while the cards are shown (QHeaderView::saveState).
+    fext::ListView m_view{fext::ListView::TABLE};
+    QByteArray m_table_columns;
 
     std::shared_ptr<interfaces::OpReturnRecord> m_record;
     std::shared_ptr<FextRelay> m_relay;

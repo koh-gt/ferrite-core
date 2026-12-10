@@ -6,6 +6,7 @@
 
 #include <qt/fext/displaytext.h>
 #include <qt/fext/fextbanner.h>
+#include <qt/fext/fextcarddelegate.h>
 #include <qt/fext/fextmessagedelegate.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextstyle.h>
@@ -20,10 +21,13 @@
 #include <utility>
 #include <vector>
 
+#include <QButtonGroup>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QHeaderView>
+#include <QItemSelectionModel>
+#include <QKeySequence>
 #include <QLocale>
 #include <QMenu>
 #include <QPointer>
@@ -31,6 +35,8 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QThread>
+#include <QShortcut>
+#include <QToolButton>
 
 namespace {
 
@@ -78,7 +84,8 @@ QString Number(int64_t number)
 } // namespace
 
 FextPage::FextPage(QWidget* parent)
-    : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this))
+    : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this)),
+      m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this))
 {
     // The banners are made before the form, so that Tab reaches their buttons before the table, as they lie on the
     // page (the focus chain follows the order in which widgets are made; moving them into the banner area below
@@ -107,6 +114,12 @@ FextPage::FextPage(QWidget* parent)
     });
 
     setUpTable();
+    setUpCards();
+    setUpViewSwitch();
+    // The tab's settings, each checked as it is read (a bad stored value is replaced by its default).
+    QSettings settings;
+    const fext::TabSettings tab_settings{fext::ReadTabSettings(settings)};
+    if (tab_settings.view != m_view) showView(tab_settings.view);
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
 }
@@ -124,6 +137,16 @@ FextPage::~FextPage()
 FextTableView* FextPage::tableView() const
 {
     return ui->tableView;
+}
+
+FextTableView* FextPage::cardView() const
+{
+    return ui->cardView;
+}
+
+FextTableView* FextPage::listView(fext::ListView view) const
+{
+    return view == fext::ListView::CARDS ? ui->cardView : ui->tableView;
 }
 
 void FextPage::setUpTable()
@@ -180,11 +203,113 @@ void FextPage::setUpTable()
     m_viewport_timer.setSingleShot(true);
     m_viewport_timer.setInterval(0);
     fext::SafeConnect(&m_viewport_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { updateViewport(); });
-    fext::SafeConnect(view->verticalScrollBar(), &QScrollBar::valueChanged, this, GuardPlace::PAGE, [this](int) { m_viewport_timer.start(); });
-    fext::SafeConnect(view->verticalScrollBar(), &QScrollBar::rangeChanged, this, GuardPlace::PAGE, [this](int, int) { m_viewport_timer.start(); });
-    // Enter or a double click on a row whose read failed reads it again.
-    fext::SafeConnect(view, &QAbstractItemView::activated, this, GuardPlace::PAGE,
-                      [this](const QModelIndex& index) { m_model->retryRow(index.row()); });
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) {
+        fext::SafeConnect(list->verticalScrollBar(), &QScrollBar::valueChanged, this, GuardPlace::PAGE, [this](int) { m_viewport_timer.start(); });
+        fext::SafeConnect(list->verticalScrollBar(), &QScrollBar::rangeChanged, this, GuardPlace::PAGE, [this](int, int) { m_viewport_timer.start(); });
+        // Enter or a double click on a row whose read failed reads it again.
+        fext::SafeConnect(list, &QAbstractItemView::activated, this, GuardPlace::PAGE,
+                          [this](const QModelIndex& index) { m_model->retryRow(index.row()); });
+    }
+}
+
+void FextPage::setUpCards()
+{
+    FextTableView* const view{ui->cardView};
+    view->setItemDelegate(m_card_delegate);
+    view->setSpanRows(false);
+    // One card per row, every card of one height, as in the table: a list of millions of cards stays cheap for Qt.
+    view->horizontalHeader()->hide();
+    view->horizontalHeader()->setStretchLastSection(false);
+    view->verticalHeader()->hide();
+    view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    view->setRowHeight(&FextCardDelegate::CardHeight);
+    view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view->setAlternatingRowColors(true);
+    view->setShowGrid(false);
+    view->setWordWrap(false);
+    view->setTabKeyNavigation(false);
+    view->setDragEnabled(false);
+    view->setAcceptDrops(false);
+    view->setDragDropMode(QAbstractItemView::NoDragDrop);
+    // Only the view shown holds the model; the table is shown first.
+    view->setMessageModel(nullptr);
+}
+
+void FextPage::setUpViewSwitch()
+{
+    m_view_buttons->setExclusive(true);
+    m_view_buttons->addButton(ui->viewTableButton);
+    m_view_buttons->addButton(ui->viewCardsButton);
+    fext::SafeConnect(ui->viewTableButton, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) { showView(fext::ListView::TABLE); });
+    fext::SafeConnect(ui->viewCardsButton, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) { showView(fext::ListView::CARDS); });
+    QShortcut* const toggle{new QShortcut(QKeySequence(Qt::CTRL + Qt::SHIFT + Qt::Key_V), this)};
+    toggle->setContext(Qt::WidgetWithChildrenShortcut);
+    fext::SafeConnect(toggle, &QShortcut::activated, this, GuardPlace::PAGE, [this] {
+        showView(m_view == fext::ListView::TABLE ? fext::ListView::CARDS : fext::ListView::TABLE);
+    });
+}
+
+void FextPage::showView(fext::ListView view)
+{
+    QSettings settings;
+    fext::WriteView(settings, view);
+    ui->viewTableButton->setChecked(view == fext::ListView::TABLE);
+    ui->viewCardsButton->setChecked(view == fext::ListView::CARDS);
+    if (view == m_view) return;
+    FextTableView* const from{listView(m_view)};
+    FextTableView* const to{listView(view)};
+    // Where the list is, what is selected and the current row. The model and its rows are the same for both views
+    // and nothing changes them during the switch, so the rows keep their numbers.
+    const FextTableView::Place place{from->place()};
+    const QItemSelection selection{from->selectionModel()->selection()};
+    const int current_row{from->currentIndex().row()};
+    const bool had_focus{from->hasFocus()};
+    if (m_view == fext::ListView::TABLE) {
+        saveTableState();
+        m_table_columns = ui->tableView->horizontalHeader()->saveState();
+    }
+    from->setMessageModel(nullptr);
+    m_view = view;
+    attachModel(view);
+    to->restorePlace(place);
+    to->selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    const int current_column{view == fext::ListView::CARDS ? FextMessageModel::CARD_COLUMN : FextMessageModel::MESSAGE_COLUMN};
+    if (current_row >= 0) {
+        // A view scrolls to its current row when it is shown after the row was set (Qt's auto-scroll), which would
+        // move the place it is given: the row is set without that.
+        to->setAutoScroll(false);
+        to->selectionModel()->setCurrentIndex(m_model->index(current_row, current_column), QItemSelectionModel::NoUpdate);
+        to->setAutoScroll(true);
+    }
+    ui->listStack->setCurrentWidget(to);
+    if (had_focus) to->setFocus();
+    m_viewport_timer.start();
+}
+
+void FextPage::attachModel(fext::ListView view)
+{
+    m_model->setCardsShown(view == fext::ListView::CARDS);
+    FextTableView* const list{listView(view)};
+    list->setMessageModel(m_model);
+    QHeaderView* const header{list->horizontalHeader()};
+    if (view == fext::ListView::CARDS) {
+        // One column, as wide as the view, holds the whole card.
+        for (int column = 0; column < FextMessageModel::COLUMN_COUNT; ++column) header->setSectionHidden(column, column != FextMessageModel::CARD_COLUMN);
+        header->setSectionResizeMode(FextMessageModel::CARD_COLUMN, QHeaderView::Stretch);
+        return;
+    }
+    // The table's columns as they were before the cards were shown: their widths, order and the user's choice.
+    m_applying_columns = true;
+    header->restoreState(m_table_columns);
+    header->setSectionResizeMode(FextMessageModel::STATE_COLUMN, QHeaderView::Fixed);
+    header->setSectionResizeMode(FextMessageModel::MESSAGE_COLUMN, QHeaderView::Stretch);
+    m_applying_columns = false;
+    // The font may have changed while the cards were shown.
+    if (!m_table_changed) setDefaultWidths();
+    applyColumns();
 }
 
 void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
@@ -348,7 +473,7 @@ void FextPage::rebuild()
 
 void FextPage::updateViewport()
 {
-    FextTableView* const view{ui->tableView};
+    FextTableView* const view{shownView()};
     // The rows as the view will paint them: a change of the model may have left their layout for later, and the
     // view keeps its place (the newest end, at first) only when it lays them out.
     view->layOutNow();
@@ -425,6 +550,8 @@ void FextPage::showColumnMenu(const QPoint& position)
 
 void FextPage::setDefaultWidths()
 {
+    // While the cards are shown the table has no columns; they are applied when it is shown again.
+    if (m_view != fext::ListView::TABLE) return;
     FextTableView* const view{ui->tableView};
     m_applying_columns = true;
     for (int column = 0; column < FextMessageModel::COLUMN_COUNT; ++column) {
@@ -435,6 +562,8 @@ void FextPage::setDefaultWidths()
 
 void FextPage::applyColumns()
 {
+    // While the cards are shown the table has no columns; they are applied when it is shown again.
+    if (m_view != fext::ListView::TABLE) return;
     FextTableView* const view{ui->tableView};
     QHeaderView* const header{view->horizontalHeader()};
     m_applying_columns = true;
@@ -531,7 +660,8 @@ void FextPage::restoreTableState()
 
 void FextPage::saveTableState()
 {
-    if (!m_table_changed) return;
+    // While the cards are shown the table holds no model: what it had was saved when the cards were shown.
+    if (!m_table_changed || m_view != fext::ListView::TABLE) return;
     // The user's choice is saved, not the columns hidden only while the message needs the room.
     QHeaderView* const header{ui->tableView->horizontalHeader()};
     m_applying_columns = true;

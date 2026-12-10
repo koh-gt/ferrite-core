@@ -11,6 +11,7 @@
 #include <opreturn/coverage.h>
 #include <opreturn/format.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextstyle.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -183,7 +184,19 @@ public:
         ProgramTextRole,
         //! The message cell holds only the first part of the message.
         CutRole,
+        //! The header line of a chat card, as program text: time, Paid by (shortened), size and fee rate.
+        CardHeaderRole,
+        //! The fext::MessageState of a message, as an int; nothing for a gap row or a row not read yet.
+        StateRole,
     };
+
+    /**
+     * The column a chat card is drawn in. The card view (fextcarddelegate.h) shows the model with this one column
+     * and draws the whole card in it from the roles of its index. While cards are shown (setCardsShown) this column
+     * also answers what a card needs that a table cell does not: a gap row's text, and the accessible description of
+     * a card.
+     */
+    static constexpr int CARD_COLUMN{MESSAGE_COLUMN};
 
     //! The key of a gap row in the window: {first height, GAP_N}; and of a failed row: {height, FAILED_N}.
     static constexpr uint32_t GAP_N{std::numeric_limits<uint32_t>::max()};
@@ -256,6 +269,18 @@ public:
     //! Whether "Paid by" shortens addresses to SHORT_PAYER_HEAD and SHORT_PAYER_TAIL characters (a narrow page).
     void setShortPayers(bool short_payers);
     bool shortPayers() const { return m_short_payers; }
+    /**
+     * Whether the view the model is set on shows chat cards. Only the view that is shown holds the model (the other
+     * has none), so the model serves one view at a time and answers the card column as that view needs it.
+     */
+    void setCardsShown(bool shown) { m_cards_shown = shown; }
+    bool cardsShown() const { return m_cards_shown; }
+    /**
+     * The row numbers of the rows that span (spanColumn() is not -1): the gap and failed rows, and the messages
+     * whose read failed. Costs one pass over the window's keys (at most WINDOW_CAP) and a binary search of the
+     * window per cached row whose read failed.
+     */
+    std::vector<int> spanRowNumbers() const;
 
     RowKind kindAt(int row) const;
     //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.
@@ -392,13 +417,22 @@ private:
     QVariant gapData(const opreturn::RowKey& entry, int column, int role) const;
     QVariant failedData(const opreturn::RowKey& entry, int column, int role) const;
     QVariant rowData(const FextRowData* row, bool unconfirmed, int column, int role) const;
-    QString paidByText(const FextRowData& row, bool full) const;
+    //! The payer as "Paid by" writes it: the whole address when `full`, else its first and last characters, fewer of
+    //! them when `narrow` (the table's column on a narrow page, setShortPayers).
+    QString paidByText(const FextRowData& row, bool full, bool narrow) const;
     QString messageText(const FextRowData& row) const;
+    QString sizeText(uint32_t bytes) const;
+    //! The fee rate in atoms per virtual byte with one decimal, or an empty text when it is not known.
+    QString feeRateText(const FextRowData& row) const;
+    //! The header line of a card (CardHeaderRole) and its accessible description, both program text.
+    QString cardHeader(const FextRowData& row) const;
+    QString cardDescription(const FextRowData& row, fext::MessageState state) const;
 
     FextLoader* m_loader{nullptr};
     interfaces::OpReturnRecord* m_record{nullptr};
     fext::RowFilter m_filter;
     std::function<QString(CAmount)> m_amount_formatter;
+    bool m_cards_shown{false};
     //! The state icons in the text colour (fext::MessageState order) and the font of the fixed-pitch columns, made
     //! once: a paint asks for them in every row, and an icon made anew would decode its picture each time.
     QIcon m_state_icons[3];

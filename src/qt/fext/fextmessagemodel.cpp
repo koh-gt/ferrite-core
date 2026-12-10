@@ -210,10 +210,11 @@ QVariant FextMessageModel::data(const QModelIndex& index, int role) const
             return {};
         }
         if (cell->read == FextRowData::Read::FAILED) {
-            // The block, then the text from Paid by to the end of the row (the view spans it), with how to try again.
+            // The block, then the text from Paid by to the end of the row (the view spans it), with how to try again;
+            // a card shows the text in the card column.
             if (index.column() == BLOCK_COLUMN && (role == Qt::DisplayRole || role == Qt::AccessibleTextRole)) return Number(entry.height);
             if (index.column() == BLOCK_COLUMN && role == Qt::TextAlignmentRole) return int(Qt::AlignRight | Qt::AlignVCenter);
-            if (index.column() != PAID_BY_COLUMN) return {};
+            if (index.column() != PAID_BY_COLUMN && !(m_cards_shown && index.column() == CARD_COLUMN)) return {};
             if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return tr("This message could not be read. Try again.");
             if (role == Qt::ToolTipRole) return tr("Press Enter to read it again");
             if (role == ProgramTextRole) return true;
@@ -227,8 +228,8 @@ QVariant FextMessageModel::gapData(const RowKey& entry, int column, int role) co
 {
     if (role == KindRole) return int(RowKind::GAP);
     if (role == KeyRole) return QVariant::fromValue(FextItemKey{RowKind::GAP, entry, {}, 0});
-    // The gap row spans every column; its text is in the first.
-    if (column != STATE_COLUMN) return {};
+    // In the table the gap row spans every column, with its text in the first; a card shows it in the card column.
+    if (column != STATE_COLUMN && !(m_cards_shown && column == CARD_COLUMN)) return {};
     if (role == ProgramTextRole) return true;
     if (role != Qt::DisplayRole && role != Qt::AccessibleTextRole) return {};
     const auto it = m_gap_rows.find(entry.height);
@@ -254,8 +255,8 @@ QVariant FextMessageModel::failedData(const RowKey& entry, int column, int role)
 {
     if (role == KindRole) return int(RowKind::FAILED);
     if (role == KeyRole) return QVariant::fromValue(FextItemKey{RowKind::FAILED, entry, {}, 0});
-    // The failed row spans every column; its text is in the first.
-    if (column != STATE_COLUMN) return {};
+    // In the table the failed row spans every column, with its text in the first; a card shows it in the card column.
+    if (column != STATE_COLUMN && !(m_cards_shown && column == CARD_COLUMN)) return {};
     if (role == ProgramTextRole) return true;
     // The row stands for every message of its block, and spans the Block column too: it names the block.
     if (role == Qt::DisplayRole || role == Qt::AccessibleTextRole) return tr("The messages of block %1 could not be read. Try again.").arg(Number(entry.height));
@@ -263,7 +264,7 @@ QVariant FextMessageModel::failedData(const RowKey& entry, int column, int role)
     return {};
 }
 
-QString FextMessageModel::paidByText(const FextRowData& row, bool full) const
+QString FextMessageModel::paidByText(const FextRowData& row, bool full, bool narrow) const
 {
     QString payer;
     switch (row.paid_by_kind) {
@@ -286,8 +287,7 @@ QString FextMessageModel::paidByText(const FextRowData& row, bool full) const
             payer = row.paid_by_address;
         } else {
             // The first and the last characters: enough to tell addresses apart, short enough for the column.
-            payer = ShortAddress(row.paid_by_address, m_short_payers ? SHORT_PAYER_HEAD : PAYER_HEAD,
-                                 m_short_payers ? SHORT_PAYER_TAIL : PAYER_TAIL);
+            payer = ShortAddress(row.paid_by_address, narrow ? SHORT_PAYER_HEAD : PAYER_HEAD, narrow ? SHORT_PAYER_TAIL : PAYER_TAIL);
         }
         break;
     }
@@ -305,6 +305,48 @@ QString FextMessageModel::messageText(const FextRowData& row) const
     return tr("(no visible text, %1 spaces)").arg(Number(int64_t(row.spaces)));
 }
 
+QString FextMessageModel::sizeText(uint32_t bytes) const
+{
+    // Bytes of the message, in decimal units as the composer counts them.
+    if (bytes < 1000) return tr("%1 B").arg(bytes);
+    if (bytes < 1000000) return tr("%1 kB").arg(QLocale().toString(bytes / 1e3, 'f', 1));
+    return tr("%1 MB").arg(QLocale().toString(bytes / 1e6, 'f', 1));
+}
+
+QString FextMessageModel::feeRateText(const FextRowData& row) const
+{
+    if (row.fee < 0 || row.vsize == 0) return {};
+    return QLocale().toString(double(row.fee) / row.vsize, 'f', 1);
+}
+
+QString FextMessageModel::cardHeader(const FextRowData& row) const
+{
+    QStringList parts;
+    if (row.time > 0) parts << GUIUtil::dateTimeStr(row.time);
+    // A card's header has the card's width: the payer is shortened as on a wide page, whatever the table needs.
+    parts << paidByText(row, false, false) << sizeText(row.data_size);
+    const QString fee_rate{feeRateText(row)};
+    if (!fee_rate.isEmpty()) parts << tr("%1 atom/vB").arg(fee_rate);
+    return parts.join(QStringLiteral(" ") + QChar(0x00B7) + QStringLiteral(" "));
+}
+
+QString FextMessageModel::cardDescription(const FextRowData& row, fext::MessageState state) const
+{
+    // What a screen reader says of a card besides its message: when, how long, and whether it is in a block. Paid by
+    // is left out (it is in the Paid by column of the table, and in the details).
+    const QString time{row.time > 0 ? GUIUtil::dateTimeStr(row.time) : QString{}};
+    const QString bytes{Number(int64_t(row.data_size))};
+    switch (state) {
+    case fext::MessageState::CONFIRMED:
+        return tr("%1, %2 bytes").arg(time, bytes);
+    case fext::MessageState::UNCONFIRMED:
+        return tr("%1, %2 bytes, unconfirmed").arg(time, bytes);
+    case fext::MessageState::CONFIRMING:
+        return tr("%1, %2 bytes, confirming").arg(time, bytes);
+    }
+    return {};
+}
+
 QVariant FextMessageModel::rowData(const FextRowData* row, bool unconfirmed, int column, int role) const
 {
     const RowKind kind{unconfirmed ? RowKind::UNCONFIRMED : RowKind::MESSAGE};
@@ -312,11 +354,14 @@ QVariant FextMessageModel::rowData(const FextRowData* row, bool unconfirmed, int
     // A confirmed row's key is answered by data(); this is an unconfirmed row.
     if (role == KeyRole) return QVariant::fromValue(FextItemKey{kind, {}, row->txid, row->vout});
     if (role == TxidRole) return fext::TxidText(row->txid);
-    if (role == PaidByRole) return paidByText(*row, true);
+    if (role == PaidByRole) return paidByText(*row, true, false);
     if (role == FlagsRole) return uint(row->flags);
     if (role == ProgramTextRole) return column == MESSAGE_COLUMN && (row->blank || row->blank_head);
     if (role == CutRole) return column == MESSAGE_COLUMN && !row->blank && !row->blank_head && row->preview_cut;
     const fext::MessageState state{!unconfirmed ? fext::MessageState::CONFIRMED : row->confirming ? fext::MessageState::CONFIRMING : fext::MessageState::UNCONFIRMED};
+    if (role == StateRole) return int(state);
+    if (role == CardHeaderRole) return column == CARD_COLUMN ? QVariant{cardHeader(*row)} : QVariant{};
+    if (role == Qt::AccessibleDescriptionRole) return m_cards_shown && column == CARD_COLUMN ? QVariant{cardDescription(*row, state)} : QVariant{};
     if (role == Qt::DecorationRole) return column == STATE_COLUMN ? QVariant{m_state_icons[int(state)]} : QVariant{};
     if (role == Qt::FontRole) return FixedPitchColumn(column) ? QVariant{m_fixed_pitch_font} : QVariant{};
     if (role == Qt::TextAlignmentRole) return int((RightAligned(column) ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
@@ -338,17 +383,16 @@ QVariant FextMessageModel::rowData(const FextRowData* row, bool unconfirmed, int
     case BLOCK_COLUMN:
         return unconfirmed ? tr("unconfirmed") : Number(row->height);
     case PAID_BY_COLUMN:
-        return paidByText(*row, false);
+        return paidByText(*row, false, m_short_payers);
     case MESSAGE_COLUMN:
         return messageText(*row);
     case SIZE_COLUMN:
-        // Bytes of the message, in decimal units as the composer counts them.
-        if (row->data_size < 1000) return tr("%1 B").arg(row->data_size);
-        if (row->data_size < 1000000) return tr("%1 kB").arg(QLocale().toString(row->data_size / 1e3, 'f', 1));
-        return tr("%1 MB").arg(QLocale().toString(row->data_size / 1e6, 'f', 1));
-    case FEE_RATE_COLUMN:
-        if (row->fee < 0 || row->vsize == 0) return QString(QChar(0x2013));
-        return QLocale().toString(double(row->fee) / row->vsize, 'f', 1);
+        return sizeText(row->data_size);
+    case FEE_RATE_COLUMN: {
+        // An en dash while the fee is not known.
+        const QString fee_rate{feeRateText(*row)};
+        return fee_rate.isEmpty() ? QString(QChar(0x2013)) : fee_rate;
+    }
     case TRANSACTION_COLUMN:
         return fext::TxidText(row->txid).left(16) + Ellipsis();
     case OUTPUT_COLUMN:
@@ -795,6 +839,22 @@ void FextMessageModel::setShortPayers(bool short_payers)
     if (short_payers == m_short_payers) return;
     m_short_payers = short_payers;
     if (rowCount() > 0) Q_EMIT dataChanged(index(0, PAID_BY_COLUMN), index(rowCount() - 1, PAID_BY_COLUMN));
+}
+
+std::vector<int> FextMessageModel::spanRowNumbers() const
+{
+    std::vector<int> rows;
+    // The gap and failed rows are keys of their own in the window; a message whose read failed is a cached row.
+    for (size_t row = 0; row < m_window.size(); ++row) {
+        if (!isMessage(m_window[row])) rows.push_back(int(row));
+    }
+    for (const auto& cached : m_cache) {
+        if (cached.second.data.read != FextRowData::Read::FAILED) continue;
+        const size_t row{lowerIndex(cached.first)};
+        if (row < m_window.size() && m_window[row] == cached.first) rows.push_back(int(row));
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
 }
 
 FextMessageModel::RowKind FextMessageModel::kindAt(int row) const

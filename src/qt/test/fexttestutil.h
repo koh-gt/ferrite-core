@@ -54,6 +54,9 @@ opreturn::TxBrief Brief(uint32_t n, uint32_t time);
 //! Adds a confirmed message (row `row` of `height`) with its transaction `txid_n`, at time 1,700,000,000 + height.
 void AddMessage(FakeRecord& record, int32_t height, uint32_t row, const std::string& text, uint32_t txid_n);
 
+//! "message <h>" at each height from `from` to `to`, each the only row of its block, with transaction h + 1.
+void AddMessageRun(FakeRecord& record, int32_t from, int32_t to);
+
 //! An unconfirmed transaction of the list with one output of `text`, first seen at 1,800,000,000.
 opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text);
 
@@ -208,6 +211,29 @@ private:
     std::vector<std::string> m_calls;
     int m_removals_left{0};
     std::function<void()> m_after_removals;
+};
+
+/**
+ * Records every warning Qt writes while it lives (qWarning, qCritical and qFatal, from Qt itself or from any code),
+ * from any thread. One at a time. It leaves out the one warning that the headless platforms of the tests
+ * (offscreen and minimal) write whenever a window is shown, "This plugin does not support propagateSizeHints()":
+ * it says what the platform lacks, not what the code under test did.
+ */
+class QtMessageLog
+{
+public:
+    QtMessageLog();
+    ~QtMessageLog();
+    QtMessageLog(const QtMessageLog&) = delete;
+    QtMessageLog& operator=(const QtMessageLog&) = delete;
+
+    QStringList messages() const;
+
+private:
+    static void Handle(QtMsgType type, const QMessageLogContext& context, const QString& text);
+    QtMessageHandler m_previous;
+    mutable std::mutex m_mutex;
+    QStringList m_messages;
 };
 
 //! Processes events until the condition holds, at most `timeout_ms`; whether it holds.

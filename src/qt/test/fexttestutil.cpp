@@ -10,6 +10,8 @@
 #include <qt/fext/fexttableview.h>
 #include <script/standard.h>
 
+#include <atomic>
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -61,6 +63,11 @@ opreturn::TxBrief Brief(uint32_t n, uint32_t time)
 void AddMessage(FakeRecord& record, int32_t height, uint32_t row, const std::string& text, uint32_t txid_n)
 {
     record.AddRow({height, row}, Script(text), Brief(txid_n, 1700000000 + uint32_t(height)));
+}
+
+void AddMessageRun(FakeRecord& record, int32_t from, int32_t to)
+{
+    for (int32_t h = from; h <= to; ++h) AddMessage(record, h, 0, "message " + std::to_string(h), uint32_t(h + 1));
 }
 
 opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text)
@@ -397,6 +404,38 @@ QString PageFixture::kinds() const
         }
     }
     return kinds;
+}
+
+namespace {
+//! The log that records Qt's messages now, if any.
+std::atomic<QtMessageLog*> g_message_log{nullptr};
+} // namespace
+
+QtMessageLog::QtMessageLog()
+{
+    g_message_log = this;
+    m_previous = qInstallMessageHandler(&Handle);
+}
+
+QtMessageLog::~QtMessageLog()
+{
+    qInstallMessageHandler(m_previous);
+    g_message_log = nullptr;
+}
+
+QStringList QtMessageLog::messages() const
+{
+    std::lock_guard<std::mutex> lock{m_mutex};
+    return m_messages;
+}
+
+void QtMessageLog::Handle(QtMsgType type, const QMessageLogContext&, const QString& text)
+{
+    QtMessageLog* const log{g_message_log.load()};
+    if (!log || (type != QtWarningMsg && type != QtCriticalMsg && type != QtFatalMsg)) return;
+    if (text == QStringLiteral("This plugin does not support propagateSizeHints()")) return;
+    std::lock_guard<std::mutex> lock{log->m_mutex};
+    log->m_messages << text;
 }
 
 bool WaitFor(const std::function<bool()>& condition, int timeout_ms)
