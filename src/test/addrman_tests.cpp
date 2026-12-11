@@ -5,14 +5,20 @@
 #include <test/data/asmap.raw.h>
 #include <test/util/setup_common.h>
 #include <util/asmap.h>
+#include <util/memory.h>
+#include <util/strencodings.h>
 #include <util/string.h>
+#include <util/time.h>
 #include <hash.h>
 #include <netbase.h>
 #include <random.h>
+#include <span.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 class CAddrManTest : public CAddrMan
 {
@@ -37,29 +43,37 @@ public:
         insecure_rand = FastRandomContext(true);
     }
 
-    CAddrInfo* Find(const CNetAddr& addr, int* pnId = nullptr)
+    CAddrInfo* Find(const CNetAddr& addr, nid_type* pnId = nullptr)
     {
         LOCK(cs);
         return CAddrMan::Find(addr, pnId);
     }
 
-    CAddrInfo* Create(const CAddress& addr, const CNetAddr& addrSource, int* pnId = nullptr)
+    CAddrInfo* Create(const CAddress& addr, const CNetAddr& addrSource, nid_type* pnId = nullptr)
     {
         LOCK(cs);
         return CAddrMan::Create(addr, addrSource, pnId);
     }
 
-    void Delete(int nId)
+    void Delete(nid_type nId)
     {
         LOCK(cs);
         CAddrMan::Delete(nId);
+    }
+
+    //! Set the id that the next new entry gets, so that a test can reach large
+    //! ids without creating that many entries.
+    void SetNextId(int64_t next_id)
+    {
+        LOCK(cs);
+        nIdCount = next_id;
     }
 
     // Used to test deserialization
     std::pair<int, int> GetBucketAndEntry(const CAddress& addr)
     {
         LOCK(cs);
-        int nId = mapAddr[addr];
+        nid_type nId = mapAddr[addr];
         for (int bucket = 0; bucket < ADDRMAN_NEW_BUCKET_COUNT; ++bucket) {
             for (int entry = 0; entry < ADDRMAN_BUCKET_SIZE; ++entry) {
                 if (nId == vvNew[bucket][entry]) {
@@ -354,7 +368,7 @@ BOOST_AUTO_TEST_CASE(addrman_create)
     CAddress addr1 = CAddress(ResolveService("250.1.2.1", 8333), NODE_NONE);
     CNetAddr source1 = ResolveIP("250.1.2.1");
 
-    int nId;
+    nid_type nId;
     CAddrInfo* pinfo = addrman.Create(addr1, source1, &nId);
 
     // Test: The result should be the same as the input addr.
@@ -374,7 +388,7 @@ BOOST_AUTO_TEST_CASE(addrman_delete)
     CAddress addr1 = CAddress(ResolveService("250.1.2.1", 8333), NODE_NONE);
     CNetAddr source1 = ResolveIP("250.1.2.1");
 
-    int nId;
+    nid_type nId;
     addrman.Create(addr1, source1, &nId);
 
     // Test: Delete should actually delete the addr.
@@ -720,9 +734,15 @@ BOOST_AUTO_TEST_CASE(addrman_serialization)
 {
     std::vector<bool> asmap1 = FromBytes(asmap_raw, sizeof(asmap_raw) * 8);
 
-    CAddrManTest addrman_asmap1(true, asmap1);
-    CAddrManTest addrman_asmap1_dup(true, asmap1);
-    CAddrManTest addrman_noasmap;
+    // On the heap: three address managers of 640 KiB each would take nearly
+    // all of a 2 MiB stack, the default for Windows programs built with
+    // MinGW, and do not fit in the 1 MiB that MSVC gives by default.
+    auto addrman_asmap1_ptr = MakeUnique<CAddrManTest>(true, asmap1);
+    auto addrman_asmap1_dup_ptr = MakeUnique<CAddrManTest>(true, asmap1);
+    auto addrman_noasmap_ptr = MakeUnique<CAddrManTest>();
+    CAddrManTest& addrman_asmap1 = *addrman_asmap1_ptr;
+    CAddrManTest& addrman_asmap1_dup = *addrman_asmap1_dup_ptr;
+    CAddrManTest& addrman_noasmap = *addrman_noasmap_ptr;
     CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
 
     CAddress addr = CAddress(ResolveService("250.1.1.1"), NODE_NONE);
@@ -925,5 +945,214 @@ BOOST_AUTO_TEST_CASE(addrman_evictionworks)
     BOOST_CHECK(addrman.SelectTriedCollision().ToString() == "[::]:0");
 }
 
+
+//! The bytes that addrman writes to peers.dat after the network magic, with
+//! the version number `version` in every entry.
+static std::string WrittenBytes(const CAddrMan& addrman, int version = CLIENT_VERSION)
+{
+    CDataStream stream(SER_DISK, version);
+    stream << addrman;
+    return stream.str();
+}
+
+BOOST_AUTO_TEST_CASE(addrman_ids_do_not_wrap)
+{
+    // CAddrMan gives every new entry the next value of a counter that only
+    // grows while the node runs. Entries made after that counter has left the
+    // range of a 32-bit int must still get ids of their own: a 32-bit counter
+    // turned negative at 2^31 and came back to the first entry's id at 2^32.
+    auto addrman = MakeUnique<CAddrManTest>();
+    const CNetAddr source = ResolveIP("252.2.2.2");
+    // Each address is added when the counter is at the id next to it.
+    const std::vector<std::pair<CService, int64_t>> addr_ids{
+        {ResolveService("250.1.1.1", 8333), 0},
+        {ResolveService("250.2.1.1", 8333), int64_t{1} << 31},
+        {ResolveService("250.3.1.1", 8333), int64_t{1} << 32},
+    };
+    for (const auto& addr_id : addr_ids) {
+        addrman->SetNextId(addr_id.second);
+        BOOST_REQUIRE(addrman->Add(CAddress(addr_id.first, NODE_NONE), source));
+    }
+    BOOST_CHECK_EQUAL(addrman->size(), addr_ids.size());
+    for (const auto& addr_id : addr_ids) {
+        nid_type id{-1};
+        const CAddrInfo* info = addrman->Find(addr_id.first, &id);
+        BOOST_REQUIRE(info != nullptr);
+        BOOST_CHECK_EQUAL(info->ToString(), addr_id.first.ToString());
+        BOOST_CHECK_EQUAL(id, addr_id.second);
+    }
+
+    // The ids do not reach the file: a manager with the same entries under the
+    // ids 0, 1 and 2 writes the same bytes.
+    auto small_ids = MakeUnique<CAddrManTest>();
+    for (const auto& addr_id : addr_ids) {
+        BOOST_REQUIRE(small_ids->Add(CAddress(addr_id.first, NODE_NONE), source));
+    }
+    BOOST_CHECK(WrittenBytes(*addrman) == WrittenBytes(*small_ids));
+}
+
+//! Take addrman, whose ids start at first_id, through the steps of
+//! addrman_noevict, addrman_evictionworks and addrman_new_collisions and a few
+//! selections, and return what can be seen from outside, each result after a
+//! label: the addresses selected, listed and in tried collisions, and the size.
+static std::vector<std::string> UseAddrMan(CAddrManTest& addrman, int64_t first_id)
+{
+    std::vector<std::string> seen;
+    const auto note = [&](const std::string& label, const std::string& value) {
+        seen.push_back(label + ": " + value);
+    };
+    addrman.SetNextId(first_id);
+    const CNetAddr source = ResolveIP("252.2.2.2");
+    const auto add = [&](const std::string& ip) {
+        CAddress addr(ResolveService(ip), NODE_NONE);
+        addr.nTime = GetAdjustedTime(); // recent, so that GetAddr() lists it
+        BOOST_CHECK(addrman.Add(addr, source));
+        return addr;
+    };
+    // 250.1.1.1 to 250.1.1.22 go to the tried table; 250.1.1.23 then needs
+    // the tried position of 250.1.1.19 (see addrman_noevict).
+    for (int i = 1; i <= 23; ++i) {
+        addrman.Good(add("250.1.1." + ToString(i)));
+    }
+    note("collision", addrman.SelectTriedCollision().ToString());
+    for (int i = 1; i <= 5; ++i) {
+        add("250.2.2." + ToString(i));
+    }
+    note("select new", addrman.Select(/* newOnly */ true).ToString());
+    for (int i = 0; i < 10; ++i) {
+        note("select", addrman.Select().ToString());
+    }
+    for (const CAddress& addr : addrman.GetAddr(/* max_addresses */ 0, /* max_pct */ 0)) {
+        note("listed", addr.ToString());
+    }
+    // 250.1.1.19 has just succeeded, so it stays and the collision ends.
+    addrman.ResolveCollisions();
+    note("collision after resolving", addrman.SelectTriedCollision().ToString());
+    // As in addrman_evictionworks: once a test connection to 250.1.1.19 has
+    // failed, 250.1.1.23 takes its tried position and 250.1.1.19 goes back to
+    // the new table; then 250.1.1.19 needs the position of 250.1.1.23.
+    addrman.Good(ResolveService("250.1.1.23"));
+    CAddrInfo evicted = addrman.SelectTriedCollision();
+    note("collision again", evicted.ToString());
+    addrman.SimConnFail(evicted);
+    addrman.ResolveCollisions();
+    note("collision after the failed test", addrman.SelectTriedCollision().ToString());
+    addrman.Good(ResolveService("250.1.1.19"));
+    note("collision of the evicted entry", addrman.SelectTriedCollision().ToString());
+    // As in addrman_new_collisions: forty old addresses of one group from one
+    // source share a new bucket, so some of them take positions that are in
+    // use, and the entries there are deleted.
+    for (int i = 1; i <= 40; ++i) {
+        addrman.Add(CAddress(ResolveService("250.3.1." + ToString(i)), NODE_NONE), source);
+    }
+    note("size", ToString(addrman.size()));
+    return seen;
+}
+
+//! The value that UseAddrMan() noted after `label`, or "" if none.
+static std::string Noted(const std::vector<std::string>& seen, const std::string& label)
+{
+    for (const std::string& entry : seen) {
+        if (entry.compare(0, label.size() + 2, label + ": ") == 0) return entry.substr(label.size() + 2);
+    }
+    return "";
+}
+
+BOOST_AUTO_TEST_CASE(addrman_large_ids)
+{
+    // Ids above 2^32 must work wherever CAddrMan keeps them (the new and tried
+    // tables, the list of all entries, the tried collisions, the entries that
+    // are evicted or deleted) and must not reach peers.dat, which older
+    // versions read. Two address managers go through the same steps, one with
+    // ids from 0 and one with ids from 2^32: what they show and the bytes they
+    // write must be the same.
+    SetMockTime(1700000000);
+    auto small_ids = MakeUnique<CAddrManTest>();
+    auto large_ids = MakeUnique<CAddrManTest>();
+    const std::vector<std::string> seen_small = UseAddrMan(*small_ids, 0);
+    const std::vector<std::string> seen_large = UseAddrMan(*large_ids, int64_t{1} << 32);
+    BOOST_CHECK_EQUAL(Noted(seen_small, "collision"), "250.1.1.19:0");
+    BOOST_CHECK_EQUAL(Noted(seen_small, "collision after resolving"), "[::]:0");
+    BOOST_CHECK_EQUAL(Noted(seen_small, "collision again"), "250.1.1.19:0");
+    BOOST_CHECK_EQUAL(Noted(seen_small, "collision after the failed test"), "[::]:0");
+    BOOST_CHECK_EQUAL(Noted(seen_small, "collision of the evicted entry"), "250.1.1.23:0");
+    // 68 addresses were added; the forty old ones replaced some of each other.
+    BOOST_CHECK_EQUAL(Noted(seen_small, "size"), "52");
+    BOOST_CHECK_EQUAL_COLLECTIONS(seen_small.begin(), seen_small.end(), seen_large.begin(), seen_large.end());
+
+    const std::string file = WrittenBytes(*large_ids);
+    BOOST_CHECK(file == WrittenBytes(*small_ids));
+
+    // The file reads back with every entry.
+    CDataStream stream(file.data(), file.data() + file.size(), SER_DISK, CLIENT_VERSION);
+    auto reloaded = MakeUnique<CAddrManTest>();
+    BOOST_CHECK_NO_THROW(stream >> *reloaded);
+    BOOST_CHECK_EQUAL(reloaded->size(), large_ids->size());
+    SetMockTime(0);
+}
+
+BOOST_AUTO_TEST_CASE(addrman_peers_dat_format)
+{
+    // peers.dat must keep the layout that earlier versions read and write.
+    // Here are two new entries and one tried entry, written with the version
+    // number of v3.3.1 (each entry carries the version of its writer): the
+    // bytes must be exactly those that v3.3.1 writes for them, and they must
+    // read back and be written again unchanged.
+    auto addrman = MakeUnique<CAddrManTest>();
+    const CNetAddr source = ResolveIP("252.2.2.2");
+    CAddress addr1(ResolveService("250.1.1.1", 9573), NODE_NETWORK);
+    addr1.nTime = 1700000000;
+    CAddress addr2(ResolveService("250.2.2.2", 9573), ServiceFlags(NODE_NETWORK | NODE_WITNESS));
+    addr2.nTime = 1700000060;
+    CAddress addr3(ResolveService("250.3.3.3", 19573), NODE_NONE);
+    addr3.nTime = 1700000120;
+    BOOST_REQUIRE(addrman->Add(addr1, source));
+    BOOST_REQUIRE(addrman->Add(addr2, source));
+    BOOST_REQUIRE(addrman->Add(addr3, source));
+    addrman->Good(addr3, /* test_before_evict */ true, /* nTime */ 1700000180);
+
+    // The layout written by CAddrMan::Serialize(), field by field.
+    std::string expected_hex{
+        "03"         // format 3: addresses as in BIP155
+        "23"         // lowest compatible format: 32 + 3
+    };
+    expected_hex += std::string(64, '0'); // the key, null in these tests
+    expected_hex += "02000000"            // two new entries
+                    "01000000"            // one tried entry
+                    "00040040";           // 1024 new buckets, xor 2^30
+    // Each entry: the writer's version number with the BIP155 flag
+    // (3030100 + 2^29), time, services, network (1 = IPv4), length and bytes of
+    // the address, port (big endian), the source address in the same way, time
+    // of the last success, number of failed attempts.
+    expected_hex += "543c2e20" "00f15365" "01" "01" "04" "fa010101" "2565"
+                    "01" "04" "fc020202" "0000000000000000" "00000000"; // new: 250.1.1.1:9573
+    expected_hex += "543c2e20" "3cf15365" "09" "01" "04" "fa020202" "2565"
+                    "01" "04" "fc020202" "0000000000000000" "00000000"; // new: 250.2.2.2:9573
+    expected_hex += "543c2e20" "78f15365" "00" "01" "04" "fa030303" "4c75"
+                    "01" "04" "fc020202" "b4f1536500000000" "00000000"; // tried: 250.3.3.3:19573
+    // For each new bucket, the number of entries in it and their positions
+    // among the new entries above (4-byte ints): bucket 254 holds the first,
+    // bucket 963 the second, all others are empty.
+    for (int bucket = 0; bucket < ADDRMAN_NEW_BUCKET_COUNT; ++bucket) {
+        if (bucket == 254) {
+            expected_hex += "01000000" "00000000";
+        } else if (bucket == 963) {
+            expected_hex += "01000000" "01000000";
+        } else {
+            expected_hex += "00000000";
+        }
+    }
+    expected_hex += std::string(64, '0'); // the asmap version, null without an asmap
+
+    const int v3_3_1_version{3030100};
+    const std::string file = WrittenBytes(*addrman, v3_3_1_version);
+    BOOST_CHECK_EQUAL(HexStr(MakeUCharSpan(file)), expected_hex);
+
+    CDataStream stream(file.data(), file.data() + file.size(), SER_DISK, v3_3_1_version);
+    auto reloaded = MakeUnique<CAddrManTest>();
+    stream >> *reloaded;
+    BOOST_CHECK_EQUAL(reloaded->size(), 3U);
+    BOOST_CHECK(WrittenBytes(*reloaded, v3_3_1_version) == file);
+}
 
 BOOST_AUTO_TEST_SUITE_END()
