@@ -37,7 +37,8 @@ jobs:
           restore-keys: ccache-test-
 
       - name: Configure
-        run: ./autogen.sh && ./configure --with-incompatible-bdb --without-gui --enable-tests --disable-bench
+        # The benchmarks are built, not run, so that a change that breaks them is seen.
+        run: ./autogen.sh && ./configure --with-incompatible-bdb --without-gui --enable-tests --enable-bench
 
       - name: Build
         run: make -j"$(nproc)"
