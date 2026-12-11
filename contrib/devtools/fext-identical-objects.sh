@@ -11,7 +11,9 @@
 #       Exports <base> and then <tip> with git archive into one directory, builds each with the same configure
 #       arguments, those of the CI build (without tests and without the GUI) without debug information, followed
 #       by the ones given, which override them (give --with-gui=qt5 to compare the GUI's library too), and compares
-#       their objects.
+#       their objects. Give as <base> the commit before the index (the parent of the first commit that adds a file
+#       under src/opreturn/): the exceptions below are what the index and the GUI change from there. A later base
+#       already holds the index's objects, and each of them that changed since is reported.
 #   contrib/devtools/fext-identical-objects.sh --record <built tree> <list>
 #       Writes every object of the node's libraries and every object of a plain program's own (its main, and on
 #       Windows its resources) in a built tree, with its SHA-256, to <list>.
@@ -66,7 +68,7 @@ PROGRAMS=(
 )
 
 usage() {
-    sed -n '10,19p' "$0" | sed 's/^# \{0,3\}//'
+    sed -n '10,22p' "$0" | sed 's/^# \{0,3\}//'
     exit 2
 }
 
