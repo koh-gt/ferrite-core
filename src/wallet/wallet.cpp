@@ -628,6 +628,28 @@ void CWallet::AddMWEBOrigins(const CWalletTx& wtx)
     }
 }
 
+bool CWallet::EraseMWEBOrigins(const CWalletTx& wtx)
+{
+    bool erased = false;
+    const auto erase_origin = [&](std::map<mw::Hash, uint256>& origins, const mw::Hash& id) {
+        const auto it = origins.find(id);
+        if (it != origins.end() && it->second == wtx.GetHash()) {
+            origins.erase(it);
+            erased = true;
+        }
+    };
+    for (const mw::Hash& output_id : wtx.tx->mweb_tx.GetOutputIDs()) {
+        erase_origin(mapOutputsMWEB, output_id);
+    }
+    if (wtx.mweb_wtx_info && wtx.mweb_wtx_info->received_coin) {
+        erase_origin(mapOutputsMWEB, wtx.mweb_wtx_info->received_coin->output_id);
+    }
+    for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
+        erase_origin(mapKernelsMWEB, kernel_id);
+    }
+    return erased;
+}
+
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 {
     if (IsCrypted())
@@ -3279,6 +3301,11 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
     // Notify that old coins are spent
     for (const CTxInput& txin : tx->GetInputs()) {
         CWalletTx* coin = FindPrevTx(txin);
+        // The wallet chose the coin, so it should find the entry that holds it. Should it not, only this
+        // notification is skipped: the transaction is in the wallet already.
+        if (coin == nullptr) {
+            continue;
+        }
         coin->MarkDirty();
         NotifyTransactionChanged(this, coin->GetHash(), CT_UPDATED);
     }
@@ -3332,12 +3359,16 @@ DBErrors CWallet::ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256
 {
     AssertLockHeld(cs_wallet);
     DBErrors nZapSelectTxRet = WalletBatch(*database).ZapSelectTx(vHashIn, vHashOut);
+    bool erased_mweb_origin = false;
     for (const uint256& hash : vHashOut) {
         const auto& it = mapWallet.find(hash);
         // A record that did not load has no entry, and two records under one key give the hash twice.
         if (it == mapWallet.end()) {
             continue;
         }
+        // An entry is in mapWallet and wtxOrdered, its spends are in mapTxSpends, and it is the origin of its MWEB
+        // outputs and kernels in mapOutputsMWEB and mapKernelsMWEB unless another entry listed them first
+        // (AddMWEBOrigins()). It is removed from each of them.
         wtxOrdered.erase(it->second.m_it_wtxOrdered);
         // Erase only the removed entry's own spend of each input, transparent or MWEB. Another entry that spends the
         // same coin, such as a conflicting transaction or the record of a spend that a block holds, keeps its spend.
@@ -3350,8 +3381,19 @@ DBErrors CWallet::ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256
                 }
             }
         }
+        // An origin that names no entry makes FindPrevTx() find nothing for a coin of the wallet, also after a
+        // rescan lists the coin under a new entry: AddMWEBOrigins() does not replace an origin.
+        erased_mweb_origin |= EraseMWEBOrigins(it->second);
         mapWallet.erase(it);
         NotifyTransactionChanged(this, hash, CT_DELETED);
+    }
+    // Another entry can list an MWEB output of a removed one, as the entry for a coin found in a block and the
+    // transaction that created the coin do. It becomes the origin, as when the wallet is loaded again. This walks
+    // the whole wallet once, and only where an origin was erased.
+    if (erased_mweb_origin) {
+        for (const auto& entry : mapWallet) {
+            AddMWEBOrigins(entry.second);
+        }
     }
 
     if (nZapSelectTxRet == DBErrors::NEED_REWRITE)

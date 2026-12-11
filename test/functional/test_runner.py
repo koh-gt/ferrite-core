@@ -275,6 +275,7 @@ BASE_SCRIPTS = [
     'mweb_wallet_fee_share.py',
     'mweb_wallet_input_limit.py',
     'mweb_wallet_pegin_dust.py',
+    'mweb_wallet_removeprunedfunds.py',
     'mweb_wallet_rescan_conflict.py',
     'mweb_wallet_restore.py',
     'mweb_wallet_upgrade.py',
