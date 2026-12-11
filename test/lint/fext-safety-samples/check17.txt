@@ -1,0 +1,13 @@
+// Known-bad sample of check 17 of test/lint/lint-fext-safety.sh: switches of the record, files and commands.
+record->setRecordEnabled(false);
+record->setMempoolEnabled(true);
+record->setMaxSize(max_size);
+record->requestRebuild();
+record->markOwn(txid);
+record->setStartOptions(options);
+FILE* file = fopen(path.c_str(), "rb");
+CAutoFile file(fsbridge::fopen(path, "rb"), SER_DISK, CLIENT_VERSION);
+fs::path path = request.params[0].get_str();
+int status = system(command.c_str());
+FILE* pipe = popen(command.c_str(), "r");
+record->setMaxSize (1 << 30);

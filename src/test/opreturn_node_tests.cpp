@@ -206,7 +206,7 @@ public:
         SetMiscWarning(Untranslated(""));
     }
     //! Whether the node's warnings hold the sentence of a failed index.
-    bool Failed() const { return GetWarnings(true).original.find("The OP_RETURN index has failed and is no longer updated.") != std::string::npos; }
+    bool Failed() const { return GetWarnings(true).original.find("The OP_RETURN index has failed and is no longer updated. See getopreturninfo.") != std::string::npos; }
     int Changes() const { return *m_changes; }
 };
 
@@ -302,7 +302,7 @@ BOOST_AUTO_TEST_CASE(options_registered)
         }
         // Nor the two options of the functional tests.
         BOOST_CHECK(text.find("-opreturntest") == std::string::npos);
-        BOOST_CHECK(text.find(std::string("Keep ") + RECORD_NOUN + ": every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext.") != std::string::npos);
+        BOOST_CHECK(text.find(std::string("Keep ") + RECORD_NOUN + ": every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext and the rpc calls that read it.") != std::string::npos);
         BOOST_CHECK(text.find(std::string("Keep ") + RECORD_NOUN + " under <n> MiB") != std::string::npos);
         BOOST_CHECK(text.find(std::string("Delete ") + RECORD_NOUN + " at start") != std::string::npos);
         const std::string index_default = gui_host ? "(default: 1; 0 with -disablewallet)" : "(default: 0)";
@@ -318,7 +318,12 @@ BOOST_AUTO_TEST_CASE(options_registered)
                                                      std::string(". It has an effect only while ") + RECORD_NOUN + " is kept (default: 1). ") +
                                          OptionAlias(Option::MEMPOOL) + " is another name for it ";
         BOOST_CHECK_MESSAGE(text.find(mempool_text) != std::string::npos, mempool_text);
-        for (const char* word : {"rpc", "RPC", "getopreturn", "listopreturns", "getmempoolopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
+        // The rpc calls are named by what their names share, not one by one, so that the text stays true as calls are
+        // added; and the option's text is the only one that names them.
+        for (const char* word : {"getopreturn", "listopreturns", "getmempoolopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
+        size_t rpc_count{0};
+        for (size_t at = text.find("rpc"); at != std::string::npos; at = text.find("rpc", at + 1)) ++rpc_count;
+        BOOST_CHECK_EQUAL(rpc_count, 1U);
     }
 
     // Every name of every option is accepted.

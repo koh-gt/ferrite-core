@@ -16,7 +16,8 @@ reorganisation, kills the node and starts it again, deletes the index at start
 and builds it again, checks the index's options in ferrite.conf and on the
 command line, under both of their names, without a wallet, and the default the
 program's help states, and restarts the node with -reindex-chainstate, with
--reindex and with pruning. The index never fails, and no RPC call names it.
+-reindex and with pruning. The index never fails, and help lists exactly its rpc
+calls.
 """
 
 import os
@@ -35,6 +36,8 @@ INDEX_DIR = os.path.join('indexes', 'opreturn')
 BLOCK_LINE = re.compile(r'OP_RETURN index: block (\d+), (\d+) rows, \d+ us')
 RUNNING_LINE = re.compile(r'OP_RETURN index: state (RUNNING|BACKFILLING)$', re.MULTILINE)
 FAILED_LINE = 'OP_RETURN index: state FAILED'
+# The index's rpc calls, which exist while it is kept.
+CALLS = ['getopreturninfo']
 # The node's line when it deletes the database in the index's directory.
 WIPE_LINE = re.compile(r'Wiping LevelDB in .*[/\\]indexes[/\\]opreturn$', re.MULTILINE)
 
@@ -217,8 +220,8 @@ class OpReturnIndexTest(BitcoinTestFramework):
             self.wait_until(lambda: node.getblockcount() == height)
             self.check_on(position)
 
-        self.log.info("No RPC call names the index, it never failed, and only -opreturnreindex deleted it")
-        assert 'opreturn' not in node.help().lower()
+        self.log.info("Help lists exactly the index's rpc calls, the index never failed, and only -opreturnreindex deleted it")
+        assert_equal(sorted(line.split()[0] for line in node.help().splitlines() if 'opreturn' in line.lower()), CALLS)
         assert FAILED_LINE not in self.debug_log()
         assert_equal(len(WIPE_LINE.findall(self.debug_log())), 1)
 

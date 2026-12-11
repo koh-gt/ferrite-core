@@ -27,3 +27,10 @@ lock.unlock();
 wallet->requestUnlock();
    <property name="plainText">
    <header>qt/fext/fexttextview.h</header>
+throw JSONRPCError(text.code, text.message);
+throw JSONRPCError( failure.code , failure.message );
+#include <walletinitinterface.h>
+const UniValue count = request.params[2];
+if (!ParseInt64(value.getValStr(), &number)) Throw(Failure::COUNT);
+record->getStatus();
+const std::string reference_path = "offs::";

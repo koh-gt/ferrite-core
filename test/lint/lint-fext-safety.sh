@@ -44,9 +44,22 @@
 #   14  no chained .arg( calls, which would substitute a placeholder inside a substituted name again
 #   15  no functor form of QMetaObject::invokeMethod (a second argument that starts with [ or &), which the Qt of
 #       the release builds lacks
+#   16  includes no header of a wallet or of a way to send transactions: none under wallet/, nor interfaces/wallet.h,
+#       node/transaction.h or rpc/rawtransaction_util.h; so nothing of the record can act on a wallet or read one
+#   17  calls no switch of the record and takes no file or command from a caller: none of setRecordEnabled,
+#       setMempoolEnabled, setMaxSize, requestRebuild, markOwn and setStartOptions, and no fopen, CAutoFile, fs::,
+#       system( or popen
+#   18  repeats nothing a caller sent: none of the tree's argument helpers that put the argument into their error
+#       (ParseHashV, ParseHashO, ParseHexV, ParseHexO, RPCTypeCheck, RPCTypeCheckObj, RPCTypeCheckArgument) or into
+#       UniValue's (get_int, get_int64, get_real), and every JSONRPCError( takes the code and the message of the one
+#       table of messages (JSONRPCError(text.code, text.message), with any names), never a text made in place; and
+#       every throw throws such an error, since the rpc server sends any other exception's own text to the caller
+#       (std::runtime_error("..." + order) would repeat what was sent)
 #
-# The record's node code is checked by 5, 8, 9, 10 and 11, which apply to code without a user interface; the FEXT
-# GUI's code by all of them. Its files are those of src/fext/ (the code without Qt) and its forms,
+# The record's node code is checked by 5, 8, 9, 10, 11 and 16, which apply to code without a user interface; its
+# rpc calls (src/rpc/opreturn.h and .cpp), which read the record for clients, by those and by 17 and 18; the
+# record's interface (src/interfaces/opreturn.h) by 16; the FEXT GUI's code by checks 1 to 15. Its files are those of
+# src/fext/ (the code without Qt) and its forms,
 # src/qt/forms/fext*.ui, which every check reads and check 2 reads as forms; the directory of its Qt code joins
 # them when that code is checked.
 #
@@ -94,6 +107,15 @@ CHECK_13="(QObject::tr|QCoreApplication::translate)[[:space:]]*\\("
 # The first argument may hold parentheses one level deep, as in .arg(QString::number(n)).arg(b).
 CHECK_14="\\.arg[[:space:]]*\\(([^()]|\\([^()]*\\))*\\)[[:space:]]*\\.arg[[:space:]]*\\("
 CHECK_15="invokeMethod[[:space:]]*\\([^,]*,[[:space:]]*[[&]"
+CHECK_16="#[[:space:]]*include[[:space:]]*[<\"](wallet/[^>\"]*|interfaces/wallet\\.h|node/transaction\\.h|rpc/rawtransaction_util\\.h)[>\"]"
+CHECK_17="${WORD_START}(setRecordEnabled|setMempoolEnabled|setMaxSize|requestRebuild|markOwn|setStartOptions|fopen|CAutoFile)${WORD_END}|${WORD_START}fs::|${WORD_START}(system|popen)[[:space:]]*\\("
+CHECK_18="${WORD_START}(ParseHashV|ParseHashO|ParseHexV|ParseHexO|RPCTypeCheck|RPCTypeCheckObj|RPCTypeCheckArgument|get_int|get_int64|get_real)${WORD_END}"
+CHECK_18_ERROR="${WORD_START}JSONRPCError[[:space:]]*\\("
+# The one form a JSONRPCError( call may take: the code and the message of an entry of the table of messages.
+CHECK_18_TABLE="${WORD_START}JSONRPCError[[:space:]]*\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.code[[:space:]]*,[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.message[[:space:]]*\\)"
+CHECK_18_THROW="${WORD_START}throw${WORD_END}"
+# The one form a throw may take: an error of the table of messages, in the form above.
+CHECK_18_THROW_TABLE="${WORD_START}throw[[:space:]]+JSONRPCError[[:space:]]*\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.code[[:space:]]*,[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\.message[[:space:]]*\\)"
 
 # statements <file>...: the statements of the files, as "file:line:text", line being the statement's first line.
 statements() {
@@ -174,6 +196,13 @@ find_13() {
 }
 find_14() { grep_lines "${CHECK_14}" "$@"; }
 find_15() { grep_lines "${CHECK_15}" "$@"; }
+find_16() { grep_lines "${CHECK_16}" "$@"; }
+find_17() { grep_lines "${CHECK_17}" "$@"; }
+find_18() {
+    grep_lines "${CHECK_18}" "$@"
+    grep_lines "${CHECK_18_ERROR}" "$@" | grep -v -E -- "${CHECK_18_TABLE}"
+    grep_lines "${CHECK_18_THROW}" "$@" | outside_comments "${CHECK_18_THROW}" | grep -v -E -- "${CHECK_18_THROW_TABLE}"
+}
 
 EXIT_CODE=0
 
@@ -221,6 +250,9 @@ RECORD_FILES=$(git ls-files -- 'src/opreturn/*')
 FEXT_FILES=$(git ls-files -- 'src/fext/*' 'src/qt/forms/fext*.ui')
 FEXT_FORMS=$(git ls-files -- 'src/qt/forms/fext*.ui')
 RECORD="the OP_RETURN record's node code"
+RPC_FILES=$(git ls-files -- 'src/rpc/opreturn.h' 'src/rpc/opreturn.cpp')
+RPC="the OP_RETURN record's rpc calls"
+INTERFACE_FILES=$(git ls-files -- 'src/interfaces/opreturn.h')
 FEXT="the FEXT GUI's code"
 
 check_sample find_1 1 "rich text"
@@ -238,11 +270,14 @@ check_sample find_12 12 "text in tooltips and titles"
 check_sample find_13 13 "translation"
 check_sample find_14 14 "chained arg"
 check_sample find_15 15 "functor invokeMethod"
+check_sample find_16 16 "wallet and sending headers"
+check_sample find_17 17 "switches of the record, files and commands"
+check_sample find_18 18 "argument helpers that repeat their argument, and messages made in place"
 if [ ! -f "${SAMPLES}/check12box.txt" ] || [ -z "$(find_12_box "${SAMPLES}/check12box.txt")" ]; then
     echo "Check 12 (message boxes) does not find what it looks for in ${SAMPLES}/check12box.txt."
     EXIT_CODE=1
 fi
-for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_12 find_12_box find_13 find_14 find_15; do
+for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_12 find_12_box find_13 find_14 find_15 find_16 find_17 find_18; do
     OUTPUT=$(${finder} "${SAMPLES}/good.txt")
     if [ -n "${OUTPUT}" ]; then
         echo "${finder} finds lines in ${SAMPLES}/good.txt, which breaks no check:"
@@ -256,6 +291,17 @@ run_check find_8 8 "write to the log except through src/opreturn/log.cpp" "${REC
 run_check find_9 9 "call the wallet" "${RECORD}" "${RECORD_FILES}"
 run_check find_10 10 "use regular expressions or thread pools" "${RECORD}" "${RECORD_FILES}"
 run_check find_11 11 "build or send transactions, or include wallet headers" "${RECORD}" "${RECORD_FILES}"
+run_check find_16 16 "include wallet headers or headers that send transactions" "${RECORD}" "${RECORD_FILES}"
+
+run_check find_5 5 "run commands or load code" "${RPC}" "${RPC_FILES}"
+run_check find_8 8 "write to the log" "${RPC}" "${RPC_FILES}"
+run_check find_9 9 "call the wallet" "${RPC}" "${RPC_FILES}"
+run_check find_10 10 "use regular expressions or thread pools" "${RPC}" "${RPC_FILES}"
+run_check find_11 11 "build or send transactions, or include wallet headers" "${RPC}" "${RPC_FILES}"
+run_check find_16 16 "include wallet headers or headers that send transactions" "${RPC}" "${RPC_FILES}"
+run_check find_17 17 "call a switch of the record, or open files or run commands" "${RPC}" "${RPC_FILES}"
+run_check find_18 18 "use helpers that repeat their argument, or make an error message in place" "${RPC}" "${RPC_FILES}"
+run_check find_16 16 "include wallet headers or headers that send transactions" "the OP_RETURN record's interface" "${INTERFACE_FILES}"
 
 run_check find_1 1 "use rich text" "${FEXT}" "${FEXT_FILES}"
 run_check find_2 2 "have a QLabel that is not plain text or that opens links" "${FEXT}" "${FEXT_FORMS}"

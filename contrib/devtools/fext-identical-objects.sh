@@ -12,7 +12,9 @@
 #       arguments, those of the CI build (without tests and without the GUI) without debug information, followed
 #       by the ones given, which override them (give --with-gui=qt5 to compare the GUI's library too), and compares
 #       their objects. Give as <base> the commit before the index (the parent of the first commit that adds a file
-#       under src/opreturn/): the exceptions below are what the index and the GUI change from there. A later base
+#       under src/opreturn/): the exceptions below are what the index and the GUI change from there. From the merge of
+#       the branch that writes rpc replies without copying on, give that branch's tip, the merge's second parent
+#       (<merge>^2), since this script allows no difference in the three objects that branch changes. A later base
 #       already holds the index's objects, and each of them that changed since is reported.
 #   contrib/devtools/fext-identical-objects.sh --record <built tree> <list>
 #       Writes every object of the node's libraries and every object of a plain program's own (its main, and on
@@ -23,7 +25,7 @@
 # Every object of every library is the same byte for byte, except:
 #   - clientversion.o, which holds the version of the commit it was built from;
 #   - in libbitcoin_server.a, init.o, which may call the record, and the record's new objects, those built from
-#     src/opreturn/;
+#     src/opreturn/ and its rpc calls' (src/rpc/opreturn.cpp);
 #   - in libbitcoin_cli.a, client.o, which may list the record's calls for ferrite-cli;
 #   - in qt/libbitcoinqt.a, the GUI's extension points (guiextension.o, new) and the four files that call them
 #     (bitcoin.o, bitcoingui.o, utilitydialog.o, sendcoinsdialog.o); the transaction list and the notification of
@@ -68,7 +70,7 @@ PROGRAMS=(
 )
 
 usage() {
-    sed -n '10,22p' "$0" | sed 's/^# \{0,3\}//'
+    sed -n '10,24p' "$0" | sed 's/^# \{0,3\}//'
     exit 2
 }
 
@@ -154,6 +156,7 @@ may_differ() {
 # may_be_added <library> <object file>: whether the object may be new in the tip.
 may_be_added() {
     [ "$1" = libbitcoin_server.a ] && [[ "$2" == src/opreturn/* ]] && return 0
+    [ "$1" = libbitcoin_server.a ] && [ "$2" = src/rpc/libbitcoin_server_a-opreturn.o ] && return 0
     [ "$1" = qt/libbitcoinqt.a ] && [ "$2" = src/qt/libbitcoinqt_a-guiextension.o ] && return 0
     return 1
 }

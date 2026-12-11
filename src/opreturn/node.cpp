@@ -13,6 +13,8 @@
 #include <opreturn/names.h>
 #include <opreturn/record.h>
 #include <opreturn/registry.h>
+#include <rpc/opreturn.h>
+#include <rpc/server.h>
 #include <tinyformat.h>
 #include <util/memory.h>
 #include <util/strencodings.h>
@@ -70,8 +72,10 @@ std::string HelpText(Option option)
     switch (option) {
     case Option::INDEX:
         // The help is made after SetGuiHost, so it states the default of the program that prints it.
-        return strprintf("Keep %s: every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext. It works on "
-                         "pruned nodes and keeps outputs after their blocks are deleted, up to %s (default: %s)",
+        // The rpc calls are named by what they do, not listed, so that the text stays true as calls are added.
+        return strprintf("Keep %s: every OP_RETURN output of the chain, for the FEXT tab of ferrite-qt-fext and the rpc "
+                         "calls that read it. It works on pruned nodes and keeps outputs after their blocks are "
+                         "deleted, up to %s (default: %s)",
                          RECORD_NOUN, OptionName(Option::MAX_SIZE), g_gui_host ? "1; 0 with -disablewallet" : "0");
     case Option::MAX_SIZE:
         return strprintf("Keep %s under <n> MiB by removing its oldest outputs: 0 for no limit, or from %d to %d "
@@ -105,7 +109,7 @@ std::string HelpText(Option option)
 void WarnWhenFailed(interfaces::OpReturnRecord& record, std::atomic<bool>& warned)
 {
     if (record.getStatus().state != State::FAILED || warned.exchange(true)) return;
-    SetMiscWarning(Untranslated(strprintf("%s has failed and is no longer updated.", CapitalizedNoun())));
+    SetMiscWarning(Untranslated(strprintf("%s has failed and is no longer updated. See getopreturninfo.", CapitalizedNoun())));
     uiInterface.NotifyAlertChanged();
 }
 
@@ -132,7 +136,12 @@ public:
         m_failure_handler = m_record->handleChanged([index, warned](const RecordChange&) { WarnWhenFailed(*index, *warned); });
     }
 
-    void registerRpcs() override {}
+    //! The index's rpc calls exist exactly while the node keeps the index: init calls this before the rpc server
+    //! starts, for every chain client, and a client without an index (one that only reports an error) adds none.
+    void registerRpcs() override
+    {
+        if (m_record) RegisterOpReturnRPCCommands(tableRPC);
+    }
     bool verify() override
     {
         if (!m_error.empty()) return InitError(Untranslated(m_error));

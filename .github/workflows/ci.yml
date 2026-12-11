@@ -72,7 +72,7 @@ jobs:
             mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
-            rpc_misc.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
+            rpc_misc.py rpc_opreturn.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
             "wallet_import_rescan.py --legacy-wallet" wallet_inactive_hdchains.py
 
       - name: Functional tests with the OP_RETURN index on

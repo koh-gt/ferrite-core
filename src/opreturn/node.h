@@ -12,8 +12,9 @@ struct NodeContext;
 
 /**
  * How the node programs (ferrited, ferrite-qt and ferrite-qt-fext) keep the OP_RETURN index: its options, and the
- * chain client through which init verifies, loads, starts, flushes and stops it. src/init.cpp calls AddArgs from
- * SetupServerArgs and Construct at the end of AppInitInterfaces; nothing else of the node calls into the index.
+ * chain client through which init registers the index's rpc calls (rpc/opreturn.h) and verifies, loads, starts,
+ * flushes and stops it. src/init.cpp calls AddArgs from SetupServerArgs and Construct at the end of
+ * AppInitInterfaces; nothing else of the node calls into the index.
  *
  * The programs differ in one flag, which ferrite-qt-fext sets with SetGuiHost before init: the GUI host shows the
  * index in its FEXT tab. There the index is on by default and its chain client is always made, so that the tab can
@@ -57,9 +58,9 @@ NodeFacts ReadNodeFacts(const ArgsManager& args);
  * In a program that is not the GUI host it resolves the options from the arguments alone (ResolveOptions, with no
  * stored choices). While the index is off it makes nothing and returns true. While it is on it makes the index and
  * its chain client, appends the client to node.chain_clients, and GetRecord then returns the index. Should the index
- * fail later, the client sets the node's warning (GetWarnings), which RPC clients read and ferrite-qt shows on its
- * Overview page and in its debug window. The node keeps one such warning: a later one replaces it, and a fork warning
- * hides it in the RPC fields.
+ * fail later, the client sets the node's warning (GetWarnings), which points to getopreturninfo and which RPC
+ * clients read and ferrite-qt shows on its Overview page and in its debug window. The node keeps one such warning: a
+ * later one replaces it, and a fork warning hides it in the RPC fields.
  *
  * In the GUI host it always makes the index and its client, and resolves nothing yet: the GUI's extension resolves
  * the options with the tab's stored choices and hands them to the index (OpReturnRecord::setStartOptions) before init
@@ -71,8 +72,10 @@ NodeFacts ReadNodeFacts(const ArgsManager& args);
  * InitError, so that start-up stops as for any bad option, whether or not the index is on; in a program that is not
  * the GUI host such a client holds no index.
  *
- * Init calls the client's verify(), load(), start(), flush() and stop() in that order (flush() and stop() also after
- * a start-up that failed), and lets go of it in Shutdown after stop(), outside cs_main. stop() waits for the index's
+ * Init calls the client's registerRpcs(), verify(), load(), start(), flush() and stop() in that order (flush() and
+ * stop() also after a start-up that failed), and lets go of it in Shutdown after stop(), outside cs_main. A client
+ * that holds the index adds its rpc calls to the node's table at registerRpcs(), before the rpc server starts, so
+ * they exist exactly while the index is kept, as the wallet's exist only with a wallet. stop() waits for the index's
  * worker, which may itself be waiting for cs_main, so it is never called under cs_main. Letting go of the client
  * neither stops the index nor waits for its worker. Until init has called load(), the index ignores a switch or a
  * rebuild that the tab asks for.
