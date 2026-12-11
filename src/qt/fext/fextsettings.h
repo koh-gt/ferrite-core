@@ -49,6 +49,8 @@ enum class ListView {
 //! The settings of the tab that its page applies, as read from the GUI settings.
 struct TabSettings {
     ListView view{ListView::TABLE};
+    //! The introduction to FEXT was closed for good (fext/introShown).
+    bool intro_shown{false};
 };
 
 /**
@@ -59,6 +61,8 @@ TabSettings ReadTabSettings(QSettings& settings);
 
 //! Stores the view; the page calls it when the user switches.
 void WriteView(QSettings& settings, ListView view);
+//! Stores that the introduction was closed for good.
+void WriteIntroShown(QSettings& settings);
 
 /**
  * The choices for the index, each read in the form QSettings stores it in: fext/record and fext/mempool when a
@@ -98,6 +102,9 @@ struct StartOptions {
     QString record_setting;
     QString mempool_setting;
     QString max_size_setting;
+    //! The node's prune target in bytes, for the explanation of history that a pruned node misses: 0 without
+    //! pruning, the largest uint64_t with manual pruning.
+    uint64_t prune_target_bytes{0};
 };
 
 //! Reads the start options from the node's arguments. Never throws. Called once, after the node's base

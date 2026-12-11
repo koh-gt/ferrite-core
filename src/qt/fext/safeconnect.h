@@ -27,7 +27,8 @@
  * neutral value: an empty QVariant, zero rows, nothing painted, nothing done.
  *
  * No box is shown: a place such as data() runs many times a second, and a box there would come back as often and
- * would turn the event loop inside a model update. The log line says that something went wrong.
+ * would turn the event loop inside a model update. The log line says that something went wrong, and the FEXT page
+ * shows a banner of one fixed line (GuardCatches()).
  *
  * Header only. Any thread may use it.
  */
@@ -63,6 +64,13 @@ inline void TestFaultAt(TestFault place)
     if (TestFaultRef().load(std::memory_order_relaxed) == place) throw std::runtime_error("a fault a test chose");
 }
 
+//! How many exceptions the guards have caught in this program. The FEXT page shows a banner when it grows.
+inline std::atomic<uint64_t>& GuardCatches()
+{
+    static std::atomic<uint64_t> catches{0};
+    return catches;
+}
+
 /**
  * Runs body() and returns what it returns; if it throws, writes the place's line to the log and returns fallback.
  * Never throws.
@@ -74,6 +82,7 @@ Result Guard(GuardPlace place, Result fallback, Body&& body) noexcept
         if (const GuardTestHook hook = GuardTestHookRef().load(std::memory_order_relaxed)) hook(place);
         return body();
     } catch (...) {
+        GuardCatches().fetch_add(1, std::memory_order_relaxed);
         Log(LogEvent::GUARD_CAUGHT, int64_t(place));
         return fallback;
     }
@@ -87,6 +96,7 @@ void Guard(GuardPlace place, Body&& body) noexcept
         if (const GuardTestHook hook = GuardTestHookRef().load(std::memory_order_relaxed)) hook(place);
         body();
     } catch (...) {
+        GuardCatches().fetch_add(1, std::memory_order_relaxed);
         Log(LogEvent::GUARD_CAUGHT, int64_t(place));
     }
 }

@@ -4,13 +4,16 @@
 
 #include <qt/fext/fextpage.h>
 
+#include <chainparams.h>
 #include <qt/fext/displaytext.h>
 #include <qt/fext/fextbanner.h>
+#include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextcarddelegate.h>
 #include <qt/fext/fextmessagedelegate.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
+#include <qt/fext/fexttexts.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/forms/ui_fextpage.h>
 #include <qt/guiutil.h>
@@ -18,6 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -29,10 +33,12 @@
 #include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QKeySequence>
+#include <QLabel>
 #include <QLocale>
 #include <QMenu>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
@@ -51,6 +57,10 @@ constexpr int STATUS_POLL_MS{1000};
 constexpr int MESSAGE_SHARE{40};
 //! Below this width Paid by is shortened whatever the columns leave.
 constexpr int SHORT_PAYER_WIDTH{700};
+//! The lines of the introduction shown at least, however small the page.
+constexpr int INTRO_MIN_LINES{4};
+//! How often the page looks whether a guard of the tab caught an exception (fext::GuardCatches()).
+constexpr int GUARD_LOOK_MS{1000};
 //! A mebibyte: the size limit is shown and stored in MiB, and the index takes it in bytes.
 constexpr uint64_t MIB{uint64_t{1} << 20};
 //! How long after a choice of a switch the page shows the facts again: a little after the hold has ended, so that
@@ -91,29 +101,24 @@ QString Number(int64_t number)
 
 FextPage::FextPage(QWidget* parent)
     : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this)),
-      m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this)), m_page_menu(new QMenu(this))
+      m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this)), m_page_menu(new QMenu(this)),
+      m_guard_catches_at_start(fext::GuardCatches().load()), m_guard_catches_seen(m_guard_catches_at_start)
 {
-    // The banners are made before the form, so that Tab reaches their buttons before the table, as they lie on the
-    // page (the focus chain follows the order in which widgets are made; moving them into the banner area below
-    // keeps it).
-    m_opening_banner = new FextBanner(this);
-    m_opening_banner->setAccessibleName(tr("Opening the FEXT record"));
-    m_opening_banner->setText(tr("Opening the FEXT record…"));
-    m_failed_banner = new FextBanner(this, /*warning=*/true);
-    m_failed_banner->setAccessibleName(tr("The FEXT record has stopped"));
-    m_rebuild_button = m_failed_banner->addButton(tr("Rebuild…"));
-    m_rebuild_button->setAccessibleName(tr("Rebuild the FEXT record"));
-    fext::SafeConnect(m_rebuild_button, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { rebuild(); });
-    m_catching_up_banner = new FextBanner(this);
-    m_catching_up_banner->setAccessibleName(tr("The node is still catching up"));
-
     ui->setupUi(this);
-    ui->bannerLayout->addWidget(m_opening_banner);
-    ui->bannerLayout->addWidget(m_failed_banner);
-    ui->bannerLayout->addWidget(m_catching_up_banner);
+
+    FextBannerArea* const banners{ui->bannerArea};
+    fext::SafeConnect(banners, &FextBannerArea::rebuildClicked, this, GuardPlace::PAGE, [this] { rebuild(); });
+    fext::SafeConnect(banners, &FextBannerArea::historyClicked, this, GuardPlace::PAGE, [this] { openHistory(); });
+    fext::SafeConnect(banners, &FextBannerArea::whyClicked, this, GuardPlace::PAGE, [this] { explainMissingHistory(); });
 
     m_status_timer.setInterval(STATUS_POLL_MS);
     fext::SafeConnect(&m_status_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { refreshStatus(); });
+    // One atomic read a second, and the banners only when the count grew.
+    m_guard_timer.setInterval(GUARD_LOOK_MS);
+    fext::SafeConnect(&m_guard_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] {
+        if (fext::GuardCatches().load() != m_guard_catches_seen) updateBanners();
+    });
+    m_guard_timer.start();
 
     setUpTable();
     setUpCards();
@@ -128,6 +133,7 @@ FextPage::FextPage(QWidget* parent)
     QSettings settings;
     const fext::TabSettings tab_settings{fext::ReadTabSettings(settings)};
     if (tab_settings.view != m_view) showView(tab_settings.view);
+    setUpIntroCard(tab_settings.intro_shown);
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
 }
@@ -546,6 +552,7 @@ void FextPage::shutdown()
     m_shut_down = true;
     m_hold_timer.stop();
     m_status_timer.stop();
+    m_guard_timer.stop();
     // No notification and no result reaches the page from here on; calls already queued find it shut down.
     detach();
     saveTableState();
@@ -570,7 +577,8 @@ void FextPage::onMempoolChanged()
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
         m_model->applyMempoolChange();
-        // Whether the list is kept, for the switches.
+        // Whether the list is kept, for the switches, and what it dropped, for a banner.
+        updateBanners();
         showHistoryFacts();
     });
 }
@@ -586,51 +594,105 @@ void FextPage::onLoaderResult(FextJobResultPtr result)
 void FextPage::updateBanners()
 {
     if (m_shut_down) return;
-    const bool attached{bool(m_record)};
-    // Until the extension hands the page the index, and while the index opens.
-    m_opening_banner->setVisible(!attached || m_status.state == State::OPENING);
-
-    const bool failed{attached && m_status.state == State::FAILED};
-    if (failed) {
-        switch (m_status.reason) {
-        case opreturn::FailReason::OPEN_FAILED:
-            m_failed_banner->setText(tr("The FEXT record could not be opened. Your wallet is not affected."));
-            break;
-        case opreturn::FailReason::NEWER_FORMAT:
-            m_failed_banner->setText(tr("The FEXT record was made by a newer version of this program."));
-            break;
-        case opreturn::FailReason::OTHER_CHAIN:
-            m_failed_banner->setText(tr("The FEXT record belongs to another network."));
-            break;
-        case opreturn::FailReason::NONE:
-        case opreturn::FailReason::WRITE_FAILED:
-        case opreturn::FailReason::READ_FAILED:
-        case opreturn::FailReason::INTERNAL:
-            m_failed_banner->setText(tr("The FEXT record stopped after an error. Messages already stored can still be read."));
-            break;
-        }
+    fext::BannerFacts facts;
+    m_guard_catches_seen = fext::GuardCatches().load();
+    facts.guard_caught = m_guard_catches_seen != m_guard_catches_at_start;
+    facts.attached = bool(m_record);
+    facts.status = m_status;
+    facts.options = m_start_options;
+    if (m_record) {
+        // Cheap calls, pointer copies of the current snapshots; then one pass over the snapshot's gaps (at most
+        // MAX_GAP_RANGES), at most at each notification. The status is asked with the snapshot, so that the facts
+        // of both are of one moment also when no notification calls this (the unconfirmed list, a guard).
+        m_status = m_record->getStatus();
+        facts.status = m_status;
+        const opreturn::VisibilityRef visibility{m_record->getVisibility()};
+        fext::AddSnapshotFacts(facts, *visibility);
+        const opreturn::MempoolSnapshotRef mempool{m_record->getMempoolSnapshot()};
+        facts.unconfirmed_dropped = mempool ? mempool->dropped : 0;
+        facts.mempool_kept = bool(mempool);
     }
-    m_failed_banner->setVisible(failed);
-    // Before init has loaded the index a rebuild would be ignored, so it is offered only once the node is known.
-    m_rebuild_button->setEnabled(failed && switchesAct());
-
-    const bool catching_up{attached && m_status.node_known && m_status.initial_download};
-    if (catching_up) {
-        const int64_t behind{std::max<int64_t>(0, int64_t{m_status.header_tip} - m_status.node_tip)};
-        //: How far the node is behind, put into "The node is still catching up (%1 behind)": one block.
-        const QString one_block{tr("1 block")};
-        //: How far the node is behind, put into "The node is still catching up (%1 behind)": %1 is a number of
-        //: blocks, more than one.
-        const QString blocks{behind == 1 ? one_block : tr("%1 blocks").arg(Number(behind))};
-        //: %1 is "1 block" or "%1 blocks", translated on their own.
-        m_catching_up_banner->setText(tr("The node is still catching up (%1 behind). Messages appear as blocks arrive.").arg(blocks));
-    }
-    m_catching_up_banner->setVisible(catching_up);
+    m_banner_facts = facts;
+    FextBannerArea* const banners{ui->bannerArea};
+    banners->setBanners(fext::DecideBanners(facts));
+    // Before init has loaded the index a rebuild would be ignored, so it is offered only while the index acts on it.
+    banners->setRebuildEnabled(m_status.state == State::FAILED && switchesAct());
+    // Why? explains blocks deleted before the index read them; trimmed history has a banner of its own.
+    banners->setWhyShown(facts.pruned_below_oldest.lo <= facts.pruned_below_oldest.hi);
+    updateIntroText();
 
     // While off or failed the index sends no notification when the node's state changes: the page asks.
-    const bool silent{attached && (m_status.state == State::OFF || m_status.state == State::FAILED)};
+    const bool silent{m_record && (m_status.state == State::OFF || m_status.state == State::FAILED)};
     if (silent && !m_status_timer.isActive()) m_status_timer.start();
     if (!silent) m_status_timer.stop();
+}
+
+void FextPage::explainMissingHistory()
+{
+    const opreturn::HeightRange missing{m_banner_facts.pruned_below_oldest};
+    if (missing.lo > missing.hi) return;
+    // The size of the whole chain to download again: the figure the first-run dialog gives, in GB.
+    fext::ShowNotice(this, fext::WhyHistoryMissingText(m_start_options.prune_target_bytes, missing, Params().AssumedBlockchainSize()));
+}
+
+void FextPage::setUpIntroCard(bool shown_before)
+{
+    ui->introCard->setVisible(!shown_before);
+    ui->introScroll->viewport()->installEventFilter(this);
+    fext::SafeConnect(ui->introDoneButton, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) {
+        ui->introCard->hide();
+        QSettings settings;
+        fext::WriteIntroShown(settings);
+    });
+    updateIntroText();
+}
+
+void FextPage::updateIntroText()
+{
+    if (ui->introCard->isHidden()) return;
+    // "About 700 bytes per message" was measured: a regtest node with the index on, 3,000 and then 6,000 messages
+    // of 40 to 80 bytes of text, one to a transaction, mined 25 to a block; the size of the index's directory after
+    // the node had stopped, divided by the messages, was 740 and 731 bytes.
+    // A pruned node's index is kept under a size limit by default: the card says how large it can grow.
+    const bool limited{m_status.pruned && m_status.cap_bytes > 0};
+    if (limited) {
+        ui->introText->setText(tr("FEXT shows the messages that anyone has written into the chain. They are public and permanent: everyone can read "
+                                  "them, and nobody can take them back.\n\n"
+                                  "The messages are written by strangers and are shown as plain text. FEXT never pays anything because of what "
+                                  "a message says; Ferrite Core never asks you to pay through a message.\n\n"
+                                  "The FEXT record keeps the messages on this computer, about 700 bytes per message; on this pruned node at "
+                                  "most %1.\n\n"
+                                  "\"Paid by\" names the coin that paid for a message, not a person: it does not tell who wrote the message.\n\n"
+                                  "To switch the record or the unconfirmed messages off, or to limit the size of the record, open More, History "
+                                  "on this computer.")
+                                   .arg(fext::SizeText(m_status.cap_bytes)));
+    } else {
+        ui->introText->setText(tr("FEXT shows the messages that anyone has written into the chain. They are public and permanent: everyone can read "
+                                  "them, and nobody can take them back.\n\n"
+                                  "The messages are written by strangers and are shown as plain text. FEXT never pays anything because of what "
+                                  "a message says; Ferrite Core never asks you to pay through a message.\n\n"
+                                  "The FEXT record keeps the messages on this computer, about 700 bytes per message.\n\n"
+                                  "\"Paid by\" names the coin that paid for a message, not a person: it does not tell who wrote the message.\n\n"
+                                  "To switch the record or the unconfirmed messages off, or to limit the size of the record, open More, History "
+                                  "on this computer."));
+    }
+    fitIntroCard();
+}
+
+void FextPage::fitIntroCard()
+{
+    if (ui->introCard->isHidden()) return;
+    QScrollArea* const area{ui->introScroll};
+    // The height of the text wrapped at the area's width (QLabel::heightForWidth gives more than it draws).
+    const QLabel& text{*ui->introText};
+    const QMargins margins{text.contentsMargins()};
+    const int width{std::max(1, area->viewport()->width() - margins.left() - margins.right() - 2 * text.margin())};
+    const QRect bounds{text.fontMetrics().boundingRect(QRect(0, 0, width, std::numeric_limits<int>::max() / 2),
+                                                       int(Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop), text.text())};
+    const int needed{bounds.height() + margins.top() + margins.bottom() + 2 * text.margin()};
+    // At least a few lines, and the list below keeps at least half the page, with a large font too.
+    const int most{std::max(INTRO_MIN_LINES * fontMetrics().lineSpacing(), height() / 2)};
+    area->setFixedHeight(std::max(1, std::min(needed, most)));
 }
 
 void FextPage::rebuild()
@@ -671,6 +733,8 @@ void FextPage::resizeEvent(QResizeEvent* event)
 {
     fext::Guard(GuardPlace::PAGE, [&] {
         QWidget::resizeEvent(event);
+        // The intro may take half the page's height (its width is followed through its area's own resizes).
+        fitIntroCard();
         m_viewport_timer.start();
     });
 }
@@ -680,6 +744,8 @@ bool FextPage::eventFilter(QObject* watched, QEvent* event)
     return fext::Guard(GuardPlace::PAGE, false, [&] {
         // The table's width is known only once the page's layout has resized it, after the page's own resize.
         if (watched == ui->tableView->viewport() && event->type() == QEvent::Resize) applyColumns();
+        // The intro's text wraps anew when the width of its area changes.
+        if (watched == ui->introScroll->viewport() && event->type() == QEvent::Resize) fitIntroCard();
         return false;
     });
 }
@@ -695,6 +761,7 @@ void FextPage::changeEvent(QEvent* event)
             ui->tableView->horizontalHeader()->setMinimumSectionSize(fext::RowHeight(ui->tableView->font()));
             if (!m_table_changed) setDefaultWidths();
             applyColumns();
+            fitIntroCard();
         }
     });
 }

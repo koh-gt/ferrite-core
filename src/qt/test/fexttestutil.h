@@ -110,7 +110,8 @@ private:
 
 /**
  * A FEXT page of 1000 x 680 pixels, shown, on a FakeRecord. The record is attached at once unless `attach` is false.
- * The page is made in a fresh settings state for its table, with a mirror of its model (ModelMirror).
+ * The page is made in a fresh settings state for its table, with its introduction closed, and with a mirror of its
+ * model (ModelMirror).
  */
 struct PageFixture {
     explicit PageFixture(bool attach = true);

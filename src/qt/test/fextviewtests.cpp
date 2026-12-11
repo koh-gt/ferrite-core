@@ -1506,59 +1506,6 @@ void FextViewTests::failedRecordShowsBanner()
     QVERIFY(WaitFor([&] { return !Shown(*f.page, FAILED); }));
 }
 
-//! Each banner shows exactly its program text, with its numbers filled in.
-void FextViewTests::bannerTextsConstant()
-{
-    {
-        PageFixture f(false);
-        QVERIFY(Shown(*f.page, OPENING));
-        QCOMPARE(Banner(*f.page, OPENING)->text(), QString{"Opening the FEXT record…"});
-        Shot(*f.page, "no-record-yet");
-    }
-    PageFixture f(false);
-    FakeRecord& record{*f.record};
-    f.page->attachRecord(f.record);
-    QVERIFY(!Shown(*f.page, OPENING));
-    const std::vector<std::pair<FailReason, QString>> failures{
-        {FailReason::OPEN_FAILED, "The FEXT record could not be opened. Your wallet is not affected."},
-        {FailReason::NEWER_FORMAT, "The FEXT record was made by a newer version of this program."},
-        {FailReason::OTHER_CHAIN, "The FEXT record belongs to another network."},
-        {FailReason::WRITE_FAILED, "The FEXT record stopped after an error. Messages already stored can still be read."},
-        {FailReason::READ_FAILED, "The FEXT record stopped after an error. Messages already stored can still be read."},
-        {FailReason::INTERNAL, "The FEXT record stopped after an error. Messages already stored can still be read."},
-    };
-    for (const auto& failure : failures) {
-        record.SetState(State::FAILED, failure.first);
-        record.Notify(Change(RecordChange::STATUS));
-        QVERIFY(WaitFor([&] { return Shown(*f.page, FAILED) && Banner(*f.page, FAILED)->text() == failure.second; }));
-    }
-    record.SetState(State::RUNNING);
-    // Catching up is told only once the index knows the node (before init has loaded it, its facts say nothing).
-    record.EditStatus([](opreturn::RecordStatus& status) {
-        status.node_known = false;
-        status.initial_download = true;
-        status.node_tip = 100;
-        status.header_tip = 1100;
-    });
-    record.Notify(Change(RecordChange::STATUS));
-    QTest::qWait(200);
-    QVERIFY(!Shown(*f.page, CATCHING_UP));
-    record.EditStatus([](opreturn::RecordStatus& status) {
-        status.node_known = true;
-        status.initial_download = true;
-        status.node_tip = 100;
-        status.header_tip = 1100;
-    });
-    record.Notify(Change(RecordChange::STATUS));
-    QVERIFY(WaitFor([&] { return Shown(*f.page, CATCHING_UP); }));
-    QCOMPARE(Banner(*f.page, CATCHING_UP)->text(), QString{"The node is still catching up (%1 blocks behind). Messages appear as blocks arrive."}.arg(Num(1000)));
-    QVERIFY(!Shown(*f.page, FAILED));
-    Shot(*f.page, "node-catching-up");
-    record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 1099; });
-    record.Notify(Change(RecordChange::STATUS));
-    QVERIFY(WaitFor([&] { return Banner(*f.page, CATCHING_UP)->text() == "The node is still catching up (1 block behind). Messages appear as blocks arrive."; }));
-}
-
 //! While the index is off or has failed it sends no notification when the node's state changes, so the page asks
 //! for it once a second; while it runs, notifications tell, and the page does not ask.
 void FextViewTests::statusAskedWhileOffOrFailed()
@@ -3122,7 +3069,12 @@ void FextViewTests::tabOrderFollowsThePage()
     QVERIFY(WaitFor([&] { return Shown(*f.page, FAILED); }));
     QPushButton* const rebuild{Banner(*f.page, FAILED)->findChild<QPushButton*>()};
     QVERIFY(rebuild && rebuild->isEnabled());
-    // Entering the page, Tab reaches the banner's button, then the buttons that switch the view and the More menu,
+    const QWidget* details{nullptr};
+    for (const QPushButton* button : Banner(*f.page, FAILED)->findChildren<QPushButton*>()) {
+        if (button->accessibleName() == "Details of the FEXT record") details = button;
+    }
+    QVERIFY(details);
+    // Entering the page, Tab reaches the banner's buttons, then the buttons that switch the view and the More menu,
     // then the table, then its header (for the column menu), as they lie from top to bottom, and then leaves the
     // page.
     FextTableView* const view{f.page->tableView()};
@@ -3134,6 +3086,7 @@ void FextViewTests::tabOrderFollowsThePage()
         if (widget == table_button) return QString{"Table"};
         if (widget == chat_button) return QString{"Chat"};
         if (widget == more_button) return QString{"More"};
+        if (widget == details) return QString{"Details"};
         return widget == rebuild ? QString{"Rebuild"} : widget == view ? QString{"table"} : widget == view->horizontalHeader() ? QString{"header"} : QString{widget->metaObject()->className()};
     };
     QStringList stops;
@@ -3144,8 +3097,8 @@ void FextViewTests::tabOrderFollowsThePage()
     }
     // The buttons are an exclusive group: once one of them had the focus, Qt lets Tab reach only the checked one
     // (Table), and whether one had it depends on the platform's window activation.
-    QStringList expected{"Rebuild", "Table", "More", "table", "header"};
-    if (chat_button->focusPolicy() & Qt::TabFocus) expected.insert(2, "Chat");
+    QStringList expected{"Rebuild", "Details", "Table", "More", "table", "header"};
+    if (chat_button->focusPolicy() & Qt::TabFocus) expected.insert(3, "Chat");
     QCOMPARE(stops, expected);
 }
 

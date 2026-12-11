@@ -28,7 +28,9 @@
 #include <qt/clientmodel.h>
 #include <qt/coincontroldialog.h>
 #include <qt/fext/fextbanner.h>
+#include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextextension.h>
+#include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
@@ -1516,6 +1518,64 @@ void FextHookTests::burnedFollowsTheDisplayUnit()
     options.setDisplayUnit(BitcoinUnits::uBTC);
     QCoreApplication::processEvents();
     QCOMPARE(burned(), BitcoinUnits::formatWithUnit(fext::DefaultUnit(), 123456));
+}
+
+//! The options the program was started with reach the window's page through attachNode: -blocksonly and the rebuild
+//! option bring their banners, and the history dialog names the option of the unconfirmed list under its switch. The
+//! page of a window made after attachNode gets them too.
+void FextHookTests::startOptionsReachThePage()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    auto fake = std::make_shared<opreturn::test::FakeRecord>();
+    fake->Show({});
+    // The index started with these options set (getStatus says which were set, under either name).
+    fake->EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.explicit_options = opreturn::EXPLICIT_REINDEX | opreturn::EXPLICIT_MEMPOOL;
+    });
+    opreturn::SetRecord(fake);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(page);
+    const AtExit undo{[&] {
+        page->shutdown();
+        opreturn::SetRecord(nullptr);
+    }};
+    ArgsManager args;
+    args.ForceSetArg("-blocksonly", "1");
+    args.ForceSetArg(opreturn::OptionName(opreturn::Option::REINDEX), "1");
+    args.ForceSetArg(opreturn::OptionName(opreturn::Option::MEMPOOL), "0");
+    NodeContext node_context;
+    node_context.args = &args;
+    extension.attachNode(node_context);
+    FextBannerArea* const banners{page->findChild<FextBannerArea*>()};
+    QVERIFY(banners);
+    QVERIFY(fexttest::WaitFor([&] {
+        const std::vector<fext::BannerId> shown{banners->shownBanners()};
+        return std::count(shown.begin(), shown.end(), fext::BannerId::BLOCKS_ONLY) == 1 && std::count(shown.begin(), shown.end(), fext::BannerId::REINDEX_SET) == 1;
+    }));
+    page->openHistory();
+    FextHistoryDialog* const dialog{page->findChild<FextHistoryDialog*>()};
+    QVERIFY(dialog);
+    QLabel* const note{dialog->findChild<QLabel*>("mempoolNote")};
+    QVERIFY(note && !note->isHidden());
+    QCOMPARE(note->text(), QStringLiteral("Set by -opreturnmempool=0 (in ferrite.conf or on the command line). Your choice here lasts until the program restarts."));
+    delete dialog;
+    // The page of a window made after attachNode gets them at once (the program makes its window before).
+    BitcoinGUI& later_window{makeWindow()};
+    FextPage* const later{later_window.findChild<FextPage*>()};
+    QVERIFY(later && later != page);
+    const AtExit undo_later{[&] { later->shutdown(); }};
+    FextBannerArea* const later_banners{later->findChild<FextBannerArea*>()};
+    QVERIFY(later_banners);
+    QVERIFY(fexttest::WaitFor([&] {
+        const std::vector<fext::BannerId> shown{later_banners->shownBanners()};
+        return std::count(shown.begin(), shown.end(), fext::BannerId::BLOCKS_ONLY) == 1 && std::count(shown.begin(), shown.end(), fext::BannerId::REINDEX_SET) == 1;
+    }));
 }
 
 /**

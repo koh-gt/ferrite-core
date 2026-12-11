@@ -51,7 +51,6 @@ private Q_SLOTS:
     void givenUpReadsAskedAgain();
     void failedReadShownInRow();
     void failedRecordShowsBanner();
-    void bannerTextsConstant();
     void statusAskedWhileOffOrFailed();
     void rowsUpdatedReadAgain();
     void binaryBlankAndNul();

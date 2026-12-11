@@ -4,7 +4,10 @@
 
 #include <qt/test/fextpagetests.h>
 
+#include <chainparams.h>
 #include <opreturn/names.h>
+#include <qt/fext/fextbanner.h>
+#include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextcarddelegate.h>
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
@@ -15,15 +18,19 @@
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fexttexts.h>
+#include <qt/fext/safeconnect.h>
 #include <qt/guiutil.h>
 #include <qt/test/fexttestutil.h>
 #include <test/util/opreturn.h>
 #include <util/system.h>
+#include <validation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +39,8 @@
 #include <QCheckBox>
 #include <QDate>
 #include <QDateTime>
+#include <QEvent>
+#include <QFrame>
 #include <QHeaderView>
 #include <QImage>
 #include <QItemSelectionModel>
@@ -41,6 +50,7 @@
 #include <QLocale>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
@@ -189,6 +199,43 @@ void NodeKnown(FakeRecord& record)
     record.EditStatus([](opreturn::RecordStatus& status) { status.node_known = true; });
     record.Notify(Change(RecordChange::STATUS));
 }
+//! The banners the page shows, top to bottom.
+std::vector<fext::BannerId> ShownBanners(FextPage& page)
+{
+    return page.findChild<FextBannerArea*>()->shownBanners();
+}
+
+QString BannerText(FextPage& page, fext::BannerId id)
+{
+    return page.findChild<FextBannerArea*>()->banner(id)->text();
+}
+
+//! Counts the times the widgets it watches are shown or hidden.
+class ShowHideCounter : public QObject
+{
+public:
+    int count{0};
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() == QEvent::Show || event->type() == QEvent::Hide) ++count;
+        return QObject::eventFilter(watched, event);
+    }
+};
+
+//! Waits until the page shows exactly these banners, top to bottom.
+bool BannersAre(FextPage& page, const std::vector<fext::BannerId>& banners)
+{
+    return WaitFor([&] { return ShownBanners(page) == banners; });
+}
+
+//! The guard place that the test hook makes throw once; -1: none.
+std::atomic<int> g_throw_at{-1};
+
+void ThrowOnce(fext::GuardPlace place)
+{
+    int expected{int(place)};
+    if (g_throw_at.compare_exchange_strong(expected, -1)) throw std::runtime_error("a test makes this place throw");
+}
 } // namespace
 
 void FextPageTests::initTestCase()
@@ -200,7 +247,9 @@ void FextPageTests::initTestCase()
 
 void FextPageTests::init()
 {
+    // No setting stored but that the introduction was read (its own case removes it).
     QSettings().remove(QStringLiteral("fext"));
+    QSettings().setValue(QStringLiteral("fext/introShown"), true);
     g_qt_messages = std::make_unique<QtMessageLog>();
 }
 
@@ -215,6 +264,7 @@ void FextPageTests::cleanup()
 void FextPageTests::cleanupTestCase()
 {
     QLocale::setDefault(QLocale::system());
+    fext::GuardTestHookRef() = nullptr;
 }
 
 //! The switch between the table and the chat cards keeps the place in the list (the first row on the screen, or the
@@ -1126,4 +1176,552 @@ void FextPageTests::startOptionsRead()
     QCOMPARE(options.record_setting, QStringLiteral("-opreturnindex=1"));
     QCOMPARE(options.mempool_setting, QStringLiteral("-opreturnmempool=0"));
     QCOMPARE(options.max_size_setting, QStringLiteral("-opreturnmaxsize=2048"));
+    // The prune target, as init set it from -prune, for the explanation of the history a pruned node misses; 0
+    // without pruning.
+    const bool prune_mode{fPruneMode};
+    const uint64_t prune_target{nPruneTarget};
+    fPruneMode = true;
+    nPruneTarget = uint64_t{550} << 20;
+    const uint64_t pruning{start({}).prune_target_bytes};
+    fPruneMode = false;
+    const uint64_t not_pruning{start({}).prune_target_bytes};
+    fPruneMode = prune_mode;
+    nPruneTarget = prune_target;
+    QCOMPARE(pruning, uint64_t{550} << 20);
+    QCOMPARE(not_pruning, uint64_t{0});
+}
+
+//! Each banner shows exactly its program text, with its numbers filled in from the field the banner names: the
+//! state and the fail reason, disk_needed_bytes, backfill_height and live_tip and the pending heights of the
+//! snapshot, header_tip - node_tip, oldest_visible and its time, the floor and cap_bytes, the dropped count of the
+//! unconfirmed list, and the options the program was started with.
+void FextPageTests::bannerTextsConstant()
+{
+    using fext::BannerId;
+    {
+        PageFixture f(false);
+        QVERIFY(BannersAre(*f.page, {BannerId::OPENING}));
+        QCOMPARE(BannerText(*f.page, BannerId::OPENING), QStringLiteral("Opening the FEXT record…"));
+        Shot(*f.page, QStringLiteral("banner-opening-no-record-yet"));
+    }
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 900, 1000);
+    record.Show({{900, 1000}});
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    // Reading older blocks: heights 0 to 899 are still to be read, from 899 down.
+    QVERIFY(BannersAre(*f.page, {BannerId::BACKFILLING}));
+    QCOMPARE(BannerText(*f.page, BannerId::BACKFILLING),
+             QStringLiteral("Reading older blocks for messages: block 899 of 1,000 (900 blocks left). Older messages appear at the top."));
+    Shot(*f.page, QStringLiteral("banner-reading-older-blocks"));
+    record.Show({{899, 1000}}, -1, 1000);
+    record.Show({{1, 1000}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {1, 899}));
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::BACKFILLING) ==
+                                 QStringLiteral("Reading older blocks for messages: block 0 of 1,000 (1 block left). Older messages appear at the top."); }));
+    record.Show({{0, 1000}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {0, 0}));
+    QVERIFY(BannersAre(*f.page, {}));
+
+    // Failed, by reason.
+    const std::vector<std::pair<opreturn::FailReason, QString>> failures{
+        {opreturn::FailReason::OPEN_FAILED, "The FEXT record could not be opened. Your wallet is not affected."},
+        {opreturn::FailReason::NEWER_FORMAT, "The FEXT record was made by a newer version of this program."},
+        {opreturn::FailReason::OTHER_CHAIN, "The FEXT record belongs to another network."},
+        {opreturn::FailReason::WRITE_FAILED, "The FEXT record stopped after an error. Messages already stored can still be read."},
+        {opreturn::FailReason::READ_FAILED, "The FEXT record stopped after an error. Messages already stored can still be read."},
+        {opreturn::FailReason::INTERNAL, "The FEXT record stopped after an error. Messages already stored can still be read."},
+    };
+    for (const auto& failure : failures) {
+        record.SetState(opreturn::State::FAILED, failure.first);
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(WaitFor([&] { return ShownBanners(*f.page) == std::vector<BannerId>{BannerId::RECORD_FAILED} && BannerText(*f.page, BannerId::RECORD_FAILED) == failure.second; }));
+    }
+    Shot(*f.page, QStringLiteral("banner-failed"));
+    // Low disk space.
+    record.SetState(opreturn::State::PAUSED_LOW_DISK);
+    record.EditStatus([](opreturn::RecordStatus& status) { status.disk_needed_bytes = uint64_t{3} << 29; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::LOW_DISK}));
+    QCOMPARE(BannerText(*f.page, BannerId::LOW_DISK), QStringLiteral("Low disk space: FEXT has stopped recording new messages. It continues when 1.5 GiB are free."));
+    Shot(*f.page, QStringLiteral("banner-low-disk"));
+    // The node catching up, told only once the index knows the node (before init has loaded it, its facts say
+    // nothing).
+    record.SetState(opreturn::State::RUNNING);
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = false;
+        status.initial_download = true;
+        status.node_tip = 100;
+        status.header_tip = 1100;
+    });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {}));
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.initial_download = true;
+        status.node_tip = 100;
+        status.header_tip = 1100;
+    });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::CATCHING_UP}));
+    QCOMPARE(BannerText(*f.page, BannerId::CATCHING_UP), QStringLiteral("The node is still catching up (1,000 blocks behind). Messages appear as blocks arrive."));
+    Shot(*f.page, QStringLiteral("banner-catching-up"));
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 1099; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::CATCHING_UP) == QStringLiteral("The node is still catching up (1 block behind). Messages appear as blocks arrive."); }));
+    record.EditStatus([](opreturn::RecordStatus& status) { status.initial_download = false; });
+    // Pruned, trimmed: a pruned node that misses blocks 0 to 499, and the history below 600 removed for the limit.
+    record.SetGapReason({0, 499}, GapReason::PRUNED);
+    record.SetBlock(500, BlockId(500), 1700000500);
+    AddMessageRun(record, 500, 899);
+    record.Show({{500, 1000}});
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.pruned = true;
+        status.cap_bytes = uint64_t{2} << 30;
+    });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::PRUNED_HISTORY}));
+    QCOMPARE(BannerText(*f.page, BannerId::PRUNED_HISTORY),
+             QStringLiteral("Only recent history is available on this computer: messages from block 500 (%1) onward.").arg(fext::DateText(1700000500)));
+    Shot(*f.page, QStringLiteral("banner-pruned-history"));
+    record.RaiseRemovals();
+    record.EraseRows({500, 599});
+    record.SetBlock(600, BlockId(600), 1700000600);
+    record.Show({{600, 1000}}, 600);
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {500, 599}));
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::TRIMMED) == QStringLiteral("Messages older than block 600 were removed to keep the FEXT record under 2.0 GiB."); }));
+    QCOMPARE(BannerText(*f.page, BannerId::PRUNED_HISTORY),
+             QStringLiteral("Only recent history is available on this computer: messages from block 600 (%1) onward.").arg(fext::DateText(1700000600)));
+    Shot(*f.page, QStringLiteral("banner-pruned-and-trimmed"));
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.pruned = false;
+        status.cap_bytes = 0;
+    });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {}));
+    // Unconfirmed messages left out: the transactions the full list left out since it started, many and one.
+    record.SetMempool(true);
+    record.SetDropped(1234);
+    record.PublishMempool();
+    QVERIFY(BannersAre(*f.page, {BannerId::UNCONFIRMED_DROPPED}));
+    QCOMPARE(BannerText(*f.page, BannerId::UNCONFIRMED_DROPPED),
+             QStringLiteral("Some unconfirmed messages are not shown: the list was full, and 1,234 transactions have been left out since the list "
+                            "started. They appear once a block holds them."));
+    QCOMPARE(f.page->findChild<FextBannerArea*>()->banner(BannerId::UNCONFIRMED_DROPPED)->accessibleName(), QStringLiteral("Unconfirmed messages left out"));
+    Shot(*f.page, QStringLiteral("banner-unconfirmed-dropped"));
+    record.SetDropped(1);
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::UNCONFIRMED_DROPPED) ==
+                                 QStringLiteral("Some unconfirmed messages are not shown: the list was full, and 1 transaction has been left out since the "
+                                                "list started. It appears once a block holds it."); }));
+    record.SetMempool(false);
+    QVERIFY(BannersAre(*f.page, {}));
+    // The index off: with the unconfirmed list off too nothing is shown; with it on, only unconfirmed messages.
+    record.RaiseRemovals();
+    record.Show({});
+    record.SetState(opreturn::State::OFF);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::RECORD_OFF}));
+    QCOMPARE(BannerText(*f.page, BannerId::RECORD_OFF), QStringLiteral("The FEXT record is off. Turn it on to see messages from the blocks."));
+    Shot(*f.page, QStringLiteral("banner-record-off"));
+    record.SetMempool(true);
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::RECORD_OFF) == QStringLiteral("The FEXT record is off. Only unconfirmed messages are shown."); }));
+    Shot(*f.page, QStringLiteral("banner-record-off-unconfirmed-shown"));
+    // Unconfirmed messages left out while the record is off, or has failed: no block's messages appear then, and the
+    // banner does not say that they will.
+    const QString dropped_many{"Some unconfirmed messages are not shown: the list was full, and 1,234 transactions have been left out since the list "
+                               "started."};
+    const QString dropped_one{"Some unconfirmed messages are not shown: the list was full, and 1 transaction has been left out since the list started."};
+    record.SetDropped(1234);
+    record.PublishMempool();
+    QVERIFY(BannersAre(*f.page, {BannerId::UNCONFIRMED_DROPPED, BannerId::RECORD_OFF}));
+    QCOMPARE(BannerText(*f.page, BannerId::UNCONFIRMED_DROPPED), dropped_many);
+    Shot(*f.page, QStringLiteral("banner-unconfirmed-dropped-record-off"));
+    record.SetDropped(1);
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::UNCONFIRMED_DROPPED) == dropped_one; }));
+    record.SetState(opreturn::State::FAILED, opreturn::FailReason::INTERNAL);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] {
+        const std::vector<BannerId> shown{ShownBanners(*f.page)};
+        return std::set<BannerId>{BannerId::UNCONFIRMED_DROPPED, BannerId::RECORD_FAILED} == std::set<BannerId>(shown.begin(), shown.end());
+    }));
+    QCOMPARE(BannerText(*f.page, BannerId::UNCONFIRMED_DROPPED), dropped_one);
+    record.SetState(opreturn::State::OFF);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] {
+        const std::vector<BannerId> shown{ShownBanners(*f.page)};
+        return std::set<BannerId>{BannerId::UNCONFIRMED_DROPPED, BannerId::RECORD_OFF} == std::set<BannerId>(shown.begin(), shown.end());
+    }));
+    record.SetMempool(false);
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::RECORD_OFF) == QStringLiteral("The FEXT record is off. Turn it on to see messages from the blocks."); }));
+    // Opening, while the index opens.
+    record.SetState(opreturn::State::OPENING);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::OPENING}));
+    // -blocksonly and the rebuild option, from the options the program was started with; the rebuild option's
+    // banner only while the option is true.
+    fext::StartOptions options;
+    options.blocks_only = true;
+    options.reindex = true;
+    record.SetState(opreturn::State::RUNNING);
+    record.Show({{600, 1000}}, 600);
+    record.EditStatus([](opreturn::RecordStatus& status) { status.explicit_options = opreturn::EXPLICIT_REINDEX; });
+    f.page->setStartOptions(options);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] {
+        const std::vector<BannerId> shown{ShownBanners(*f.page)};
+        return std::set<BannerId>{BannerId::BLOCKS_ONLY, BannerId::REINDEX_SET} == std::set<BannerId>(shown.begin(), shown.end());
+    }));
+    QCOMPARE(BannerText(*f.page, BannerId::BLOCKS_ONLY),
+             QStringLiteral("This node does not receive unconfirmed transactions (-blocksonly). Messages appear when they are mined."));
+    QCOMPARE(BannerText(*f.page, BannerId::REINDEX_SET),
+             QStringLiteral("-opreturnreindex is set (in ferrite.conf or on the command line): the FEXT record is rebuilt at every start while it stays set."));
+    Shot(*f.page, QStringLiteral("banner-options"));
+    options.reindex = false;
+    f.page->setStartOptions(options);
+    QVERIFY(BannersAre(*f.page, {BannerId::BLOCKS_ONLY}));
+}
+
+//! Of the banners only the failed record's shows an icon, the warning icon before its text (a label of its own).
+void FextPageTests::onlyFailedBannerHasIcon()
+{
+    using fext::BannerId;
+    PageFixture f(false);
+    const FextBannerArea& area{*f.page->findChild<FextBannerArea*>()};
+    for (int i = 0; i < int(fext::BANNER_COUNT); ++i) {
+        const BannerId id{BannerId(i)};
+        // The text's label, and the icon's when there is one.
+        const int labels{area.banner(id)->findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly).size()};
+        QCOMPARE(labels, id == BannerId::RECORD_FAILED ? 2 : 1);
+    }
+}
+
+//! The banners follow the index in every state, several at once: the newest on top, those that came together in the
+//! order of urgency, at most three, the others waiting below until one goes. Closing one keeps it away for the
+//! session. Notifications that only change a banner's numbers hide and show nothing. The pruned-history banner's Why?
+//! is offered for blocks deleted before the index read them, and explains them; Turn on…, Details and History on this
+//! computer… open the history dialog.
+void FextPageTests::bannersFollowTheIndex()
+{
+    using fext::BannerId;
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 99);
+    record.Show({{0, 99}});
+    fext::StartOptions options;
+    options.blocks_only = true;
+    options.reindex = true;
+    options.prune_target_bytes = 550 * (uint64_t{1} << 20);
+    f.page->setStartOptions(options);
+    // Before the index: it opens (from the start), and -blocksonly came later, on top.
+    QVERIFY(BannersAre(*f.page, {BannerId::BLOCKS_ONLY, BannerId::OPENING}));
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.explicit_options = opreturn::EXPLICIT_REINDEX;
+    });
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    // The rebuild option's banner came now, on top.
+    QVERIFY(BannersAre(*f.page, {BannerId::REINDEX_SET, BannerId::BLOCKS_ONLY}));
+    record.SetState(opreturn::State::FAILED, opreturn::FailReason::READ_FAILED);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::RECORD_FAILED, BannerId::REINDEX_SET, BannerId::BLOCKS_ONLY}));
+    // A fourth: the oldest waits.
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.initial_download = true;
+        status.node_tip = 10;
+        status.header_tip = 30;
+    });
+    QVERIFY(BannersAre(*f.page, {BannerId::CATCHING_UP, BannerId::RECORD_FAILED, BannerId::REINDEX_SET}));
+    Shot(*f.page, QStringLiteral("banners-three-at-once"));
+    // Closed: the one waiting comes back, and the closed one stays away.
+    FextBannerArea& area{*f.page->findChild<FextBannerArea*>()};
+    QPushButton* const close{area.banner(BannerId::REINDEX_SET)->findChild<QPushButton*>()};
+    QCOMPARE(close->text(), QStringLiteral("Close"));
+    close->click();
+    QVERIFY(BannersAre(*f.page, {BannerId::CATCHING_UP, BannerId::RECORD_FAILED, BannerId::BLOCKS_ONLY}));
+    // Numbers change at the rate of notifications: nothing is hidden or shown again.
+    ShowHideCounter counter;
+    for (int i = 0; i < int(fext::BANNER_COUNT); ++i) area.banner(BannerId(i))->installEventFilter(&counter);
+    for (int32_t tip = 11; tip < 30; ++tip) {
+        record.EditStatus([tip](opreturn::RecordStatus& status) { status.node_tip = tip; });
+        record.Notify(Change(RecordChange::STATUS));
+    }
+    QVERIFY(WaitFor([&] { return BannerText(*f.page, BannerId::CATCHING_UP) == QStringLiteral("The node is still catching up (1 block behind). Messages appear as blocks arrive."); }));
+    QCOMPARE(counter.count, 0);
+    QVERIFY(ShownBanners(*f.page) == (std::vector<BannerId>{BannerId::CATCHING_UP, BannerId::RECORD_FAILED, BannerId::BLOCKS_ONLY}));
+    // Running and caught up: those go; the closed one stays away.
+    record.SetState(opreturn::State::RUNNING);
+    record.EditStatus([](opreturn::RecordStatus& status) { status.initial_download = false; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::BLOCKS_ONLY}));
+    for (int i = 0; i < int(fext::BANNER_COUNT); ++i) area.banner(BannerId(i))->removeEventFilter(&counter);
+
+    // A history trimmed for the limit on a pruned node: both banners, and no Why? (nothing was deleted unread).
+    record.RaiseRemovals();
+    record.EraseRows({0, 49});
+    record.Show({{50, 99}}, 50);
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.pruned = true;
+        status.cap_bytes = uint64_t{1} << 30;
+    });
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {0, 49}));
+    QVERIFY(BannersAre(*f.page, {BannerId::PRUNED_HISTORY, BannerId::TRIMMED, BannerId::BLOCKS_ONLY}));
+    QPushButton* const why{area.banner(BannerId::PRUNED_HISTORY)->findChild<QPushButton*>(QString(), Qt::FindDirectChildrenOnly)};
+    QCOMPARE(why->text(), QStringLiteral("Why?"));
+    QVERIFY(why->isHidden());
+    // The limit gone: the floor stays, but TRIMMED names no limit. Blocks deleted unread below the floor: Why?
+    record.SetGapReason({50, 59}, GapReason::PRUNED);
+    record.Show({{60, 99}}, 50);
+    record.EditStatus([](opreturn::RecordStatus& status) { status.cap_bytes = 0; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::PRUNED_HISTORY, BannerId::BLOCKS_ONLY}));
+    QVERIFY(!why->isHidden());
+    {
+        MessageBoxAnswerer answer{QString{}};
+        why->click();
+        QVERIFY(WaitFor([&] { return !answer.texts.isEmpty(); }));
+        QCOMPARE(answer.texts.first(), QStringLiteral("This node keeps only the newest blocks (pruning, 0.6 GB). FEXT can only read messages from blocks that "
+                                                      "are on this computer. Blocks 50 to 59 had been deleted before FEXT read them. To get those messages, "
+                                                      "the node must download the whole chain again (-reindex, about %1 GB of download), or you can read "
+                                                      "them on a node that does not prune.").arg(Params().AssumedBlockchainSize()));
+        QCOMPARE(answer.formats.first(), Qt::PlainText);
+    }
+    // Deleted blocks below the floor with unreadable ones between them: Why? names the lowest deleted range, not
+    // their hull, whose middle was not deleted. With manual pruning, which has no target, it names none.
+    record.SetGapReason({55, 56}, GapReason::UNREADABLE);
+    record.Show({{60, 99}}, 50);
+    record.Notify(Change(RecordChange::STATUS));
+    options.prune_target_bytes = std::numeric_limits<uint64_t>::max();
+    f.page->setStartOptions(options);
+    QVERIFY(f.settle());
+    {
+        MessageBoxAnswerer answer{QString{}};
+        why->click();
+        QVERIFY(WaitFor([&] { return !answer.texts.isEmpty(); }));
+        QCOMPARE(answer.texts.first(), QStringLiteral("This node keeps only the newest blocks (pruning). FEXT can only read messages from blocks that are on "
+                                                      "this computer. Blocks 50 to 54 had been deleted before FEXT read them. To get those messages, the node "
+                                                      "must download the whole chain again (-reindex, about %1 GB of download), or you can read them on a node "
+                                                      "that does not prune.").arg(Params().AssumedBlockchainSize()));
+    }
+    // Not a pruned node: no pruned-history banner.
+    record.EditStatus([](opreturn::RecordStatus& status) { status.pruned = false; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::BLOCKS_ONLY}));
+
+    // The buttons that open the history dialog: Turn on… (index off), Details (failed), History on this computer…
+    // (low disk space).
+    const auto opens_history = [&](BannerId id, opreturn::State state, const QString& button) {
+        record.SetState(state, state == opreturn::State::FAILED ? opreturn::FailReason::INTERNAL : opreturn::FailReason::NONE);
+        record.Notify(Change(RecordChange::STATUS));
+        if (!WaitFor([&] { return !ShownBanners(*f.page).empty() && ShownBanners(*f.page).front() == id; })) return false;
+        for (QPushButton* candidate : area.banner(id)->findChildren<QPushButton*>()) {
+            if (candidate->text() == button) candidate->click();
+        }
+        FextHistoryDialog* const dialog{f.page->findChild<FextHistoryDialog*>()};
+        const bool shown{dialog && WaitFor([&] { return dialog->isVisible(); })};
+        if (dialog) delete dialog;
+        return shown;
+    };
+    QVERIFY(opens_history(BannerId::RECORD_OFF, opreturn::State::OFF, QStringLiteral("Turn on…")));
+    QVERIFY(opens_history(BannerId::RECORD_FAILED, opreturn::State::FAILED, QStringLiteral("Details")));
+    QVERIFY(opens_history(BannerId::LOW_DISK, opreturn::State::PAUSED_LOW_DISK, QStringLiteral("History on this computer…")));
+
+    // The pruned-history banner needs blocks deleted below the oldest visible height: an unreadable range there
+    // does not bring it, nor do deleted blocks above it.
+    PageFixture g(false);
+    FakeRecord& pruned{*g.record};
+    AddMessageRun(pruned, 10, 99);
+    pruned.SetGapReason({0, 9}, GapReason::UNREADABLE);
+    pruned.Show({{10, 99}});
+    pruned.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.pruned = true;
+    });
+    g.page->attachRecord(g.record);
+    QVERIFY(g.settle());
+    QVERIFY(ShownBanners(*g.page).empty());
+    pruned.SetGapReason({50, 59}, GapReason::PRUNED);
+    pruned.Show({{10, 49}, {60, 99}});
+    pruned.Notify(Change(RecordChange::STATUS));
+    QVERIFY(g.settle());
+    QVERIFY(ShownBanners(*g.page).empty());
+    // Deleted below it: the banner, with Why?.
+    pruned.SetGapReason({0, 9}, GapReason::PRUNED);
+    pruned.Show({{10, 49}, {60, 99}});
+    pruned.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*g.page, {BannerId::PRUNED_HISTORY}));
+}
+
+//! Of the banners at most three show. One without Close (the index failed, off or short of disk space, opening, reading
+//! older blocks, the node catching up) keeps its place however many come after it, and the newest of the others take
+//! the places left. A banner that was closed stays closed when what it says ends and comes again. The list at its
+//! newest end stays there when a banner comes above it. Banners that the unconfirmed list asks for show the index's
+//! status of that moment.
+void FextPageTests::bannerPlaces()
+{
+    using fext::BannerId;
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 99);
+    record.Show({{0, 99}});
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_known = true; });
+    record.SetMempool(true);
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextBannerArea& area{*f.page->findChild<FextBannerArea*>()};
+    const auto close = [&](BannerId id) {
+        for (QPushButton* const button : area.banner(id)->findChildren<QPushButton*>()) {
+            if (button->text() == QStringLiteral("Close")) button->click();
+        }
+    };
+    QVERIFY(BannersAre(*f.page, {}));
+    FextTableView& view{*f.page->shownView()};
+    QVERIFY(AtBottom(view));
+    const int height{view.viewport()->height()};
+    fext::StartOptions options;
+    options.blocks_only = true;
+    f.page->setStartOptions(options);
+    QVERIFY(BannersAre(*f.page, {BannerId::BLOCKS_ONLY}));
+    QVERIFY(WaitFor([&] { return view.viewport()->height() < height; }));
+    QVERIFY(f.settle());
+    QVERIFY(AtBottom(view));
+    // Closed: it stays away when what it says ends and comes again.
+    close(BannerId::BLOCKS_ONLY);
+    QVERIFY(BannersAre(*f.page, {}));
+    f.page->setStartOptions(fext::StartOptions{});
+    f.page->setStartOptions(options);
+    QVERIFY(f.settle());
+    QVERIFY(ShownBanners(*f.page).empty());
+    // Asked for by the unconfirmed list, without a notification of the index: the status of that moment.
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.initial_download = true;
+        status.node_tip = 10;
+        status.header_tip = 30;
+    });
+    record.PublishMempool();
+    QVERIFY(BannersAre(*f.page, {BannerId::CATCHING_UP}));
+    record.EditStatus([](opreturn::RecordStatus& status) { status.initial_download = false; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {}));
+    // The failed index, then three banners with Close: it keeps its place.
+    record.SetState(opreturn::State::FAILED, opreturn::FailReason::INTERNAL);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(BannersAre(*f.page, {BannerId::RECORD_FAILED}));
+    record.SetDropped(3);
+    record.PublishMempool();
+    QVERIFY(BannersAre(*f.page, {BannerId::UNCONFIRMED_DROPPED, BannerId::RECORD_FAILED}));
+    record.RaiseRemovals();
+    record.EraseRows({0, 49});
+    record.Show({{50, 99}}, 50);
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.pruned = true;
+        status.cap_bytes = uint64_t{1} << 30;
+    });
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {0, 49}));
+    QVERIFY(BannersAre(*f.page, {BannerId::PRUNED_HISTORY, BannerId::TRIMMED, BannerId::RECORD_FAILED}));
+    Shot(*f.page, QStringLiteral("banners-failed-keeps-its-place"));
+    // One closed makes room for the one that waited.
+    close(BannerId::TRIMMED);
+    QVERIFY(BannersAre(*f.page, {BannerId::PRUNED_HISTORY, BannerId::UNCONFIRMED_DROPPED, BannerId::RECORD_FAILED}));
+}
+
+//! The introduction is shown on the first page until "Got it" closes it for good; on a pruned node with a size limit
+//! it says how large the record can grow there. A stored value that is not a boolean shows it again and is replaced.
+void FextPageTests::introCardOnce()
+{
+    QSettings().remove(QStringLiteral("fext/introShown"));
+    {
+        PageFixture f(false);
+        // The fixture shows no introduction: this test asks for the page as a first start makes it.
+        QSettings().remove(QStringLiteral("fext/introShown"));
+    }
+    std::unique_ptr<FextPage> page{std::make_unique<FextPage>()};
+    page->resize(1000, 680);
+    page->show();
+    QFrame& card{*Child<QFrame>(*page, "introCard")};
+    QLabel& text{*Child<QLabel>(*page, "introText")};
+    QVERIFY(card.isVisibleTo(page.get()));
+    QVERIFY(text.text().startsWith(QStringLiteral("FEXT shows the messages that anyone has written into the chain.")));
+    QVERIFY(text.text().contains(QStringLiteral("FEXT never pays anything because of what a message says; Ferrite Core never asks you to pay through a message.")));
+    QVERIFY(text.text().contains(QStringLiteral("about 700 bytes per message.\n")));
+    QCOMPARE(text.textFormat(), Qt::PlainText);
+    // Laid out at the page's size: the whole text shows, without a scroll bar and without space under it.
+    QScrollArea& area{*Child<QScrollArea>(*page, "introScroll")};
+    QVERIFY(WaitFor([&] { return area.viewport()->width() > 900 && card.height() == card.sizeHint().height(); }));
+    QVERIFY(!area.verticalScrollBar()->isVisible());
+    QVERIFY(area.viewport()->height() < 2 * QFontMetrics(text.font()).lineSpacing() * 9);
+    QVERIFY(area.viewport()->height() >= QFontMetrics(text.font()).lineSpacing() * 9);
+    Shot(*page, QStringLiteral("intro-card"));
+    // On a pruned node with its limit.
+    const auto record = std::make_shared<FakeRecord>();
+    record->EditStatus([](opreturn::RecordStatus& status) {
+        status.pruned = true;
+        status.cap_bytes = uint64_t{1} << 30;
+    });
+    page->attachRecord(record);
+    QVERIFY(text.text().contains(QStringLiteral("about 700 bytes per message; on this pruned node at most 1.0 GiB.")));
+    {
+        // With a large system font, as the page is made.
+        const QFont normal{QApplication::font()};
+        QFont large{normal};
+        large.setPointSizeF(normal.pointSizeF() * 1.6);
+        QApplication::setFont(large);
+        FextPage big;
+        big.resize(1000, 680);
+        big.show();
+        big.attachRecord(record);
+        const QFrame& big_card{*Child<QFrame>(big, "introCard")};
+        QVERIFY(WaitFor([&] { return big_card.width() > 900 && big_card.height() == big_card.sizeHint().height(); }));
+        // The list keeps at least half the page; the text scrolls.
+        QVERIFY(Child<QScrollArea>(big, "introScroll")->verticalScrollBar()->isVisible());
+        Shot(big, QStringLiteral("intro-card-large-font"));
+        QApplication::setFont(normal);
+    }
+    Child<QPushButton>(*page, "introDoneButton")->click();
+    QVERIFY(card.isHidden());
+    QCOMPARE(QSettings().value(QStringLiteral("fext/introShown")), QVariant{true});
+    page.reset();
+    page = std::make_unique<FextPage>();
+    QVERIFY(Child<QFrame>(*page, "introCard")->isHidden());
+    QSettings().setValue(QStringLiteral("fext/introShown"), QStringLiteral("maybe"));
+    page = std::make_unique<FextPage>();
+    QVERIFY(!Child<QFrame>(*page, "introCard")->isHidden());
+    QCOMPARE(QSettings().value(QStringLiteral("fext/introShown")), QVariant{false});
+}
+
+//! When a guard of the tab catches an exception (its code met an unexpected error), the page says so in one banner
+//! of fixed text, with nothing of the error in it, within the second; Close hides it for the session, also when
+//! another is caught. A page made afterwards shows nothing for what was caught before it.
+void FextPageTests::guardCaughtShowsBanner()
+{
+    using fext::BannerId;
+    PageFixture f(false);
+    AddMessageRun(*f.record, 0, 9);
+    f.record->Show({{0, 9}});
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    QVERIFY(BannersAre(*f.page, {}));
+    fext::GuardTestHookRef() = &ThrowOnce;
+    g_throw_at = int(fext::GuardPlace::LIST_MODEL);
+    QVERIFY(!f.model().index(0, FextMessageModel::MESSAGE_COLUMN).data().isValid());
+    QCOMPARE(g_throw_at.load(), -1);
+    QVERIFY(BannersAre(*f.page, {BannerId::GUARD_CAUGHT}));
+    QCOMPARE(BannerText(*f.page, BannerId::GUARD_CAUGHT),
+             QStringLiteral("Something in the FEXT tab went wrong and was stopped; the tab goes on working. The debug log has a line about it. "
+                            "Your wallet is not affected."));
+    Shot(*f.page, QStringLiteral("banner-guard-caught"));
+    f.page->findChild<FextBannerArea*>()->banner(BannerId::GUARD_CAUGHT)->findChild<QPushButton*>()->click();
+    QVERIFY(BannersAre(*f.page, {}));
+    g_throw_at = int(fext::GuardPlace::LIST_PAINT);
+    f.page->shownView()->viewport()->repaint();
+    QCOMPARE(g_throw_at.load(), -1);
+    QTest::qWait(1500);
+    QVERIFY(ShownBanners(*f.page).empty());
+    fext::GuardTestHookRef() = nullptr;
+    PageFixture g(false);
+    QTest::qWait(1500);
+    QVERIFY(ShownBanners(*g.page) == std::vector<BannerId>{BannerId::OPENING});
 }

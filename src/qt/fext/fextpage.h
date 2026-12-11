@@ -8,6 +8,7 @@
 #include <amount.h>
 #include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
+#include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextpendingswitch.h>
@@ -22,7 +23,7 @@
 #include <QTimer>
 #include <QWidget>
 
-class FextBanner;
+class FextBannerArea;
 class FextCardDelegate;
 class FextMessageDelegate;
 class FextMessageModel;
@@ -39,7 +40,8 @@ class QPushButton;
 QT_END_NAMESPACE
 
 /**
- * The FEXT tab: banners about the OP_RETURN index above the list of messages (fextmessagemodel.h).
+ * The FEXT tab: banners about the OP_RETURN index (fextbannerarea.h) above the list of messages
+ * (fextmessagemodel.h), and an introduction to FEXT above them until the user has read it.
  *
  * Two views show the list: a table, one line per message (the default), and chat cards, one card of a header line
  * and the message per message (fextcarddelegate.h). Both are FextTableViews on the same model, in a stack; only
@@ -125,7 +127,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void changeEvent(QEvent* event) override;
-    //! The table's viewport resized: the columns follow its width.
+    //! The table's viewport resized: the columns follow its width. The intro's area resized: its text wraps anew.
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
@@ -136,8 +138,15 @@ private:
     FextTableView* listView(fext::ListView view) const;
     //! Gives a view the model again: the table its columns as they were, the cards their one column.
     void attachModel(fext::ListView view);
-    //! Shows the banners that the index's state calls for.
+    //! Shows the banners that the index's state calls for (fextbannerarea.h decides which).
     void updateBanners();
+    //! Why? of the pruned-history banner: why a pruned node misses older history.
+    void explainMissingHistory();
+    //! The intro card: shown until the user closes it once; its text names the size limit of a pruned node.
+    void setUpIntroCard(bool shown_before);
+    void updateIntroText();
+    //! Gives the intro card the height of its text, but at most half the page: beyond that its text scrolls.
+    void fitIntroCard();
     //! Tells the model which rows are on the screen.
     void updateViewport();
     void showColumnMenu(const QPoint& position);
@@ -210,10 +219,14 @@ private:
     QMenu* m_page_menu;
     QPointer<FextHistoryDialog> m_history;
 
-    FextBanner* m_opening_banner;
-    FextBanner* m_failed_banner;
-    QPushButton* m_rebuild_button;
-    FextBanner* m_catching_up_banner;
+    //! What the banners were last decided from.
+    fext::BannerFacts m_banner_facts;
+    //! The exceptions the guards had caught when the page was made (fext::GuardCatches()), the count the page last
+    //! saw, and the timer that looks at the count: a guard may catch in a paint or in data(), where nothing tells the
+    //! page.
+    const uint64_t m_guard_catches_at_start;
+    uint64_t m_guard_catches_seen;
+    QTimer m_guard_timer;
 
     //! The columns the user hid, and whether the table's widths are the user's (changed since the page was made, or
     //! restored from what an earlier page stored).

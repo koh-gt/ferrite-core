@@ -37,7 +37,7 @@ DisplayText MakeDisplayText(const Mapped& mapped, size_t max_code_points = std::
  * through DisplayMap. It is shown as plain text only, in an item view of the FEXT tab.
  *
  * This file (displaytext.cpp) is also the one FEXT file that may turn bytes or code points into a QString and the
- * one that shows a message box (AskToConfirm); the safety lint refuses both everywhere else. Its other functions make text of
+ * one that shows a message box (AskToConfirm, ShowNotice); the safety lint refuses both everywhere else. Its other functions make text of
  * values that are not message text: hexadecimal ids and addresses, which hold only ASCII letters and digits.
  *
  * A DisplayText is a value: any thread may make, copy and read one (the loader thread makes them).
@@ -73,6 +73,13 @@ void CopyToClipboard(const QString& text);
  * whether the user chose `accept`. GUI thread only; runs a nested event loop.
  */
 bool AskToConfirm(QWidget* parent, const QString& question, const QString& accept);
+
+/**
+ * Shows `text`, program text only, in a box with OK above `parent`, and returns at once: the box is not run in an
+ * event loop of its own, it is a child of `parent`, and it goes when the user closes it or with `parent`. GUI
+ * thread only.
+ */
+void ShowNotice(QWidget* parent, const QString& text);
 
 } // namespace fext
 

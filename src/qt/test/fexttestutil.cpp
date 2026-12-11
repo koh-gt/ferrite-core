@@ -318,8 +318,10 @@ QString ModelMirror::difference() const
 
 PageFixture::PageFixture(bool attach) : record(std::make_shared<FakeRecord>())
 {
-    // Each page begins with the table's default columns, whatever an earlier test stored.
+    // Each page begins with the table's default columns, whatever an earlier test stored, and without the
+    // introduction to FEXT, which a first start shows above the list.
     QSettings().remove("fext/tableState");
+    QSettings().setValue("fext/introShown", true);
     page = std::make_unique<FextPage>();
     mirror = std::make_unique<ModelMirror>(*page->messageModel());
     page->resize(1000, 680);

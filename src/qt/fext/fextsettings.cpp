@@ -6,6 +6,7 @@
 
 #include <net.h>
 #include <opreturn/names.h>
+#include <opreturn/node.h>
 #include <util/strencodings.h>
 #include <util/system.h>
 
@@ -23,6 +24,7 @@ namespace {
 
 //! The keys, all in the group "fext/" of the GUI settings.
 QString ViewKey() { return QStringLiteral("fext/view"); }
+QString IntroShownKey() { return QStringLiteral("fext/introShown"); }
 QString RecordKey() { return QStringLiteral("fext/record"); }
 QString MempoolKey() { return QStringLiteral("fext/mempool"); }
 QString MaxSizeKey() { return QStringLiteral("fext/maxSize"); }
@@ -116,12 +118,26 @@ TabSettings ReadTabSettings(QSettings& settings)
             WriteView(settings, read.view);
         }
     }
+    // fext/introShown: a boolean; anything else is the default, false, and is replaced by it.
+    if (settings.contains(IntroShownKey())) {
+        const Optional<bool> intro_shown{ReadBool(settings.value(IntroShownKey()))};
+        if (intro_shown) {
+            read.intro_shown = *intro_shown;
+        } else {
+            settings.setValue(IntroShownKey(), false);
+        }
+    }
     return read;
 }
 
 void WriteView(QSettings& settings, ListView view)
 {
     settings.setValue(ViewKey(), ViewText(view));
+}
+
+void WriteIntroShown(QSettings& settings)
+{
+    settings.setValue(IntroShownKey(), true);
 }
 
 opreturn::StoredChoices ReadStoredChoices(const QSettings& settings)
@@ -173,6 +189,9 @@ StartOptions ReadStartOptions(const ArgsManager& args)
     options.record_setting = OptionSetting(args, opreturn::OptionName(Option::INDEX), opreturn::OptionAlias(Option::INDEX), true);
     options.mempool_setting = OptionSetting(args, opreturn::OptionName(Option::MEMPOOL), opreturn::OptionAlias(Option::MEMPOOL), true);
     options.max_size_setting = OptionSetting(args, opreturn::OptionName(Option::MAX_SIZE), opreturn::OptionAlias(Option::MAX_SIZE), false);
+    // As the index's defaults read it: the prune mode and target as init set them.
+    const opreturn::NodeFacts facts{opreturn::ReadNodeFacts(args)};
+    options.prune_target_bytes = facts.prune_mode ? facts.prune_target_bytes : 0;
     return options;
 }
 

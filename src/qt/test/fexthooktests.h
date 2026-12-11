@@ -61,6 +61,7 @@ private Q_SLOTS:
     void lastWalletClosedKeepsFext();
     void containerUndo();
     void burnedFollowsTheDisplayUnit();
+    void startOptionsReachThePage();
     void pageWithoutRecord();
     void destroyWithoutAboutToQuit();
     void guiNeverWaitsForCsMain();

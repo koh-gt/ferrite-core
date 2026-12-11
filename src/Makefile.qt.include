@@ -368,6 +368,7 @@ BITCOIN_QT_FEXT_CPP = \
 BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/displaytext.h \
   qt/fext/fextbanner.h \
+  qt/fext/fextbannerarea.h \
   qt/fext/fextcarddelegate.h \
   qt/fext/fexthistorydialog.h \
   qt/fext/fextlinepainter.h \
@@ -385,6 +386,7 @@ BITCOIN_QT_FEXT_STRICT_H = \
 BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/displaytext.cpp \
   qt/fext/fextbanner.cpp \
+  qt/fext/fextbannerarea.cpp \
   qt/fext/fextcarddelegate.cpp \
   qt/fext/fexthistorydialog.cpp \
   qt/fext/fextlinepainter.cpp \
@@ -405,6 +407,7 @@ QT_FEXT_FORMS_H = $(join $(dir $(QT_FEXT_FORMS_UI)),$(addprefix ui_, $(notdir $(
 
 QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextbanner.cpp \
+  qt/fext/moc_fextbannerarea.cpp \
   qt/fext/moc_fextcarddelegate.cpp \
   qt/fext/moc_fexthistorydialog.cpp \
   qt/fext/moc_fextmessagedelegate.cpp \

@@ -44,6 +44,18 @@ public:
         box.exec();
         return box.clickedButton() == accept_button;
     }
+
+    static void ShowNotice(QWidget* parent, const QString& text)
+    {
+        QMessageBox* const box{new QMessageBox(parent)};
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->setIcon(QMessageBox::Information);
+        box->setWindowTitle(tr("FEXT"));
+        box->setTextFormat(Qt::PlainText);
+        box->setText(text);
+        box->setStandardButtons(QMessageBox::Ok);
+        box->open();
+    }
 };
 
 //! Text of ASCII characters made by the program (hexadecimal digits, the characters of an address).
@@ -92,6 +104,11 @@ void CopyToClipboard(const QString& text)
 bool AskToConfirm(QWidget* parent, const QString& question, const QString& accept)
 {
     return FextDialogs::AskToConfirm(parent, question, accept);
+}
+
+void ShowNotice(QWidget* parent, const QString& text)
+{
+    FextDialogs::ShowNotice(parent, text);
 }
 
 } // namespace fext

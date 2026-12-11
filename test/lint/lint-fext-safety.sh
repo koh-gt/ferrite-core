@@ -42,9 +42,10 @@
 #       outside src/qt/fext/displaytext.cpp. In src/qt/fext/ also no setText( (of a banner, a label, a button)
 #       unless its argument starts with tr( or with a call of one of the shared texts of src/qt/fext/fexttexts.h
 #       (each a translation, see that file), outside the banner's own files (fextbanner.cpp and fextbanner.h,
-#       which declare and define its setText) and displaytext.cpp. It sees the start of each call's argument only:
-#       a name filled into a translation with .arg( passes, and so does a text given to a widget's constructor
-#       (new QLabel(text)), to setPlaceholderText( or to addAction(
+#       which declare and define its setText; fextbannerarea.cpp, which passes each banner the text that
+#       DecideBanners chose from the translations of FextBanners in that file) and displaytext.cpp. It sees the
+#       start of each call's argument only: a name filled into a translation with .arg( passes, and so does a text
+#       given to a widget's constructor (new QLabel(text)), to setPlaceholderText( or to addAction(
 #   13  translates only through tr(): no QObject::tr( or QCoreApplication::translate( outside
 #       src/qt/fext/main.cpp, which copies the GUI's translation function; and every Q_OBJECT class is named
 #       Fext...
@@ -372,7 +373,7 @@ run_check find_11_calls 11 "build or send transactions" "${FEXT}" "$(tr ' ' '\n'
 run_check find_12 12 "put text other than translations into tooltips, titles or status lines" "${FEXT}" "${FEXT_FILES}"
 run_check find_12_box 12 "show a QMessageBox except in src/qt/fext/displaytext.cpp" "${FEXT}" "${FEXT_FILES}" src/qt/fext/displaytext.cpp
 run_check find_12_text 12 "put text other than translations into banners, labels or buttons" "${FEXT}" "${FEXT_QT_FILES}" \
-    src/qt/fext/fextbanner.cpp src/qt/fext/fextbanner.h src/qt/fext/displaytext.cpp
+    src/qt/fext/fextbanner.cpp src/qt/fext/fextbanner.h src/qt/fext/fextbannerarea.cpp src/qt/fext/displaytext.cpp
 run_check find_13 13 "translate except through tr(), or name a Q_OBJECT class without Fext" "${FEXT}" "${FEXT_FILES}" src/qt/fext/main.cpp
 run_check find_14 14 "chain .arg( calls" "${FEXT}" "${FEXT_FILES}"
 run_check find_15 15 "use the functor form of QMetaObject::invokeMethod" "${FEXT}" "${FEXT_FILES}"

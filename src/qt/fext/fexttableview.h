@@ -16,7 +16,8 @@
  *    messages read at the top, a gap filled, the far end of the window dropped). Before the model changes, the
  *    view notes the first row on the screen by its identity (FextMessageModel::Anchor) and its offset; when Qt has
  *    laid the rows out again (updateGeometries), it scrolls that row back to the same place. A view that showed
- *    the bottom of a list that reaches the newest message keeps showing the bottom, so new messages scroll in.
+ *    the bottom of a list that reaches the newest message keeps showing the bottom, so new messages scroll in; it
+ *    does so too when the view only changes its size (a banner came or went above it).
  *  - A row's text spans the rest of the row where the model says so (FextMessageModel::spanColumn): a gap row and a
  *    failed row every column, a message whose read failed from Paid by on. Only in the table: the chat cards show
  *    one column and span nothing.

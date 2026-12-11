@@ -88,7 +88,12 @@ void FextTableView::noteAnchor()
 void FextTableView::updateGeometries()
 {
     fext::Guard(fext::GuardPlace::LIST_VIEW, [&] {
+        // The screen showed the newest end and the view only changes its size (a banner came or went above it): it
+        // keeps showing the newest end.
+        QScrollBar* const scroll{verticalScrollBar()};
+        const bool at_newest_end{m_message_model && m_message_model->reachesNewestEnd() && scroll->maximum() > 0 && scroll->value() >= scroll->maximum()};
         QTableView::updateGeometries();
+        if (!m_anchor_pending && at_newest_end) scroll->setValue(scroll->maximum());
         if (!m_anchor_pending || !m_message_model) return;
         m_anchor_pending = false;
         QScrollBar* const bar{verticalScrollBar()};
