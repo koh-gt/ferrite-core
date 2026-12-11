@@ -135,7 +135,13 @@ void Transact::AddMWEBTx(InProcessTx& new_tx)
     );
     if (fec_input_amount > 0) {
         const CAmount fec_fee = new_tx.total_fee - new_tx.mweb_fee;
-        assert(fec_fee <= fec_input_amount);
+        // The transparent inputs pay the fee of the transparent part, and the rest of them is pegged in. Coin
+        // selection can keep a transparent coin that is worth less than that fee: it does not count the fee when the
+        // fee is subtracted from the amount, and it keeps every input that was given, for example by coin control or
+        // by bumpfee. The peg-in amount would then be negative.
+        if (fec_fee > fec_input_amount) {
+            throw CreateTxError(_("The transparent (non-MWEB) inputs are worth less than their share of the fee. Send a smaller amount so that small transparent coins are not needed, or use a lower fee rate."));
+        }
         pegin_amount = (fec_input_amount - (fec_fee + fec_change));
     }
 

@@ -117,6 +117,11 @@ CMutableTransaction ConstructTransaction(const UniValue& inputs_in, const UniVal
             if (!IsValidDestination(destination)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Ferrite address: ") + name_);
             }
+            // An MWEB address has no output script: GetScriptForDestination() returns an empty one, which anyone can
+            // spend. Only the wallet's MWEB transaction builder (sendtoaddress, sendmany) can pay an MWEB address.
+            if (destination.type() == typeid(StealthAddress)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "This call cannot pay an MWEB address. Use sendtoaddress or sendmany to pay one.");
+            }
 
             if (!destinations.insert(destination).second) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, duplicated address: ") + name_);
