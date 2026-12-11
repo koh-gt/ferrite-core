@@ -122,6 +122,9 @@ class OpReturnPrunedTest(BitcoinTestFramework):
         self.wait_until(lambda: 'RUNNING' in STATE_LINE.findall(self.debug_log(0)[position:]))
         assert_equal(OLDER_LINE.findall(self.debug_log(0)[position:]), [])
         assert TRIM_LINE.search(self.debug_log(0)[position:]) is None
+        # listopreturns passes the heights below the floor as one gap with the reason "trimmed".
+        floor = node.getopreturninfo()['floor']
+        assert_equal(node.listopreturns('asc', '', 1)['gaps'][0], {'from': 0, 'to': floor - 1, 'reason': 'trimmed'})
 
         self.log.info("-reindex with the same limit: nothing is written below the floor, nor written again, and the index does not trim")
         floor = int(TRIM_LINE.findall(self.debug_log(0))[-1][0])
@@ -152,6 +155,8 @@ class OpReturnPrunedTest(BitcoinTestFramework):
         assert_equal([h for h, _ in read], list(range(tip, lowest - 1, -1)))
         for height, rows in read:
             assert_equal(rows, OUTPUTS_PER_BLOCK if start < height <= start + LARGE_BLOCKS else 0)
+        # listopreturns passes the heights whose blocks were gone as one gap with the reason "pruned".
+        assert_equal(pruned.listopreturns('asc', '', 1)['gaps'][0], {'from': 0, 'to': lowest - 1, 'reason': 'pruned'})
         # The default limit of a node that prunes by hand is 1 GiB, which these blocks do not reach.
         assert TRIM_LINE.search(self.debug_log(1)) is None
 

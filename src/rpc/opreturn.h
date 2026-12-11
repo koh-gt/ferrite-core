@@ -5,13 +5,22 @@
 #ifndef BITCOIN_RPC_OPRETURN_H
 #define BITCOIN_RPC_OPRETURN_H
 
+#include <opreturn/cursor.h>
+#include <sync.h>
+#include <uint256.h>
+
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+class CChain;
 class CRPCTable;
 class UniValue;
+
+extern RecursiveMutex cs_main;
 
 namespace interfaces {
 class OpReturnRecord;
@@ -19,6 +28,8 @@ class OpReturnRecord;
 
 namespace opreturn {
 enum class State : uint8_t;
+struct RowView;
+struct TxBrief;
 struct Visibility;
 } // namespace opreturn
 
@@ -56,6 +67,19 @@ static constexpr int64_t MAX_HEIGHT_ARG{2147483647};
 //! The default verbosity, and the highest.
 static constexpr int DEFAULT_VERBOSITY{1};
 static constexpr int MAX_VERBOSITY{2};
+//! The most bytes of scripts an answer holds, counted before hex: each row's paying script (`paid_by.script`), from
+//! verbosity 1 on its whole output script, which is read and held to find the data, and at verbosity 2 its data once
+//! more (`data` and `script` are both written). An answer always holds at least one row, so its first row can be
+//! larger.
+static constexpr size_t MAX_ANSWER_BYTES{1048576};
+//! The longest a call waits for the index in all: for the index to reach the node's best block before it reads, and
+//! once more when the chain changed while it read. A client sees in `tip` and `waiting` how far an answer goes.
+static constexpr std::chrono::milliseconds WAIT_BUDGET{2000};
+//! A call reads rows in ranges of at most this many, so that it never holds more than one range of rows it may not
+//! return: beyond what it returns, a page reads the rest of the range it ends in, and for a range that begins inside
+//! a transaction that transaction's first row (which holds the transaction's facts). The index reads newest first in
+//! ranges of the same size.
+static constexpr size_t READ_RANGE_ROWS{64};
 
 /**
  * Every error the calls make besides the server's own (a wrong number of arguments, the warm-up, an unknown
@@ -71,6 +95,12 @@ enum class Failure : uint8_t {
     OFF,       //!< -1: the index is switched off or stopped (only ferrite-qt-fext can switch it off while it runs)
     STARTING,  //!< -1: the index is being switched on
     FAILED,    //!< -1: the index has failed; getopreturninfo says why
+    CURSOR,        //!< -8: `cursor` is not "", null, a cursor (opreturn/cursor.h) or a block hash
+    ORDER_CURSOR,  //!< -8: the cursor was made for the other order
+    CURSOR_BLOCK,  //!< -5: the cursor's block is not on the active chain (RPC_INVALID_ADDRESS_OR_KEY, as
+                   //!< getblockfilter uses for a block that is not)
+    CHAIN_CHANGED, //!< -1: the chain changed while the call read, twice
+    UNREADABLE,    //!< -20: a read of the index's files failed (RPC_DATABASE_ERROR)
 };
 
 //! The code and the message of a failure: constants, which never hold anything a caller sent.
@@ -131,6 +161,87 @@ UniValue GapsToUniv(const std::vector<AnswerGap>& gaps);
  * ranges; one pass over the snapshot's gaps.
  */
 std::vector<AnswerGap> SnapshotGaps(const Visibility& visibility);
+
+//! `cursor` as a call takes it: none, a cursor, or the hash of a block whose whole block is done.
+struct CursorArg {
+    enum class Kind : uint8_t { NONE, CURSOR, BLOCK_HASH };
+    Kind kind{Kind::NONE};
+    Cursor cursor;     //!< for CURSOR
+    uint256 block_hash; //!< for BLOCK_HASH
+};
+//! `cursor`: null or "" for none, CURSOR_HEX_SIZE hex digits of a valid cursor, or BLOCK_HASH_HEX_SIZE hex digits.
+//! Throws Failure::CURSOR for anything else, and Failure::ORDER_CURSOR when a cursor's order is not `desc`'s.
+CursorArg ParseCursor(const UniValue& value, bool desc);
+
+/**
+ * The parts of a row as answers write it, for listopreturns and the calls after it. Each writes a script or data
+ * only as hex, and nothing else of the index's bytes. RowToUniv takes the row, the hash of its block, and, at
+ * verbosity 1 and 2, its whole script (the row holds only its head): it writes `data` at verbosity 1 and 2 and
+ * `script` at 2.
+ */
+UniValue FlagsToUniv(uint16_t flags);
+UniValue PaidByToUniv(const TxBrief& tx);
+UniValue RowToUniv(const RowView& row, const uint256& block_hash, int verbosity, const std::vector<unsigned char>& script);
+
+/**
+ * What a call does in one build of its answer under the one-chain rule (AnswerFromOneChain). A build calls Start,
+ * then Read and LookUp unless Start answered without reading, then Answer. A dropped build is begun again at Start,
+ * which forgets what the dropped one found.
+ */
+class OneChainSteps
+{
+public:
+    virtual ~OneChainSteps() = default;
+    //! In the first hold of cs_main, before the first tip check: checks what the call names (a cursor, a block)
+    //! against the active chain, with constant-time lookups. False when the call answers without reading the index:
+    //! then no tip check is made, as the answer holds nothing of the index, and Answer follows at once.
+    virtual bool Start(const CChain& chain, const Visibility& v) EXCLUSIVE_LOCKS_REQUIRED(cs_main) = 0;
+    //! With no node lock: reads the index with the snapshot `v` only. False when a read of the index failed.
+    virtual bool Read(const std::shared_ptr<const Visibility>& v) = 0;
+    //! In the second hold of cs_main, after the second tip check: takes from the active chain the hashes of the blocks
+    //! the answer names, one lookup per block. False when the chain lacks one of them, which drops the build.
+    virtual bool LookUp(const CChain& chain, const Visibility& v) EXCLUSIVE_LOCKS_REQUIRED(cs_main) = 0;
+    //! With no node lock: the answer, from what this build found.
+    virtual UniValue Answer(const Visibility& v) = 0;
+};
+
+/**
+ * The one-chain rule, which every call that answers with rows of the index follows: an answer is true of the active
+ * chain at one instant, whatever the node and the index do while the call reads. One build of an answer:
+ *  1. it takes one snapshot of the index, for every read of the build;
+ *  2. in the first hold of cs_main, `steps.Start` checks what the call names against the active chain, and the first
+ *     tip check finds the snapshot's tip block on the active chain at its height, so that what the call names and
+ *     what it reads are of one chain (no check when Start answers without reading);
+ *  3. with no node lock, `steps.Read` reads the index with the snapshot;
+ *  4. the index's removal counter must not have moved: no row the snapshot shows was erased while it was read (a
+ *     removal can make a read fail, or find nothing where the snapshot shows a row);
+ *  5. in the second hold of cs_main, the second tip check (the same as the first) makes every row and every "no rows
+ *     here" of the answer true of the active chain at that instant, and `steps.LookUp` takes the hashes of the blocks
+ *     the answer names in that same hold;
+ *  6. with no node lock, `steps.Answer`.
+ * A failed check, or a LookUp that misses a block, drops the build. A call first waits for the index to reach the
+ * node's best block, since a client woken by a new block may ask before the index has written it; after a dropped
+ * build it waits once more, checks that the index can still be read, and builds once more. A second dropped build
+ * fails with Failure::CHAIN_CHANGED; a read that failed with no removal to explain it, with Failure::UNREADABLE.
+ *
+ * Cost: at most two builds, each with two holds of cs_main that hold a constant-time tip check and what Start and
+ * LookUp do; all waits for the index end by `deadline`. Throws the call's errors (Failure).
+ */
+UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps,
+                            std::chrono::steady_clock::time_point deadline);
+
+/**
+ * The answer of listopreturns with `params` (the call's arguments, in order) for `record`, waiting at most
+ * `wait_budget` for the index in all, by the one-chain rule (AnswerFromOneChain). Throws the call's errors (Failure).
+ *
+ * Cost, whatever the index holds: at most MAX_COUNT rows and MAX_ANSWER_BYTES of scripts (plus one row),
+ * read in ranges of at most READ_RANGE_ROWS rows (see there for what else is read), and the scripts of the rows
+ * returned only; at most MAX_ANSWER_GAPS gaps; waits of at most `wait_budget` in all; cs_main in two holds (four when
+ * the answer is built again), each for constant-time lookups in the block index (one per block of the rows, at most
+ * MAX_COUNT), never while the index is read.
+ */
+UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
+                    std::chrono::milliseconds wait_budget = WAIT_BUDGET);
 
 /**
  * The answer of getopreturninfo for `record`: a copy of its status, of its newest MAX_ANSWER_GAPS gaps and of the

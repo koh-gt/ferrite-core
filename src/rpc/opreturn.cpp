@@ -6,20 +6,35 @@
 
 #include <rpc/opreturn.h>
 
+#include <chain.h>
+#include <core_io.h>
 #include <interfaces/opreturn.h>
+#include <key_io.h>
 #include <opreturn/coverage.h>
+#include <opreturn/cursor.h>
+#include <opreturn/format.h>
 #include <opreturn/names.h>
 #include <opreturn/registry.h>
+#include <opreturn/script.h>
+#include <optional.h>
+#include <policy/feerate.h>
 #include <rpc/protocol.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
+#include <script/standard.h>
+#include <sync.h>
 #include <tinyformat.h>
 #include <univalue.h>
 #include <util/strencodings.h>
+#include <validation.h>
 
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <utility>
 
 namespace opreturn {
 namespace rpc {
@@ -231,18 +246,60 @@ RPCHelpMan getopreturninfo()
 
 const FailureText& Describe(Failure failure)
 {
-    // Made once, from the index's noun (opreturn/names.h), in the order of Failure.
-    static const std::array<FailureText, 7> TEXTS{{
-        {RPC_INVALID_PARAMETER, "order must be \"asc\" or \"desc\""},
-        {RPC_INVALID_PARAMETER, strprintf("count must be a whole number from 1 to %d", MAX_COUNT)},
-        {RPC_INVALID_PARAMETER, strprintf("from_height and to_height must be whole numbers from 0 to %d, and "
-                                          "from_height must not be above to_height", MAX_HEIGHT_ARG)},
-        {RPC_INVALID_PARAMETER, "verbosity must be 0, 1 or 2"},
-        {RPC_MISC_ERROR, strprintf("%s is off", NounAtStart())},
-        {RPC_MISC_ERROR, strprintf("%s is starting, try again", NounAtStart())},
-        {RPC_MISC_ERROR, strprintf("%s has failed, see getopreturninfo", NounAtStart())},
-    }};
-    return TEXTS.at(size_t(failure));
+    // Each text is made once, from the index's noun (opreturn/names.h), and kept: callers hold references to it.
+    switch (failure) {
+    case Failure::ORDER: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "order must be \"asc\" or \"desc\""};
+        return text;
+    }
+    case Failure::COUNT: {
+        static const FailureText text{RPC_INVALID_PARAMETER,
+                                      strprintf("count must be a whole number from 1 to %d", MAX_COUNT)};
+        return text;
+    }
+    case Failure::HEIGHTS: {
+        static const FailureText text{RPC_INVALID_PARAMETER, strprintf("from_height and to_height must be whole numbers "
+            "from 0 to %d, and from_height must not be above to_height", MAX_HEIGHT_ARG)};
+        return text;
+    }
+    case Failure::VERBOSITY: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "verbosity must be 0, 1 or 2"};
+        return text;
+    }
+    case Failure::OFF: {
+        static const FailureText text{RPC_MISC_ERROR, strprintf("%s is off", NounAtStart())};
+        return text;
+    }
+    case Failure::STARTING: {
+        static const FailureText text{RPC_MISC_ERROR, strprintf("%s is starting, try again", NounAtStart())};
+        return text;
+    }
+    case Failure::FAILED: {
+        static const FailureText text{RPC_MISC_ERROR, strprintf("%s has failed, see getopreturninfo", NounAtStart())};
+        return text;
+    }
+    case Failure::CURSOR: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "cursor is not valid"};
+        return text;
+    }
+    case Failure::ORDER_CURSOR: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "order does not match the cursor"};
+        return text;
+    }
+    case Failure::CURSOR_BLOCK: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, "Cursor block is not in the active chain"};
+        return text;
+    }
+    case Failure::CHAIN_CHANGED: {
+        static const FailureText text{RPC_MISC_ERROR, "The chain changed while reading, try again"};
+        return text;
+    }
+    case Failure::UNREADABLE: {
+        static const FailureText text{RPC_DATABASE_ERROR, strprintf("%s could not be read", NounAtStart())};
+        return text;
+    }
+    } // no default case, so the compiler can warn about missing cases
+    assert(false);
 }
 
 void Throw(Failure failure)
@@ -336,6 +393,18 @@ UniValue GapsToUniv(const std::vector<AnswerGap>& gaps)
     return list;
 }
 
+namespace {
+//! What a reason the index gave a gap is in an answer. One that this program does not know reads as the cautious
+//! one: not read yet.
+GapKind GapKindOf(GapReason reason)
+{
+    return reason == GapReason::PRUNED     ? GapKind::PRUNED :
+           reason == GapReason::UNREADABLE ? GapKind::UNREADABLE :
+           reason == GapReason::SKIPPED    ? GapKind::SKIPPED :
+                                             GapKind::PENDING;
+}
+} // namespace
+
 std::vector<AnswerGap> SnapshotGaps(const Visibility& visibility)
 {
     std::vector<AnswerGap> gaps;
@@ -343,14 +412,7 @@ std::vector<AnswerGap> SnapshotGaps(const Visibility& visibility)
     // The index's own gaps leave out the heights below its floor, which it removed for the size limit.
     if (visibility.floor > 0) gaps.push_back({0, std::min(visibility.floor - 1, visibility.live_tip), GapKind::TRIMMED});
     if (!visibility.gaps) return gaps;
-    for (const GapRange& gap : *visibility.gaps) {
-        // A reason this program does not know reads as the cautious one: not read yet.
-        const GapKind kind = gap.reason == GapReason::PRUNED     ? GapKind::PRUNED :
-                             gap.reason == GapReason::UNREADABLE ? GapKind::UNREADABLE :
-                             gap.reason == GapReason::SKIPPED    ? GapKind::SKIPPED :
-                                                                   GapKind::PENDING;
-        gaps.push_back({gap.lo, gap.hi, kind});
-    }
+    for (const GapRange& gap : *visibility.gaps) gaps.push_back({gap.lo, gap.hi, GapKindOf(gap.reason)});
     return gaps;
 }
 
@@ -394,6 +456,784 @@ UniValue InfoAnswer(interfaces::OpReturnRecord& record)
     return result;
 }
 
+CursorArg ParseCursor(const UniValue& value, bool desc)
+{
+    CursorArg arg;
+    if (value.isNull() || (value.isStr() && value.get_str().empty())) return arg;
+    if (!value.isStr()) Throw(Failure::CURSOR);
+    const std::string& text = value.get_str();
+    if (DecodeCursor(text, arg.cursor)) {
+        if (arg.cursor.desc != desc) Throw(Failure::ORDER_CURSOR);
+        arg.kind = CursorArg::Kind::CURSOR;
+        return arg;
+    }
+    if (DecodeBlockHash(text, arg.block_hash)) {
+        arg.kind = CursorArg::Kind::BLOCK_HASH;
+        return arg;
+    }
+    Throw(Failure::CURSOR);
+}
+
+UniValue FlagsToUniv(uint16_t flags)
+{
+    // In the order of the bits; a bit this program does not know is not named.
+    static const std::array<std::pair<uint16_t, const char*>, 7> NAMES{{
+        {ROW_PUSH_ONLY, "push_only"}, {ROW_PARSE_ERROR, "parse_error"}, {ROW_EMPTY, "empty"}, {ROW_UTF8, "utf8"},
+        {ROW_MULTI_PUSH, "multi_push"}, {ROW_NUMBER_PUSH, "number_push"}, {ROW_OVER_83, "over_83"},
+    }};
+    UniValue names(UniValue::VARR);
+    for (const auto& name : NAMES) {
+        if (flags & name.first) names.push_back(name.second);
+    }
+    return names;
+}
+
+UniValue PaidByToUniv(const TxBrief& tx)
+{
+    UniValue paid_by(UniValue::VOBJ);
+    switch (tx.paid_by_kind) {
+    case PaidByKind::SCRIPT: {
+        paid_by.pushKV("type", "script");
+        // The node encodes the address itself, so it holds only base58 or bech32 characters.
+        CTxDestination destination;
+        if (ExtractDestination(tx.paid_by, destination)) paid_by.pushKV("address", EncodeDestination(destination));
+        paid_by.pushKV("script", HexStr(tx.paid_by));
+        return paid_by;
+    }
+    case PaidByKind::COINBASE: paid_by.pushKV("type", "coinbase"); return paid_by;
+    case PaidByKind::HOGEX: paid_by.pushKV("type", "hogex"); return paid_by;
+    case PaidByKind::UNAVAILABLE: paid_by.pushKV("type", "unavailable"); return paid_by;
+    case PaidByKind::PENDING: break;
+    }
+    paid_by.pushKV("type", "pending");
+    return paid_by;
+}
+
+UniValue RowToUniv(const RowView& row, const uint256& block_hash, int verbosity, const std::vector<unsigned char>& script)
+{
+    const TxBrief& tx = row.tx;
+    UniValue entry(UniValue::VOBJ);
+    entry.pushKV("txid", tx.txid.GetHex());
+    entry.pushKV("vout", uint64_t(row.vout));
+    entry.pushKV("height", row.key.height);
+    entry.pushKV("blockhash", block_hash.GetHex());
+    entry.pushKV("blocktime", uint64_t(tx.block_time));
+    entry.pushKV("blockindex", uint64_t(row.txpos));
+    entry.pushKV("value", ValueFromAmount(row.value));
+    entry.pushKV("script_size", uint64_t(row.script_size));
+    entry.pushKV("data_size", uint64_t(row.data_size));
+    entry.pushKV("flags", FlagsToUniv(row.flags));
+    entry.pushKV("inputs", uint64_t(tx.n_in));
+    entry.pushKV("outputs", uint64_t(tx.n_out));
+    entry.pushKV("opreturns", uint64_t(tx.n_rows));
+    entry.pushKV("vsize", uint64_t(tx.vsize));
+    // A transaction that moves coins into MWEB pays part of its fee there: the part seen here would mislead.
+    if (tx.fee >= 0 && !(tx.tx_flags & TX_HAS_PEGIN)) entry.pushKV("fee", ValueFromAmount(tx.fee));
+    entry.pushKV("paid_by", PaidByToUniv(tx));
+    if (verbosity >= 1) entry.pushKV("data", HexStr(ParseOpReturn(script).data));
+    if (verbosity >= 2) entry.pushKV("script", HexStr(script));
+    return entry;
+}
+
+namespace {
+
+//! The arguments of listopreturns, checked.
+struct ListArgs {
+    bool desc{false};
+    CursorArg cursor;
+    int count{DEFAULT_COUNT};
+    HeightBounds heights;
+    int verbosity{DEFAULT_VERBOSITY};
+};
+
+//! Checks the arguments in the order of their positions, so that a request with several wrong ones gets the error
+//! of the first.
+ListArgs ParseListArgs(const UniValue& params)
+{
+    ListArgs args;
+    args.desc = ParseOrder(params[0]);
+    args.cursor = ParseCursor(params[1], args.desc);
+    args.count = ParseCount(params[2]);
+    args.heights = ParseHeights(params[3], params[4]);
+    args.verbosity = ParseVerbosity(params[5]);
+    return args;
+}
+
+/**
+ * Positions. A page's position is a RowKey read as a cursor's row number is (opreturn/cursor.h): in order "asc"
+ * every row up to and including it is done, and the row number CURSOR_ROW_ASC_DONE means the whole block; in order
+ * "desc" every row from it upward is done, and CURSOR_ROW_DESC_DONE means the whole block. Read so, a position is
+ * exactly the exclusive `from` of the index's RowRequest in either direction.
+ */
+RowKey WholeBlockDone(int32_t height, bool desc)
+{
+    return {height, desc ? CURSOR_ROW_DESC_DONE : CURSOR_ROW_ASC_DONE};
+}
+
+//! The first height a page that starts after `position` deals with; int64, since asc can pass 2147483647.
+int64_t FirstHeight(const RowKey& position, bool desc)
+{
+    if (desc) return position.n == CURSOR_ROW_DESC_DONE ? int64_t{position.height} - 1 : position.height;
+    return position.n == CURSOR_ROW_ASC_DONE ? int64_t{position.height} + 1 : position.height;
+}
+
+//! What a cursor's check found: the cursor is valid, or the node has not connected its block yet.
+struct CursorCheck {
+    bool behind{false};
+    //! The height of the node's active chain when the cursor was checked.
+    int32_t node_height{-1};
+    //! The cursor passed, as answers write cursors: a block hash becomes the cursor of its whole block. None
+    //! without a cursor, and for a block hash the node does not know (only while it reindexes).
+    Optional<Cursor> passed;
+};
+
+/**
+ * Checks a cursor against the active chain, as rpc/opreturn.h's callers are promised: valid when the active chain's
+ * block at its height is its block, whatever happened above it; "behind" while the node reindexes or imports blocks,
+ * when its block is a known, not invalid descendant of the active tip (the node is starting, syncing or rebuilding
+ * its chain state), or when its block is unknown and above the tip (the node lost its newest blocks); otherwise its
+ * block has left the active chain, is invalid, or is unknown although the chain has passed its height:
+ * Failure::CURSOR_BLOCK. Constant-time lookups and one GetAncestor, under cs_main.
+ */
+CursorCheck CheckCursor(const CursorArg& arg, bool desc) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const CChain& chain = ::ChainActive();
+    CursorCheck check;
+    check.node_height = chain.Height();
+    if (arg.kind == CursorArg::Kind::NONE) return check;
+    const bool is_cursor = arg.kind == CursorArg::Kind::CURSOR;
+    const uint256& hash = is_cursor ? arg.cursor.block_hash : arg.block_hash;
+    const CBlockIndex* const index = LookupBlockIndex(hash);
+    Optional<int32_t> height;
+    if (is_cursor) {
+        height = arg.cursor.height;
+        check.passed = arg.cursor;
+    } else if (index) {
+        height = index->nHeight;
+        check.passed = Cursor{desc, index->nHeight, WholeBlockDone(index->nHeight, desc).n, hash};
+    }
+    if (height && chain[*height] && chain[*height]->GetBlockHash() == hash) return check;
+    check.behind = true;
+    if (fReindex || fImporting) return check;
+    if (index && height && index->nHeight == *height && !(index->nStatus & BLOCK_FAILED_MASK) &&
+        index->GetAncestor(chain.Height()) == chain.Tip()) {
+        return check;
+    }
+    if (is_cursor && !index && *height > chain.Height()) return check;
+    Throw(Failure::CURSOR_BLOCK);
+}
+
+//! Whether the snapshot's tip block is the active chain's block at its height: what the one-chain rule checks. A
+//! snapshot without a tip holds nothing to check.
+bool TipOnActiveChain(const Visibility& v) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    if (v.live_tip < 0) return true;
+    const CBlockIndex* const index = ::ChainActive()[v.live_tip];
+    return index && index->GetBlockHash() == v.live_tip_hash;
+}
+
+//! What kind of stretch of heights a page meets in a snapshot.
+enum class Stretch : uint8_t { COVERED, GAP };
+struct StretchAt {
+    Stretch kind{Stretch::COVERED};
+    GapKind gap{GapKind::PENDING}; //!< for GAP
+    int32_t end{0};                //!< its last height in the page's direction, not beyond the page's bound
+};
+
+/**
+ * The stretch of the snapshot that holds `height`, from it towards `bound` (the page's last height: the highest in
+ * order "asc", the lowest in "desc"). A height below the floor is TRIMMED down to height 0; a covered one is read; an
+ * uncovered one has the reason the index gave its gap, and one it has not given a reason yet counts as pending, up
+ * to the next stretch it has. Two binary searches.
+ */
+StretchAt FindStretch(const Visibility& v, int32_t height, bool desc, int32_t bound)
+{
+    static const std::vector<HeightRange> NO_RANGES;
+    static const std::vector<GapRange> NO_GAPS;
+    const std::vector<HeightRange>& coverage = v.coverage ? *v.coverage : NO_RANGES;
+    const std::vector<GapRange>& gaps = v.gaps ? *v.gaps : NO_GAPS;
+    if (height < v.floor) return {Stretch::GAP, GapKind::TRIMMED, desc ? bound : std::min(v.floor - 1, bound)};
+    const auto range = std::lower_bound(coverage.begin(), coverage.end(), height,
+                                        [](const HeightRange& r, int32_t h) { return r.hi < h; });
+    if (range != coverage.end() && range->lo <= height) {
+        return {Stretch::COVERED, GapKind::PENDING, desc ? std::max({range->lo, v.floor, bound}) : std::min({range->hi, v.live_tip, bound})};
+    }
+    const auto gap = std::lower_bound(gaps.begin(), gaps.end(), height,
+                                      [](const GapRange& g, int32_t h) { return g.hi < h; });
+    if (gap != gaps.end() && gap->lo <= height) {
+        return {Stretch::GAP, GapKindOf(gap->reason), desc ? std::max(gap->lo, bound) : std::min(gap->hi, bound)};
+    }
+    int32_t end = bound;
+    if (desc) {
+        end = std::max(end, v.floor);
+        if (range != coverage.begin()) end = std::max(end, std::prev(range)->hi + 1);
+        if (gap != gaps.begin()) end = std::max(end, std::prev(gap)->hi + 1);
+    } else {
+        if (range != coverage.end()) end = std::min(end, range->lo - 1);
+        if (gap != gaps.end()) end = std::min(end, gap->lo - 1);
+    }
+    return {Stretch::GAP, GapKind::PENDING, end};
+}
+
+//! A row a page returns, with its whole script when the page shows data or scripts.
+struct PageRow {
+    RowView view;
+    std::vector<unsigned char> script;
+};
+
+//! What a page found, before the hashes of its blocks are looked up.
+struct Page {
+    std::vector<PageRow> rows;
+    std::vector<AnswerGap> gaps;
+    int64_t first{0};         //!< the first height the page deals with
+    bool dealt{false};        //!< it dealt with a height: returned a row of it, found it without rows, passed it as a gap
+    int32_t dealt_end{0};     //!< while dealt: the last height it dealt with, in its direction
+    RowKey position;          //!< everything up to it (asc) or from it upward (desc) is done
+    bool more{false};         //!< it ended at `count`, at the byte budget or at MAX_ANSWER_GAPS gaps
+    Optional<int32_t> waiting; //!< asc: it ended before this height, which is not read yet or has a coin to look up
+    bool read_failed{false};  //!< a read of the index failed, or found nothing where the snapshot shows a row
+};
+
+/**
+ * Reads one page: walks the heights from its start towards its bound through the snapshot, passes gaps, and reads
+ * the covered stretches in ranges of at most READ_RANGE_ROWS rows. Takes no lock; every read uses the one snapshot.
+ */
+class PageReader
+{
+public:
+    PageReader(interfaces::OpReturnRecord& record, VisibilityRef snapshot, const ListArgs& args, RowKey start, int32_t lo, int32_t hi)
+        : m_record(record), m_snapshot(std::move(snapshot)), m_args(args), m_lo(lo), m_hi(hi)
+    {
+        m_page.position = start;
+        m_page.first = FirstHeight(start, args.desc);
+    }
+
+    Page Read()
+    {
+        int64_t height = m_page.first;
+        while (InBounds(height)) {
+            const StretchAt stretch = FindStretch(*m_snapshot, int32_t(height), m_args.desc, m_args.desc ? m_lo : m_hi);
+            const bool go_on = stretch.kind == Stretch::COVERED ? ReadCovered(int32_t(height), stretch.end) :
+                                                                  PassGap(int32_t(height), stretch.end, stretch.gap);
+            if (!go_on) break;
+            height = m_args.desc ? int64_t{stretch.end} - 1 : int64_t{stretch.end} + 1;
+        }
+        return std::move(m_page);
+    }
+
+private:
+    bool InBounds(int64_t height) const { return m_args.desc ? height >= m_lo : height <= m_hi; }
+
+    //! Notes that the page dealt with every height from its first up to `height`.
+    void Deal(int32_t height)
+    {
+        m_page.dealt_end = m_page.dealt ? (m_args.desc ? std::min(m_page.dealt_end, height) : std::max(m_page.dealt_end, height)) : height;
+        m_page.dealt = true;
+    }
+
+    //! A stretch the index does not cover, from `from` to `to` in the page's direction. False when the page ends.
+    bool PassGap(int32_t from, int32_t to, GapKind kind)
+    {
+        // Order "asc" never passes a height the index will still read: everything after it would reach a follower
+        // before it, and its rows never. The page ends before it, and says why.
+        if (kind == GapKind::PENDING && !m_args.desc) {
+            m_page.waiting = from;
+            return false;
+        }
+        m_page.gaps.push_back({std::min(from, to), std::max(from, to), kind});
+        Deal(to);
+        m_page.position = WholeBlockDone(to, m_args.desc);
+        // Below the floor there is nothing more in order "desc".
+        if (kind == GapKind::TRIMMED && m_args.desc) return false;
+        if (m_page.gaps.size() >= MAX_ANSWER_GAPS) {
+            m_page.more = true;
+            return false;
+        }
+        return true;
+    }
+
+    //! A covered stretch from `from` to `to`, read after the page's position. False when the page ends.
+    bool ReadCovered(int32_t from, int32_t to)
+    {
+        while (true) {
+            RowRequest request;
+            request.from = m_page.position;
+            request.older = m_args.desc;
+            request.heights = {std::min(from, to), std::max(from, to)};
+            request.max_rows = std::min<size_t>(READ_RANGE_ROWS, size_t(m_args.count) - m_page.rows.size());
+            // At verbosity 0 the page shows no script of an output: none is read.
+            request.max_script = m_args.verbosity == 0 ? 0 : SCRIPT_HEAD_SIZE;
+            request.max_bytes = std::numeric_limits<size_t>::max();
+            request.visibility = m_snapshot;
+            RowBatch batch = m_record.readRows(request);
+            if (batch.failed) return Fail();
+            for (RowView& row : batch.rows) {
+                if (!Take(std::move(row))) return false;
+            }
+            if (batch.end) break;
+            // A batch that is neither at its end nor holds a row would be read again for ever.
+            if (batch.rows.empty()) return Fail();
+        }
+        Deal(to);
+        m_page.position = WholeBlockDone(to, m_args.desc);
+        return true;
+    }
+
+    //! Adds a row to the page, unless the page ends before it. False when the page ends.
+    bool Take(RowView row)
+    {
+        // Order "asc" returns only rows that will not change: a row whose transaction still has a coin to look up
+        // would show its payer as pending, and a follower would keep it so. The page ends before it.
+        if (!m_args.desc && ((row.tx.tx_flags & TX_SPENT_PENDING) || row.tx.paid_by_kind == PaidByKind::PENDING)) {
+            m_page.waiting = row.key.height;
+            if (row.key.n > 0) {
+                m_page.position = {row.key.height, row.key.n - 1};
+            } else {
+                m_page.position = WholeBlockDone(row.key.height - 1, false);
+                if (row.key.height - 1 >= m_page.first) Deal(row.key.height - 1);
+            }
+            return false;
+        }
+        // The bytes the row adds are known from the row itself, before its script is read. From verbosity 1 on the
+        // whole script counts, not only its data: it is read and held to find the data, and a script of pushes of no
+        // bytes holds no data at all. Verbosity 2 adds the data once more, as it writes both.
+        const size_t bytes = (m_args.verbosity >= 1 ? size_t(row.script_size) : 0) + (m_args.verbosity >= 2 ? size_t(row.data_size) : 0) +
+                             (row.tx.paid_by_kind == PaidByKind::SCRIPT ? row.tx.paid_by.size() : 0);
+        if (!m_page.rows.empty() && m_bytes + bytes > MAX_ANSWER_BYTES) {
+            m_page.more = true;
+            return false;
+        }
+        PageRow taken;
+        if (m_args.verbosity >= 1 && !ReadWholeScript(row, taken.script)) return Fail();
+        taken.view = std::move(row);
+        m_bytes += bytes;
+        Deal(taken.view.key.height);
+        m_page.position = taken.view.key;
+        m_page.rows.push_back(std::move(taken));
+        if (m_page.rows.size() >= size_t(m_args.count)) {
+            m_page.more = true;
+            return false;
+        }
+        return true;
+    }
+
+    //! A row's whole script: its head, or for a longer script its pieces.
+    bool ReadWholeScript(RowView& row, std::vector<unsigned char>& script)
+    {
+        if (row.script_prefix.size() >= row.script_size) {
+            script = std::move(row.script_prefix);
+            return true;
+        }
+        row.script_prefix.clear();
+        return m_record.readScript(row.key, 0, row.script_size, script, m_snapshot) == ReadResult::FOUND &&
+               script.size() == row.script_size;
+    }
+
+    bool Fail()
+    {
+        m_page.read_failed = true;
+        return false;
+    }
+
+    interfaces::OpReturnRecord& m_record;
+    const VisibilityRef m_snapshot;
+    const ListArgs& m_args;
+    const int32_t m_lo; //!< the lowest height of the page's bounds
+    const int32_t m_hi; //!< the highest; below m_lo when the bounds are empty
+    Page m_page;
+    size_t m_bytes{0};
+};
+
+//! The bounds of a page, from `from_height` to the lower of `to_height` and the snapshot's tip, and its start.
+struct PagePlan {
+    int32_t lo{0};
+    int32_t hi{-1}; //!< below lo when the bounds are empty (the snapshot has no tip, or from_height lies above it)
+    RowKey start;
+};
+
+//! The start is the position of a valid cursor clamped into the bounds: in order "asc" the later of it and the
+//! position before from_height, in order "desc" the earlier of it and the position after the bounds' top.
+PagePlan PlanPage(const ListArgs& args, const Visibility& v, const CursorCheck& check)
+{
+    PagePlan plan;
+    plan.lo = args.heights.from;
+    plan.hi = std::min(args.heights.to_given ? args.heights.to : std::numeric_limits<int32_t>::max(), v.live_tip);
+    if (args.desc) {
+        plan.start = {plan.hi, std::numeric_limits<uint32_t>::max()};
+        if (check.passed) plan.start = std::min(plan.start, RowKey{check.passed->height, check.passed->row});
+    } else {
+        plan.start = WholeBlockDone(plan.lo - 1, false);
+        if (check.passed) plan.start = std::max(plan.start, RowKey{check.passed->height, check.passed->row});
+    }
+    return plan;
+}
+
+//! The answer for a cursor whose block the node has not connected yet: an empty page that says so, and the cursor.
+UniValue BehindAnswer(const Visibility& v, const CursorCheck& check)
+{
+    UniValue answer(UniValue::VOBJ);
+    if (v.live_tip >= 0) answer.pushKV("tip", BlockToUniv(v.live_tip, v.live_tip_hash));
+    answer.pushKV("rows", UniValue(UniValue::VARR));
+    answer.pushKV("gaps", UniValue(UniValue::VARR));
+    UniValue waiting(UniValue::VOBJ);
+    waiting.pushKV("reason", "node_behind");
+    waiting.pushKV("height", int64_t{check.node_height} + 1);
+    answer.pushKV("waiting", waiting);
+    answer.pushKV("more", false);
+    if (check.passed) answer.pushKV("next", EncodeCursor(*check.passed));
+    return answer;
+}
+
+/**
+ * The cursor an answer hands back (`next`), by the rules of the help. Order "desc": the page's position when it
+ * ended at count, at the byte budget or at MAX_ANSWER_GAPS gaps; none when it reached its bounds or the floor, for
+ * there is nothing further down. Order "asc": the page's position when it dealt with a height; otherwise the cursor
+ * that was passed (so that a cursor inside a block that is pending again is handed back as it was, and the block's
+ * first rows are not delivered twice), or without one the position before from_height, at most the snapshot's tip;
+ * none when that would be height -1. False when the active chain lacks the block it names, which the tip check made
+ * in the same hold rules out.
+ */
+bool NextCursor(const ListArgs& args, const CursorCheck& check, const Page& page, const Visibility& v,
+                const CChain& chain, Optional<Cursor>& next) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    Optional<RowKey> position;
+    if (args.desc) {
+        if (page.more) position = page.position;
+    } else if (page.dealt) {
+        position = page.position;
+    } else if (check.passed) {
+        next = check.passed;
+        return true;
+    } else {
+        position = WholeBlockDone(int32_t(std::min<int64_t>(int64_t{args.heights.from} - 1, v.live_tip)), false);
+    }
+    if (!position || position->height < 0) return true;
+    const CBlockIndex* const index = chain[position->height];
+    if (!index) return false;
+    next = Cursor{args.desc, position->height, position->n, index->GetBlockHash()};
+    return true;
+}
+
+/**
+ * The height an "asc" answer waits for: the one it stopped before (not read yet, or with a coin to look up), or,
+ * when it reached the end of bounds that ended at the snapshot's tip, the next block the node has already
+ * connected and the index has not written yet. A client then asks again soon instead of sleeping until the next
+ * block. None in order "desc", and when the page ended at count, the byte budget or MAX_ANSWER_GAPS gaps.
+ */
+Optional<int32_t> WaitingHeight(const ListArgs& args, const Page& page, const Visibility& v, int32_t node_height)
+{
+    if (args.desc || page.more) return nullopt;
+    if (page.waiting) return page.waiting;
+    if (args.heights.to_given && args.heights.to <= v.live_tip) return nullopt;
+    const int64_t height = std::max<int64_t>(page.first, int64_t{v.live_tip} + 1);
+    if (height > node_height || (args.heights.to_given && height > args.heights.to)) return nullopt;
+    return int32_t(height);
+}
+
+//! The answer of a page. Each row's script is let go of once the row is written, so that the bytes and their hex
+//! are not all held twice.
+UniValue PageToUniv(const Visibility& v, const ListArgs& args, Page& page, const std::vector<uint256>& block_hashes,
+                    const Optional<Cursor>& next, const Optional<int32_t>& waiting)
+{
+    UniValue answer(UniValue::VOBJ);
+    if (v.live_tip >= 0) answer.pushKV("tip", BlockToUniv(v.live_tip, v.live_tip_hash));
+    if (page.dealt) {
+        UniValue range(UniValue::VOBJ);
+        range.pushKV("from", args.desc ? int64_t{page.dealt_end} : page.first);
+        range.pushKV("to", args.desc ? page.first : int64_t{page.dealt_end});
+        answer.pushKV("range", range);
+    }
+    UniValue rows(UniValue::VARR);
+    for (size_t i = 0; i < page.rows.size(); ++i) {
+        rows.push_back(RowToUniv(page.rows[i].view, block_hashes[i], args.verbosity, page.rows[i].script));
+        std::vector<unsigned char>().swap(page.rows[i].script);
+    }
+    answer.pushKV("rows", rows);
+    answer.pushKV("gaps", GapsToUniv(page.gaps));
+    if (waiting) {
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("reason", "pending");
+        entry.pushKV("height", *waiting);
+        answer.pushKV("waiting", entry);
+    }
+    answer.pushKV("more", page.more);
+    if (next) answer.pushKV("next", EncodeCursor(*next));
+    return answer;
+}
+
+/**
+ * The steps of listopreturns under the one-chain rule (AnswerFromOneChain): the cursor is checked against the active
+ * chain in the first hold of cs_main, the page is read between the holds, and the hashes of the rows' blocks and of
+ * `next` are taken in the second hold.
+ */
+class ListSteps final : public OneChainSteps
+{
+    interfaces::OpReturnRecord& m_record;
+    const ListArgs& m_args;
+    // What one build found. Start forgets it.
+    CursorCheck m_check;
+    Page m_page;
+    std::vector<uint256> m_block_hashes;
+    Optional<Cursor> m_next;
+    Optional<int32_t> m_waiting;
+
+public:
+    ListSteps(interfaces::OpReturnRecord& record, const ListArgs& args) : m_record{record}, m_args{args} {}
+
+    bool Start(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        m_page = Page{};
+        m_block_hashes.clear();
+        m_next = nullopt;
+        m_waiting = nullopt;
+        m_check = CheckCursor(m_args.cursor, m_args.desc);
+        // A cursor whose block the node has not connected yet gets an empty page that says so, without a read.
+        return !m_check.behind;
+    }
+
+    bool Read(const VisibilityRef& v) override
+    {
+        const PagePlan plan = PlanPage(m_args, *v, m_check);
+        m_page = PageReader(m_record, v, m_args, plan.start, plan.lo, plan.hi).Read();
+        return !m_page.read_failed;
+    }
+
+    bool LookUp(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        // Rows come in height order, so each block's hash is looked up once: at most MAX_COUNT lookups.
+        m_block_hashes.assign(m_page.rows.size(), uint256{});
+        for (size_t i = 0; i < m_page.rows.size(); ++i) {
+            const int32_t height = m_page.rows[i].view.key.height;
+            if (i > 0 && height == m_page.rows[i - 1].view.key.height) {
+                m_block_hashes[i] = m_block_hashes[i - 1];
+                continue;
+            }
+            const CBlockIndex* const index = chain[height];
+            if (!index) return false;
+            m_block_hashes[i] = index->GetBlockHash();
+        }
+        if (!NextCursor(m_args, m_check, m_page, v, chain, m_next)) return false;
+        m_waiting = WaitingHeight(m_args, m_page, v, chain.Height());
+        return true;
+    }
+
+    UniValue Answer(const Visibility& v) override
+    {
+        if (m_check.behind) return BehindAnswer(v, m_check);
+        return PageToUniv(v, m_args, m_page, m_block_hashes, m_next, m_waiting);
+    }
+};
+
+//! What is left of a call's budget for waiting, in whole milliseconds; 0 once it is spent.
+int RemainingMs(std::chrono::steady_clock::time_point deadline)
+{
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    return int(std::max<int64_t>(left.count(), 0));
+}
+
+//! How often a call builds its answer: once, and once more when the chain changed while it read.
+static constexpr int MAX_BUILDS{2};
+
+//! One build of an answer by the one-chain rule (see AnswerFromOneChain); none when a check drops it.
+Optional<UniValue> BuildOnOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps)
+{
+    const VisibilityRef v = record.getVisibility();
+    bool read{false};
+    {
+        LOCK(cs_main);
+        read = steps.Start(::ChainActive(), *v);
+        // The first tip check: what the call names and what it reads are of one chain.
+        if (read && !TipOnActiveChain(*v)) return nullopt;
+    }
+    if (!read) return steps.Answer(*v);
+    const bool read_ok = steps.Read(v);
+    if (record.getRemovals() != v->removals) return nullopt;
+    if (!read_ok) Throw(Failure::UNREADABLE);
+    {
+        LOCK(cs_main);
+        // The second tip check: all that was read is true of the active chain at this instant.
+        if (!TipOnActiveChain(*v)) return nullopt;
+        if (!steps.LookUp(::ChainActive(), *v)) return nullopt;
+    }
+    return steps.Answer(*v);
+}
+
+std::string ListDescription()
+{
+    const std::string noun{RECORD_NOUN};
+    return EXPERIMENTAL +
+        strprintf("\nReturns the OP_RETURN outputs of blocks on the active chain, a page at a time, from %s.\n", noun) +
+        "The witness commitment of each block's coinbase is not included.\n"
+        "Order \"desc\" lists newest first and is meant for pages. Order \"asc\" lists oldest first and is meant for following:\n"
+        "it never passes a block that may still be added and never returns an output whose paying coin is still being\n"
+        "looked up (see \"waiting\"), so nothing is skipped and nothing it has returned changes later.\n"
+        "To follow, call with order \"asc\" and no cursor, then keep calling with the same order and from_height and with\n"
+        "the \"next\" of the answer before. from_height and to_height are not part of a cursor; they apply to each call.\n"
+        "A cursor names a block. Error -5 means that block is no longer on the active chain. Then call again with the\n"
+        "block hash of your newest stored output as the cursor and, while that also gives -5, with the hash of the next\n"
+        "older block you stored. When a call succeeds, drop what you stored above that block and go on from its answer.\n"
+        "If none is accepted, drop everything and start again without a cursor. A transaction that is mined again in\n"
+        "another block after a reorganisation is returned again, with the new block hash.\n"
+        "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
+}
+
+RPCHelpMan listopreturns()
+{
+    const std::string noun{RECORD_NOUN};
+    const std::vector<RPCResult> block{
+        {RPCResult::Type::NUM, "height", "The block height"},
+        {RPCResult::Type::STR_HEX, "hash", "The block hash"},
+    };
+    return RPCHelpMan{"listopreturns",
+        ListDescription(),
+        {
+            {"order", RPCArg::Type::STR, RPCArg::Optional::NO, "\"asc\" for oldest first, \"desc\" for newest first."},
+            {"cursor", RPCArg::Type::STR, /* default */ "\"\"", "The \"next\" of an earlier call with the same order, to "
+                "continue after it; or the hash of a block, to continue after that block (order asc) or below it (order "
+                "desc). Empty to start at from_height (order asc) or at to_height (order desc)."},
+            {"count", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_COUNT), strprintf("The largest number of "
+                "outputs to return, from 1 to %d. An answer also ends before it holds more than %d bytes of scripts: "
+                "the paying script of each output, at verbosity 1 and 2 its whole output script (the data is read "
+                "from it), and at verbosity 2 its data once more. Its first output is returned whatever its size.",
+                MAX_COUNT, MAX_ANSWER_BYTES)},
+            {"from_height", RPCArg::Type::NUM, /* default */ "0", "The lowest block height to include."},
+            {"to_height", RPCArg::Type::NUM, /* default */ strprintf("the tip of %s", noun), "The highest block height to "
+                "include, from 0 to 2147483647 and not below from_height; a height above the tip counts as the tip."},
+            {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
+                "output script, 1 to add the data in hex, 2 to also add the whole output script in hex"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Outputs "
+                    "of later blocks are not in this answer. Omitted while it holds no block", noun), block},
+                {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer covers; omitted when "
+                    "it covers none",
+                    {
+                        {RPCResult::Type::NUM, "from", "The lowest height"},
+                        {RPCResult::Type::NUM, "to", "The highest height"},
+                    }},
+                {RPCResult::Type::ARR, "rows", "The OP_RETURN outputs, in the order asked for",
+                    {
+                        {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+                                {RPCResult::Type::NUM, "vout", "The output number"},
+                                {RPCResult::Type::NUM, "height", "The height of the block"},
+                                {RPCResult::Type::STR_HEX, "blockhash", "The hash of the block"},
+                                {RPCResult::Type::NUM_TIME, "blocktime", "The block time expressed in " + UNIX_EPOCH_TIME +
+                                    ", as the miner set it"},
+                                {RPCResult::Type::NUM, "blockindex", "The index of the transaction in the block"},
+                                {RPCResult::Type::STR_AMOUNT, "value", "The amount this output burns in " + CURRENCY_UNIT +
+                                    " (normally 0)"},
+                                {RPCResult::Type::NUM, "script_size", "The size of the output script in bytes"},
+                                {RPCResult::Type::NUM, "data_size", "The size of the data in bytes"},
+                                {RPCResult::Type::ARR, "flags", "Facts about the script, any of: \"push_only\", "
+                                    "\"parse_error\", \"empty\", \"utf8\" (the data is well-formed UTF-8), \"multi_push\", "
+                                    "\"number_push\", \"over_83\" (the script is longer than 83 bytes)",
+                                    {
+                                        {RPCResult::Type::STR, "", "A flag"},
+                                    }},
+                                {RPCResult::Type::NUM, "inputs", "The number of inputs of the transaction"},
+                                {RPCResult::Type::NUM, "outputs", "The number of outputs of the transaction"},
+                                {RPCResult::Type::NUM, "opreturns", "The number of OP_RETURN outputs of the transaction"},
+                                {RPCResult::Type::NUM, "vsize", "The virtual size of the transaction"},
+                                {RPCResult::Type::STR_AMOUNT, "fee", /* optional */ true, "The fee of the transaction in " +
+                                    CURRENCY_UNIT + ". Omitted when it is not known, and for a transaction that moves coins "
+                                    "into MWEB, whose fee is partly paid there"},
+                                {RPCResult::Type::OBJ, "paid_by", "The coin that the first input of the transaction spends. "
+                                    "It says which coins paid, not who wrote the data",
+                                    {
+                                        {RPCResult::Type::STR, "type", "\"script\", \"coinbase\" (new coins), \"hogex\" (the "
+                                            "transaction is the block's MWEB integrating transaction), \"pending\" (not looked "
+                                            "up yet; never in an answer of order \"asc\") or "
+                                            "\"unavailable\" (the block's undo data was pruned or could not be read)"},
+                                        {RPCResult::Type::STR, "address", /* optional */ true, "The address of that script, "
+                                            "when it has one"},
+                                        {RPCResult::Type::STR_HEX, "script", /* optional */ true, "The script of the spent coin "
+                                            "(type \"script\" only)"},
+                                    }},
+                                {RPCResult::Type::STR_HEX, "data", /* optional */ true, "(verbosity 1 and 2) The data: the bytes "
+                                    "of every data push after OP_RETURN, joined; for a script that is not push-only, every byte "
+                                    "after OP_RETURN"},
+                                {RPCResult::Type::STR_HEX, "script", /* optional */ true, "(verbosity 2) The whole output script"},
+                            }},
+                    }},
+                {RPCResult::Type::ARR, "gaps", strprintf("Height ranges inside \"range\" whose OP_RETURN outputs are not in "
+                    "%s; empty when nothing is missing. With order \"asc\" a range is never \"pending\": the answer stops "
+                    "before it (see \"waiting\"). A range reported here is passed for good, although %s may cover it later "
+                    "(see \"reason\")", noun, noun),
+                    {
+                        {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::NUM, "from", "The first height of the range"},
+                                {RPCResult::Type::NUM, "to", "The last height of the range"},
+                                {RPCResult::Type::STR, "reason", GapReasonsHelp()},
+                            }},
+                    }},
+                {RPCResult::Type::OBJ, "waiting", /* optional */ true, "The answer stops here although the height range is "
+                    "not finished; \"more\" is false. Call again later with \"next\", or unchanged when there is no \"next\"",
+                    {
+                        {RPCResult::Type::STR, "reason", strprintf("\"pending\" (order \"asc\" only): %s has not read the block "
+                            "at \"height\" yet, either an older block or one the node has just connected, or has not yet looked "
+                            "up the coins its transactions spend. \"node_behind\": this node has not connected the cursor's "
+                            "block yet (it is starting, syncing or reindexing); its best block is at \"height\" minus 1", noun)},
+                        {RPCResult::Type::NUM, "height", "The first height that is not available yet"},
+                    }},
+                {RPCResult::Type::BOOL, "more", strprintf("true when the call stopped at count, at the answer size or at %d "
+                    "gaps; call again at once with \"next\"", MAX_ANSWER_GAPS)},
+                {RPCResult::Type::STR_HEX, "next", /* optional */ true, "The cursor for the next call. Order \"asc\": given "
+                    "whenever a position can be named, also when \"more\" is false, so that a later call returns what came "
+                    "after; when it is omitted, repeat the call unchanged. Order \"desc\": given when \"more\" is true, and "
+                    "together with \"waiting\""},
+            }},
+        RPCExamples{
+            "\nThe 20 newest outputs\n" +
+            HelpExampleCli("listopreturns", "desc \"\" 20") +
+            "\nFollow from block 1090000 on: the first call, then every later call with the cursor of the answer before\n" +
+            HelpExampleCli("listopreturns", "asc \"\" 1000 1090000") +
+            HelpExampleCli("listopreturns", "asc \"<next>\" 1000 1090000") +
+            "\nEverything after a block\n" +
+            HelpExampleCli("listopreturns", "asc \"2818e597cb5da3f0f49a57a9c81a60dea3e9ee0044ec6f6180038b4d27535eca\"") +
+            "\nAs a JSON-RPC call\n" +
+            HelpExampleRpc("listopreturns", "\"desc\", \"\", 20")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
+            if (!record) Throw(Failure::OFF);
+            return ListAnswer(*record, request.params);
+        },
+    };
+}
+
+} // namespace
+
+UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps,
+                            std::chrono::steady_clock::time_point deadline)
+{
+    // A client woken by a new block may ask before the index has written it.
+    record.waitForTip(RemainingMs(deadline));
+    for (int build = 0; build < MAX_BUILDS; ++build) {
+        if (build > 0) {
+            // The chain changed while the call read, and the index has not followed yet: wait for it with what is
+            // left of the budget (a stalled index costs no further wait), then build the answer once more.
+            record.waitForTip(RemainingMs(deadline));
+            CheckReadable(record.getStatus().state);
+        }
+        if (Optional<UniValue> answer = BuildOnOneChain(record, steps)) return std::move(*answer);
+    }
+    Throw(Failure::CHAIN_CHANGED);
+}
+
+UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params, std::chrono::milliseconds wait_budget)
+{
+    const auto deadline = std::chrono::steady_clock::now() + wait_budget;
+    CheckReadable(record.getStatus().state);
+    const ListArgs args = ParseListArgs(params);
+    ListSteps steps(record, args);
+    return AnswerFromOneChain(record, steps, deadline);
+}
+
 } // namespace rpc
 } // namespace opreturn
 
@@ -404,6 +1244,7 @@ static const CRPCCommand commands[] =
 { //  category              name                      actor (function)         argNames
   //  --------------------- ------------------------  -----------------------  ----------
     { "blockchain",         "getopreturninfo",        &opreturn::rpc::getopreturninfo, {} },
+    { "blockchain",         "listopreturns",          &opreturn::rpc::listopreturns, {"order","cursor","count","from_height","to_height","verbosity"} },
 };
 // clang-format on
     for (const auto& c : commands) {

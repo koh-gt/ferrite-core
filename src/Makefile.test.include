@@ -78,7 +78,9 @@ FUZZ_TARGETS = \
   test/fuzz/net_permissions \
   test/fuzz/netaddr_deserialize \
   test/fuzz/netaddress \
+  test/fuzz/opreturn_cursor \
   test/fuzz/opreturn_format \
+  test/fuzz/opreturn_rpc_json \
   test/fuzz/opreturn_script \
   test/fuzz/out_point_deserialize \
   test/fuzz/p2p_transport_deserializer \
@@ -263,6 +265,7 @@ BITCOIN_TESTS =\
   test/multisig_tests.cpp \
   test/net_tests.cpp \
   test/netbase_tests.cpp \
+  test/opreturn_cursor_tests.cpp \
   test/opreturn_fake_tests.cpp \
   test/opreturn_format_tests.cpp \
   test/opreturn_log_tests.cpp \
@@ -844,11 +847,23 @@ test_fuzz_netaddress_LDADD = $(FUZZ_SUITE_LD_COMMON)
 test_fuzz_netaddress_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
 test_fuzz_netaddress_SOURCES = test/fuzz/netaddress.cpp
 
+test_fuzz_opreturn_cursor_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+test_fuzz_opreturn_cursor_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_opreturn_cursor_LDADD = $(FUZZ_SUITE_LD_COMMON)
+test_fuzz_opreturn_cursor_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
+test_fuzz_opreturn_cursor_SOURCES = test/fuzz/opreturn_cursor.cpp
+
 test_fuzz_opreturn_format_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 test_fuzz_opreturn_format_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_opreturn_format_LDADD = $(FUZZ_SUITE_LD_COMMON)
 test_fuzz_opreturn_format_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
 test_fuzz_opreturn_format_SOURCES = test/fuzz/opreturn_format.cpp
+
+test_fuzz_opreturn_rpc_json_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+test_fuzz_opreturn_rpc_json_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_opreturn_rpc_json_LDADD = $(FUZZ_SUITE_LD_COMMON)
+test_fuzz_opreturn_rpc_json_LDFLAGS = $(FUZZ_SUITE_LDFLAGS_COMMON)
+test_fuzz_opreturn_rpc_json_SOURCES = test/fuzz/opreturn_rpc_json.cpp
 
 test_fuzz_opreturn_script_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 test_fuzz_opreturn_script_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)

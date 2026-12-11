@@ -6,10 +6,10 @@
 
 ferrite-qt-fext keeps the index by default while it has a wallet; ferrited and
 ferrite-qt keep it when -opreturnindex is set, which the test then sets in
-ferrite.conf, as an operator would. The test checks the index through the
-lines it writes to the debug log, one for each state it enters and, with
--debug=bench, one for each block it writes, with the block's height and its
-number of OP_RETURN outputs.
+ferrite.conf, as an operator would. The test checks the index through its rpc
+calls: getopreturninfo for its state and tip, and listopreturns for the
+OP_RETURN outputs of each block it wrote; and through the debug log for what
+the calls do not show (a failure, the deletion of its database).
 
 It mines blocks with OP_RETURN outputs, replaces one of them in a
 reorganisation, kills the node and starts it again, deletes the index at start
@@ -23,21 +23,18 @@ calls.
 import os
 import re
 import subprocess
-import time
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import append_config, assert_equal, get_datadir_path
+from test_framework.util import append_config, assert_equal, assert_raises_rpc_error, get_datadir_path
 
 # The index's names, as src/opreturn/names.h spells them.
 INDEX_OPTION = 'opreturnindex'
 INDEX_ALIAS = 'fextindex'
 REINDEX_OPTION = 'opreturnreindex'
 INDEX_DIR = os.path.join('indexes', 'opreturn')
-BLOCK_LINE = re.compile(r'OP_RETURN index: block (\d+), (\d+) rows, \d+ us')
-RUNNING_LINE = re.compile(r'OP_RETURN index: state (RUNNING|BACKFILLING)$', re.MULTILINE)
 FAILED_LINE = 'OP_RETURN index: state FAILED'
 # The index's rpc calls, which exist while it is kept.
-CALLS = ['getopreturninfo']
+CALLS = ['getopreturninfo', 'listopreturns']
 # The node's line when it deletes the database in the index's directory.
 WIPE_LINE = re.compile(r'Wiping LevelDB in .*[/\\]indexes[/\\]opreturn$', re.MULTILINE)
 
@@ -77,12 +74,21 @@ class OpReturnIndexTest(BitcoinTestFramework):
     def log_since(self, position):
         return self.debug_log()[position:]
 
-    def blocks_written(self, position):
-        """The blocks the index wrote since a place in the log, as (height, rows) in the order written."""
-        return [(int(h), int(n)) for h, n in BLOCK_LINE.findall(self.log_since(position))]
+    def rows_at(self, height):
+        """The OP_RETURN outputs the index holds for the active chain's block at `height`, as (block hash, txid)."""
+        page = self.nodes[0].listopreturns('asc', '', 1000, height, height, 0)
+        assert_equal(page['gaps'], [])
+        return [(row['blockhash'], row['txid']) for row in page['rows']]
 
-    def wait_for_block(self, position, height, rows):
-        self.wait_until(lambda: (height, rows) in self.blocks_written(position))
+    def wait_for_block(self, height, rows):
+        """Waits until the index has written the active chain's block at `height`, and checks its number of outputs."""
+        node = self.nodes[0]
+        best = node.getblockhash(height)
+        self.wait_until(lambda: node.getopreturninfo().get('tip', {}).get('height', -1) >= height and
+                        node.getopreturninfo()['state'] == 'running')
+        written = self.rows_at(height)
+        assert_equal(len(written), rows)
+        assert all(block == best for block, _ in written)
 
     def send_message(self, text):
         """A transaction with one OP_RETURN output, whose data is the text, sent to the mempool."""
@@ -107,28 +113,33 @@ class OpReturnIndexTest(BitcoinTestFramework):
         with open(path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(kept + lines) + '\n')
 
-    def check_off(self, position):
-        """The index is off in this run: it enters no running state and writes no block. An index that is on writes
-        a block within milliseconds; the test gives it a second and a half."""
-        self.nodes[0].generate(1)
-        time.sleep(1.5)
-        assert RUNNING_LINE.search(self.log_since(position)) is None
-        assert_equal(self.blocks_written(position), [])
+    def check_off(self):
+        """The index is off in this run. In ferrited and ferrite-qt its rpc calls do not exist then; in
+        ferrite-qt-fext they do (its tab can switch the index on), and the index's state says it is off."""
+        node = self.nodes[0]
+        node.generate(1)
+        if is_fext_program(self.options.bitcoind):
+            assert_equal(node.getopreturninfo()['state'], 'off')
+            assert_raises_rpc_error(-1, 'The OP_RETURN index is off', node.listopreturns, 'asc')
+        else:
+            for call in CALLS:
+                assert_raises_rpc_error(-32601, 'Method not found', getattr(node, call))
 
-    def check_on(self, position, message=True):
-        """The index runs in this run: it enters a running state and writes the next block, with a message in it
+    def check_on(self, message=True):
+        """The index runs in this run: it reaches the running state and writes the next block, with a message in it
         when the node has a wallet to pay for one. (The wallet may send its unconfirmed transactions again at start,
         so the block may hold more.)"""
         node = self.nodes[0]
-        self.wait_until(lambda: RUNNING_LINE.search(self.log_since(position)) is not None)
+        self.wait_until(lambda: node.getopreturninfo()['state'] == 'running')
         height = node.getblockcount() + 1
-        if message:
-            self.send_message('on at {}'.format(height))
+        txid = self.send_message('on at {}'.format(height)) if message else None
         node.generate(1)
-        self.wait_until(lambda: any(h == height for h, _ in self.blocks_written(position)))
-        rows = [n for h, n in self.blocks_written(position) if h == height]
-        assert_equal(len(rows), 1)
-        assert rows[0] >= 1 if message else rows[0] == 0, rows
+        self.wait_until(lambda: node.getopreturninfo().get('tip', {}).get('height', -1) >= height)
+        written = self.rows_at(height)
+        if message:
+            assert txid in [t for _, t in written], written
+        else:
+            assert_equal(written, [])
 
     def run_test(self):
         node = self.nodes[0]
@@ -139,28 +150,23 @@ class OpReturnIndexTest(BitcoinTestFramework):
         assert index_option_help(self.options.bitcoind).endswith('{}. -{} is another name for it'.format(default, INDEX_ALIAS))
 
         self.log.info("The index is on, by default in ferrite-qt-fext and by its option elsewhere, and writes every block it is told of")
-        self.wait_until(lambda: RUNNING_LINE.search(self.debug_log()) is not None)
-        position = len(self.debug_log())
+        self.wait_until(lambda: node.getopreturninfo()['state'] == 'running')
         height = node.getblockcount()
         for text in ['first message', 'second message', 'third message']:
             self.send_message(text)
         node.generate(1)
-        self.wait_for_block(position, height + 1, 3)
+        self.wait_for_block(height + 1, 3)
         node.generate(1)
-        self.wait_for_block(position, height + 2, 0)
+        self.wait_for_block(height + 2, 0)
 
-        # The log shows the blocks the index writes, not the rows it erases: that the rows of a disconnected block are
-        # gone before those of the new branch are written is checked by the unit test
-        # opreturn_record_tests/reorg_disconnect_connect.
         self.log.info("A block replaced in a reorganisation is written again with the new block's outputs")
         node.invalidateblock(node.getbestblockhash())
         node.invalidateblock(node.getbestblockhash())
         assert_equal(node.getblockcount(), height)
         self.send_message('fourth message')
         node.generate(1)
-        self.wait_for_block(position, height + 1, 4)
-        written = [b for b in self.blocks_written(position) if b[0] == height + 1]
-        assert_equal(written, [(height + 1, 3), (height + 1, 4)])
+        # The four outputs of the new block, all under its hash: the three of the block it replaced are gone.
+        self.wait_for_block(height + 1, 4)
 
         self.log.info("The index runs on after the node was killed, also where the node lost blocks it had written")
         node.process.kill()
@@ -169,9 +175,8 @@ class OpReturnIndexTest(BitcoinTestFramework):
         node.process = None
         node.rpc_connected = False
         node.rpc = None
-        position = len(self.debug_log())
         self.start_node(0)
-        self.check_on(position)
+        self.check_on()
 
         self.log.info("-opreturnreindex deletes the index at start and builds it again from the blocks that connect")
         index_dir = os.path.join(node.datadir, self.chain, INDEX_DIR)
@@ -183,11 +188,11 @@ class OpReturnIndexTest(BitcoinTestFramework):
             f.write('left by the test\n')
         position = len(self.debug_log())
         self.start_node(0)
-        self.check_on(position)
+        self.check_on()
         assert WIPE_LINE.search(self.log_since(position)) is None
         assert os.path.exists(marker)
         position = self.restart(['-{}'.format(REINDEX_OPTION)])
-        self.check_on(position)
+        self.check_on()
         assert WIPE_LINE.search(self.log_since(position)) is not None
         assert not os.path.exists(marker)
         assert os.path.isdir(index_dir)
@@ -196,29 +201,35 @@ class OpReturnIndexTest(BitcoinTestFramework):
         self.log.info("ferrite.conf can switch the index off, under either name of its option")
         for name in [INDEX_OPTION, INDEX_ALIAS]:
             self.set_conf(['{}=0'.format(name)])
-            self.check_off(self.restart())
+            self.restart()
+            self.check_off()
         self.log.info("... and an option on the command line wins over ferrite.conf")
         self.set_conf(['{}=0'.format(INDEX_OPTION)])
-        self.check_on(self.restart(['-{}=1'.format(INDEX_OPTION)]))
+        self.restart(['-{}=1'.format(INDEX_OPTION)])
+        self.check_on()
         self.set_conf([])
         if gui_host:
             self.log.info("Without a wallet the index is off by default")
-            self.check_off(self.restart(['-disablewallet']))
+            self.restart(['-disablewallet'])
+            self.check_off()
         else:
             self.log.info("Without its option the index is off")
-            self.check_off(self.restart())
+            self.restart()
+            self.check_off()
         self.log.info("With its option the index is on also without a wallet")
-        self.check_on(self.restart(['-disablewallet', '-{}=1'.format(INDEX_OPTION)]), message=False)
+        self.restart(['-disablewallet', '-{}=1'.format(INDEX_OPTION)])
+        self.check_on(message=False)
         self.set_conf(self.on_conf)
-        self.check_on(self.restart())
+        self.restart()
+        self.check_on()
 
         self.log.info("The index runs on when the node rebuilds its chain state or its block index, and when it prunes")
         # The block filter index, on by default, does not allow pruning.
         for args in [['-reindex-chainstate'], ['-reindex'], ['-prune=550', '-blockfilterindex=0', '-peerblockfilters=0']]:
             height = node.getblockcount()
-            position = self.restart(args)
+            self.restart(args)
             self.wait_until(lambda: node.getblockcount() == height)
-            self.check_on(position)
+            self.check_on()
 
         self.log.info("Help lists exactly the index's rpc calls, the index never failed, and only -opreturnreindex deleted it")
         assert_equal(sorted(line.split()[0] for line in node.help().splitlines() if 'opreturn' in line.lower()), CALLS)

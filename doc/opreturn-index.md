@@ -5,7 +5,7 @@ read messages, token inscriptions and other data written into OP_RETURN outputs 
 explorers, the relay server of a messenger and indexers of layer-2 tokens read it through RPC calls. The FEXT tab of
 ferrite-qt-fext shows it.
 
-This document describes the index's options, its states, and the RPC calls that exist so far. The calls are marked
+This document describes the index's options, its states, and its RPC calls `getopreturninfo` and `listopreturns`. The calls are marked
 EXPERIMENTAL in this release: their shapes may change once their first users have tried them.
 
 ## Switching it on
@@ -91,17 +91,145 @@ ferrite-cli getopreturninfo
 Its only errors are those every call can get before it runs: -28 while the node starts, and -1 with the call's help
 when an argument is passed.
 
+## listopreturns
+
+```
+listopreturns "order" ( "cursor" count from_height to_height verbosity )
+```
+
+Returns the OP_RETURN outputs of the active chain from the index, a page at a time: order `"desc"` newest first, for
+pages that people read, and order `"asc"` oldest first, for following the chain. The witness commitment of each
+block's coinbase is never an output here; every other OP_RETURN output is, also an empty one, a non-standard one and
+one that burns coins.
+
+| # | Argument | Default | Accepted |
+|---|---|---|---|
+| 1 | `order` | required | `"asc"` or `"desc"`. There is no default, so that a client cannot turn round by mistake |
+| 2 | `cursor` | `""` | `""` or null for none; the `next` of an earlier answer of the same order; or a block hash, meaning that whole block is done |
+| 3 | `count` | 100 | 1 to 1000 outputs |
+| 4 | `from_height` | 0 | 0 to 2147483647: the lowest height to include |
+| 5 | `to_height` | the index's tip | 0 to 2147483647, not below `from_height`: the highest height to include; above the tip it is the tip |
+| 6 | `verbosity` | 1 | 0: neither data nor output script; 1: `data`; 2: `data` and `script` |
+
+`from_height` and `to_height` are not part of a cursor: they apply to each call. Numbers are JSON numbers without a
+fraction or an exponent; ferrite-cli sends them as such.
+
+### The answer
+
+```
+{
+  "tip": {"height": n, "hash": "hex"},        the newest block the index has recorded; omitted while it holds none
+  "range": {"from": n, "to": n},              the heights this answer dealt with; omitted when it dealt with none
+  "rows": [ ... ],                            the outputs, in the order asked for
+  "gaps": [ {"from": n, "to": n, "reason": "str"} ],   heights inside "range" whose outputs are not in the index
+  "waiting": {"reason": "str", "height": n},  present when the answer stopped before its heights were done
+  "more": true|false,                         true when it stopped at count, at the answer's size or at 100 gaps
+  "next": "hex"                               the cursor for the next call
+}
+```
+
+Each row holds `txid`, `vout`, `height`, `blockhash`, `blocktime` (as the miner set it), `blockindex` (the
+transaction's position in its block), `value` (the coins the output burns, normally 0), `script_size`, `data_size`,
+`flags` (any of `push_only`, `parse_error`, `empty`, `utf8`, `multi_push`, `number_push`, `over_83`), the
+transaction's `inputs`, `outputs`, `opreturns` and `vsize`, its `fee` (omitted when it is not known, and for a
+transaction that moves coins into MWEB, part of whose fee is paid there), `paid_by` (the coin its first input spends:
+`type` "script", "coinbase", "hogex", "pending" or "unavailable" (the block's undo data was pruned or could not be
+read), and for "script" the coin's `script` in hex and its `address` when it has one), and at verbosity 1 and 2 `data` (the bytes of every data push after OP_RETURN, joined; for
+a script that is not push-only, every byte after OP_RETURN), at verbosity 2 `script`. `paid_by` says which coins paid
+for a transaction, not who wrote its data.
+
+Every answer is true of the active chain at one moment, up to `tip`: the call reads with one snapshot of the index,
+and checks at its end that the index's tip block is on the active chain. If the chain changed while it read and the
+index has not followed yet, it waits for the index and reads once more, and then fails with -1 "The chain changed
+while reading, try again".
+
+### Pages for people: newest first
+
+Call with order `"desc"` and no cursor for the newest outputs, and with the `next` of an answer for the page below
+it. `next` is given while `more` is true; at the bottom of the heights it is omitted. A gap of any reason is listed
+in `gaps` and passed; below the index's floor the answer lists one `trimmed` gap and ends. A newest-first page does
+not learn of a reorganisation above its cursor: each row carries `blockhash`, and the answer carries `tip`.
+
+### Following the chain: oldest first
+
+A follower calls with order `"asc"`, no cursor and the `from_height` it wants, and then again and again with the same
+order and `from_height` and with the `next` of the answer before. It stores each answer's rows together with that
+`next`, in one transaction of its own database, keyed by (block hash, txid, vout). It calls again at once while
+`more` is true, a second later when the answer has `waiting`, and otherwise when it is woken: by the ZMQ topics
+`hashblock` or `sequence`, `-blocknotify`, or by polling `getopreturninfo` and comparing `sequence`.
+
+An oldest-first answer never passes a height the index will still read, and never returns an output whose
+transaction's coins are still being looked up: it stops before either, with `waiting` `{"reason": "pending",
+"height": ...}` and a `next` before it. So every row it returns is final, and nothing is skipped. It also says
+`waiting` pending when it reached the index's tip while the node already has the next block. Heights with the other
+reasons are listed in `gaps` and passed each time an answer passes them; some can be covered later (see "Gaps"), and
+a follower that wants their outputs keeps the ranges and reads them again with order `"desc"`, from a stored block
+hash above them as the cursor.
+
+A cursor names a block. When that block has left the active chain the call fails with -5 "Cursor block is not in the
+active chain", and never goes on silently on another branch. The follower then calls again with the block hash of
+its newest stored output as the cursor and, while that also gives -5, with the hash of the next older block it
+stored; a call that fails with -1, -20 or -28 is made again with the same hash. When a call succeeds, the follower
+deletes what it stored above that block and stores the answer, in one transaction. If no stored block is accepted, it
+deletes everything and starts again without a cursor. It never compares hashes itself between calls: a second
+reorganisation in between would go unnoticed. A transaction mined again in another block after a reorganisation is
+returned again, under the new block's hash; a service that must not act twice on a message compares txid and vout.
+
+When the node has not connected the cursor's block yet (it is starting, syncing or reindexing, or lost its newest
+blocks in a crash), the answer is an empty page with `waiting` `{"reason": "node_behind", "height": ...}` and the same
+cursor as `next`: the follower keeps its data and asks again later.
+
+With these rules, after every answer it has stored, a follower holds exactly the OP_RETURN outputs of the chain of
+its cursor's block from `from_height` up to that block, each once, but those of the heights it was told were gaps.
+This holds across new blocks, restarts of the node, `-reindex`, `-reindex-chainstate`, `-opreturnreindex`, an index
+still reading older blocks, and reorganisations. No time is promised.
+
+### Errors
+
+| Code | Message |
+|---|---|
+| -8 | order must be "asc" or "desc" |
+| -8 | cursor is not valid |
+| -8 | order does not match the cursor |
+| -8 | count must be a whole number from 1 to 1000 |
+| -8 | from_height and to_height must be whole numbers from 0 to 2147483647, and from_height must not be above to_height |
+| -8 | verbosity must be 0, 1 or 2 |
+| -5 | Cursor block is not in the active chain |
+| -1 | The OP_RETURN index is off (ferrite-qt-fext, whose tab can switch it off) |
+| -1 | The OP_RETURN index is starting, try again (ferrite-qt-fext) |
+| -1 | The OP_RETURN index has failed, see getopreturninfo |
+| -1 | The chain changed while reading, try again |
+| -20 | The OP_RETURN index could not be read |
+
+The index's state is checked first, then the arguments in their order.
+
+### Limits and costs
+
+An answer holds at most `count` outputs and 1048576 bytes of scripts, counted before hex: the paying script of
+each output (`paid_by.script`), at verbosity 1 and 2 its whole output script, which is read to find the data (a
+script can be much longer than its data), and at verbosity 2 its data once more. It holds at least one output: its
+first output is returned whole whatever its size, so one output near the block size adds about 2 MB of hex. It lists at most 100 gaps. It waits at most 2 seconds in all for the
+index; reading from disk is bounded in bytes, not in time. It reads the outputs it returns in ranges of at most 64,
+the rest of the range it ends in (at most 63 outputs), and for a range that begins inside a transaction that
+transaction's first output; and the scripts only of the outputs it returns. It takes the node's main lock only for
+short lookups in the block index, never while it reads the index.
+
 ## Rules for clients
 
 - **Later releases may add fields and values.** Ignore result fields you do not know, and read a value you do not
-  know as the cautious case: an unknown gap reason as "these outputs are not in the index", an unknown state as one
-  in which the index does not answer.
+  know as the cautious case: an unknown `waiting` reason as "ask again later", an unknown gap reason as "these outputs
+  are not in the index", an unknown `paid_by` type as "no script known", an unknown flag as absent, an unknown state
+  as one in which the index does not answer.
 - **Error messages are constants.** The calls check their own arguments, and no answer or error of theirs repeats
   what the caller sent. Match on the code and the exact message.
 - **A service account.** A user restricted with `-rpcwhitelist` may call only the methods its list names; new calls
   are on nobody's list until an operator adds them. Give each service that reads the index a user of its own
   (`-rpcauth`) whose list names the calls it needs, for example
-  `rpcwhitelist=explorer:getopreturninfo,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+- **Bytes written by others.** Data and scripts are returned in hex only, because anyone can write them and they need
+  not be text. Decode `data` as text only when its flags include `utf8`, with a strict UTF-8 decoder, and treat the
+  result as untrusted text: never as HTML, a link, a command or a payment request; replace control, direction and
+  invisible characters with a visible mark; and bound how much of it you show.
 - **What a client must never take from a visitor.** The node's RPC server repeats an unknown parameter name in its
   error message, returns the request's `id` in its answer and writes method names to its log. Use positional
   parameters and ids of your own, and never let a visitor choose a method or a parameter name.
