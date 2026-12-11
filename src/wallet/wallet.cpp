@@ -1374,14 +1374,44 @@ void CWallet::blockConnected(const CBlock& block, int height)
     }
 
     if (!block.mweb_block.IsNull()) {
+        // The wallet transactions that this block holds, found by their kernels.
+        std::set<uint256> txs_in_block;
+        for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
+            const CWalletTx* wtx = FindWalletTxByKernelId(kernel.GetKernelID());
+            if (wtx != nullptr) {
+                txs_in_block.insert(wtx->GetHash());
+            }
+        }
+
         mw::Coin coin;
         for (const mw::Hash& spent_id : block.mweb_block.GetSpentIDs()) {
-            if (GetCoin(spent_id, coin) && coin.IsMine() && !IsSpent(spent_id)) {
-                AddToWallet(
-                    MakeTransactionRef(),
-                    boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
-                    {CWalletTx::Status::CONFIRMED, height, block_hash, 0}
-                );
+            if (GetCoin(spent_id, coin) && coin.IsMine()) {
+                // The rule of a rescan (ScanForWalletTransactions()): a wallet transaction that the block holds is
+                // confirmed by its kernel below, and an entry that records this spend already is confirmed here.
+                // Without either, record the spend and mark every wallet transaction that spends the coin, and its
+                // descendants, as conflicted with this block.
+                const CWalletTx* spend = FindMWEBSpendInBlock(spent_id, txs_in_block);
+                if (spend == nullptr) {
+                    const auto range = mapTxSpends.equal_range(spent_id);
+                    for (auto it = range.first; it != range.second; ++it) {
+                        if (mapWallet.count(it->second) == 0) {
+                            continue;
+                        }
+                        WalletLogPrintf("MWEB output %s, spent in block %s, conflicts with wallet transaction %s\n", spent_id.ToHex(), block_hash.ToString(), it->second.ToString());
+                        MarkConflicted(block_hash, height, it->second);
+                    }
+                    AddToWallet(
+                        MakeTransactionRef(),
+                        boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
+                        {CWalletTx::Status::CONFIRMED, height, block_hash, 0}
+                    );
+                } else if (spend->IsPartialMWEB()) {
+                    SyncTransaction(
+                        spend->tx,
+                        spend->mweb_wtx_info,
+                        {CWalletTx::Status::CONFIRMED, height, block_hash, spend->m_confirm.nIndex}
+                    );
+                }
 
                 // The coin no longer counts in the balances of the entry that received it.
                 CWalletTx* prev = FindPrevTx(spent_id);
