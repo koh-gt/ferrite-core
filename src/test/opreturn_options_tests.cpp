@@ -31,7 +31,7 @@ namespace {
 constexpr uint64_t MIB{1024 * 1024};
 
 //! The options, in the order they are read.
-const std::vector<Option> OPTIONS{Option::MAX_SIZE, Option::INDEX, Option::REINDEX};
+const std::vector<Option> OPTIONS{Option::MAX_SIZE, Option::INDEX, Option::REINDEX, Option::MEMPOOL};
 
 std::string Set(const char* name, const std::string& value) { return std::string(name) + "=" + value; }
 std::string Set(Option option, const std::string& value) { return Set(OptionName(option), value); }
@@ -129,11 +129,12 @@ NodeFacts Pruned(uint64_t target_bytes)
     return facts;
 }
 
-StoredChoices Stored(Optional<bool> record, Optional<int64_t> max_size_mib = nullopt)
+StoredChoices Stored(Optional<bool> record, Optional<int64_t> max_size_mib = nullopt, Optional<bool> mempool = nullopt)
 {
     StoredChoices stored;
     stored.record = record;
     stored.max_size_mib = max_size_mib;
+    stored.mempool = mempool;
     return stored;
 }
 
@@ -211,12 +212,16 @@ BOOST_AUTO_TEST_CASE(names)
     BOOST_CHECK_EQUAL(std::string(OptionAlias(Option::INDEX)), "-fextindex");
     BOOST_CHECK_EQUAL(std::string(OptionAlias(Option::MAX_SIZE)), "-fextmaxsize");
     BOOST_CHECK_EQUAL(std::string(OptionAlias(Option::REINDEX)), "-fextreindex");
+    BOOST_CHECK_EQUAL(std::string(OptionName(Option::MEMPOOL)), "-opreturnmempool");
+    BOOST_CHECK_EQUAL(std::string(OptionAlias(Option::MEMPOOL)), "-fextmempool");
     BOOST_CHECK_EQUAL(std::string(INDEX_DIR_NAME), "opreturn");
     BOOST_CHECK_EQUAL(std::string(LOG_PREFIX), "OP_RETURN index:");
     BOOST_CHECK_EQUAL(std::string(RECORD_NOUN), "the OP_RETURN index");
-    // The thread's name, after the tree's "b-", fits the 15 characters Linux keeps.
+    // The threads' names, after the tree's "b-", fit the 15 characters Linux keeps.
     BOOST_CHECK_EQUAL(std::string(WORKER_THREAD_NAME), "opret-worker");
     BOOST_CHECK_LE(std::strlen(WORKER_THREAD_NAME) + 2, 15U);
+    BOOST_CHECK_EQUAL(std::string(MEMPOOL_THREAD_NAME), "opret-mempool");
+    BOOST_CHECK_LE(std::strlen(MEMPOOL_THREAD_NAME) + 2, 15U);
 }
 
 BOOST_AUTO_TEST_CASE(record_node_programs)
@@ -392,11 +397,71 @@ BOOST_AUTO_TEST_CASE(reindex)
     }
 }
 
+BOOST_AUTO_TEST_CASE(mempool_node_programs)
+{
+    // In ferrited and ferrite-qt the list of unconfirmed outputs is kept exactly while the record is kept, unless
+    // -opreturnmempool (or -fextmempool) is 0; set while the record is off it is ignored, with a line. A stored
+    // choice is not read.
+    for (const NodeFacts& facts : {NodeFacts{}, WithoutWallet()}) {
+        BOOST_CHECK(!Resolve({}, false, facts).options.mempool);
+        BOOST_CHECK(Resolve({Set(Option::INDEX, "1")}, false, facts).options.mempool);
+        BOOST_CHECK(Resolve({Set(Option::INDEX, "1")}, false, facts, Stored(nullopt, nullopt, false)).options.mempool);
+        for (const char* name : {OptionName(Option::MEMPOOL), OptionAlias(Option::MEMPOOL)}) {
+            BOOST_CHECK(!Resolve({Set(Option::INDEX, "1"), Set(name, "0")}, false, facts).options.mempool);
+            BOOST_CHECK(!Resolve({Set(Option::INDEX, "1"), Negated(name)}, false, facts).options.mempool);
+            BOOST_CHECK(Resolve({Set(Option::INDEX, "1"), Set(name, "1")}, false, facts).options.mempool);
+            const Result off = Resolve({Set(name, "1")}, false, facts);
+            BOOST_CHECK(off.ok && !off.options.mempool && Ignored(off, Option::MEMPOOL));
+            BOOST_CHECK_EQUAL(off.options.explicit_options, EXPLICIT_MEMPOOL);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mempool_gui_host)
+{
+    // The table of the list's start value in ferrite-qt-fext, under either name of the option. With a wallet the tab
+    // shows the list, also while the record is off: the option if it is set, else the stored choice, else on. Without
+    // one (no tab), as in the other programs: on only while the record is on, unless the option is 0.
+    struct Row {
+        const char* record; // value of -opreturnindex, or null
+        const char* option; // value of the list's option, or null
+        bool disable_wallet;
+        Optional<bool> stored;
+        bool mempool;
+        bool ignored; // the line that the option is ignored
+    };
+    for (const char* name : {OptionName(Option::MEMPOOL), OptionAlias(Option::MEMPOOL)}) {
+        for (const Row& row : std::vector<Row>{
+                 {nullptr, nullptr, false, nullopt, true, false}, {nullptr, nullptr, false, false, false, false},
+                 {nullptr, "1", false, false, true, false}, {nullptr, "0", false, true, false, false},
+                 {"0", nullptr, false, nullopt, true, false}, {"0", nullptr, false, true, true, false},
+                 {"0", "1", false, false, true, false}, {"0", "0", false, nullopt, false, false},
+                 {nullptr, nullptr, true, true, false, false}, {"1", nullptr, true, false, true, false},
+                 {"1", "0", true, nullopt, false, false}, {"0", "1", true, nullopt, false, true},
+                 {nullptr, "1", true, nullopt, false, true}}) {
+            std::vector<std::string> command_line;
+            if (row.record) command_line.push_back(Set(Option::INDEX, row.record));
+            if (row.option) command_line.push_back(Set(name, row.option));
+            NodeFacts facts;
+            facts.disable_wallet = row.disable_wallet;
+            const Result r = Resolve(command_line, true, facts, Stored(nullopt, nullopt, row.stored));
+            const std::string what = strprintf("%s=%s %s=%s %s stored %s", OptionName(Option::INDEX), row.record ? row.record : "-",
+                                               name, row.option ? row.option : "-", row.disable_wallet ? "-disablewallet" : "",
+                                               row.stored ? (*row.stored ? "on" : "off") : "-");
+            BOOST_CHECK_MESSAGE(r.ok, what);
+            BOOST_CHECK_MESSAGE(r.options.mempool == row.mempool, what);
+            BOOST_CHECK_MESSAGE(Ignored(r, Option::MEMPOOL) == row.ignored, what);
+            BOOST_CHECK_MESSAGE(bool(r.options.explicit_options & EXPLICIT_MEMPOOL) == (row.option != nullptr), what);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(explicit_bits)
 {
     BOOST_CHECK_EQUAL(EXPLICIT_RECORD, 1 << uint8_t(Option::INDEX));
     BOOST_CHECK_EQUAL(EXPLICIT_MAXSIZE, 1 << uint8_t(Option::MAX_SIZE));
     BOOST_CHECK_EQUAL(EXPLICIT_REINDEX, 1 << uint8_t(Option::REINDEX));
+    BOOST_CHECK_EQUAL(EXPLICIT_MEMPOOL, 1 << uint8_t(Option::MEMPOOL));
     BOOST_CHECK_EQUAL(Resolve({}, true).options.explicit_options, 0);
     // Either name sets the bit, also to the value 0 or negated.
     for (const Setter set : SETTERS) {
@@ -425,6 +490,7 @@ BOOST_AUTO_TEST_CASE(both_names_every_place)
     const std::map<Option, std::vector<Pair>> pairs{
         {Option::INDEX, {{"1", "1", true}, {"1", "0", false}, {"1", "no", false}, {"0", "no", true}, {"no", "no", true}}},
         {Option::REINDEX, {{"1", "1", true}, {"1", "0", false}, {"no", "1", false}, {"0", "no", true}}},
+        {Option::MEMPOOL, {{"1", "1", true}, {"0", "1", false}, {"1", "no", false}, {"no", "0", true}}},
         {Option::MAX_SIZE, {{"200", "200", true}, {"200", "300", false}, {"100", "+100", true}, {"0", "no", true}, {"no", "200", false}}},
     };
     // What a value means: a switch's, or the size limit in MiB.
@@ -458,6 +524,7 @@ BOOST_AUTO_TEST_CASE(both_names_every_place)
                     const int value = meaning(pair.first);
                     if (option == Option::INDEX) BOOST_CHECK_MESSAGE(r.options.record == (value != 0), what);
                     if (option == Option::REINDEX) BOOST_CHECK_MESSAGE(r.options.reindex == (value != 0), what);
+                    if (option == Option::MEMPOOL) BOOST_CHECK_MESSAGE(r.options.mempool == (value != 0), what);
                     if (option == Option::MAX_SIZE) BOOST_CHECK_MESSAGE(r.options.max_size_bytes == uint64_t(value) * MIB, what);
                 }
             }

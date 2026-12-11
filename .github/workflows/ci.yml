@@ -165,9 +165,11 @@ jobs:
       - name: Help of the two GUI programs
         # Both programs list the options of the OP_RETURN index, each once, and name their second names only in the
         # texts of the first. ferrite-qt prints them exactly as contrib/devtools/fext-help-lines.txt holds them (as
-        # ferrited does). ferrite-qt-fext prints the help of ferrite-qt with its own name in the usage line and with
-        # the default of -opreturnindex that it has as the index's GUI host: with those two put back, and each
-        # option's text on one line, the two are the same, so no other line differs.
+        # ferrited does). ferrite-qt-fext prints the help of ferrite-qt with its own name in the usage line, with
+        # the default of -opreturnindex that it has as the index's GUI host, and with the sentence of
+        # -opreturnmempool that is true there (its tab keeps the list of unconfirmed outputs also while the index is
+        # off): with those three put back, and each option's text on one line, the two are the same, so no other line
+        # differs.
         env:
           QT_QPA_PLATFORM: minimal
         run: |
@@ -176,7 +178,7 @@ jobs:
           grep -x 'Usage:  ferrite-qt \[command-line options\] *' ferrite-qt.help
           grep -x 'Usage:  ferrite-qt-fext \[command-line options\] *' ferrite-qt-fext.help
           for help in ferrite-qt.help ferrite-qt-fext.help; do
-            for option in -opreturnindex '-opreturnmaxsize=<n>' -opreturnreindex; do
+            for option in -opreturnindex '-opreturnmaxsize=<n>' -opreturnmempool -opreturnreindex; do
               test "$(grep -c -x -F -e "  $option" "$help")" = 1
             done
             test "$(grep -c -E '^  -fext' "$help")" = 0
@@ -200,9 +202,12 @@ jobs:
           plain, fext = paragraphs(plain_text), paragraphs(fext_text)
           expected = [p.replace('Usage:  ferrite-qt ', 'Usage:  ferrite-qt-fext ') if p.startswith('Usage:') else
                       p.replace('(default: 0).', '(default: 1; 0 with -disablewallet).') if p.startswith('  -opreturnindex ') else
+                      p.replace('. It has an effect only while the OP_RETURN index is kept (default: 1).',
+                                ', also while the OP_RETURN index is off; with -disablewallet only while it is kept (default: 1).')
+                      if p.startswith('  -opreturnmempool ') else
                       p for p in plain]
-          if fext != expected or sum(e != p for e, p in zip(expected, plain)) != 2:
-              sys.exit('the help of ferrite-qt-fext differs from the help of ferrite-qt in more than its usage line and its default')
+          if fext != expected or sum(e != p for e, p in zip(expected, plain)) != 3:
+              sys.exit('the help of ferrite-qt-fext differs from the help of ferrite-qt in more than its usage line, its default and its list sentence')
           EOF
 
       - name: Lints of the OP_RETURN record and the FEXT GUI

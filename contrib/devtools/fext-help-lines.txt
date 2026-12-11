@@ -10,6 +10,12 @@
        the larger of the prune target and 1024, and 1024 with manual
        pruning; otherwise 0). -fextmaxsize is another name for it
 
+  -opreturnmempool
+       Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory,
+       for the FEXT tab of ferrite-qt-fext. It has an effect only while
+       the OP_RETURN index is kept (default: 1). -fextmempool is another
+       name for it
+
   -opreturnreindex
        Delete the OP_RETURN index at start and build it again from the blocks
        on disk. On a pruned node the outputs of deleted blocks are lost

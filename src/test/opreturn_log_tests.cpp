@@ -79,10 +79,10 @@ BOOST_AUTO_TEST_CASE(formats_fixed)
 
 BOOST_AUTO_TEST_CASE(arguments_from_tables)
 {
-    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX}) {
+    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX, Option::MEMPOOL}) {
         BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::OPTION, int64_t(option)), OptionName(option));
     }
-    BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::OPTION, int64_t(Option::REINDEX) + 1), "?");
+    BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::OPTION, int64_t(Option::MEMPOOL) + 1), "?");
     BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::OPTION, -1), "?");
     BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::INTEGER, 0), "0");
     BOOST_CHECK_EQUAL(FormatLogArgument(LogArg::INTEGER, -5), "-5");
@@ -126,6 +126,15 @@ BOOST_AUTO_TEST_CASE(arguments_from_tables)
                                  LogEvent::STALE_ERASED, LogEvent::UNDO_UNREADABLE, LogEvent::UNREADABLE_FULL, LogEvent::GAPS_RESET}) {
         BOOST_CHECK(!GetLogEventFormat(event).bench);
     }
+    // The list of unconfirmed outputs: its switches always, its state at each snapshot only with -debug=bench.
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::MEMPOOL_ON, 12, 3, 1),
+                      strprintf("%s the list of unconfirmed outputs is on: it took 12 transactions of the mempool, 3 more wait for room, and 1 did not fit", LOG_PREFIX));
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::MEMPOOL_OFF), strprintf("%s the list of unconfirmed outputs is off", LOG_PREFIX));
+    BOOST_CHECK_EQUAL(FormatLogLine(LogEvent::MEMPOOL_LIST, 5, 6, 7),
+                      strprintf("%s unconfirmed outputs: 5 transactions, 6 outputs, 7 transactions not kept", LOG_PREFIX));
+    BOOST_CHECK(!GetLogEventFormat(LogEvent::MEMPOOL_ON).bench);
+    BOOST_CHECK(!GetLogEventFormat(LogEvent::MEMPOOL_OFF).bench);
+    BOOST_CHECK(GetLogEventFormat(LogEvent::MEMPOOL_LIST).bench);
 }
 
 BOOST_AUTO_TEST_CASE(no_input_in_log)

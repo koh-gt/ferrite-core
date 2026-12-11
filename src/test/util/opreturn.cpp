@@ -15,6 +15,7 @@
 #include <uint256.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <future>
 #include <iostream>
@@ -160,6 +161,14 @@ std::vector<std::string> LogLines::Containing(const std::string& text) const
 
 namespace {
 
+//! The first_seen the fake gives a new entry that has none: a fixed time (2026-01-01) plus its sequence number, so
+//! that tests are deterministic and later entries are seen later.
+constexpr int64_t FIRST_SEEN_BASE{1767225600};
+
+//! An odd constant: epoch n is n times it, so epochs are never 0, never repeat and do not grow with n, as a reader
+//! must not assume they do.
+constexpr uint64_t EPOCH_STEP{0x9e3779b97f4a7c15};
+
 /**
  * The view a read with these limits gives, as Record::ReadTransaction cuts it: the script of each row is cut to
  * max_row_script bytes; the scripts of spent coins longer than SPENT_SCRIPT_INLINE_SIZE are given in input order
@@ -192,7 +201,7 @@ TxView CutView(TxView view, size_t max_row_script, size_t max_spent_script)
     return view;
 }
 
-//! Calls `fn` and drops what it throws, as the record does with a listener.
+//! Calls `fn` and drops what it throws, as the record does with a listener and with `done`.
 template <typename Fn>
 void CallDroppingExceptions(const Fn& fn)
 {
@@ -206,10 +215,12 @@ void CallDroppingExceptions(const Fn& fn)
 
 struct FakeRecord::ListenerSet {
     Mutex mutex;
+    //! Ids are shared by both kinds, so that an id names one listener.
     uint64_t next_id GUARDED_BY(mutex){0};
     std::map<uint64_t, std::function<void(const RecordChange&)>> changed GUARDED_BY(mutex);
+    std::map<uint64_t, std::function<void()>> mempool_changed GUARDED_BY(mutex);
 
-    bool Registered(uint64_t id) EXCLUSIVE_LOCKS_REQUIRED(mutex) { return changed.count(id); }
+    bool Registered(uint64_t id) EXCLUSIVE_LOCKS_REQUIRED(mutex) { return changed.count(id) || mempool_changed.count(id); }
 };
 
 bool FakeRecord::StillRegistered(const std::weak_ptr<ListenerSet>& weak, uint64_t id)
@@ -219,6 +230,14 @@ bool FakeRecord::StillRegistered(const std::weak_ptr<ListenerSet>& weak, uint64_
     LOCK(listeners->mutex);
     return listeners->Registered(id);
 }
+
+struct FakeRecord::TxRequest {
+    uint256 txid;
+    size_t max_row_script{0};
+    size_t max_spent_script{0};
+    std::function<void(bool, TxView)> done;
+    std::atomic<bool> withdrawn{false};
+};
 
 FakeRecord::FakeRecord() : m_listeners(std::make_shared<ListenerSet>())
 {
@@ -440,13 +459,25 @@ void FakeRecord::Notify(RecordChange change)
 size_t FakeRecord::Listeners() const
 {
     LOCK(m_listeners->mutex);
-    return m_listeners->changed.size();
+    return m_listeners->changed.size() + m_listeners->mempool_changed.size();
 }
 
 void FakeRecord::BeforeCalls(std::function<void()> hook)
 {
     LOCK(m_mutex);
     m_before_calls = std::move(hook);
+}
+
+std::vector<FakeRecord::Call> FakeRecord::MempoolListenerCalls()
+{
+    std::vector<Call> calls;
+    LOCK(m_listeners->mutex);
+    const std::weak_ptr<ListenerSet> weak = m_listeners;
+    for (const auto& listener : m_listeners->mempool_changed) {
+        const uint64_t id = listener.first;
+        calls.push_back(Call{[weak, id] { return StillRegistered(weak, id); }, listener.second});
+    }
+    return calls;
 }
 
 void FakeRecord::MakeCalls(const char* member, std::vector<Call> calls)
@@ -477,6 +508,170 @@ void FakeRecord::MakeCalls(const char* member, std::vector<Call> calls)
         std::abort();
     }
     caller.join();
+}
+
+void FakeRecord::SetMempool(bool on)
+{
+    {
+        LOCK(m_mutex);
+        // A switch to the state the list is in changes nothing, as with the record's switch.
+        if (on == m_mempool_on) return;
+        m_mempool_on = on;
+        m_entries.clear();
+        m_list_removals.clear();
+        m_sequence = 0;
+        m_forgotten_up_to = 0;
+        m_dropped = 0;
+        if (on) {
+            m_epoch = ++m_epochs * EPOCH_STEP;
+            m_mempool_snapshot = MakeMempoolSnapshot();
+        } else {
+            m_mempool_snapshot = nullptr;
+        }
+    }
+    MakeCalls("SetMempool", MempoolListenerCalls());
+}
+
+void FakeRecord::PutUnconfirmed(MempoolEntry entry)
+{
+    if (entry.outputs.empty()) throw std::invalid_argument("FakeRecord::PutUnconfirmed: an entry has an output");
+    if (entry.confirming && (entry.confirming_height < 0 || entry.confirming_hash.IsNull())) {
+        throw std::invalid_argument("FakeRecord::PutUnconfirmed: a confirming entry names its block");
+    }
+    for (const MempoolOutput& output : entry.outputs) {
+        if (output.script_prefix.size() > SCRIPT_HEAD_SIZE) {
+            throw std::invalid_argument("FakeRecord::PutUnconfirmed: a script head is at most SCRIPT_HEAD_SIZE bytes");
+        }
+    }
+    if (!entry.confirming) {
+        entry.confirming_height = -1;
+        entry.confirming_hash.SetNull();
+    }
+    entry.tx.block_time = 0;
+    LOCK(m_mutex);
+    if (!m_mempool_on) throw std::logic_error("FakeRecord::PutUnconfirmed: the list is off");
+    const auto same = std::find_if(m_entries.begin(), m_entries.end(),
+                                   [&](const std::shared_ptr<const MempoolEntry>& e) { return e->tx.txid == entry.tx.txid; });
+    if (same == m_entries.end() && m_entries.size() >= MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN) {
+        throw std::logic_error("FakeRecord::PutUnconfirmed: the list holds MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN entries");
+    }
+    entry.sequence = ++m_sequence;
+    entry.own = std::find(m_own.begin(), m_own.end(), entry.tx.txid) != m_own.end();
+    if (same != m_entries.end()) {
+        // A new entry for the same transaction: it keeps its place in the list, and the earlier first_seen of the
+        // two (the list's look-up can learn that the mempool took the transaction before the list first saw it).
+        entry.first_seen = entry.first_seen == 0 ? (*same)->first_seen : std::min(entry.first_seen, (*same)->first_seen);
+        *same = std::make_shared<const MempoolEntry>(std::move(entry));
+    } else {
+        if (entry.first_seen == 0) entry.first_seen = FIRST_SEEN_BASE + int64_t(entry.sequence);
+        m_entries.push_back(std::make_shared<const MempoolEntry>(std::move(entry)));
+    }
+}
+
+void FakeRecord::RemoveUnconfirmed(const uint256& txid, MempoolRemovalReason reason, const uint256& block_hash)
+{
+    const bool in_block = reason == MempoolRemovalReason::CONFIRMED || reason == MempoolRemovalReason::MINED;
+    if (in_block == block_hash.IsNull()) {
+        throw std::invalid_argument("FakeRecord::RemoveUnconfirmed: a block hash goes with CONFIRMED and MINED only");
+    }
+    LOCK(m_mutex);
+    if (!m_mempool_on) throw std::logic_error("FakeRecord::RemoveUnconfirmed: the list is off");
+    const auto it = std::find_if(m_entries.begin(), m_entries.end(),
+                                 [&](const std::shared_ptr<const MempoolEntry>& e) { return e->tx.txid == txid; });
+    if (it == m_entries.end()) throw std::invalid_argument("FakeRecord::RemoveUnconfirmed: not in the list");
+    // A block holds a confirming transaction, so the mempool no longer does: it can only be confirmed, mined, or
+    // chosen to leave a full list.
+    if ((*it)->confirming && reason != MempoolRemovalReason::CONFIRMED && reason != MempoolRemovalReason::MINED &&
+        reason != MempoolRemovalReason::FULL) {
+        throw std::invalid_argument("FakeRecord::RemoveUnconfirmed: a confirming entry leaves as CONFIRMED, MINED or FULL");
+    }
+    // The hand-over on a block: the list lets a transaction go as CONFIRMED only once the record's snapshot shows
+    // its rows in that block, and as MINED only while it does not. This is checked when the removal is made, not
+    // when it is published: between the two the record may still take the block out, or write it, as it can
+    // between the list's decision and its snapshot.
+    const bool shown = ShowsInBlock(txid, block_hash);
+    if (reason == MempoolRemovalReason::CONFIRMED && !shown) {
+        throw std::logic_error("FakeRecord::RemoveUnconfirmed: CONFIRMED before the snapshot shows the block's rows");
+    }
+    if (reason == MempoolRemovalReason::MINED && shown) {
+        throw std::logic_error("FakeRecord::RemoveUnconfirmed: MINED while the snapshot shows the block's rows");
+    }
+    m_entries.erase(it);
+    m_list_removals.push_back(MempoolRemoval{++m_sequence, txid, reason, block_hash});
+}
+
+void FakeRecord::ForgetRemovals(uint64_t up_to)
+{
+    LOCK(m_mutex);
+    if (!m_mempool_on) throw std::logic_error("FakeRecord::ForgetRemovals: the list is off");
+    if (up_to > m_sequence) throw std::invalid_argument("FakeRecord::ForgetRemovals: beyond the last change");
+    m_list_removals.erase(std::remove_if(m_list_removals.begin(), m_list_removals.end(),
+                                         [&](const MempoolRemoval& r) { return r.sequence <= up_to; }),
+                          m_list_removals.end());
+    m_forgotten_up_to = std::max(m_forgotten_up_to, up_to);
+}
+
+void FakeRecord::SetDropped(uint64_t dropped)
+{
+    LOCK(m_mutex);
+    if (!m_mempool_on) throw std::logic_error("FakeRecord::SetDropped: the list is off");
+    m_dropped = dropped;
+}
+
+void FakeRecord::PublishMempool()
+{
+    {
+        LOCK(m_mutex);
+        if (!m_mempool_on) throw std::logic_error("FakeRecord::PublishMempool: the list is off");
+        if (m_list_removals.size() > MEMPOOL_REMOVALS_KEPT) {
+            throw std::logic_error("FakeRecord::PublishMempool: more than MEMPOOL_REMOVALS_KEPT removals");
+        }
+        m_mempool_snapshot = MakeMempoolSnapshot();
+    }
+    MakeCalls("PublishMempool", MempoolListenerCalls());
+}
+
+void FakeRecord::SetMempoolTransaction(const uint256& txid, const TxView& view)
+{
+    LOCK(m_mutex);
+    m_mempool_txs[txid] = view;
+}
+
+size_t FakeRecord::AnswerRequests()
+{
+    std::vector<std::shared_ptr<TxRequest>> waiting;
+    WITH_LOCK(m_mutex, waiting.swap(m_tx_requests));
+    std::vector<Call> calls;
+    auto answered = std::make_shared<size_t>(0);
+    for (std::shared_ptr<TxRequest>& request : waiting) {
+        // A request withdrawn before its turn is dropped; its look-up is not made.
+        if (request->withdrawn) continue;
+        bool found = false;
+        TxView view;
+        {
+            LOCK(m_mutex);
+            const auto it = m_mempool_txs.find(request->txid);
+            found = m_mempool_on && m_state != State::STOPPED && it != m_mempool_txs.end();
+            if (found) {
+                view = CutView(it->second, request->max_row_script, request->max_spent_script);
+                view.key = TxKey{-1, 0};
+                view.block_hash.SetNull();
+                view.block_time = 0;
+                for (const TxInView& in : view.vin) {
+                    if (in.spent_state == SpentState::UNAVAILABLE) view.fee = -1;
+                }
+            }
+        }
+        // Withdrawn during the look-up (or by an earlier answer): `done` is not called.
+        calls.push_back(Call{[request] { return !request->withdrawn; },
+                             [request, found, view, answered] {
+                                 ++*answered;
+                                 request->done(found, view);
+                             }});
+        request.reset();
+    }
+    MakeCalls("AnswerRequests", std::move(calls));
+    return *answered;
 }
 
 VisibilityRef FakeRecord::Use(const VisibilityRef& given)
@@ -574,13 +769,39 @@ void FakeRecord::List(Request request)
     case Kind::RECORD_ENABLED:
         request.ignored = !m_status.node_known || stopped || m_state == State::FAILED;
         break;
+    case Kind::MEMPOOL_ENABLED:
     case Kind::REBUILD:
         request.ignored = !m_status.node_known || stopped;
         break;
-    case Kind::MAX_SIZE: // setMaxSize sets `ignored` itself, from what it returns
+    case Kind::MAX_SIZE:   // setMaxSize sets `ignored` itself, from what it returns
+    case Kind::MARK_OWN: // remembered in every state
         break;
     }
     m_requests.push_back(request);
+}
+
+bool FakeRecord::ShowsInBlock(const uint256& txid, const uint256& block_hash) const
+{
+    for (const auto& row : m_rows) {
+        const int32_t height = row.first.height;
+        if (row.second.row.tx.txid == txid && m_visibility->IsVisible(height) && BlockAt(height).hash == block_hash) {
+            return true;
+        }
+    }
+    return false;
+}
+
+MempoolSnapshotRef FakeRecord::MakeMempoolSnapshot() const
+{
+    auto snapshot = std::make_shared<MempoolSnapshot>();
+    snapshot->entries = m_entries;
+    snapshot->removals = std::make_shared<const std::vector<MempoolRemoval>>(m_list_removals);
+    snapshot->epoch = m_epoch;
+    snapshot->sequence = m_sequence;
+    snapshot->forgotten_up_to = m_forgotten_up_to;
+    snapshot->dropped = m_dropped;
+    for (const std::shared_ptr<const MempoolEntry>& entry : m_entries) snapshot->outputs += entry->outputs.size();
+    return snapshot;
 }
 
 RecordStatus FakeRecord::getStatus()
@@ -826,6 +1047,41 @@ bool FakeRecord::waitForTip(int)
     return false;
 }
 
+MempoolSnapshotRef FakeRecord::getMempoolSnapshot()
+{
+    LOCK(m_mutex);
+    return m_mempool_snapshot;
+}
+
+std::unique_ptr<interfaces::Handler> FakeRecord::requestMempoolTransaction(
+    const uint256& txid, size_t max_row_script, size_t max_spent_script,
+    std::function<void(bool found, TxView view)> done)
+{
+    auto request = std::make_shared<TxRequest>();
+    request->txid = txid;
+    request->max_row_script = max_row_script;
+    request->max_spent_script = max_spent_script;
+    request->done = std::move(done);
+    WITH_LOCK(m_mutex, m_tx_requests.push_back(request));
+    const std::weak_ptr<TxRequest> weak = request;
+    return interfaces::MakeHandler(std::function<void()>{[weak] {
+        if (const std::shared_ptr<TxRequest> held = weak.lock()) held->withdrawn = true;
+    }});
+}
+
+void FakeRecord::markOwn(const uint256& txid)
+{
+    LOCK(m_mutex);
+    Request request;
+    request.kind = Request::Kind::MARK_OWN;
+    request.txid = txid;
+    List(request);
+    // The last MEMPOOL_MAX_OWN txids named: one named again counts as named last.
+    m_own.erase(std::remove(m_own.begin(), m_own.end(), txid), m_own.end());
+    m_own.push_back(txid);
+    if (m_own.size() > MEMPOOL_MAX_OWN) m_own.pop_front();
+}
+
 void FakeRecord::setStartOptions(const Options& options)
 {
     LOCK(m_mutex);
@@ -840,6 +1096,15 @@ void FakeRecord::setRecordEnabled(bool enabled)
     LOCK(m_mutex);
     Request request;
     request.kind = Request::Kind::RECORD_ENABLED;
+    request.enabled = enabled;
+    List(request);
+}
+
+void FakeRecord::setMempoolEnabled(bool enabled)
+{
+    LOCK(m_mutex);
+    Request request;
+    request.kind = Request::Kind::MEMPOOL_ENABLED;
     request.enabled = enabled;
     List(request);
 }
@@ -886,6 +1151,23 @@ std::unique_ptr<interfaces::Handler> FakeRecord::handleChanged(std::function<voi
         if (const std::shared_ptr<ListenerSet> listeners = weak.lock()) {
             LOCK(listeners->mutex);
             listeners->changed.erase(id);
+        }
+    }});
+}
+
+std::unique_ptr<interfaces::Handler> FakeRecord::handleMempoolChanged(std::function<void()> fn)
+{
+    uint64_t id;
+    {
+        LOCK(m_listeners->mutex);
+        id = m_listeners->next_id++;
+        m_listeners->mempool_changed.emplace(id, std::move(fn));
+    }
+    const std::weak_ptr<ListenerSet> weak = m_listeners;
+    return interfaces::MakeHandler(std::function<void()>{[weak, id] {
+        if (const std::shared_ptr<ListenerSet> listeners = weak.lock()) {
+            LOCK(listeners->mutex);
+            listeners->mempool_changed.erase(id);
         }
     }});
 }

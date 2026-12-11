@@ -82,6 +82,14 @@ std::string HelpText(Option option)
         return strprintf("Delete %s at start and build it again from the blocks on disk. On a pruned node the outputs "
                          "of deleted blocks are lost (default: 0)",
                          RECORD_NOUN);
+    case Option::MEMPOOL:
+        // Each program prints what is true in it: the GUI host's tab keeps the list also while the index is off
+        // (it then shows unconfirmed messages only), but not without a wallet, where it shows no tab; in the other
+        // programs only the index's readers read the list.
+        return strprintf("Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory, for the FEXT tab of "
+                         "ferrite-qt-fext%s (default: 1)",
+                         g_gui_host ? strprintf(", also while %s is off; with -disablewallet only while it is kept", RECORD_NOUN) :
+                                      strprintf(". It has an effect only while %s is kept", RECORD_NOUN));
     }
     return "";
 }
@@ -112,8 +120,8 @@ public:
     explicit RecordClient(std::string error) : m_error(std::move(error)) {}
 
     //! The client of `record`. In a program that is not the GUI host it sets the node's warning when the index fails.
-    RecordClient(std::shared_ptr<Record> record, const ArgsManager& args, bool gui_host)
-        : m_record(std::move(record)), m_args(&args), m_gui_host(gui_host)
+    RecordClient(std::shared_ptr<Record> record, NodeContext& node, const ArgsManager& args, bool gui_host)
+        : m_record(std::move(record)), m_node(&node), m_args(&args), m_gui_host(gui_host)
     {
         if (m_gui_host) return;
         // The index calls this on its own threads. A call can be running while init lets go of the client (letting
@@ -149,7 +157,9 @@ public:
     }
     void start(CScheduler&) override
     {
-        if (m_record) m_record->start();
+        // The node's mempool exists from AppInitMain on, after load() and before start(): the list of unconfirmed
+        // outputs reads it from here.
+        if (m_record) m_record->start(m_node->mempool.get());
     }
     void flush() override
     {
@@ -163,6 +173,8 @@ public:
 
 private:
     const std::shared_ptr<Record> m_record;
+    //! The node's context, which lives as long as init's node; null in a client without an index.
+    NodeContext* const m_node{nullptr};
     //! The node's arguments, which live as long as the process; null in a client without an index.
     const ArgsManager* const m_args{nullptr};
     const bool m_gui_host{false};
@@ -187,7 +199,7 @@ void MakeClient(NodeContext& node, const ArgsManager& args)
     }
     // In the GUI host `options` are placeholders until setStartOptions replaces them, before load() reads them.
     auto record = std::make_shared<Record>(GetDataDir() / "indexes" / INDEX_DIR_NAME, options, TestHooks(args));
-    node.chain_clients.push_back(MakeUnique<RecordClient>(record, args, gui_host));
+    node.chain_clients.push_back(MakeUnique<RecordClient>(record, node, args, gui_host));
     SetRecord(record);
 }
 
@@ -195,7 +207,7 @@ void MakeClient(NodeContext& node, const ArgsManager& args)
 
 void AddArgs(ArgsManager& args)
 {
-    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX}) {
+    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX, Option::MEMPOOL}) {
         const std::string name{OptionName(option)};
         // Each text names the second spelling, which -help does not list, so that an operator who finds it in an older
         // ferrite.conf can look it up.

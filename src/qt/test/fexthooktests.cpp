@@ -637,8 +637,9 @@ void FextHookTests::cleanupTestCase()
 
 //! The window title starts "Ferrite Core FEXT" and the usage line of the command-line help names ferrite-qt-fext,
 //! with any wallet current and with none. Both programs' help holds the index's options; it differs only in the usage
-//! line and in the default that the help of -opreturnindex states. Nothing else of the window, the help or the About
-//! box changes.
+//! line, in the default that the help of -opreturnindex states and in the sentence of -opreturnmempool that is true in
+//! each program (the tab keeps the list of unconfirmed outputs also while the index is off). Nothing else of the
+//! window, the help or the About box changes.
 void FextHookTests::titleAndUsage()
 {
     if (SkipOnMacMinimal()) return;
@@ -661,6 +662,7 @@ void FextHookTests::titleAndUsage()
     QCOMPARE(fext_help.size(), plain_help.size());
     int usage{0};
     int index_default{0};
+    int mempool_sentence{0};
     for (int i = 0; i < plain_help.size(); ++i) {
         if (fext_help[i] == plain_help[i]) continue;
         if (plain_help[i] == "Usage:  ferrite-qt [command-line options]") {
@@ -668,8 +670,17 @@ void FextHookTests::titleAndUsage()
             ++usage;
             continue;
         }
-        // The text of -opreturnindex, which follows its name.
+        // The text of -opreturnindex or of -opreturnmempool, which follows its name.
         QVERIFY(i > 0);
+        if (plain_help[i - 1] == "-opreturnmempool") {
+            QString expected{plain_help[i]};
+            expected.replace(". It has an effect only while the OP_RETURN index is kept (default: 1).",
+                             ", also while the OP_RETURN index is off; with -disablewallet only while it is kept (default: 1).");
+            QVERIFY2(expected != plain_help[i], qPrintable(plain_help[i]));
+            QCOMPARE(fext_help[i], expected);
+            ++mempool_sentence;
+            continue;
+        }
         QCOMPARE(plain_help[i - 1], QString{"-opreturnindex"});
         const QString plain_end{" (default: 0). -fextindex is another name for it"};
         QVERIFY2(plain_help[i].endsWith(plain_end), qPrintable(plain_help[i]));
@@ -679,8 +690,9 @@ void FextHookTests::titleAndUsage()
     }
     QCOMPARE(usage, 1);
     QCOMPARE(index_default, 1);
+    QCOMPARE(mempool_sentence, 1);
     // Each of the index's options is in the help once, under its first name only.
-    for (const QString& name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnreindex"}) {
+    for (const QString& name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnmempool", "-opreturnreindex"}) {
         QCOMPARE(int(plain_help.count(name)), 1);
     }
     for (const QString& line : plain_help) QVERIFY2(!line.startsWith("-fext"), qPrintable(line));
@@ -964,10 +976,10 @@ void FextHookTests::optionsRegistered()
         // the test's own.
         const BasicTestingSetup setup{CBaseChainParams::REGTEST};
         const std::string help{gArgs.GetHelpMessage()};
-        for (const char* name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnreindex"}) {
+        for (const char* name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnmempool", "-opreturnreindex"}) {
             QVERIFY2(help.find(std::string{"\n  "} + name + "\n") != std::string::npos, name);
         }
-        for (const char* name : {"-fextindex", "-fextmaxsize", "-fextreindex"}) {
+        for (const char* name : {"-fextindex", "-fextmaxsize", "-fextmempool", "-fextreindex"}) {
             QVERIFY2(help.find(std::string{"\n  "} + name) == std::string::npos, name);
         }
         // The help of -opreturnindex ends with the program's default and the option's second name.

@@ -29,6 +29,9 @@ const LogEventFormat FORMATS[LOG_EVENT_COUNT]{
     {LogEvent::UNDO_UNREADABLE, "the undo data of block %s could not be read (try %s of 2); after the second its coins are taken as not available", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
     {LogEvent::UNREADABLE_FULL, "the list of unreadable ranges is full at %s ranges, so %s heights are left unread in this run; they are tried again at the next start", LogArg::INTEGER, LogArg::INTEGER, LogArg::NONE, false},
     {LogEvent::GAPS_RESET, "the list of gaps would hold %s ranges, so the heights not read yet are left unread in this run; they are tried again at the next start", LogArg::INTEGER, LogArg::NONE, LogArg::NONE, false},
+    {LogEvent::MEMPOOL_ON, "the list of unconfirmed outputs is on: it took %s transactions of the mempool, %s more wait for room, and %s did not fit", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, false},
+    {LogEvent::MEMPOOL_OFF, "the list of unconfirmed outputs is off", LogArg::NONE, LogArg::NONE, LogArg::NONE, false},
+    {LogEvent::MEMPOOL_LIST, "unconfirmed outputs: %s transactions, %s outputs, %s transactions not kept", LogArg::INTEGER, LogArg::INTEGER, LogArg::INTEGER, true},
 };
 
 const char* const STATE_NAMES[STATE_COUNT]{"OFF", "OPENING", "RUNNING", "BACKFILLING", "PAUSED_LOW_DISK", "STOPPING", "STOPPED", "FAILED"};
@@ -44,7 +47,7 @@ std::string FormatLogArgument(LogArg kind, int64_t value)
     case LogArg::INTEGER:
         return strprintf("%d", value);
     case LogArg::OPTION:
-        if (value >= 0 && value <= int64_t(Option::REINDEX)) return OptionName(Option(value));
+        if (value >= 0 && value <= int64_t(Option::MEMPOOL)) return OptionName(Option(value));
         return "?";
     case LogArg::STATE:
         if (value >= 0 && value < STATE_COUNT) return STATE_NAMES[value];

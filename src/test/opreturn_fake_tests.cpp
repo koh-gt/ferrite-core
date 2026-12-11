@@ -12,6 +12,9 @@
  * - the removal counter: it is raised before rows stop being visible, so a reader can tell that what it read with
  *   an older snapshot no longer holds;
  * - one chain: every visible height holds exactly the rows of the block at that height on the record's chain;
+ * - the hand-over on a block: an unconfirmed transaction leaves the list as CONFIRMED only once the record's
+ *   snapshot shows its rows, so its outputs are always in one of the two lists, except for the two cases the
+ *   interface names (MINED, and a reorganisation);
  * - the bounds of the snapshots, and listeners that may call the record back;
  * - failures stay inside: a failed read costs one call, and no member of the interface throws.
  *
@@ -279,11 +282,111 @@ void CheckReads(FakeRecord& record, const Chain& chain, const std::string& step)
     }
 }
 
+/**
+ * What every snapshot of the list of unconfirmed outputs holds: no null entry, at most MEMPOOL_MAX_TXS +
+ * MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN of them and MEMPOOL_REMOVALS_KEPT removals, a non-zero epoch, entries with an output, a first
+ * time seen, the fields of `confirming` that go together and no block time, sequence numbers up to the snapshot's,
+ * removals in order above what it forgot with a block hash exactly for CONFIRMED and MINED, and the outputs counted
+ * and at most MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS.
+ */
+void CheckList(FakeRecord& record, const std::string& step)
+{
+    const MempoolSnapshotRef list = record.getMempoolSnapshot();
+    if (!list) return;
+    BOOST_REQUIRE_MESSAGE(list->removals, step);
+    BOOST_CHECK_MESSAGE(list->epoch != 0, step);
+    BOOST_CHECK_MESSAGE(list->entries.size() <= MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN, step);
+    BOOST_CHECK_MESSAGE(list->removals->size() <= MEMPOOL_REMOVALS_KEPT, step);
+    uint64_t outputs{0};
+    std::set<uint256> txids;
+    for (const std::shared_ptr<const MempoolEntry>& entry : list->entries) {
+        BOOST_REQUIRE_MESSAGE(entry, step);
+        BOOST_CHECK_MESSAGE(!entry->outputs.empty() && entry->first_seen != 0 && entry->tx.block_time == 0, step);
+        BOOST_CHECK_MESSAGE(entry->sequence > 0 && entry->sequence <= list->sequence, step);
+        BOOST_CHECK_MESSAGE(txids.insert(entry->tx.txid).second, step + ": a transaction twice in the list");
+        if (entry->confirming) {
+            BOOST_CHECK_MESSAGE(entry->confirming_height >= 0 && !entry->confirming_hash.IsNull(), step);
+        } else {
+            BOOST_CHECK_MESSAGE(entry->confirming_height == -1 && entry->confirming_hash.IsNull(), step);
+        }
+        outputs += entry->outputs.size();
+    }
+    BOOST_CHECK_MESSAGE(outputs == list->outputs, step);
+    BOOST_CHECK_MESSAGE(list->outputs <= MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS, step);
+    uint64_t last{list->forgotten_up_to};
+    for (const MempoolRemoval& removal : *list->removals) {
+        BOOST_CHECK_MESSAGE(removal.sequence > last && removal.sequence <= list->sequence, step);
+        last = removal.sequence;
+        const bool in_block = removal.reason == MempoolRemovalReason::CONFIRMED ||
+                              removal.reason == MempoolRemovalReason::MINED;
+        BOOST_CHECK_MESSAGE(in_block != removal.block_hash.IsNull(), step);
+    }
+}
+
 //! Every check above, for one step of a case.
 void Check(FakeRecord& record, const Chain& chain, const std::string& step)
 {
     CheckShape(record, step);
     CheckReads(record, chain, step);
+    CheckList(record, step);
+}
+
+//! An unconfirmed transaction with `outputs` OP_RETURN outputs.
+MempoolEntry Unconfirmed(const uint256& txid, uint32_t outputs = 1)
+{
+    MempoolEntry entry;
+    entry.tx.txid = txid;
+    entry.tx.n_rows = outputs;
+    for (uint32_t i = 0; i < outputs; ++i) {
+        MempoolOutput output;
+        output.vout = i;
+        output.script_prefix = TextScript("unconfirmed " + ToString(i));
+        output.script_size = uint32_t(output.script_prefix.size());
+        entry.outputs.push_back(output);
+    }
+    return entry;
+}
+
+//! The same transaction, held by a block of the active chain that the record has not written yet.
+MempoolEntry Confirming(MempoolEntry entry, int32_t height, const uint256& hash)
+{
+    entry.confirming = true;
+    entry.confirming_height = height;
+    entry.confirming_hash = hash;
+    return entry;
+}
+
+std::shared_ptr<const MempoolEntry> EntryOf(const MempoolSnapshotRef& list, const uint256& txid)
+{
+    if (!list) return nullptr;
+    for (const std::shared_ptr<const MempoolEntry>& entry : list->entries) {
+        if (entry->tx.txid == txid) return entry;
+    }
+    return nullptr;
+}
+
+//! In how many of the two lists the transaction's outputs are now: the list's current snapshot, the record's.
+int ListsHolding(FakeRecord& record, const uint256& txid)
+{
+    TxKey key;
+    const bool listed = EntryOf(record.getMempoolSnapshot(), txid) != nullptr;
+    const bool recorded = record.findTransaction(txid, key, nullptr) == ReadResult::FOUND;
+    return int{listed} + int{recorded};
+}
+
+/**
+ * How often a reader that keeps the rule for the two lists shows the transaction: it takes the list's snapshot
+ * first and the record's second, shows the rows the record's snapshot holds, and shows an entry of the list as
+ * unconfirmed only while findTransaction does not find it in that snapshot.
+ */
+int TimesShown(FakeRecord& record, const uint256& txid)
+{
+    const MempoolSnapshotRef list = record.getMempoolSnapshot();
+    const VisibilityRef v = record.getVisibility();
+    TxKey key;
+    const bool recorded = record.findTransaction(txid, key, v) == ReadResult::FOUND;
+    const bool listed = EntryOf(list, txid) != nullptr;
+    return int{recorded} + int{listed && !recorded};
 }
 
 //! What the listeners of a fake heard; any thread may call them.
@@ -291,7 +394,9 @@ class Heard
 {
     mutable Mutex m_mutex;
     std::vector<RecordChange> m_changes GUARDED_BY(m_mutex);
+    int m_mempool GUARDED_BY(m_mutex){0};
     std::unique_ptr<interfaces::Handler> m_changed;
+    std::unique_ptr<interfaces::Handler> m_mempool_changed;
 
 public:
     explicit Heard(FakeRecord& record)
@@ -300,8 +405,13 @@ public:
             LOCK(m_mutex);
             m_changes.push_back(change);
         });
+        m_mempool_changed = record.handleMempoolChanged([this] {
+            LOCK(m_mutex);
+            ++m_mempool;
+        });
     }
     std::vector<RecordChange> Changes() const { return WITH_LOCK(m_mutex, return m_changes); }
+    int Mempool() const { return WITH_LOCK(m_mutex, return m_mempool); }
 };
 
 //! The fake as the record is after a while: blocks 0 to `tip` written and shown (block 0 has no rows).
@@ -314,21 +424,22 @@ void RunUpTo(FakeRecord& record, Chain& chain, int32_t tip)
 
 /**
  * A page that keeps the reader rules of interfaces/opreturn.h, reduced to what they are about: the confirmed rows of
- * its window (key and txid; the window reaches the newest end and holds every row) and its gap rows. It stands in for the FEXT tab's page and loader in the cases below, so that each recipe is
+ * its window (key and txid; the window reaches the newest end and holds every row), its gap rows, and the entries it
+ * shows as unconfirmed. It stands in for the FEXT tab's page and loader in the cases below, so that each recipe is
  * checked against a reader that holds what it read, not only against the record's current snapshots.
  *
- * - Its listener only posts to a relay, which the page clears when it goes (the
+ * - Its listeners and the `done` of its requests only post to a relay, which the page clears when it goes (the
  *   page's own rule for lifetimes); the relay is shared with them, never the page itself.
- * - HandlePosted() takes what was posted, as the GUI thread's event loop does; for each notification it runs one
- *   job of the loader and applies its result.
- * - A job: the record's snapshot (V); the window brought up to V (when V's removal counter
+ * - HandlePosted() takes what was posted, as the GUI thread's event loop does; for each notification, of either
+ *   kind, it runs one job of the loader and applies its result.
+ * - A job: the list's snapshot first, then the record's (V); the window brought up to V (when V's removal counter
  *   is new, rows at heights V no longer shows dropped and every height it still holds rows of read again; the
  *   heights of a removed range and of every gap row read again; the rows after the newest key read up to V's tip;
- *   the gap rows made again from V); the removal check after the last read, the whole job made
- *   again when it fails (three times at most).
+ *   the gap rows made again from V); each entry looked up in V; the removal check after the last look-up, the
+ *   whole job made again when it fails (three times at most).
  * - A result is applied only when the removal check, made a second time where it is applied, still passes;
  *   otherwise it is dropped and the job asked again. A result older than the one applied last (a lower generation
- *   of V) is dropped: the newer one holds what it would bring.
+ *   of V, or in the same epoch a lower sequence of the list) is dropped: the newer one holds what it would bring.
  * - StartJob() runs a job on a loader thread that holds the record for the length of the job, and posts its result.
  * - Made with `shortcut`, it keeps a read position (the tip it has read to, as a page must once a filter hides rows)
  *   and reads its newest end from there; when the removal counter is new it may skip reading its rows again while
@@ -338,7 +449,7 @@ void RunUpTo(FakeRecord& record, Chain& chain, int32_t tip)
 class RulePage
 {
 public:
-    //! What one job read: with which snapshot, and what the page drops and adds.
+    //! What one job read: with which snapshot, what the page drops and adds, and the two lists.
     struct Result {
         bool valid{false};                //!< false: the job's removal check failed three times
         VisibilityRef snapshot;           //!< V
@@ -346,6 +457,9 @@ public:
         std::vector<HeightRange> reread;  //!< heights whose keys are replaced by the rows read there
         std::map<RowKey, uint256> rows;   //!< the rows read: key and txid
         std::vector<GapRange> gaps;       //!< the gap rows, made again from V
+        std::set<uint256> unconfirmed;    //!< the entries shown as unconfirmed
+        uint64_t list_epoch{0};           //!< of the list's snapshot the job took; 0: the list was off
+        uint64_t list_sequence{0};
         int32_t anchor_height{-1};        //!< with the shortcut: the highest height of the rows held, and its hash
         uint256 anchor_hash;
         int32_t read_to{-1};              //!< V's tip: where the page has read to
@@ -357,13 +471,16 @@ public:
     {
         const std::shared_ptr<Relay> relay = m_relay;
         m_on_change = m_record->handleChanged([relay](const RecordChange& change) { relay->Post(change); });
+        m_on_list = m_record->handleMempoolChanged([relay] { relay->Post(RecordChange{}); });
         RunAndApply({0, -1});
     }
     ~RulePage()
     {
-        // The relay goes dead first: a call that is on its way finds no page. Then the handle is released.
+        // The relay goes dead first: a call that is on its way finds no page. Then the handles are released.
         WITH_LOCK(m_relay->mutex, m_relay->alive = false);
         m_on_change.reset();
+        m_on_list.reset();
+        m_request.reset();
     }
     RulePage(const RulePage&) = delete;
     RulePage& operator=(const RulePage&) = delete;
@@ -400,10 +517,21 @@ public:
         });
     }
 
-    //! How often the page shows the transaction: its confirmed rows.
+    //! Opens an unconfirmed transaction: the answer is posted, and counted by Answers().
+    void Open(const uint256& txid)
+    {
+        const std::shared_ptr<Relay> relay = m_relay;
+        m_request = m_record->requestMempoolTransaction(txid, SCRIPT_HEAD_SIZE, 1 << 16, [relay](bool found, TxView) {
+            LOCK(relay->mutex);
+            if (relay->alive) relay->answers.push_back(found);
+        });
+    }
+    std::vector<bool> Answers() const { return WITH_LOCK(m_relay->mutex, return m_relay->answers); }
+
+    //! How often the page shows the transaction: its confirmed rows, and its entry when shown as unconfirmed.
     int TimesShown(const uint256& txid) const
     {
-        int shown = 0;
+        int shown = int(m_unconfirmed.count(txid));
         for (const auto& row : m_rows) shown += row.second == txid;
         return shown;
     }
@@ -417,8 +545,9 @@ private:
     struct Relay {
         Mutex mutex;
         bool alive GUARDED_BY(mutex){true};
-        std::deque<RecordChange> changes GUARDED_BY(mutex);
+        std::deque<RecordChange> changes GUARDED_BY(mutex); //!< a notification of the list has no kinds
         std::deque<Result> results GUARDED_BY(mutex);
+        std::vector<bool> answers GUARDED_BY(mutex);
 
         void Post(const RecordChange& change)
         {
@@ -462,6 +591,7 @@ private:
     {
         for (int attempt = 0; attempt < 3; ++attempt) {
             Result result;
+            const MempoolSnapshotRef list = record.getMempoolSnapshot();
             const VisibilityRef v = record.getVisibility();
             result.snapshot = v;
             std::map<RowKey, uint256> kept = input.rows;
@@ -507,7 +637,18 @@ private:
                     result.anchor_hash = block.hash;
                 }
             }
-            // The removal check after the last read; when it fails, the whole job is made again.
+            if (list) {
+                result.list_epoch = list->epoch;
+                result.list_sequence = list->sequence;
+                for (const std::shared_ptr<const MempoolEntry>& entry : list->entries) {
+                    TxKey key;
+                    // A look-up that fails counts as not found: better a row twice than not at all.
+                    if (record.findTransaction(entry->tx.txid, key, v) != ReadResult::FOUND) {
+                        result.unconfirmed.insert(entry->tx.txid);
+                    }
+                }
+            }
+            // The removal check after the last look-up; when it fails, the whole job is made again.
             if (record.getRemovals() != v->removals) continue;
             result.valid = true;
             result.failed = read_ok ? 0 : 1;
@@ -521,8 +662,13 @@ private:
     bool Apply(const Result& result)
     {
         if (!result.valid || m_record->getRemovals() != result.snapshot->removals) return false;
-        if (result.snapshot->generation < m_applied_generation) return true;
+        const bool older = result.snapshot->generation < m_applied_generation ||
+                           (result.list_epoch != 0 && result.list_epoch == m_applied_list_epoch &&
+                            result.list_sequence < m_applied_list_sequence);
+        if (older) return true;
         m_applied_generation = result.snapshot->generation;
+        m_applied_list_epoch = result.list_epoch;
+        m_applied_list_sequence = result.list_sequence;
         if (result.drop_not_shown) {
             for (auto it = m_rows.begin(); it != m_rows.end();) {
                 it = result.snapshot->IsVisible(it->first.height) ? std::next(it) : m_rows.erase(it);
@@ -533,6 +679,7 @@ private:
         }
         for (const auto& row : result.rows) m_rows[row.first] = row.second;
         m_gaps = result.gaps;
+        m_unconfirmed = result.unconfirmed;
         m_handled_removals = result.snapshot->removals;
         m_anchor_height = result.anchor_height;
         m_anchor_hash = result.anchor_hash;
@@ -551,16 +698,21 @@ private:
     std::shared_ptr<FakeRecord> m_record;
     std::shared_ptr<Relay> m_relay;
     std::unique_ptr<interfaces::Handler> m_on_change;
+    std::unique_ptr<interfaces::Handler> m_on_list;
+    std::unique_ptr<interfaces::Handler> m_request;
     std::map<RowKey, uint256> m_rows;
     std::vector<GapRange> m_gaps;
+    std::set<uint256> m_unconfirmed;
     uint64_t m_handled_removals{0};
     const bool m_shortcut;
     //! With the shortcut: the highest height of the rows held and its block's hash, and the tip read to.
     int32_t m_anchor_height{-1};
     uint256 m_anchor_hash;
     int32_t m_read_to{-1};
-    //! Of the result applied last: the generation of its snapshot.
+    //! Of the result applied last: the generation of its snapshot, and the epoch and sequence of its list.
     uint64_t m_applied_generation{0};
+    uint64_t m_applied_list_epoch{0};
+    uint64_t m_applied_list_sequence{0};
     int m_errors{0};
 };
 
@@ -878,28 +1030,6 @@ BOOST_AUTO_TEST_CASE(disk_guard_clears_with_blocks_that_waited)
     BOOST_CHECK_EQUAL(heard.Changes()[1].new_rows, 4U);
 }
 
-BOOST_AUTO_TEST_CASE(index_fails_while_it_removes_rows)
-{
-    // The record raises the removal counter for a batch that would erase rows, and fails before the batch reaches
-    // the files. The snapshot it publishes when it fails carries the counter's value, so a reader's check passes
-    // again: it holds the rows the record wrote, which stay readable.
-    const auto record = std::make_shared<FakeRecord>();
-    Chain chain;
-    RunUpTo(*record, chain, 4);
-    RulePage page(record);
-    const size_t held = page.Rows().size();
-    BOOST_REQUIRE(held > 0);
-
-    record->RaiseRemovals();
-    record->SetState(State::FAILED, FailReason::WRITE_FAILED);
-    record->Notify(Change(RecordChange::STATUS));
-    Check(*record, chain, "failed during a removal");
-    BOOST_CHECK_EQUAL(record->getVisibility()->removals, record->getRemovals());
-    page.HandlePosted();
-    BOOST_CHECK_EQUAL(page.Rows().size(), held);
-    BOOST_CHECK(StillHolds(*record, Read(*record)));
-}
-
 BOOST_AUTO_TEST_CASE(failed_reads_and_failed_record)
 {
     // A read that fails costs that call alone: it returns FAILED (or a batch with `failed` holding the rows read
@@ -944,11 +1074,15 @@ BOOST_AUTO_TEST_CASE(switched_off_and_on)
 {
     // The switch is only asked for: nothing changes inside the call. Then the record closes its files: the removal
     // counter is raised, the snapshot is empty and the state OFF, and the listener hears STATUS without a range of
-    // removed rows, so a reader learns it from the counter. Switched on again, the files kept their rows, and the
-    // blocks the node connected meanwhile are pending.
-    FakeRecord record;
+    // removed rows, so a reader learns it from the counter. A page that keeps the reader rules then holds no row and
+    // shows an unconfirmed message that arrives. Switched on again, the files kept their rows, and the blocks the
+    // node connected meanwhile are pending.
+    const auto shared = std::make_shared<FakeRecord>();
+    FakeRecord& record = *shared;
     Chain chain;
     RunUpTo(record, chain, 4);
+    record.SetMempool(true);
+    RulePage page(shared);
     Heard heard(record);
     const VisibilityRef shown = record.getVisibility();
     const Operation before = Read(record);
@@ -971,6 +1105,13 @@ BOOST_AUTO_TEST_CASE(switched_off_and_on)
     BOOST_CHECK(!StillHolds(record, before));
     BOOST_REQUIRE_EQUAL(heard.Changes().size(), 1U);
     BOOST_CHECK_EQUAL(int{heard.Changes()[0].kinds}, RecordChange::STATUS);
+    page.HandlePosted();
+    BOOST_CHECK(page.Rows().empty());
+    const uint256 arrived = Txid(4242);
+    record.PutUnconfirmed(Unconfirmed(arrived));
+    record.PublishMempool();
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(arrived), 1);
 
     record.setRecordEnabled(true);
     record.SetState(State::OPENING);
@@ -983,6 +1124,8 @@ BOOST_AUTO_TEST_CASE(switched_off_and_on)
     BOOST_CHECK(record.getStatus().state == State::BACKFILLING);
     BOOST_CHECK_EQUAL(record.getStatus().backfill_height, 6);
     BOOST_CHECK(ReadAll(record, nullptr) == before.keys);
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.Rows().size(), before.keys.size());
 }
 
 BOOST_AUTO_TEST_CASE(rebuild)
@@ -1050,7 +1193,7 @@ BOOST_AUTO_TEST_CASE(node_facts_change_without_notification)
             s.header_tip = 120;
             s.initial_download = true;
             s.pruned = true;
-            s.explicit_options = EXPLICIT_RECORD | EXPLICIT_MAXSIZE;
+            s.explicit_options = EXPLICIT_RECORD | EXPLICIT_MEMPOOL;
             s.txs = 7;
             s.blocks = 3;
             // The fields the fake keeps itself:
@@ -1070,7 +1213,7 @@ BOOST_AUTO_TEST_CASE(node_facts_change_without_notification)
         BOOST_CHECK_EQUAL(status.node_tip, 100);
         BOOST_CHECK(status.node_tip_hash == BlockId(100));
         BOOST_CHECK_EQUAL(status.header_tip, 120);
-        BOOST_CHECK_EQUAL(int{status.explicit_options}, EXPLICIT_RECORD | EXPLICIT_MAXSIZE);
+        BOOST_CHECK_EQUAL(int{status.explicit_options}, EXPLICIT_RECORD | EXPLICIT_MEMPOOL);
         BOOST_CHECK_EQUAL(status.txs, 7U);
         BOOST_CHECK_EQUAL(status.blocks, 3U);
         BOOST_CHECK(status.state == state);
@@ -1084,6 +1227,450 @@ BOOST_AUTO_TEST_CASE(node_facts_change_without_notification)
     }
 }
 
+BOOST_AUTO_TEST_CASE(unconfirmed_arrive_and_fee_known)
+{
+    // The list is switched on empty, in a new epoch. Entries a test puts are seen by readers only with the next
+    // snapshot; each change has the next sequence number. A new entry for the same transaction (its fee is known)
+    // keeps its place and the earlier of the two first times seen, and the entries that did not change are the same
+    // objects.
+    FakeRecord record;
+    Chain chain;
+    Heard heard(record);
+    BOOST_CHECK(!record.getMempoolSnapshot());
+    record.SetMempool(true);
+    BOOST_CHECK_EQUAL(heard.Mempool(), 1);
+    const MempoolSnapshotRef empty = record.getMempoolSnapshot();
+    BOOST_REQUIRE(empty && empty->removals);
+    BOOST_CHECK(empty->entries.empty() && empty->removals->empty());
+    BOOST_CHECK(empty->epoch != 0);
+    BOOST_CHECK_EQUAL(empty->sequence, 0U);
+    CheckList(record, "switched on");
+
+    record.PutUnconfirmed(Unconfirmed(Txid(1)));
+    BOOST_CHECK(record.getMempoolSnapshot() == empty);
+    BOOST_CHECK_EQUAL(heard.Mempool(), 1);
+    record.PutUnconfirmed(Unconfirmed(Txid(2), 2));
+    record.PublishMempool();
+    BOOST_CHECK_EQUAL(heard.Mempool(), 2);
+    const MempoolSnapshotRef first = record.getMempoolSnapshot();
+    Check(record, chain, "two arrived");
+    BOOST_REQUIRE_EQUAL(first->entries.size(), 2U);
+    BOOST_CHECK(first->entries[0]->tx.txid == Txid(1) && first->entries[1]->tx.txid == Txid(2));
+    BOOST_CHECK_EQUAL(first->entries[0]->sequence, 1U);
+    BOOST_CHECK_EQUAL(first->sequence, 2U);
+    BOOST_CHECK_EQUAL(first->outputs, 3U);
+    BOOST_CHECK(first->epoch == empty->epoch);
+
+    MempoolEntry fee_known = *first->entries[0];
+    fee_known.tx.fee = 1500;
+    fee_known.tx.paid_by_kind = PaidByKind::SCRIPT;
+    fee_known.first_seen = first->entries[0]->first_seen + 60; // the list keeps the earliest time it learned
+    record.PutUnconfirmed(fee_known);
+    record.PublishMempool();
+    const MempoolSnapshotRef second = record.getMempoolSnapshot();
+    Check(record, chain, "fee known");
+    BOOST_REQUIRE_EQUAL(second->entries.size(), 2U);
+    BOOST_CHECK(second->entries[0]->tx.txid == Txid(1));
+    BOOST_CHECK(second->entries[0] != first->entries[0]);
+    BOOST_CHECK_EQUAL(second->entries[0]->tx.fee, 1500);
+    BOOST_CHECK_EQUAL(second->entries[0]->sequence, 3U);
+    BOOST_CHECK_EQUAL(second->entries[0]->first_seen, first->entries[0]->first_seen);
+    BOOST_CHECK(second->entries[1] == first->entries[1]);
+    BOOST_CHECK_EQUAL(second->sequence, 3U);
+    BOOST_CHECK_EQUAL(first->entries[0]->tx.fee, -1); // an earlier snapshot never changes
+
+    // A look-up that finds an earlier time than the list's (the mempool took the transaction before a restart).
+    MempoolEntry pooled_earlier = *second->entries[0];
+    pooled_earlier.first_seen = first->entries[0]->first_seen - 3600;
+    record.PutUnconfirmed(pooled_earlier);
+    record.PublishMempool();
+    Check(record, chain, "an earlier time");
+    BOOST_CHECK_EQUAL(record.getMempoolSnapshot()->entries[0]->first_seen, first->entries[0]->first_seen - 3600);
+}
+
+BOOST_AUTO_TEST_CASE(own_message)
+{
+    // markOwn is remembered, also while the list is off, for the last MEMPOOL_MAX_OWN txids: the entry of a
+    // transaction it named has `own`, and no other entry has it, whatever the test put.
+    FakeRecord record;
+    record.markOwn(Txid(5));
+    BOOST_REQUIRE_EQUAL(record.Requests().size(), 1U);
+    BOOST_CHECK(record.Requests()[0].kind == FakeRecord::Request::Kind::MARK_OWN);
+    BOOST_CHECK(record.Requests()[0].txid == Txid(5));
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(Txid(5)));
+    MempoolEntry claimed = Unconfirmed(Txid(6));
+    claimed.own = true;
+    record.PutUnconfirmed(claimed);
+    record.PublishMempool();
+    CheckList(record, "own");
+    BOOST_CHECK(EntryOf(record.getMempoolSnapshot(), Txid(5))->own);
+    BOOST_CHECK(!EntryOf(record.getMempoolSnapshot(), Txid(6))->own);
+
+    for (uint32_t i = 0; i < MEMPOOL_MAX_OWN; ++i) record.markOwn(Txid(1000 + i));
+    record.PutUnconfirmed(Unconfirmed(Txid(5)));
+    record.PutUnconfirmed(Unconfirmed(Txid(1000)));
+    record.PublishMempool();
+    BOOST_CHECK(!EntryOf(record.getMempoolSnapshot(), Txid(5))->own); // forgotten, the oldest of 101
+    BOOST_CHECK(EntryOf(record.getMempoolSnapshot(), Txid(1000))->own);
+}
+
+BOOST_AUTO_TEST_CASE(hand_over_on_a_block)
+{
+    // An unconfirmed transaction is mined. The list marks its entry `confirming`; the record writes the block and
+    // shows it; only then does the list let it go as CONFIRMED. At every step its outputs are in one of the two
+    // lists, and a reader that keeps the rule for the two lists shows it exactly once. The same holds when the
+    // record shows the block while the list has not yet seen it mined. The fake refuses CONFIRMED too early.
+    FakeRecord record;
+    Chain chain;
+    RunUpTo(record, chain, 4);
+    record.SetMempool(true);
+    const uint256 tx = Txid(77);
+    const auto step = [&](const std::string& name, int lists) {
+        Check(record, chain, name);
+        BOOST_CHECK_MESSAGE(ListsHolding(record, tx) == lists, name);
+        BOOST_CHECK_MESSAGE(TimesShown(record, tx) == 1, name);
+    };
+
+    record.PutUnconfirmed(Unconfirmed(tx));
+    record.PublishMempool();
+    step("unconfirmed", 1);
+    const uint256 hash = BlockId(5);
+    record.PutUnconfirmed(Confirming(Unconfirmed(tx), 5, hash));
+    record.PublishMempool();
+    step("confirming", 1);
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, hash), std::logic_error);
+    WriteBlock(record, chain, 5, {tx}, hash, TimeOf(5));
+    step("written, not shown", 1);
+    record.Show({{0, 5}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}, {0, -1}, 1));
+    step("shown in both", 2);
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, BlockId(555)), std::logic_error);
+    record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, hash);
+    step("removed, not published", 2);
+    record.PublishMempool();
+    step("confirmed", 1);
+    const MempoolSnapshotRef list = record.getMempoolSnapshot();
+    BOOST_REQUIRE_EQUAL(list->removals->size(), 1U);
+    BOOST_CHECK(list->removals->back().txid == tx && list->removals->back().block_hash == hash);
+    BOOST_CHECK(list->removals->back().reason == MempoolRemovalReason::CONFIRMED);
+
+    // The list one step behind: the record shows block 6 while the list still holds the entry unconfirmed.
+    const uint256 late = Txid(78);
+    record.PutUnconfirmed(Unconfirmed(late));
+    record.PublishMempool();
+    WriteBlock(record, chain, 6, {late});
+    record.Show({{0, 6}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {6, 6}, {0, -1}, 1));
+    Check(record, chain, "list behind");
+    BOOST_CHECK_EQUAL(ListsHolding(record, late), 2);
+    BOOST_CHECK_EQUAL(TimesShown(record, late), 1);
+    record.PutUnconfirmed(Confirming(Unconfirmed(late), 6, BlockId(6)));
+    record.PublishMempool();
+    BOOST_CHECK_EQUAL(TimesShown(record, late), 1);
+    record.RemoveUnconfirmed(late, MempoolRemovalReason::CONFIRMED, BlockId(6));
+    record.PublishMempool();
+    Check(record, chain, "list caught up");
+    BOOST_CHECK_EQUAL(ListsHolding(record, late), 1);
+    BOOST_CHECK_EQUAL(TimesShown(record, late), 1);
+}
+
+BOOST_AUTO_TEST_CASE(mined_while_the_record_is_behind)
+{
+    // The record has not written the block MEMPOOL_CONFIRM_WAIT after the list saw it mined: the transaction
+    // leaves as MINED and is in neither list until the record writes the block. The fake refuses MINED for a
+    // block the record shows.
+    FakeRecord record;
+    Chain chain;
+    RunUpTo(record, chain, 4);
+    record.SetMempool(true);
+    const uint256 tx = Txid(9);
+    const uint256 hash = BlockId(5);
+    record.PutUnconfirmed(Confirming(Unconfirmed(tx), 5, hash));
+    record.PublishMempool();
+    record.RemoveUnconfirmed(tx, MempoolRemovalReason::MINED, hash);
+    record.PublishMempool();
+    Check(record, chain, "mined");
+    BOOST_CHECK_EQUAL(ListsHolding(record, tx), 0);
+    BOOST_CHECK_EQUAL(TimesShown(record, tx), 0);
+    const MempoolRemoval& removal = record.getMempoolSnapshot()->removals->back();
+    BOOST_CHECK(removal.reason == MempoolRemovalReason::MINED && removal.block_hash == hash && removal.txid == tx);
+
+    const uint256 shown = Txid(10);
+    record.PutUnconfirmed(Confirming(Unconfirmed(shown), 5, hash));
+    WriteBlock(record, chain, 5, {shown}, hash, TimeOf(5));
+    record.Show({{0, 5}});
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(shown, MempoolRemovalReason::MINED, hash), std::logic_error);
+}
+
+BOOST_AUTO_TEST_CASE(every_removal_reason)
+{
+    // A transaction leaves the list for each reason: the removal names it with the next sequence number, a block
+    // hash for CONFIRMED and MINED only, and FULL is counted in `dropped` as the test sets it.
+    FakeRecord record;
+    Chain chain;
+    RunUpTo(record, chain, 4);
+    const uint256 hash = BlockId(5);
+    WriteBlock(record, chain, 5, {Txid(0)}, hash, TimeOf(5));
+    record.Show({{0, 5}});
+    record.SetMempool(true);
+    const std::vector<MempoolRemovalReason> reasons{
+        MempoolRemovalReason::CONFIRMED, MempoolRemovalReason::MINED,  MempoolRemovalReason::REPLACED,
+        MempoolRemovalReason::CONFLICT,  MempoolRemovalReason::EXPIRED, MempoolRemovalReason::SIZE_LIMIT,
+        MempoolRemovalReason::REORG,     MempoolRemovalReason::FULL,    MempoolRemovalReason::GONE};
+    for (uint32_t i = 0; i < reasons.size(); ++i) record.PutUnconfirmed(Unconfirmed(Txid(i)));
+    record.PublishMempool();
+    for (uint32_t i = 0; i < reasons.size(); ++i) {
+        const bool in_block = reasons[i] == MempoolRemovalReason::CONFIRMED || reasons[i] == MempoolRemovalReason::MINED;
+        // Txid(0) is in block 5, which the record shows; MINED is for a block it does not show.
+        const uint256 block = reasons[i] == MempoolRemovalReason::MINED ? BlockId(6) : hash;
+        BOOST_CHECK_THROW(record.RemoveUnconfirmed(Txid(i), reasons[i], in_block ? uint256() : hash), std::invalid_argument);
+        record.RemoveUnconfirmed(Txid(i), reasons[i], in_block ? block : uint256());
+    }
+    record.SetDropped(1);
+    record.PublishMempool();
+    Check(record, chain, "every reason");
+    const MempoolSnapshotRef list = record.getMempoolSnapshot();
+    BOOST_CHECK(list->entries.empty());
+    BOOST_CHECK_EQUAL(list->dropped, 1U);
+    BOOST_REQUIRE_EQUAL(list->removals->size(), reasons.size());
+    for (uint32_t i = 0; i < reasons.size(); ++i) {
+        const MempoolRemoval& removal = (*list->removals)[i];
+        BOOST_CHECK(removal.txid == Txid(i) && removal.reason == reasons[i]);
+        BOOST_CHECK_EQUAL(removal.sequence, reasons.size() + i + 1);
+    }
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(Txid(1), MempoolRemovalReason::GONE), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(list_switched_off)
+{
+    // The switch is only asked for. Switched off, the list is null and its listeners hear it; switched on again it
+    // starts empty in a new epoch. A switch to the state the list is in changes nothing, and the list cannot change
+    // while it is off.
+    FakeRecord record;
+    Heard heard(record);
+    record.SetMempool(true);
+    const uint64_t epoch = record.getMempoolSnapshot()->epoch;
+    record.PutUnconfirmed(Unconfirmed(Txid(1)));
+    record.PublishMempool();
+    const MempoolSnapshotRef held = record.getMempoolSnapshot();
+
+    record.setMempoolEnabled(false);
+    BOOST_REQUIRE_EQUAL(record.Requests().size(), 1U);
+    BOOST_CHECK(record.Requests()[0].kind == FakeRecord::Request::Kind::MEMPOOL_ENABLED && !record.Requests()[0].enabled);
+    BOOST_CHECK(record.getMempoolSnapshot() == held);
+    BOOST_CHECK_EQUAL(heard.Mempool(), 2);
+
+    record.SetMempool(false);
+    BOOST_CHECK(!record.getMempoolSnapshot());
+    BOOST_CHECK_EQUAL(heard.Mempool(), 3);
+    record.SetMempool(false);
+    BOOST_CHECK_EQUAL(heard.Mempool(), 3);
+    BOOST_CHECK_THROW(record.PutUnconfirmed(Unconfirmed(Txid(2))), std::logic_error);
+    BOOST_CHECK_THROW(record.PublishMempool(), std::logic_error);
+
+    record.SetMempool(true);
+    const MempoolSnapshotRef again = record.getMempoolSnapshot();
+    BOOST_REQUIRE(again);
+    BOOST_CHECK(again->entries.empty() && again->sequence == 0);
+    BOOST_CHECK(again->epoch != epoch && again->epoch != 0);
+    BOOST_CHECK_EQUAL(heard.Mempool(), 4);
+}
+
+BOOST_AUTO_TEST_CASE(reorganisation_returns_a_message)
+{
+    // Block 5 leaves the chain and its transaction goes back to the mempool. The record raises its counter, erases
+    // the height and shows the chain without it; the list holds the transaction again, as a new entry when it had
+    // left as CONFIRMED, or as its old entry with `confirming` false. The two sides come in either order: the
+    // transaction can be in both lists for a moment (shown once all the same) or in neither. Then another block 5
+    // arrives, with its own hash.
+    for (const bool record_first : {true, false}) {
+        for (const bool had_left : {true, false}) {
+            const std::string name = std::string(record_first ? "record first" : "list first") +
+                                     (had_left ? ", confirmed before" : ", still confirming");
+            FakeRecord record;
+            Chain chain;
+            RunUpTo(record, chain, 4);
+            record.SetMempool(true);
+            const uint256 tx = Txid(55);
+            const uint256 hash = BlockId(5);
+            record.PutUnconfirmed(Confirming(Unconfirmed(tx), 5, hash));
+            record.PutUnconfirmed(Unconfirmed(Txid(54)));
+            record.PublishMempool();
+            WriteBlock(record, chain, 5, {tx}, hash, TimeOf(5));
+            record.Show({{0, 5}});
+            if (had_left) {
+                record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, hash);
+                record.PublishMempool();
+            }
+            const MempoolSnapshotRef before_list = record.getMempoolSnapshot();
+            const Operation before = Read(record);
+
+            const auto record_side = [&] {
+                record.RaiseRemovals();
+                record.EraseRows({5, 5});
+                record.Show({{0, 4}}, -1, 4);
+                record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {5, 5}));
+                chain.blocks.erase(5);
+            };
+            const auto list_side = [&] {
+                record.PutUnconfirmed(Unconfirmed(tx));
+                record.PublishMempool();
+            };
+            if (record_first) {
+                record_side();
+                Check(record, chain, name + ": record side");
+                BOOST_CHECK_MESSAGE(ListsHolding(record, tx) == (had_left ? 0 : 1), name);
+                list_side();
+            } else {
+                list_side();
+                Check(record, chain, name + ": list side");
+                BOOST_CHECK_MESSAGE(ListsHolding(record, tx) == 2, name);
+                BOOST_CHECK_MESSAGE(TimesShown(record, tx) == 1, name);
+                record_side();
+            }
+            Check(record, chain, name + ": both sides");
+            BOOST_CHECK_MESSAGE(ListsHolding(record, tx) == 1 && TimesShown(record, tx) == 1, name);
+            BOOST_CHECK_MESSAGE(!StillHolds(record, before), name);
+            const MempoolSnapshotRef list = record.getMempoolSnapshot();
+            const std::shared_ptr<const MempoolEntry> entry = EntryOf(list, tx);
+            BOOST_REQUIRE(entry);
+            BOOST_CHECK(!entry->confirming && entry->sequence > before_list->sequence);
+            // A new entry comes last; the old one, no longer confirming, keeps its place.
+            BOOST_CHECK_MESSAGE((list->entries.back()->tx.txid == tx) == had_left, name);
+
+            const uint256 other = BlockId(5005);
+            WriteBlock(record, chain, 5, {tx}, other, TimeOf(5) + 1);
+            record.Show({{0, 5}});
+            record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}, {0, -1}, 1));
+            Check(record, chain, name + ": the other block 5");
+            BlockView block;
+            BOOST_REQUIRE(record.readBlock(5, block, nullptr) == ReadResult::FOUND);
+            BOOST_CHECK(block.hash == other && record.getVisibility()->live_tip_hash == other);
+            BOOST_CHECK_THROW(record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, hash), std::logic_error);
+            record.RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, other);
+            record.PublishMempool();
+            BOOST_CHECK_MESSAGE(ListsHolding(record, tx) == 1 && TimesShown(record, tx) == 1, name);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(unconfirmed_transaction_requests)
+{
+    // A request never answers inside the call. AnswerRequests answers it as the record's thread does: the view
+    // cut to the two limits as readTransaction cuts (each row's script to max_row_script; spent scripts kept apart
+    // in input order while they fit max_spent_script, and none after the first that does not), with the key
+    // {-1, 0}, no block, and no fee when a spent coin is unavailable. Not found for a transaction the mempool does
+    // not hold and while the list is off; a withdrawn request is not answered.
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint256 tx = Txid(31);
+    TxView view;
+    view.key = {7, 3};
+    view.txid = tx;
+    view.block_hash = BlockId(7);
+    view.block_time = 123;
+    view.fee = 500;
+    const auto spent = [&](size_t size, SpentState state) {
+        TxInView in;
+        in.spent_state = state;
+        if (state == SpentState::KNOWN) in.spent.out.scriptPubKey = Filled(size, OP_TRUE);
+        view.vin.push_back(in);
+    };
+    spent(100, SpentState::KNOWN); // kept apart; fits
+    spent(30, SpentState::KNOWN);  // inline: always given
+    spent(200, SpentState::KNOWN); // does not fit
+    spent(80, SpentState::KNOWN);  // would fit, but comes after one that did not
+    spent(0, SpentState::UNAVAILABLE);
+    TxOutView row;
+    row.is_row = true;
+    row.script = Filled(300, OP_RETURN);
+    TxOutView pay;
+    pay.script = Filled(50, OP_TRUE);
+    view.vout = {row, pay};
+    record.SetMempoolTransaction(tx, view);
+
+    std::vector<std::pair<bool, TxView>> answers;
+    const auto done = [&](bool found, TxView answer) { answers.emplace_back(found, std::move(answer)); };
+    std::unique_ptr<interfaces::Handler> asked = record.requestMempoolTransaction(tx, 100, 250, done);
+    BOOST_CHECK(answers.empty());
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 1U);
+    BOOST_REQUIRE_EQUAL(answers.size(), 1U);
+    BOOST_REQUIRE(answers[0].first);
+    const TxView& got = answers[0].second;
+    BOOST_CHECK(got.key == TxKey({-1, 0}) && got.block_hash.IsNull() && got.block_time == 0);
+    BOOST_CHECK_EQUAL(got.fee, -1);
+    BOOST_REQUIRE_EQUAL(got.vin.size(), 5U);
+    BOOST_CHECK_EQUAL(got.vin[0].spent.out.scriptPubKey.size(), 100U);
+    BOOST_CHECK_EQUAL(got.vin[1].spent.out.scriptPubKey.size(), 30U);
+    BOOST_CHECK(got.vin[2].spent.out.scriptPubKey.empty() && got.vin[2].spent_script_size == 200);
+    BOOST_CHECK(got.vin[3].spent.out.scriptPubKey.empty() && got.vin[3].spent_script_size == 80);
+    BOOST_CHECK_EQUAL(got.vout[0].script.size(), 100U);
+    BOOST_CHECK_EQUAL(got.vout[0].script_size, 300U);
+    BOOST_CHECK_EQUAL(got.vout[1].script.size(), 50U);
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 0U); // answered once
+
+    asked = record.requestMempoolTransaction(Txid(32), 100, 250, done);
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 1U);
+    BOOST_CHECK(!answers.back().first);
+
+    asked = record.requestMempoolTransaction(tx, 100, 250, done);
+    asked.reset(); // the window closed before the answer
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 0U);
+    BOOST_CHECK_EQUAL(answers.size(), 2U);
+
+    asked = record.requestMempoolTransaction(tx, 100, 250, done);
+    record.SetMempool(false);
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 1U);
+    BOOST_CHECK(!answers.back().first);
+
+    // An exception of `done` is dropped.
+    record.SetMempool(true);
+    asked = record.requestMempoolTransaction(tx, 100, 250, [](bool, TxView) { throw std::runtime_error("done"); });
+    BOOST_CHECK_EQUAL(record.AnswerRequests(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(removals_forgotten)
+{
+    // A reader that holds an earlier snapshot of the same epoch, not older than what the new one forgot, brings it
+    // up to date from the new entries and removals. One that holds an older snapshot cannot: a removal it would need
+    // is forgotten, and the snapshot says so (its sequence is below forgotten_up_to); it takes the entries whole.
+    FakeRecord record;
+    record.SetMempool(true);
+    for (uint32_t i = 1; i <= 3; ++i) record.PutUnconfirmed(Unconfirmed(Txid(i)));
+    record.PublishMempool();
+    const MempoolSnapshotRef s1 = record.getMempoolSnapshot();
+    record.RemoveUnconfirmed(Txid(1), MempoolRemovalReason::EXPIRED);
+    record.PublishMempool();
+    const MempoolSnapshotRef s2 = record.getMempoolSnapshot();
+    record.RemoveUnconfirmed(Txid(2), MempoolRemovalReason::EXPIRED);
+    record.ForgetRemovals(s2->sequence);
+    record.PublishMempool();
+    const MempoolSnapshotRef s3 = record.getMempoolSnapshot();
+    CheckList(record, "forgotten");
+    BOOST_CHECK_EQUAL(s3->forgotten_up_to, s2->sequence);
+    BOOST_REQUIRE_EQUAL(s3->removals->size(), 1U);
+    BOOST_CHECK(s3->removals->front().txid == Txid(2));
+
+    // Brings the txids of `held` up to date from `now` by the changes after `held`'s sequence.
+    const auto update = [](const MempoolSnapshot& held, const MempoolSnapshot& now) {
+        std::set<uint256> txids;
+        for (const auto& entry : held.entries) txids.insert(entry->tx.txid);
+        for (const MempoolRemoval& removal : *now.removals) {
+            if (removal.sequence > held.sequence) txids.erase(removal.txid);
+        }
+        for (const auto& entry : now.entries) txids.insert(entry->tx.txid);
+        return txids;
+    };
+    const std::set<uint256> whole{Txid(3)};
+    BOOST_CHECK(s3->epoch == s2->epoch && s2->sequence >= s3->forgotten_up_to);
+    BOOST_CHECK(update(*s2, *s3) == whole);
+    BOOST_CHECK(s1->sequence < s3->forgotten_up_to);
+    BOOST_CHECK(update(*s1, *s3) != whole); // why such a reader must take the entries whole
+
+    BOOST_CHECK_THROW(record.ForgetRemovals(s3->sequence + 1), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(program_quits)
 {
     // Releasing the handles ends the listening: Listeners() counts down to 0, and a released listener is never
@@ -1092,15 +1679,18 @@ BOOST_AUTO_TEST_CASE(program_quits)
     {
         FakeRecord record;
         int changed{0};
+        int mempool{0};
         std::unique_ptr<interfaces::Handler> on_change = record.handleChanged([&](const RecordChange&) { ++changed; });
-        std::unique_ptr<interfaces::Handler> on_status = record.handleChanged([&](const RecordChange&) { ++changed; });
+        std::unique_ptr<interfaces::Handler> on_list = record.handleMempoolChanged([&] { ++mempool; });
         BOOST_CHECK_EQUAL(record.Listeners(), 2U);
         on_change->disconnect();
         BOOST_CHECK_EQUAL(record.Listeners(), 1U);
-        on_status.reset();
+        on_list.reset();
         BOOST_CHECK_EQUAL(record.Listeners(), 0U);
         record.Notify(Change(RecordChange::STATUS));
+        record.SetMempool(true);
         BOOST_CHECK_EQUAL(changed, 0);
+        BOOST_CHECK_EQUAL(mempool, 0);
         outliving = record.handleChanged([](const RecordChange&) {});
     }
     outliving.reset();
@@ -1108,8 +1698,8 @@ BOOST_AUTO_TEST_CASE(program_quits)
 
 BOOST_AUTO_TEST_CASE(switches_are_listed_not_made)
 {
-    // Every switch and setStartOptions is listed in Requests() with its argument, in order, and the fake makes none
-    // of them: state and snapshot stay as they were, and no listener hears anything.
+    // Every switch, markOwn and setStartOptions is listed in Requests() with its argument, in order, and the fake
+    // makes none of them: state, snapshot and list stay as they were, and no listener hears anything.
     FakeRecord record;
     Chain chain;
     RunUpTo(record, chain, 2);
@@ -1118,25 +1708,30 @@ BOOST_AUTO_TEST_CASE(switches_are_listed_not_made)
     Options options;
     options.record = true;
     options.max_size_bytes = 300 * MIB;
-    options.explicit_options = EXPLICIT_MAXSIZE;
+    options.explicit_options = EXPLICIT_MEMPOOL;
     record.setStartOptions(options);
     record.setRecordEnabled(false);
+    record.setMempoolEnabled(true);
     record.requestRebuild();
+    record.markOwn(Txid(1));
     BOOST_CHECK(!record.setMaxSize(300 * MIB)); // node_known is false
 
     const std::vector<FakeRecord::Request> requests = record.Requests();
     using Kind = FakeRecord::Request::Kind;
-    BOOST_REQUIRE_EQUAL(requests.size(), 4U);
+    BOOST_REQUIRE_EQUAL(requests.size(), 6U);
     BOOST_CHECK(requests[0].kind == Kind::START_OPTIONS && requests[0].options.record);
     BOOST_CHECK_EQUAL(requests[0].options.max_size_bytes, 300 * MIB);
-    BOOST_CHECK_EQUAL(int{requests[0].options.explicit_options}, EXPLICIT_MAXSIZE);
+    BOOST_CHECK_EQUAL(int{requests[0].options.explicit_options}, EXPLICIT_MEMPOOL);
     BOOST_CHECK(requests[1].kind == Kind::RECORD_ENABLED && !requests[1].enabled);
-    BOOST_CHECK(requests[2].kind == Kind::REBUILD);
-    BOOST_CHECK(requests[3].kind == Kind::MAX_SIZE && requests[3].bytes == 300 * MIB);
+    BOOST_CHECK(requests[2].kind == Kind::MEMPOOL_ENABLED && requests[2].enabled);
+    BOOST_CHECK(requests[3].kind == Kind::REBUILD);
+    BOOST_CHECK(requests[4].kind == Kind::MARK_OWN && requests[4].txid == Txid(1));
+    BOOST_CHECK(requests[5].kind == Kind::MAX_SIZE && requests[5].bytes == 300 * MIB);
 
     BOOST_CHECK(record.getStatus().state == State::RUNNING);
     BOOST_CHECK(record.getVisibility() == shown);
-    BOOST_CHECK(heard.Changes().empty());
+    BOOST_CHECK(!record.getMempoolSnapshot());
+    BOOST_CHECK(heard.Changes().empty() && heard.Mempool() == 0);
     BOOST_CHECK(!record.waitForTip(0));
 }
 
@@ -1231,12 +1826,13 @@ BOOST_AUTO_TEST_CASE(reads_of_transactions_blocks_and_times)
 
 BOOST_AUTO_TEST_CASE(listeners_may_call_back)
 {
-    // A listener is called without a lock of the fake held, so it may call its cheap members (the interface allows a
-    // listener to switch the record or ask for a rebuild); what it throws is dropped. Every call is made on a thread
-    // of the fake's own, never on the thread that asked for it, as the record's calls come from its own threads. Each
-    // call back is made on a helper thread and waited for at most ten seconds, so that a fake that held its lock
-    // fails here instead of blocking the run.
+    // A listener and a request's `done` are called without a lock of the fake held, so they may call its cheap
+    // members (the interface allows a listener to switch the record or ask for a rebuild); what they throw is
+    // dropped. Every call is made on a thread of the fake's own, never on the thread that asked for it, as the
+    // record's calls come from its own threads. Each call back is made on a helper thread and waited for at most ten
+    // seconds, so that a fake that held its lock fails here instead of blocking the run.
     FakeRecord record;
+    record.SetMempool(true);
     std::vector<std::thread> helpers;
     std::vector<bool> returned;
     std::vector<std::thread::id> threads;
@@ -1248,8 +1844,10 @@ BOOST_AUTO_TEST_CASE(listeners_may_call_back)
             record.getStatus();
             record.getVisibility();
             record.getRemovals();
+            record.getMempoolSnapshot();
             record.setRecordEnabled(true);
             record.requestRebuild();
+            record.markOwn(Txid(1));
             record.Requests();
             record.Listeners();
             finished->set_value();
@@ -1258,8 +1856,12 @@ BOOST_AUTO_TEST_CASE(listeners_may_call_back)
         throw std::runtime_error("a listener's exception");
     };
     std::unique_ptr<interfaces::Handler> on_change = record.handleChanged([&](const RecordChange&) { listen(); });
+    std::unique_ptr<interfaces::Handler> on_list = record.handleMempoolChanged(listen);
+    std::unique_ptr<interfaces::Handler> asked = record.requestMempoolTransaction(Txid(2), 0, 0, [&](bool, TxView) { listen(); });
 
     BOOST_CHECK_NO_THROW(record.Notify(Change(RecordChange::STATUS)));
+    BOOST_CHECK_NO_THROW(record.PublishMempool());
+    BOOST_CHECK_NO_THROW(record.AnswerRequests());
     std::thread::id other_id;
     std::thread other([&] {
         other_id = std::this_thread::get_id();
@@ -1267,18 +1869,19 @@ BOOST_AUTO_TEST_CASE(listeners_may_call_back)
     });
     other.join();
     for (std::thread& helper : helpers) helper.join();
-    BOOST_REQUIRE_EQUAL(returned.size(), 2U);
+    BOOST_REQUIRE_EQUAL(returned.size(), 4U);
     for (const bool r : returned) BOOST_CHECK(r);
     // (A thread that has ended may lend its id to a later one, so each call is compared with the thread that was
     // running when it was made.)
-    BOOST_CHECK(threads[0] != std::this_thread::get_id());
-    BOOST_CHECK(threads[1] != other_id && threads[1] != std::this_thread::get_id());
+    for (size_t i = 0; i < 3; ++i) BOOST_CHECK(threads[i] != std::this_thread::get_id());
+    BOOST_CHECK(threads[3] != other_id && threads[3] != std::this_thread::get_id());
 }
 
 BOOST_AUTO_TEST_CASE(bounds_are_never_passed)
 {
     // The fake refuses to publish what the record never publishes: a coverage of more than MAX_COVERAGE_RANGES
-    // ranges or more than MAX_GAP_RANGES gaps. Exactly at each bound it publishes.
+    // ranges, more than MAX_GAP_RANGES gaps, a list of more than MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN
+    // transactions or a snapshot of it with more than MEMPOOL_REMOVALS_KEPT removals. Exactly at each bound it publishes.
     static_assert(MAX_GAP_RANGES == 12003, "the bound of the gap list");
     FakeRecord record;
     std::vector<HeightRange> ranges;
@@ -1297,6 +1900,128 @@ BOOST_AUTO_TEST_CASE(bounds_are_never_passed)
     BOOST_CHECK_EQUAL(record.getVisibility()->gaps->size(), MAX_GAP_RANGES);
     BOOST_CHECK_THROW(record.Show({}, -1, int32_t(MAX_GAP_RANGES)), std::invalid_argument);
 
+    record.SetMempool(true);
+    const uint32_t most = uint32_t(MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN);
+    std::deque<uint256> listed; // what the list holds, oldest first
+    for (uint32_t i = 0; i < most; ++i) {
+        record.PutUnconfirmed(Unconfirmed(Txid(i)));
+        listed.push_back(Txid(i));
+    }
+    record.PutUnconfirmed(Unconfirmed(Txid(0))); // a new entry for one it holds
+    BOOST_CHECK_THROW(record.PutUnconfirmed(Unconfirmed(Txid(most))), std::logic_error);
+    record.PublishMempool();
+    CheckList(record, "the most entries");
+
+    // MEMPOOL_REMOVALS_KEPT removals publish; one more does not until the oldest is forgotten.
+    uint32_t next = most;
+    for (size_t removed = 0; removed < MEMPOOL_REMOVALS_KEPT; ++removed) {
+        record.RemoveUnconfirmed(listed.front(), MempoolRemovalReason::GONE);
+        listed.pop_front();
+        record.PutUnconfirmed(Unconfirmed(Txid(next)));
+        listed.push_back(Txid(next++));
+    }
+    record.PublishMempool();
+    CheckList(record, "the most removals");
+    record.RemoveUnconfirmed(listed.front(), MempoolRemovalReason::GONE);
+    BOOST_CHECK_THROW(record.PublishMempool(), std::logic_error);
+    record.ForgetRemovals(record.getMempoolSnapshot()->removals->front().sequence);
+    record.PublishMempool();
+    CheckList(record, "the oldest removal forgotten");
+}
+
+BOOST_AUTO_TEST_CASE(confirmed_through_a_hole)
+{
+    // The record missed block 5 (a hole below its tip 6) and reads it later, while the list holds the transaction of
+    // that block as confirming. The list lets the transaction go once the record shows the block, and its
+    // notification is handled before the record's: the page shows the message once at every step, because a job
+    // reads the gap rows that the snapshot covers now, whichever notification asked for it.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    WriteBlock(*record, chain, 0, {});
+    WriteBlocks(*record, chain, 1, 4);
+    WriteBlock(*record, chain, 6, {Txid(600)});
+    record->Show({{0, 4}, {6, 6}});
+    record->SetMempool(true);
+    RulePage page(record);
+    const uint256 tx = Txid(77);
+    const uint256 hash = BlockId(5);
+    record->PutUnconfirmed(Confirming(Unconfirmed(tx), 5, hash));
+    record->PublishMempool();
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+
+    WriteBlock(*record, chain, 5, {tx}, hash, TimeOf(5));
+    record->Show({{0, 6}});
+    record->RemoveUnconfirmed(tx, MempoolRemovalReason::CONFIRMED, hash);
+    record->PublishMempool();
+    page.HandlePosted();
+    Check(*record, chain, "the list's notification first");
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+    record->Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}));
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+    BOOST_CHECK(page.Gaps().empty());
+}
+
+BOOST_AUTO_TEST_CASE(recorded_before_the_list_heard)
+{
+    // The record writes and shows the block before the list has heard of it; the list then marks the entry
+    // confirming and keeps it for up to MEMPOOL_CONFIRM_WAIT while its rows are visible. It is in both lists, and
+    // the look-up of the rule for the two lists shows it once.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    RunUpTo(*record, chain, 4);
+    record->SetMempool(true);
+    const uint256 tx = Txid(88);
+    record->PutUnconfirmed(Unconfirmed(tx));
+    record->PublishMempool();
+    RulePage page(record);
+    WriteBlock(*record, chain, 5, {tx});
+    record->Show({{0, 5}});
+    record->Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}, {0, -1}, 1));
+    page.HandlePosted();
+    record->PutUnconfirmed(Confirming(Unconfirmed(tx), 5, BlockId(5)));
+    record->PublishMempool();
+    page.HandlePosted();
+    Check(*record, chain, "confirming while visible");
+    BOOST_CHECK_EQUAL(ListsHolding(*record, tx), 2);
+    BOOST_CHECK(EntryOf(record->getMempoolSnapshot(), tx)->confirming);
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+}
+
+BOOST_AUTO_TEST_CASE(removal_between_two_reads_of_a_job)
+{
+    // A reorganisation returns a confirmed transaction to the mempool, and the record takes its block out between
+    // the job's row read and its look-up. The removal check after the last look-up fails, the whole job is made
+    // again, and the page shows the message once: as unconfirmed, without the row of the block that left.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    RunUpTo(*record, chain, 4);
+    const uint256 tx = Txid(77);
+    WriteBlock(*record, chain, 5, {tx});
+    record->Show({{0, 5}});
+    record->SetMempool(true);
+    RulePage page(record);
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+
+    record->PutUnconfirmed(Unconfirmed(tx));
+    int reads = 0;
+    record->BeforeRead([&](const VisibilityRef&) {
+        if (++reads != 2) return; // the job's second read is its first look-up
+        record->RaiseRemovals();
+        record->EraseRows({5, 5});
+        record->Show({{0, 4}});
+    });
+    record->PublishMempool();
+    page.HandlePosted();
+    record->BeforeRead(nullptr);
+    chain.blocks.erase(5);
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
+    BOOST_CHECK(page.Rows().rbegin()->first.height == 4);
+    record->Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {5, 5}));
+    page.HandlePosted();
+    Check(*record, chain, "after the record's notification");
+    BOOST_CHECK_EQUAL(page.TimesShown(tx), 1);
 }
 
 BOOST_AUTO_TEST_CASE(result_after_its_removal_was_handled)
@@ -1435,7 +2160,8 @@ BOOST_AUTO_TEST_CASE(pending_gap_turns_out_pruned)
 BOOST_AUTO_TEST_CASE(reads_fail_once_and_work_again)
 {
     // FailNext makes the next calls of one read fail, as a failure the worker's own read does not confirm: each
-    // fails once, is counted, and works when tried again. Repair undoes FailRow and FailScript.
+    // fails once, is counted, and works when tried again. Repair undoes FailRow and FailScript. A failed look-up of
+    // the rule for the two lists counts as not found: the message is shown twice for a moment, never lost.
     const auto record = std::make_shared<FakeRecord>();
     Chain chain;
     RunUpTo(*record, chain, 3);
@@ -1485,25 +2211,46 @@ BOOST_AUTO_TEST_CASE(reads_fail_once_and_work_again)
     BOOST_CHECK(record->readRow({1, 0}, row, nullptr) == ReadResult::FOUND);
     BOOST_CHECK(record->readScript({1, 1}, 0, 10, script, nullptr) == ReadResult::FOUND);
 
+    // A look-up that fails: the confirmed message is also shown as unconfirmed until the next job.
+    RulePage page(record);
+    record->SetMempool(true);
+    page.HandlePosted();
+    const uint256 tx3 = Txid(300);
+    record->PutUnconfirmed(Confirming(Unconfirmed(tx3), 3, BlockId(3)));
+    record->FailNext(Read::FIND_TRANSACTION);
+    record->PublishMempool();
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(tx3), 2);
+    BOOST_CHECK_EQUAL(page.Errors(), 0);
+    record->Notify(Change(RecordChange::STATUS));
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(tx3), 1);
 }
 
 BOOST_AUTO_TEST_CASE(page_goes_while_a_call_is_on_its_way)
 {
-    // A notification is on its way when the page goes: the fake has taken the functions it calls, the page is
-    // destroyed in BeforeCalls, and the calls are still made, on the fake's own thread, as the record makes a call
-    // that had begun. The page's relay drops it; nothing touches the page that is gone.
+    // A notification and an answer are on their way when the page goes: the fake has taken the functions it calls,
+    // the page is destroyed in BeforeCalls, and the calls are still made, on the fake's own thread, as the record
+    // makes a call that had begun. The page's relay drops them; nothing touches the page that is gone.
     const auto record = std::make_shared<FakeRecord>();
     Chain chain;
     RunUpTo(*record, chain, 2);
+    record->SetMempool(true);
     auto page = std::make_unique<RulePage>(record);
     int calls = 0;
     const auto counted = record->handleChanged([&](const RecordChange&) { ++calls; });
     record->BeforeCalls([&] { page.reset(); });
-    BOOST_CHECK_EQUAL(record->Listeners(), 2U);
+    BOOST_CHECK_EQUAL(record->Listeners(), 3U);
     record->Notify(Change(RecordChange::STATUS));
     BOOST_CHECK(!page);
     BOOST_CHECK_EQUAL(calls, 1);
     BOOST_CHECK_EQUAL(record->Listeners(), 1U);
+
+    page = std::make_unique<RulePage>(record);
+    page->Open(Txid(1));
+    record->BeforeCalls([&] { page.reset(); });
+    BOOST_CHECK_EQUAL(record->AnswerRequests(), 1U); // answered although its window closed meanwhile
+    BOOST_CHECK(!page);
 
     // Released before the fake took it, a listener is not called.
     int released_calls = 0;
@@ -1511,6 +2258,16 @@ BOOST_AUTO_TEST_CASE(page_goes_while_a_call_is_on_its_way)
     record->Notify(Change(RecordChange::STATUS));
     BOOST_CHECK_EQUAL(calls, 2);
     BOOST_CHECK_EQUAL(released_calls, 0);
+
+    // Released by an earlier call of the same set, a listener is not called either: its call had not begun.
+    std::unique_ptr<interfaces::Handler> second;
+    int second_calls = 0;
+    const auto first = record->handleChanged([&](const RecordChange&) { second.reset(); });
+    second = record->handleChanged([&](const RecordChange&) { ++second_calls; });
+    record->Notify(Change(RecordChange::STATUS));
+    BOOST_CHECK(!second);
+    BOOST_CHECK_EQUAL(second_calls, 0);
+    BOOST_CHECK_EQUAL(calls, 3);
 }
 
 BOOST_AUTO_TEST_CASE(page_goes_while_the_loader_reads)
@@ -1589,14 +2346,16 @@ BOOST_AUTO_TEST_CASE(ignored_switches)
 {
     // A switch the record would ignore is listed with `ignored`: before init has loaded the record (node_known
     // false), once it has stopped, the record switch of a failed record, a size limit setMaxSize refuses, and start
-    // options once init has loaded the record. The node is known once the test says so.
+    // options once init has loaded the record. markOwn is never ignored. The node is known once the test says so.
     FakeRecord record;
     using Kind = FakeRecord::Request::Kind;
     const auto all = [&record] {
         record.setStartOptions(Options{});
         record.setRecordEnabled(true);
+        record.setMempoolEnabled(true);
         record.setMaxSize(0);
         record.requestRebuild();
+        record.markOwn(Txid(1));
     };
     const auto ignored = [&record](size_t from) {
         std::map<Kind, bool> by_kind;
@@ -1606,35 +2365,36 @@ BOOST_AUTO_TEST_CASE(ignored_switches)
     };
     all();
     std::map<Kind, bool> got = ignored(0);
-    BOOST_CHECK(!got[Kind::START_OPTIONS] && got[Kind::RECORD_ENABLED]);
-    BOOST_CHECK(got[Kind::MAX_SIZE] && got[Kind::REBUILD]);
+    BOOST_CHECK(!got[Kind::START_OPTIONS] && got[Kind::RECORD_ENABLED] && got[Kind::MEMPOOL_ENABLED]);
+    BOOST_CHECK(got[Kind::MAX_SIZE] && got[Kind::REBUILD] && !got[Kind::MARK_OWN]);
 
     record.EditStatus([](RecordStatus& s) { s.node_known = true; });
     all();
-    got = ignored(4);
-    BOOST_CHECK(got[Kind::START_OPTIONS] && !got[Kind::RECORD_ENABLED]);
-    BOOST_CHECK(!got[Kind::MAX_SIZE] && !got[Kind::REBUILD]);
+    got = ignored(6);
+    BOOST_CHECK(got[Kind::START_OPTIONS] && !got[Kind::RECORD_ENABLED] && !got[Kind::MEMPOOL_ENABLED]);
+    BOOST_CHECK(!got[Kind::MAX_SIZE] && !got[Kind::REBUILD] && !got[Kind::MARK_OWN]);
     BOOST_CHECK(!record.setMaxSize(1)); // out of range
     BOOST_CHECK(record.Requests().back().ignored);
 
     record.SetState(State::FAILED, FailReason::READ_FAILED);
     all();
-    got = ignored(9);
-    BOOST_CHECK(got[Kind::RECORD_ENABLED] && !got[Kind::REBUILD]);
+    got = ignored(13);
+    BOOST_CHECK(got[Kind::RECORD_ENABLED] && !got[Kind::MEMPOOL_ENABLED] && !got[Kind::REBUILD]);
 
     record.SetState(State::STOPPED, FailReason::NONE);
     all();
-    got = ignored(13);
-    BOOST_CHECK(got[Kind::START_OPTIONS] && got[Kind::RECORD_ENABLED]);
-    BOOST_CHECK(got[Kind::MAX_SIZE] && got[Kind::REBUILD]);
+    got = ignored(19);
+    BOOST_CHECK(got[Kind::START_OPTIONS] && got[Kind::RECORD_ENABLED] && got[Kind::MEMPOOL_ENABLED]);
+    BOOST_CHECK(got[Kind::MAX_SIZE] && got[Kind::REBUILD] && !got[Kind::MARK_OWN]);
 }
 
 BOOST_AUTO_TEST_CASE(pinned_details)
 {
     // Details a reader relies on: every snapshot has a higher generation and a batch names the generation of the
     // snapshot it read with; a new operation after a removal reads with a snapshot that carries the new counter; a
-    // batch stops at max_bytes of script and holds at least one row; and readBlock counts a transaction with two
-    // rows once.
+    // batch stops at max_bytes of script and holds at least one row; readBlock counts a transaction with two rows
+    // once; a txid named to markOwn again counts as the last named; and the list refuses a confirming entry without
+    // its block, a script head longer than SCRIPT_HEAD_SIZE, and a confirming entry that leaves as EXPIRED.
     FakeRecord record;
     Chain chain;
     RunUpTo(record, chain, 3);
@@ -1671,6 +2431,181 @@ BOOST_AUTO_TEST_CASE(pinned_details)
     BOOST_CHECK_EQUAL(block.nrows, 2U);
     BOOST_CHECK_EQUAL(block.ntx, 1U);
 
+    for (uint32_t i = 0; i < MEMPOOL_MAX_OWN; ++i) record.markOwn(Txid(i));
+    record.markOwn(Txid(0)); // named again: now the last named
+    record.markOwn(Txid(1000));
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(Txid(0)));
+    record.PutUnconfirmed(Unconfirmed(Txid(1)));
+    record.PublishMempool();
+    BOOST_CHECK(EntryOf(record.getMempoolSnapshot(), Txid(0))->own);
+    BOOST_CHECK(!EntryOf(record.getMempoolSnapshot(), Txid(1))->own);
+
+    MempoolEntry blockless = Unconfirmed(Txid(2));
+    blockless.confirming = true;
+    BOOST_CHECK_THROW(record.PutUnconfirmed(blockless), std::invalid_argument);
+    MempoolEntry long_head = Unconfirmed(Txid(3));
+    long_head.outputs[0].script_prefix.assign(SCRIPT_HEAD_SIZE + 1, OP_RETURN);
+    BOOST_CHECK_THROW(record.PutUnconfirmed(long_head), std::invalid_argument);
+    record.PutUnconfirmed(Confirming(Unconfirmed(Txid(4)), 9, BlockId(9)));
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(Txid(4), MempoolRemovalReason::EXPIRED), std::invalid_argument);
+    record.RemoveUnconfirmed(Txid(4), MempoolRemovalReason::FULL);
+}
+
+BOOST_AUTO_TEST_CASE(block_replaced_while_the_list_hands_over)
+{
+    // Block 5 is replaced at the same height: its transaction A returns to the list, and the new block's
+    // transaction B, which the list held, is let go as CONFIRMED. The list's notification is handled before the
+    // record's, so the job knows only that the removal counter is new: it reads again every height it holds rows of,
+    // and shows each transaction once, before the record's notification and after it.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    RunUpTo(*record, chain, 4);
+    const uint256 a = Txid(55);
+    const uint256 b = Txid(56);
+    WriteBlock(*record, chain, 5, {a});
+    record->Show({{0, 5}});
+    record->SetMempool(true);
+    record->PutUnconfirmed(Unconfirmed(b));
+    record->PublishMempool();
+    RulePage page(record);
+    BOOST_CHECK_EQUAL(page.TimesShown(a), 1);
+    BOOST_CHECK_EQUAL(page.TimesShown(b), 1);
+
+    record->RaiseRemovals();
+    record->EraseRows({5, 5});
+    record->Show({{0, 4}});
+    const uint256 other = BlockId(5005);
+    WriteBlock(*record, chain, 5, {b}, other, TimeOf(5));
+    record->Show({{0, 5}});
+    record->PutUnconfirmed(Unconfirmed(a));
+    record->RemoveUnconfirmed(b, MempoolRemovalReason::CONFIRMED, other);
+    record->PublishMempool();
+    page.HandlePosted();
+    Check(*record, chain, "the list's notification first");
+    BOOST_CHECK_EQUAL(page.TimesShown(a), 1);
+    BOOST_CHECK_EQUAL(page.TimesShown(b), 1);
+    record->Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}, {5, 5}, 1));
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(a), 1);
+    BOOST_CHECK_EQUAL(page.TimesShown(b), 1);
+}
+
+BOOST_AUTO_TEST_CASE(older_result_after_a_newer_one)
+{
+    // A loader job ends and its result waits; meanwhile a message arrives in the list and the record covers its hole
+    // at 5, and the page handles both notifications. The waiting result was made with older snapshots: applied, it
+    // would put back the gap row and drop the message. It is dropped, because results are applied in the order
+    // their jobs took their snapshots.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    WriteBlock(*record, chain, 0, {});
+    WriteBlocks(*record, chain, 1, 4);
+    WriteBlock(*record, chain, 6, {Txid(600)});
+    record->Show({{0, 4}, {6, 6}});
+    record->SetMempool(true);
+    RulePage page(record);
+    page.HandlePosted();
+    std::thread loader = page.StartJob();
+    loader.join(); // its result waits to be applied
+
+    const uint256 message = Txid(4242);
+    record->PutUnconfirmed(Unconfirmed(message));
+    record->PublishMempool();
+    WriteBlock(*record, chain, 5, {Txid(500)});
+    record->Show({{0, 6}});
+    record->Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {5, 5}));
+    page.HandlePosted();
+    Check(*record, chain, "the waiting result handled last");
+    BOOST_CHECK_EQUAL(page.TimesShown(message), 1);
+    BOOST_CHECK(page.Gaps().empty());
+    BOOST_CHECK_EQUAL(page.TimesShown(Txid(500)), 1);
+}
+
+BOOST_AUTO_TEST_CASE(index_fails_while_it_removes_rows)
+{
+    // The record raises the removal counter for a batch that would erase rows, and fails before the batch reaches
+    // the files. The snapshot it publishes when it fails carries the counter's value, so a reader's check passes
+    // again: it holds the rows the record wrote (they stay readable) and shows an unconfirmed message that arrives.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    RunUpTo(*record, chain, 4);
+    record->SetMempool(true);
+    RulePage page(record);
+    const size_t held = page.Rows().size();
+    BOOST_REQUIRE(held > 0);
+
+    record->RaiseRemovals();
+    record->SetState(State::FAILED, FailReason::WRITE_FAILED);
+    record->Notify(Change(RecordChange::STATUS));
+    Check(*record, chain, "failed during a removal");
+    BOOST_CHECK_EQUAL(record->getVisibility()->removals, record->getRemovals());
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.Rows().size(), held);
+    BOOST_CHECK(StillHolds(*record, Read(*record)));
+    const uint256 arrived = Txid(4243);
+    record->PutUnconfirmed(Unconfirmed(arrived));
+    record->PublishMempool();
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(arrived), 1);
+}
+
+BOOST_AUTO_TEST_CASE(shortcut_reads_from_after_its_newest_row)
+{
+    // A page that uses the shortcut of the rule for keeping up to date holds rows up to 3 and has read to the tip 6
+    // (4 to 6 have no rows). A reorganisation replaces 4 to 6, and the new block 5 holds a message. The list's
+    // notification is handled first: block 3 is unchanged, so the page skips reading its rows again, and reads its
+    // newest end from after height 3, not from its old position at 6: the message is shown once.
+    const auto record = std::make_shared<FakeRecord>();
+    Chain chain;
+    RunUpTo(*record, chain, 3);
+    for (int32_t h = 4; h <= 6; ++h) WriteBlock(*record, chain, h, {});
+    record->Show({{0, 6}});
+    record->SetMempool(true);
+    RulePage page(record, /*shortcut=*/true);
+    page.HandlePosted();
+
+    record->RaiseRemovals();
+    record->EraseRows({4, 6});
+    record->Show({{0, 3}});
+    const uint256 message = Txid(5005);
+    WriteBlock(*record, chain, 4, {}, BlockId(4004), TimeOf(4));
+    WriteBlock(*record, chain, 5, {message}, BlockId(5005), TimeOf(5));
+    WriteBlock(*record, chain, 6, {}, BlockId(6006), TimeOf(6));
+    record->Show({{0, 6}});
+    record->PutUnconfirmed(Unconfirmed(Txid(9)));
+    record->PublishMempool();
+    page.HandlePosted();
+    Check(*record, chain, "the list's notification first");
+    BOOST_CHECK_EQUAL(page.TimesShown(message), 1);
+    record->Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED | RecordChange::STATUS, {4, 6}, {4, 6}, 1));
+    page.HandlePosted();
+    BOOST_CHECK_EQUAL(page.TimesShown(message), 1);
+    std::vector<RowKey> held;
+    for (const auto& row : page.Rows()) held.push_back(row.first);
+    BOOST_CHECK(held == ReadAll(*record, nullptr));
+}
+
+BOOST_AUTO_TEST_CASE(list_at_its_bound_of_outputs)
+{
+    // The list at the bound of its outputs that the interface states, MEMPOOL_MAX_OUTPUTS +
+    // MEMPOOL_MAX_NEW_OUTPUTS: MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW transactions (the most it holds but for markOwn's),
+    // four outputs each. Then one output more than the index ever publishes, which the fake does not refuse, so that a test can
+    // check how a reader handles a snapshot past the bound.
+    static_assert((MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW) * 4 == MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS,
+                  "four outputs a transaction reach the bound exactly");
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint32_t most = uint32_t(MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW);
+    for (uint32_t i = 0; i < most; ++i) record.PutUnconfirmed(Unconfirmed(Txid(i), 4));
+    record.PublishMempool();
+    CheckList(record, "at the bound");
+    BOOST_CHECK_EQUAL(record.getMempoolSnapshot()->outputs, MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS);
+    BOOST_CHECK_EQUAL(record.getMempoolSnapshot()->entries.size(), most);
+
+    record.PutUnconfirmed(Unconfirmed(Txid(0), 5));
+    record.PublishMempool();
+    BOOST_CHECK_EQUAL(record.getMempoolSnapshot()->outputs, MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

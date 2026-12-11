@@ -281,7 +281,7 @@ BOOST_AUTO_TEST_CASE(options_registered)
         while ((end = help.find("\n\n", end + 1)) != std::string::npos && end + 2 < help.size() && help[end + 2] == ' ') {}
         const std::string group = help.substr(0, end);
         for (const std::string& name : {std::string(OptionName(Option::INDEX)), std::string(OptionName(Option::MAX_SIZE)) + "=<n>",
-                                        std::string(OptionName(Option::REINDEX))}) {
+                                        std::string(OptionName(Option::REINDEX)), std::string(OptionName(Option::MEMPOOL))}) {
             BOOST_CHECK_MESSAGE(group.find("\n  " + name + "\n") != std::string::npos, name);
         }
         // The texts, with the help's line breaks and indents made single spaces.
@@ -293,7 +293,7 @@ BOOST_AUTO_TEST_CASE(options_registered)
                 text += ' ';
             }
         }
-        for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX}) {
+        for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX, Option::MEMPOOL}) {
             const std::string alias{OptionAlias(option)};
             BOOST_CHECK_MESSAGE(help.find("\n  " + alias) == std::string::npos, alias);
             size_t count{0};
@@ -310,11 +310,19 @@ BOOST_AUTO_TEST_CASE(options_registered)
                                       " is another name for it " + OptionName(Option::MAX_SIZE) + "=<n>") != std::string::npos,
                             index_default);
         BOOST_CHECK(text.find("from 100 to 4194304") != std::string::npos);
-        for (const char* word : {"rpc", "RPC", "getopreturn", "listopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
+        // The help of the list of unconfirmed outputs is true in the program that prints it: in the GUI host the tab
+        // keeps the list also while the index is off, but not without a wallet; elsewhere it is kept only with the
+        // index.
+        const std::string mempool_text = std::string("Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory, for the FEXT tab of ferrite-qt-fext") +
+                                         (gui_host ? std::string(", also while ") + RECORD_NOUN + " is off; with -disablewallet only while it is kept (default: 1). " :
+                                                     std::string(". It has an effect only while ") + RECORD_NOUN + " is kept (default: 1). ") +
+                                         OptionAlias(Option::MEMPOOL) + " is another name for it ";
+        BOOST_CHECK_MESSAGE(text.find(mempool_text) != std::string::npos, mempool_text);
+        for (const char* word : {"rpc", "RPC", "getopreturn", "listopreturns", "getmempoolopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
     }
 
     // Every name of every option is accepted.
-    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX}) {
+    for (const Option option : {Option::INDEX, Option::MAX_SIZE, Option::REINDEX, Option::MEMPOOL}) {
         for (const char* name : {OptionName(option), OptionAlias(option)}) {
             ArgsManager a;
             AddArgs(a);

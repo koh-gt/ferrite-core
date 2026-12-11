@@ -8,7 +8,7 @@ ferrited and ferrite-qt keep the OP_RETURN index only when -opreturnindex is
 set. Off, the index must leave no trace an operator, a peer or an RPC client
 could see. The test checks each one:
 
-- the help lists the index's three options exactly as the committed lines
+- the help lists the index's four options exactly as the committed lines
   of contrib/devtools/fext-help-lines.txt, and nothing else of the help names
   the index, and no option line of it the second names of its options;
 - the options are accepted, under both names, on the command line and in
@@ -34,8 +34,8 @@ from test_framework.test_framework import BitcoinTestFramework, SkipTest
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 # The index's names, as src/opreturn/names.h spells them.
-OPTION_NAMES = ['opreturnindex', 'opreturnmaxsize', 'opreturnreindex']
-OPTION_ALIASES = ['fextindex', 'fextmaxsize', 'fextreindex']
+OPTION_NAMES = ['opreturnindex', 'opreturnmaxsize', 'opreturnreindex', 'opreturnmempool']
+OPTION_ALIASES = ['fextindex', 'fextmaxsize', 'fextreindex', 'fextmempool']
 INDEX_DIR = os.path.join('indexes', 'opreturn')
 LOG_PREFIX = 'OP_RETURN index:'
 # Any spelling of the index or of its options, in a line of the log or in a path.
@@ -49,8 +49,10 @@ CHAIN_DIR_ENTRIES = {'.lock', '.walletlock', 'O000000.dat', 'anchors.dat', 'banl
                      'db.log', 'debug.log', 'fee_estimates.dat', 'indexes', 'leaf000000.dat', 'mempool.dat',
                      'peers.dat', 'settings.json', 'wallet.dat'}
 INDEXES_ENTRIES = {'blockfilter'}
-# The name of the index's thread on Linux: the tree's "b-" and the name, cut at 15 characters.
+# The names of the index's threads on Linux (its worker, and the thread of its list of unconfirmed outputs): the tree's
+# "b-" and the name, cut at 15 characters.
 WORKER_THREAD = 'b-opret-worker'
+MEMPOOL_THREAD = 'b-opret-mempool'
 # The RPC calls of the index, which exist only while it is kept.
 CALLS = ['getopreturninfo', 'listopreturns', 'searchopreturns', 'getblockopreturns', 'gettxopreturns',
          'getmempoolopreturns']
@@ -177,6 +179,7 @@ class OpReturnOffTest(BitcoinTestFramework):
         threads = self.threads()
         if threads is not None:
             assert WORKER_THREAD not in threads, threads
+            assert MEMPOOL_THREAD not in threads, threads
         assert 'opreturn' not in node.help().lower()
         for call in CALLS:
             assert_raises_rpc_error(-32601, 'Method not found', getattr(node, call))
@@ -206,8 +209,8 @@ class OpReturnOffTest(BitcoinTestFramework):
 
         self.log.info("The options are accepted under both names with the index off; each one set is logged once as ignored")
         off_args = ['-opreturnindex=0', '-fextindex=0', '-opreturnmaxsize=2048', '-fextmaxsize=2048',
-                    '-opreturnreindex=1', '-fextreindex=1']
-        ignored = (ignored_line('opreturnmaxsize'), ignored_line('opreturnreindex'))
+                    '-opreturnreindex=1', '-fextreindex=1', '-opreturnmempool=1', '-fextmempool=1']
+        ignored = (ignored_line('opreturnmaxsize'), ignored_line('opreturnreindex'), ignored_line('opreturnmempool'))
         position = self.restart(off_args)
         self.mine_messages(['fourth message'])
         self.check_off(position, ignored)
@@ -236,7 +239,7 @@ class OpReturnOffTest(BitcoinTestFramework):
         self.wait_until(lambda: any(line.endswith(('state RUNNING', 'state BACKFILLING')) for line in self.index_lines(position)))
         threads = self.threads()
         if threads is not None:
-            assert WORKER_THREAD in threads, threads
+            assert WORKER_THREAD in threads and MEMPOOL_THREAD in threads, threads
         self.mine_messages(['sixth message'])
         height = node.getblockcount()
         self.stop_node(0)

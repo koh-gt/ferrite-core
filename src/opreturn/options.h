@@ -25,6 +25,7 @@ enum ExplicitOption : uint8_t {
     EXPLICIT_RECORD = 1,  //!< 1 << Option::INDEX
     EXPLICIT_MAXSIZE = 2, //!< 1 << Option::MAX_SIZE
     EXPLICIT_REINDEX = 4, //!< 1 << Option::REINDEX
+    EXPLICIT_MEMPOOL = 8, //!< 1 << Option::MEMPOOL
 };
 
 //! The size limit in MiB that may be set, besides 0 (no limit): from MIN_MAX_SIZE_MIB to MAX_MAX_SIZE_MIB.
@@ -37,6 +38,7 @@ static constexpr uint64_t PRUNED_MAX_SIZE_MIB{1024};
 struct StoredChoices {
     Optional<bool> record;
     Optional<int64_t> max_size_mib;
+    Optional<bool> mempool; //!< keep the list of unconfirmed outputs
 };
 
 //! The facts of the node that the defaults depend on.
@@ -52,6 +54,7 @@ struct Options {
     bool record{false};          //!< keep the record
     uint64_t max_size_bytes{0};  //!< the size limit; 0 means none
     bool reindex{false};         //!< build the record again at start
+    bool mempool{false};         //!< keep the list of unconfirmed outputs
     uint8_t explicit_options{0}; //!< ExplicitOption bits
 };
 
@@ -63,6 +66,11 @@ uint64_t DefaultMaxSizeBytes(const NodeFacts& facts);
  * The values the record starts with, from the options of `args`, the stored choices of the GUI and the facts of
  * the node. `gui_host` is true in a program that shows the record in a GUI tab, where the record is kept by
  * default; in every other program it is off unless its option is set, and the stored choices are not read.
+ *
+ * The list of unconfirmed outputs is kept by default wherever it can be used. In a GUI host with a wallet the tab
+ * shows it, also while the record is off: it follows its option, else the stored choice, else it is on. Everywhere
+ * else (another program, or the GUI host with -disablewallet, which shows no tab) it is kept only while the record
+ * is, unless its option is 0.
  *
  * Each option is read under both of its names (OptionName and OptionAlias), each name with the tree's
  * precedence: the command line, then the settings file, then ferrite.conf, its network's section before its top

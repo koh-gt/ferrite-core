@@ -224,6 +224,83 @@ uint64_t DirectorySize(const fs::path& path)
 
 } // namespace
 
+bool ReadTxRows(const CTransaction& tx, uint32_t pos, int commitment, uint32_t first_row, TxRows& out, bool whole)
+{
+    std::vector<uint32_t> outputs;
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        if (int(i) != commitment && IsOpReturn(tx.vout[i].scriptPubKey)) outputs.push_back(uint32_t(i));
+    }
+    if (outputs.empty()) return false;
+
+    TxRecord record;
+    record.txid = tx.GetHash();
+    record.version = tx.nVersion;
+    record.locktime = tx.nLockTime;
+    record.size = uint32_t(tx.GetTotalSize());
+    record.weight = uint32_t(GetTransactionWeight(tx));
+    record.vsize = uint32_t(GetVirtualTransactionSize(tx));
+    const bool coinbase = tx.IsCoinBase();
+    if (coinbase) record.tx_flags |= TX_COINBASE;
+    if (tx.IsHogEx()) record.tx_flags |= TX_HOGEX;
+    if (tx.HasMWEBTx()) record.tx_flags |= TX_HAS_MWEB;
+    if (tx.HasWitness()) record.tx_flags |= TX_HAS_WITNESS;
+    if (outputs.size() > 1) record.tx_flags |= TX_MULTI_OPRETURN;
+    for (const CTxOut& txout : tx.vout) {
+        if (txout.scriptPubKey.IsMWEBPegin()) record.tx_flags |= TX_HAS_PEGIN;
+    }
+    if (!coinbase && !tx.vin.empty()) record.tx_flags |= TX_SPENT_PENDING;
+    for (const CTxIn& txin : tx.vin) {
+        if (!whole) break;
+        TxInRecord in;
+        in.prevout = txin.prevout;
+        in.script_sig = txin.scriptSig;
+        in.sequence = txin.nSequence;
+        in.spent_state = coinbase ? SpentState::NONE : SpentState::PENDING;
+        record.vin.push_back(std::move(in));
+    }
+    size_t next_row = 0;
+    for (size_t i = 0; i < tx.vout.size() && whole; ++i) {
+        const bool is_row = next_row < outputs.size() && outputs[next_row] == i;
+        record.vout.push_back(TxOutRecord::FromOutput(tx.vout[i], is_row, is_row ? first_row + uint32_t(next_row) : 0));
+        if (is_row) ++next_row;
+    }
+    if (tx.HasMWEBTx()) {
+        record.n_pegin = uint32_t(tx.mweb_tx.GetPegIns().size());
+        record.n_pegout = uint32_t(tx.mweb_tx.GetPegOuts().size());
+        record.n_kernel = uint32_t(tx.mweb_tx.m_transaction->GetKernels().size());
+    }
+
+    TxBrief brief;
+    brief.txid = record.txid;
+    brief.tx_flags = record.tx_flags;
+    brief.paid_by_kind = coinbase ? PaidByKind::COINBASE : tx.IsHogEx() ? PaidByKind::HOGEX : PaidByKind::PENDING;
+    brief.vsize = record.vsize;
+    brief.n_in = uint32_t(tx.vin.size());
+    brief.n_out = uint32_t(tx.vout.size());
+    brief.n_rows = uint32_t(outputs.size());
+
+    std::vector<Row> rows;
+    for (size_t j = 0; j < outputs.size(); ++j) {
+        const CScript& script = tx.vout[outputs[j]].scriptPubKey;
+        const ParsedScript parsed = ParseOpReturn(script, PARSE_FACTS);
+        Row row;
+        row.txpos = pos;
+        row.vout = outputs[j];
+        row.first_delta = uint32_t(j);
+        row.flags = parsed.flags;
+        row.value = tx.vout[outputs[j]].nValue;
+        row.script_size = uint32_t(script.size());
+        row.data_size = uint32_t(parsed.data_size);
+        const Span<const unsigned char> head = ScriptHead(script);
+        row.head.assign(head.begin(), head.end());
+        if (j == 0) row.brief = brief;
+        rows.push_back(std::move(row));
+    }
+    out.record = std::move(record);
+    out.rows = std::move(rows);
+    return true;
+}
+
 std::shared_ptr<BlockRows> ReadBlockRows(const CBlock& block, const uint256& hash)
 {
     std::shared_ptr<BlockRows> out;
@@ -231,86 +308,23 @@ std::shared_ptr<BlockRows> ReadBlockRows(const CBlock& block, const uint256& has
     uint32_t n = 0;
     for (size_t pos = 0; pos < block.vtx.size(); ++pos) {
         const CTransaction& tx = *block.vtx[pos];
-        const int commitment = pos == 0 ? WitnessCommitmentIndex(tx) : -1;
-        std::vector<uint32_t> outputs;
-        for (size_t i = 0; i < tx.vout.size(); ++i) {
-            if (int(i) != commitment && IsOpReturn(tx.vout[i].scriptPubKey)) outputs.push_back(uint32_t(i));
-        }
-        if (outputs.empty()) continue;
+        TxRows tx_rows;
+        if (!ReadTxRows(tx, uint32_t(pos), pos == 0 ? WitnessCommitmentIndex(tx) : -1, n, tx_rows)) continue;
         if (!out) out = std::make_shared<BlockRows>();
         matches[pos] = true;
-
-        TxRecord record;
-        record.txid = tx.GetHash();
-        record.version = tx.nVersion;
-        record.locktime = tx.nLockTime;
-        record.size = uint32_t(tx.GetTotalSize());
-        record.weight = uint32_t(GetTransactionWeight(tx));
-        record.vsize = uint32_t(GetVirtualTransactionSize(tx));
-        const bool coinbase = tx.IsCoinBase();
-        if (coinbase) record.tx_flags |= TX_COINBASE;
-        if (tx.IsHogEx()) record.tx_flags |= TX_HOGEX;
-        if (tx.HasMWEBTx()) record.tx_flags |= TX_HAS_MWEB;
-        if (tx.HasWitness()) record.tx_flags |= TX_HAS_WITNESS;
-        if (outputs.size() > 1) record.tx_flags |= TX_MULTI_OPRETURN;
-        for (const CTxOut& txout : tx.vout) {
-            if (txout.scriptPubKey.IsMWEBPegin()) record.tx_flags |= TX_HAS_PEGIN;
-        }
-        for (const CTxIn& txin : tx.vin) {
-            TxInRecord in;
-            in.prevout = txin.prevout;
-            in.script_sig = txin.scriptSig;
-            in.sequence = txin.nSequence;
-            in.spent_state = coinbase ? SpentState::NONE : SpentState::PENDING;
-            if (!coinbase) record.tx_flags |= TX_SPENT_PENDING;
-            record.vin.push_back(std::move(in));
-        }
-        size_t next_row = 0;
-        for (size_t i = 0; i < tx.vout.size(); ++i) {
-            const bool is_row = next_row < outputs.size() && outputs[next_row] == i;
-            record.vout.push_back(TxOutRecord::FromOutput(tx.vout[i], is_row, is_row ? n + uint32_t(next_row) : 0));
-            if (is_row) ++next_row;
-        }
-        if (tx.HasMWEBTx()) {
-            record.n_pegin = uint32_t(tx.mweb_tx.GetPegIns().size());
-            record.n_pegout = uint32_t(tx.mweb_tx.GetPegOuts().size());
-            record.n_kernel = uint32_t(tx.mweb_tx.m_transaction->GetKernels().size());
-        }
-
-        TxBrief brief;
-        brief.txid = record.txid;
-        brief.block_time = block.nTime;
-        brief.tx_flags = record.tx_flags;
-        brief.paid_by_kind = coinbase ? PaidByKind::COINBASE : tx.IsHogEx() ? PaidByKind::HOGEX : PaidByKind::PENDING;
-        brief.vsize = record.vsize;
-        brief.n_in = uint32_t(tx.vin.size());
-        brief.n_out = uint32_t(tx.vout.size());
-        brief.n_rows = uint32_t(outputs.size());
-        if (!coinbase && !tx.vin.empty()) out->pending = true;
-
-        for (size_t j = 0; j < outputs.size(); ++j) {
-            const CScript& script = tx.vout[outputs[j]].scriptPubKey;
-            const ParsedScript parsed = ParseOpReturn(script, PARSE_FACTS);
-            Row row;
-            row.txpos = uint32_t(pos);
-            row.vout = outputs[j];
-            row.first_delta = uint32_t(j);
-            row.flags = parsed.flags;
-            row.value = tx.vout[outputs[j]].nValue;
-            row.script_size = uint32_t(script.size());
-            row.data_size = uint32_t(parsed.data_size);
-            const Span<const unsigned char> head = ScriptHead(script);
-            row.head.assign(head.begin(), head.end());
-            if (j == 0) row.brief = brief;
-            out->rows.push_back(std::move(row));
+        tx_rows.rows.front().brief.block_time = block.nTime;
+        if (!tx.IsCoinBase() && !tx.vin.empty()) out->pending = true;
+        n += uint32_t(tx_rows.rows.size());
+        for (Row& row : tx_rows.rows) {
+            const CScript& script = tx.vout[row.vout].scriptPubKey;
             if (script.size() > SCRIPT_HEAD_SIZE) {
                 out->long_scripts.emplace_back(script.begin(), script.end());
             } else {
                 out->long_scripts.emplace_back();
             }
+            out->rows.push_back(std::move(row));
         }
-        n += uint32_t(outputs.size());
-        out->txs.emplace_back(uint32_t(pos), std::move(record));
+        out->txs.emplace_back(uint32_t(pos), std::move(tx_rows.record));
     }
     if (!out) return nullptr;
     out->hash = hash;
@@ -682,6 +696,9 @@ public:
     std::vector<std::pair<int32_t, uint32_t>> backfilled;
     //! It holds rows of older blocks (on a node that prunes, such a batch is synced; PRUNED_SYNC_INTERVAL).
     bool backfill_rows{false};
+    //! The blocks with rows it writes (height, hash), which the list of unconfirmed outputs hears of once the
+    //! snapshot that shows them is published.
+    std::vector<std::pair<int32_t, uint256>> written;
 };
 
 /**
@@ -900,7 +917,9 @@ Record::Record(fs::path path, const Options& options) : Record(std::move(path), 
 
 Record::Record(fs::path path, const Options& options, RecordTestHooks hooks)
     : m_path(std::move(path)), m_options(options), m_hooks(std::move(hooks)), m_pruned(fPruneMode),
-      m_signals(std::make_unique<Signals>())
+      m_signals(std::make_unique<Signals>()),
+      m_list(std::make_shared<MempoolView>([this](int32_t height, const uint256& hash) { return HoldsBlock(height, hash); },
+                                           m_hooks.mempool))
 {
     m_visibility = EmptyVisibility(0, 0);
     m_status.coverage = m_visibility->coverage;
@@ -916,7 +935,9 @@ Record::~Record()
     // No node lock and no node global here. When the record was not stopped, the node's notifications are cut off
     // through the link, and the registration for the validation callbacks that is left reaches nothing. No worker
     // runs: a running worker holds the record. A worker that has ended is joined; and when the worker held the last
-    // reference, this runs as the last thing on its thread, which is then detached.
+    // reference, this runs as the last thing on its thread, which is then detached. The list of unconfirmed outputs
+    // ends first: its thread may ask HoldsBlock until then.
+    m_list->End();
     {
         LOCK(m_signals->link->mutex);
         m_signals->link->record = nullptr;
@@ -1087,6 +1108,8 @@ void Record::load()
         m_cap = options.max_size_bytes;
         m_status.cap_bytes = m_cap;
     }
+    // The list of unconfirmed outputs works whatever becomes of the record below.
+    m_list->Load(options.mempool);
     ConnectNodeState();
     if (!options.record) {
         {
@@ -1636,6 +1659,7 @@ void Record::WriteBlockRows(Batch& batch, int32_t height, const BlockRows& rows)
     w.stats.logical_bytes += meta.logical_bytes;
     batch.stats_changed = true;
     batch.rows = true;
+    batch.written.emplace_back(height, rows.hash);
 }
 
 void Record::MoveTip(Batch& batch, const CBlockIndex* to)
@@ -1991,7 +2015,22 @@ bool Record::WriteBatch(Batch& batch)
     for (const auto& block : batch.connected) Log(LogEvent::BLOCK, block.first, block.second, micros);
     for (const auto& block : batch.backfilled) Log(LogEvent::OLDER_BLOCK, block.first, block.second, micros);
     if (m_hooks.after_write) m_hooks.after_write(batch.info);
+    if (!batch.written.empty()) ReportWritten(batch.written);
     return true;
+}
+
+void Record::ReportWritten(const std::vector<std::pair<int32_t, uint256>>& written)
+{
+    // The hand-over to the list of unconfirmed outputs: only now, after the snapshot that shows these blocks' rows was
+    // published (WriteBatch), may the list let their transactions go as CONFIRMED; so a reader that takes the list's
+    // snapshot before the record's finds each transaction in one of them (interfaces/opreturn.h, "The two lists as
+    // one"). The snapshot is looked at again, so that a height it does not show is never reported.
+    const VisibilityRef v = getVisibility();
+    std::vector<std::pair<int32_t, uint256>> shown;
+    for (const auto& block : written) {
+        if (v->IsVisible(block.first)) shown.push_back(block);
+    }
+    if (!shown.empty()) m_list->BlocksWritten(shown);
 }
 
 bool Record::Finish(bool sync)
@@ -2141,16 +2180,24 @@ void Record::CloseDatabase()
 
 void Record::flush()
 {
-    WAIT_LOCK(m_mutex, lock);
-    if (!m_worker_running) return;
-    m_draining = true;
-    m_drain_seen = false;
-    m_work_cv.notify_all();
-    m_state_cv.wait_for(lock, FLUSH_WAIT, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_drain_seen || !m_worker_running; });
+    {
+        WAIT_LOCK(m_mutex, lock);
+        if (m_worker_running) {
+            m_draining = true;
+            m_drain_seen = false;
+            m_work_cv.notify_all();
+            m_state_cv.wait_for(lock, FLUSH_WAIT, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_drain_seen || !m_worker_running; });
+        }
+    }
+    // The node shuts down (init calls flush() first in Shutdown()): the list of unconfirmed outputs stops now, since
+    // Shutdown() resets the coins views its look-ups read before it calls stop().
+    m_list->Stop();
 }
 
 void Record::stop()
 {
+    // Not from a listener that the list of unconfirmed outputs calls: its thread cannot wait for itself.
+    if (m_list->OnThread()) return;
     {
         LOCK(m_mutex);
         // Not from a listener that the worker calls: the worker cannot wait for its own end.
@@ -2185,9 +2232,11 @@ void Record::stop()
     LogStates();
     m_tip_cv.notify_all();
     SendChanges(true);
+    // Then the list of unconfirmed outputs: from here on it touches no object of the node either.
+    m_list->Stop();
 }
 
-void Record::start()
+void Record::start(CTxMemPool* mempool)
 {
     const CBlockIndex* tip;
     const CBlockIndex* header;
@@ -2215,6 +2264,7 @@ void Record::start()
         m_change.kinds |= RecordChange::STATUS;
     }
     m_tip_cv.notify_all();
+    m_list->Start(mempool);
 }
 
 void Record::setStartOptions(const Options& options)
@@ -2275,6 +2325,43 @@ std::unique_ptr<interfaces::Handler> Record::handleChanged(std::function<void(co
         } catch (...) {
         }
     }));
+}
+
+// The list of unconfirmed outputs: opreturn/mempoolview.h.
+
+MempoolSnapshotRef Record::getMempoolSnapshot()
+{
+    return m_list->getMempoolSnapshot();
+}
+
+std::unique_ptr<interfaces::Handler> Record::requestMempoolTransaction(const uint256& txid, size_t max_row_script,
+                                                                      size_t max_spent_script,
+                                                                      std::function<void(bool found, TxView view)> done)
+{
+    return m_list->requestMempoolTransaction(txid, max_row_script, max_spent_script, std::move(done));
+}
+
+void Record::markOwn(const uint256& txid)
+{
+    m_list->markOwn(txid);
+}
+
+void Record::setMempoolEnabled(bool enabled)
+{
+    m_list->setMempoolEnabled(enabled);
+}
+
+std::unique_ptr<interfaces::Handler> Record::handleMempoolChanged(std::function<void()> fn)
+{
+    return m_list->handleMempoolChanged(std::move(fn));
+}
+
+bool Record::HoldsBlock(int32_t height, const uint256& hash)
+{
+    LOCK(m_mutex);
+    if (!m_tip_index || !m_visibility->IsVisible(height)) return false;
+    const CBlockIndex* index = m_tip_index->GetAncestor(height);
+    return index && index->GetBlockHash() == hash;
 }
 
 RecordStatus Record::getStatus()

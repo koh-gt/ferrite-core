@@ -234,6 +234,7 @@ BITCOIN_CORE_H = \
   opreturn/coverage.h \
   opreturn/format.h \
   opreturn/log.h \
+  opreturn/mempoolview.h \
   opreturn/names.h \
   opreturn/node.h \
   opreturn/options.h \
@@ -388,6 +389,7 @@ libbitcoin_server_a_SOURCES = \
   opreturn/coverage.cpp \
   opreturn/format.cpp \
   opreturn/log.cpp \
+  opreturn/mempoolview.cpp \
   opreturn/node.cpp \
   opreturn/options.cpp \
   opreturn/record.cpp \

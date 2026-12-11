@@ -12,8 +12,9 @@
 # that adds a file under src/opreturn/), <program> the same program built from the commit to check. The check passes
 # only when, apart from the first line (the version, which names the commit), the help of <program> is the help of
 # <base program> with one block of lines added and none removed or changed, and that block is exactly
-# contrib/devtools/fext-help-lines.txt: the three options of the index, as ferrited and ferrite-qt print them.
-# (ferrite-qt-fext prints another default for -opreturnindex, and has no base program.)
+# contrib/devtools/fext-help-lines.txt: the four options of the index, as ferrited and ferrite-qt print them.
+# (ferrite-qt-fext prints another default for -opreturnindex and another sentence for -opreturnmempool, and has no
+# base program.)
 #
 # It is one of the proofs that the node programs stay as they were, beside test/lint/lint-fext-isolation.sh (the
 # source), contrib/devtools/fext-identical-objects.sh (the objects; it keeps each build's ferrited) and
@@ -28,7 +29,7 @@ TOP=$(cd "$(dirname "$0")/../.." && pwd)
 LINES_FILE="${TOP}/contrib/devtools/fext-help-lines.txt"
 
 if [ "$#" != 2 ] || [ ! -x "$1" ] || [ ! -x "$2" ]; then
-    sed -n '9,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '9,24p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 

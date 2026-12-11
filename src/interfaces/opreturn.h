@@ -32,8 +32,8 @@ struct Options;
 } // namespace opreturn
 
 /**
- * What the OP_RETURN record offers its readers: its state, the snapshot of what a reader may see, and reads of its
- * rows, scripts, transactions and blocks. The value types are plain structures.
+ * What the OP_RETURN record offers its readers: its state, the snapshot of what a reader may see, reads of its
+ * rows, scripts, transactions and blocks, and its list of unconfirmed outputs. The value types are plain structures.
  */
 namespace opreturn {
 
@@ -49,8 +49,43 @@ static constexpr std::chrono::milliseconds NOTIFY_INTERVAL{250};
  */
 static constexpr size_t MAX_GAP_RANGES{MAX_COVERAGE_RANGES + 2 * MAX_UNREADABLE_RANGES + 3};
 
+/**
+ * The bounds of the list of unconfirmed outputs (OpReturnRecord::getMempoolSnapshot). The list keeps at most
+ * MEMPOOL_MAX_TXS transactions with at most MEMPOOL_MAX_OUTPUTS OP_RETURN outputs between them, and at most
+ * MEMPOOL_MAX_BYTES of scripts (the script heads of its outputs and the scripts of the coins its transactions
+ * spend). When it is full, the transaction that paid the lowest fee rate leaves first. A transaction whose fee
+ * has not been looked up yet cannot be chosen to leave; at most MEMPOOL_MAX_NEW such transactions are kept, so until
+ * their look-up, normally within MEMPOOL_INTERVAL, the list can hold that many transactions more than
+ * MEMPOOL_MAX_TXS. One that arrives while that many wait is kept by its txid (MEMPOOL_MAX_LATER) and taken in a
+ * later round, while the mempool still holds it. A transaction that markOwn named is taken even while
+ * MEMPOOL_MAX_NEW wait, as long as fewer than MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN wait (one more is kept for later), so
+ * the list holds at most MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN transactions.
+ */
+static constexpr size_t MEMPOOL_MAX_TXS{1000};
+static constexpr size_t MEMPOOL_MAX_OUTPUTS{4000};
+static constexpr size_t MEMPOOL_MAX_BYTES{8 << 20};
+static constexpr size_t MEMPOOL_MAX_NEW{256};
+//! How far the list can stand above MEMPOOL_MAX_OUTPUTS and MEMPOOL_MAX_BYTES while transactions wait for their
+//! look-up: a transaction that would bring it further above is not taken. So MempoolSnapshot::outputs is at most
+//! MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS. 1,024 is MEMPOOL_MAX_NEW transactions of the caps' four outputs
+//! each (MEMPOOL_MAX_OUTPUTS / MEMPOOL_MAX_TXS); 4 MiB is half of MEMPOOL_MAX_BYTES.
+static constexpr size_t MEMPOOL_MAX_NEW_OUTPUTS{1024};
+static constexpr size_t MEMPOOL_MAX_NEW_BYTES{4 << 20};
+//! The most transactions kept by their txid while MEMPOOL_MAX_NEW wait for their look-up; one past it is not kept
+//! (MempoolSnapshot::dropped). One that markOwn named is kept while fewer than MEMPOOL_MAX_LATER + MEMPOOL_MAX_OWN
+//! are kept, and not kept past that either.
+static constexpr size_t MEMPOOL_MAX_LATER{MEMPOOL_MAX_TXS};
+//! The removals a snapshot of the list remembers; older ones are forgotten (MempoolSnapshot::forgotten_up_to).
+static constexpr size_t MEMPOOL_REMOVALS_KEPT{4096};
+//! The transactions that OpReturnRecord::markOwn remembers; the oldest is forgotten first.
+static constexpr size_t MEMPOOL_MAX_OWN{100};
+//! The list publishes a new snapshot, and looks up the coins that new transactions spend, at most this often.
+static constexpr std::chrono::milliseconds MEMPOOL_INTERVAL{250};
+//! How long a transaction that a block holds stays in the list while the record has not written that block.
+static constexpr std::chrono::seconds MEMPOOL_CONFIRM_WAIT{30};
+
 enum class State : uint8_t {
-    OFF = 0,             //!< not kept. Reads find nothing
+    OFF = 0,             //!< not kept. Reads find nothing. The list of unconfirmed outputs may still be kept
     OPENING = 1,         //!< being opened
     RUNNING = 2,         //!< nothing is left to read in this run: every height from its floor to its tip is
                          //!< covered, or lies in a gap whose reason is PRUNED, UNREADABLE or SKIPPED
@@ -286,6 +321,101 @@ struct BlockView {
     CPartialMerkleTree proof; //!< proves the transactions with rows against the block's merkle root
 };
 
+//! Why a transaction left the list of unconfirmed outputs.
+enum class MempoolRemovalReason : uint8_t {
+    CONFIRMED = 0,  //!< the record has written the block that holds it: its outputs are rows of that block now
+    MINED = 1,      //!< a block holds it, but the record had not written that block MEMPOOL_CONFIRM_WAIT later
+                    //!< (the record is off, failed, paused or behind): its outputs are in neither list for now
+    REPLACED = 2,   //!< another transaction that spends the same coins replaced it in the mempool
+    CONFLICT = 3,   //!< a confirmed transaction spends the same coins
+    EXPIRED = 4,    //!< it was in the mempool for too long
+    SIZE_LIMIT = 5, //!< the mempool was full
+    REORG = 6,      //!< it is no longer valid after a reorganisation
+    FULL = 7,       //!< this list was full, and it paid the lowest fee rate (MempoolSnapshot::dropped counts it)
+    GONE = 8,       //!< two checks a minute apart found it no longer in the mempool, and no event said why
+};
+
+//! One OP_RETURN output of an unconfirmed transaction.
+struct MempoolOutput {
+    uint32_t vout{0};        //!< its number among the transaction's outputs
+    uint16_t flags{0};       //!< RowFlag bits of the whole script
+    CAmount value{0};
+    uint32_t script_size{0}; //!< of the whole script
+    uint32_t data_size{0};   //!< of the data of the whole script
+    //! At most SCRIPT_HEAD_SIZE bytes: the whole script when it is no longer. The rest of a longer script comes
+    //! with the whole transaction (OpReturnRecord::requestMempoolTransaction).
+    std::vector<unsigned char> script_prefix;
+};
+
+/**
+ * An unconfirmed transaction with OP_RETURN outputs, as the list keeps it. Immutable: when anything of it changes
+ * (its fee becomes known, a block holds it, that block leaves the chain again, it is marked as the user's own),
+ * the list makes a new entry with a higher sequence number, and snapshots share the entries that did not change.
+ */
+struct MempoolEntry {
+    //! The transaction's facts, as a row of the record has them. tx.txid names the entry. tx.block_time is 0.
+    //! tx.paid_by_kind is PENDING until the coin its first input spends has been looked up, then SCRIPT. tx.fee
+    //! is -1 until every coin it spends is known; it stays -1 for a transaction with more than 64 inputs, with
+    //! an MWEB part or with an output that moves coins into MWEB.
+    TxBrief tx;
+    std::vector<MempoolOutput> outputs; //!< its OP_RETURN outputs in the order of the transaction; at least one
+    //! The earliest time this node's mempool held the transaction, as far as the list learned it: when the mempool
+    //! took it (a restart with a saved mempool keeps that time), which the list reads when it is switched on and at
+    //! the transaction's look-up; until that look-up, for one the list heard of as the mempool took it, when the list
+    //! first saw it. In seconds since 1970, never 0.
+    int64_t first_seen{0};
+    uint64_t sequence{0};               //!< the list's sequence number at this entry's last change
+    bool own{false};                    //!< markOwn named it: this program published it
+    //! A block of the active chain holds it. The record has usually not written that block yet; when it wrote the
+    //! block before the list heard of it, the list finds that out at its next step (it asks the record about an
+    //! entry's block at the first step after the entry became confirming in it, and once more after
+    //! MEMPOOL_CONFIRM_WAIT), so the entry is confirming only that long although its rows are visible. It stays in
+    //! the list, so that its outputs are never in neither list, until the record has written the block (then it
+    //! leaves, CONFIRMED), the block leaves the chain (then confirming is false again) or MEMPOOL_CONFIRM_WAIT has
+    //! passed (then it leaves, CONFIRMED if the record holds the block by then and MINED if not).
+    bool confirming{false};
+    int32_t confirming_height{-1}; //!< the height of that block; -1 unless confirming
+    uint256 confirming_hash;       //!< its hash; null unless confirming
+};
+
+//! A transaction that left the list.
+struct MempoolRemoval {
+    uint64_t sequence{0}; //!< the list's sequence number of the removal
+    uint256 txid;
+    MempoolRemovalReason reason{MempoolRemovalReason::GONE};
+    uint256 block_hash; //!< the block that holds the transaction, for CONFIRMED and MINED; null otherwise
+};
+
+/**
+ * One state of the list of unconfirmed outputs. Immutable; the list publishes a new one at most every
+ * MEMPOOL_INTERVAL. Every change of the list has a sequence number, and a snapshot is complete up to `sequence`:
+ * each change up to it is the last change of an entry (MempoolEntry::sequence) or a removal in `removals`, except
+ * removals at or below `forgotten_up_to`. A reader that holds the entries of an earlier snapshot of the same
+ * epoch whose `sequence` was at least `forgotten_up_to` can therefore bring them up to date from this one; any
+ * other reader takes `entries` as the whole list. A txid can be in `entries` and in `removals` at once (it left and
+ * came back): the higher sequence number is its present state.
+ */
+struct MempoolSnapshot {
+    //! The transactions in the list, in the order the list first saw them. At most MEMPOOL_MAX_TXS +
+    //! MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN. No entry is null.
+    std::vector<std::shared_ptr<const MempoolEntry>> entries;
+    //! The removals the list remembers, oldest first, at most MEMPOOL_REMOVALS_KEPT. Never null.
+    std::shared_ptr<const std::vector<MempoolRemoval>> removals;
+    uint64_t epoch{0};           //!< chosen at random whenever the list is switched on; never 0. Sequence numbers
+                                 //!< of different epochs cannot be compared
+    uint64_t sequence{0};        //!< the sequence number of the list's last change; 0 while nothing has changed
+    uint64_t forgotten_up_to{0}; //!< removals up to this sequence number are no longer in `removals`; 0: none
+    uint64_t dropped{0};         //!< transactions that left with the reason FULL, or were not kept because the
+                                 //!< list stood as far above its caps as it may (MEMPOOL_MAX_NEW_OUTPUTS,
+                                 //!< MEMPOOL_MAX_NEW_BYTES) or MEMPOOL_MAX_LATER more were kept for later
+                                 //!< (MEMPOOL_MAX_LATER + MEMPOOL_MAX_OWN for one markOwn named), since the list
+                                 //!< was switched on
+    uint32_t outputs{0};         //!< the OP_RETURN outputs of all entries together; at most MEMPOOL_MAX_OUTPUTS +
+                                 //!< MEMPOOL_MAX_NEW_OUTPUTS
+};
+
+using MempoolSnapshotRef = std::shared_ptr<const MempoolSnapshot>;
+
 /**
  * What changed, for the record's listeners (OpReturnRecord::handleChanged). Changes are joined: a listener hears
  * at most one notification each NOTIFY_INTERVAL, except that a change of the state that ends a run (to OFF,
@@ -322,11 +452,12 @@ namespace interfaces {
  *
  * Its members are of three kinds.
  *
- * - The cheap members: getStatus, getVisibility, getRemovals, the switches (setStartOptions, setRecordEnabled,
- *   setMaxSize, requestRebuild) and handleChanged. Any thread may call them, the GUI thread included. Each takes
- *   at most a mutex of the record's own that no thread holds while it waits for anything: they take no node lock
- *   (not cs_main, not the mempool's, not a wallet's), read no file and wait for no other thread. What a switch
- *   asks for is done later by a thread of the record, and listeners hear of the result.
+ * - The cheap members: getStatus, getVisibility, getRemovals, getMempoolSnapshot, requestMempoolTransaction,
+ *   markOwn, the switches (setStartOptions, setRecordEnabled, setMempoolEnabled, setMaxSize, requestRebuild) and
+ *   the two handle... members. Any thread may call them, the GUI thread included. Each takes at most a mutex of
+ *   the record's own that no thread holds while it waits for anything: they take no node lock (not cs_main, not
+ *   the mempool's, not a wallet's), read no file and wait for no other thread. What a switch asks for is done
+ *   later by a thread of the record, and listeners hear of the result.
  * - The read methods, readRows to findHeightForTime, read the record's files. Any thread that may wait for the
  *   disk and holds no node lock may call them, any number at once; the GUI thread never does. They take no node
  *   lock.
@@ -337,10 +468,18 @@ namespace interfaces {
  * read is the state that snapshot describes when getRemovals() still equals the snapshot's `removals` after its
  * last read; otherwise rows may have been removed meanwhile, and it reads again with a new snapshot.
  *
+ * The two lists as one. The list of unconfirmed outputs and the record are published by different threads. A
+ * transaction that a block takes leaves the list as CONFIRMED only in a snapshot of the list published after the
+ * snapshot of the record that shows its rows; until then its entry stays. A reader that takes getMempoolSnapshot()
+ * first and getVisibility() second therefore finds such a transaction in one of the two, and often in both: it
+ * shows an entry of the list only while findTransaction, with that snapshot of the record, does not find its
+ * txid. The exceptions: a transaction that leaves as MINED or as FULL, and a reorganisation, after which a
+ * transaction can be in both snapshots or, for a moment, in neither.
+ *
  * Failures. A read that fails, also one that finds the record's keys disagreeing with each other, returns FAILED
  * (or a batch with `failed`) and counts the failure. The record's worker then makes the same read itself, and the
  * record fails only when that read fails too. No member throws. Every member is safe in every state and after the
- * record has stopped: reads then find nothing and the switches do nothing.
+ * record has stopped: reads then find nothing, the list of unconfirmed outputs is off and the switches do nothing.
  */
 class OpReturnRecord
 {
@@ -418,6 +557,38 @@ public:
      */
     virtual bool waitForTip(int timeout_ms) = 0;
 
+    //! Cheap; any thread. The current snapshot of the list of unconfirmed outputs; null while the list is not kept
+    //! (switched off, not started yet, or stopped with the record). A snapshot shares its entries with the list and
+    //! with the other snapshots, but an entry that changes is made again (MempoolEntry is immutable), and the old one
+    //! stays in memory as long as a snapshot holds it: all the current entries take at most about 12 MiB, and every
+    //! old snapshot held keeps up to as much again. So a reader lets go of a snapshot as soon as it has taken a newer
+    //! one.
+    virtual opreturn::MempoolSnapshotRef getMempoolSnapshot() = 0;
+    /**
+     * Asks for an unconfirmed transaction as a whole. Any thread; never waits: the record's thread for unconfirmed
+     * outputs takes the transaction from the node's mempool, looks up the coins it spends, and then calls `done`
+     * once, on that thread. `found` is false when the mempool does not hold the transaction, when the transaction
+     * has no OP_RETURN output, while the list of unconfirmed outputs is off, and for every request that still waits
+     * when the record stops. The view is as readTransaction gives one, with the same two limits, except that its
+     * key is {-1, 0}, its block hash is null and its block time 0; an input whose coin the node does not have is
+     * SpentState::UNAVAILABLE, and the fee is then -1.
+     *
+     * Releasing the handle withdraws the request: one that has not begun is dropped, one that runs stops after the
+     * look-up it is in, and `done` is not called. A call of `done` that has begun goes on. `done` must not block
+     * and only hands the result on; it must stay safe to call until the release has returned and a call that had
+     * begun has ended, so it captures what it needs by shared pointer, never a bare pointer to its caller. An
+     * exception it throws is dropped. `done` is never called before this call has returned, also while the list is
+     * off; it and what it captured are destroyed on the record's thread for unconfirmed outputs, or by the release.
+     */
+    virtual std::unique_ptr<Handler> requestMempoolTransaction(
+        const uint256& txid, size_t max_row_script, size_t max_spent_script,
+        std::function<void(bool found, opreturn::TxView view)> done) = 0;
+    //! Any thread; never waits. Says that this program is about to publish the transaction with this txid: its
+    //! entry in the list of unconfirmed outputs has `own` set, as soon as it arrives or at once if the list holds
+    //! it, and is never chosen to leave a full list. The last MEMPOOL_MAX_OWN txids named are remembered until
+    //! the program ends, whether the list is on or off.
+    virtual void markOwn(const uint256& txid) = 0;
+
     /**
      * For the program that shows the record in a GUI (opreturn::SetGuiHost): the options the record starts with, which
      * the GUI works out from the node's arguments and the choices its tab stored (opreturn::ResolveOptions). Called
@@ -432,8 +603,16 @@ public:
     //! Switching off stops the record and keeps its files; switching on opens them again and reads the blocks it
     //! missed. Asked while the worker ends its run, a switch is made once the run has ended (the last one asked
     //! counts). Before init has loaded the record (its chain client's load()), a switch does nothing. A record
-    //! that has failed is not switched in either direction: requestRebuild builds it again.
+    //! that has failed is not switched in either direction: requestRebuild builds it again. The list of
+    //! unconfirmed outputs has its own switch.
     virtual void setRecordEnabled(bool enabled) = 0;
+    //! For a program that shows the record in a GUI. Any thread; never waits: the record's thread for unconfirmed
+    //! outputs does the work. Switching on registers for the node's mempool events, reads the mempool once and
+    //! begins a new epoch; switching off forgets every entry (getMempoolSnapshot is then null). The list does not
+    //! depend on the record's state: it can be kept while the record is off, paused or failed. Before init has
+    //! loaded the record, a switch does nothing; asked after that and before init has started the record, it is
+    //! made at the start.
+    virtual void setMempoolEnabled(bool enabled) = 0;
     /**
      * Sets the size limit, in bytes: 0 for none, or from MIN_MAX_SIZE_MIB to MAX_MAX_SIZE_MIB mebibytes
      * (opreturn/options.h). For a program that shows the record in a GUI. Any thread; never waits. Returns false,
@@ -466,6 +645,10 @@ public:
      * release, `fn` and what it captured may be destroyed on the thread that was calling it.
      */
     virtual std::unique_ptr<Handler> handleChanged(std::function<void(const opreturn::RecordChange&)> fn) = 0;
+    //! `fn` is called on the record's thread for unconfirmed outputs, never under a lock of the record: after each
+    //! new snapshot of the list (at most one each MEMPOOL_INTERVAL) and when the list has been switched on or off.
+    //! It tells only that getMempoolSnapshot() has changed. The rules of handleChanged for `fn` hold.
+    virtual std::unique_ptr<Handler> handleMempoolChanged(std::function<void()> fn) = 0;
 };
 
 } // namespace interfaces

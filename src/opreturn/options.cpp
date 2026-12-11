@@ -108,12 +108,13 @@ bool ResolveOptions(const ArgsManager& args, const StoredChoices& stored, const 
     };
 
     // Every option is read and checked whether or not the record is on, the size limit first.
-    bool max_size_set{false}, index_set{false}, reindex_set{false};
+    bool max_size_set{false}, index_set{false}, reindex_set{false}, mempool_set{false};
     int64_t max_size_mib{0};
-    bool index{false}, reindex{false};
+    bool index{false}, reindex{false}, mempool{false};
     if (!ReadBothNames(args, Option::MAX_SIZE, read_max_size, max_size_set, max_size_mib, error) ||
         !ReadBothNames(args, Option::INDEX, read_switch, index_set, index, error) ||
-        !ReadBothNames(args, Option::REINDEX, read_switch, reindex_set, reindex, error)) {
+        !ReadBothNames(args, Option::REINDEX, read_switch, reindex_set, reindex, error) ||
+        !ReadBothNames(args, Option::MEMPOOL, read_switch, mempool_set, mempool, error)) {
         return false;
     }
 
@@ -121,6 +122,7 @@ bool ResolveOptions(const ArgsManager& args, const StoredChoices& stored, const 
     if (index_set) result.explicit_options |= EXPLICIT_RECORD;
     if (max_size_set) result.explicit_options |= EXPLICIT_MAXSIZE;
     if (reindex_set) result.explicit_options |= EXPLICIT_REINDEX;
+    if (mempool_set) result.explicit_options |= EXPLICIT_MEMPOOL;
 
     if (max_size_set) {
         MaxSizeFromMiB(max_size_mib, result.max_size_bytes);
@@ -142,11 +144,20 @@ bool ResolveOptions(const ArgsManager& args, const StoredChoices& stored, const 
 
     result.reindex = result.record && reindex_set && reindex;
 
+    if (tab) {
+        // The tab shows the list also while the record is off, and remembers its switch.
+        result.mempool = mempool_set ? mempool : (stored.mempool ? *stored.mempool : true);
+    } else {
+        // Without the tab only the record's readers read the list, so it is kept only with the record.
+        result.mempool = result.record && (!mempool_set || mempool);
+    }
+
     if (!result.record) {
-        for (const Option option : {Option::MAX_SIZE, Option::REINDEX}) {
+        for (const Option option : {Option::MAX_SIZE, Option::REINDEX, Option::MEMPOOL}) {
             if (!(result.explicit_options & Bit(option))) continue;
-            // With the tab, the record can still be switched on, and then the size limit applies.
-            if (tab && option == Option::MAX_SIZE) continue;
+            // With the tab, the record can still be switched on, and then the size limit applies; and the tab keeps
+            // the list while the record is off.
+            if (tab && (option == Option::MAX_SIZE || option == Option::MEMPOOL)) continue;
             Log(LogEvent::OPTION_IGNORED, int64_t(option));
         }
     }

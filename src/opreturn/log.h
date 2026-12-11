@@ -45,10 +45,15 @@ enum class LogEvent : uint8_t {
     UNDO_UNREADABLE = 13,      //!< a: the height of a block whose undo data could not be read, b: the try (1 or 2)
     UNREADABLE_FULL = 14,      //!< a: the most ranges of unreadable heights the record keeps, b: the heights left unread
     GAPS_RESET = 15,           //!< a: the ranges the list of gaps would have held
+    MEMPOOL_ON = 16,           //!< a: the transactions the list of unconfirmed outputs took when it read the
+                               //!< mempool, b: those it keeps for later, c: those it could not keep
+    MEMPOOL_OFF = 17,          //!< the list of unconfirmed outputs is off
+    MEMPOOL_LIST = 18,         //!< a: the transactions in the list of unconfirmed outputs, b: their OP_RETURN outputs,
+                               //!< c: the transactions it did not keep since it was switched on
 };
 
 //! The number of events; every value below it is a LogEvent.
-static constexpr size_t LOG_EVENT_COUNT{16};
+static constexpr size_t LOG_EVENT_COUNT{19};
 
 //! The most arguments a line takes.
 static constexpr size_t LOG_MAX_ARGUMENTS{3};

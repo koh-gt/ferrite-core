@@ -10,6 +10,7 @@
 #include <merkleblock.h>
 #include <opreturn/coverage.h>
 #include <opreturn/format.h>
+#include <opreturn/mempoolview.h>
 #include <opreturn/options.h>
 #include <sync.h>
 #include <threadsafety.h>
@@ -29,6 +30,8 @@
 class CBlock;
 class CBlockIndex;
 class CDBWrapper;
+class CTransaction;
+class CTxMemPool;
 class CValidationInterface;
 enum class SynchronizationState;
 
@@ -142,6 +145,25 @@ struct BlockRows {
  */
 std::shared_ptr<BlockRows> ReadBlockRows(const CBlock& block, const uint256& hash);
 
+//! What the record keeps of one transaction with OP_RETURN outputs.
+struct TxRows {
+    //! The transaction's record, every coin it spends still to be looked up (a coinbase spends none).
+    TxRecord record;
+    //! Its rows, in the order of its outputs; the first holds the transaction's brief, with no block time.
+    std::vector<Row> rows;
+};
+
+/**
+ * The rows of one transaction, as ReadBlockRows makes them for each transaction of a block and the list of
+ * unconfirmed outputs for a transaction of the mempool: every output whose script is an OP_RETURN script, but the
+ * output `commitment` (the witness commitment of a coinbase; -1 for none), at position `pos` of its block, numbered
+ * from `first_row`. False, changing nothing, when it has none. Cost: one pass over the outputs, and for a
+ * transaction with OP_RETURN outputs a copy of its inputs, its outputs and its rows' script heads; without
+ * `whole`, `out.record` holds the transaction's facts but no input or output (TxRecord::vin, vout stay empty), so
+ * only the rows' script heads are copied.
+ */
+bool ReadTxRows(const CTransaction& tx, uint32_t pos, int commitment, uint32_t first_row, TxRows& out, bool whole = true);
+
 /**
  * Fills in what is known of the coins a transaction record spends, from `coins` (one per input, as the block's
  * undo data lists them) or, when it is null, as not available, and with them its brief: what paid for it, its fee
@@ -234,7 +256,8 @@ struct RecordTestHooks {
     std::shared_ptr<WorkerHold> hold;
     //! Called before each batch is written; may throw dbwrapper_error (a failed write) or TestCrash.
     std::function<void(const BatchInfo&)> before_write;
-    //! Called after each batch is written and its visibility published; may throw TestCrash.
+    //! Called after each batch is written and its visibility published, and before the worker tells the list of
+    //! unconfirmed outputs which blocks with rows the batch wrote; may throw TestCrash.
     std::function<void(const BatchInfo&)> after_write;
     //! Called before each stored value is read, with its key's first byte and whether the worker reads it; may
     //! throw dbwrapper_error (a failed read).
@@ -270,6 +293,8 @@ struct RecordTestHooks {
     std::function<uint64_t()> file_size;
     //! Called after each snapshot is published, with it, holding no lock.
     std::function<void(const VisibilityRef&)> published;
+    //! What the record's list of unconfirmed outputs gets.
+    MempoolViewTestHooks mempool;
     //! Called before a piece of the database is compacted, with its first key, the key after its last and the size
     //! the database estimates for it.
     std::function<void(const std::vector<unsigned char>&, const std::vector<unsigned char>&, uint64_t)> compacting;
@@ -292,6 +317,11 @@ struct RecordTestHooks {
  * (PAUSED_LOW_DISK); and once a run it erases rows left at heights it does not cover. A step takes about
  * BACKFILL_STEP_TIME and holds cs_main for at most one block at a time; record.cpp says where and how long.
  *
+ * The record also keeps the list of unconfirmed outputs (opreturn/mempoolview.h), which has a thread of its own and
+ * works whatever the record's state: after each batch that writes blocks with rows, and once it has published the
+ * snapshot that shows them, the worker tells the list, whose transactions confirming in them then leave it. The record
+ * forwards to the list the members of the interface that concern it.
+ *
  * Made with std::make_shared. The record registers for the validation callbacks an object that holds it weakly: a
  * callback that runs keeps the record alive, and the registration never keeps alive a record that its owners have let
  * go of. The worker holds its record while it runs, so the record is never destroyed under it: when its owners let go
@@ -313,12 +343,14 @@ public:
      * Opens the database, registers for the validation callbacks, reads the node's active chain and starts the
      * worker; with the record switched off it only listens to the node's state. Writes nothing: the worker's first
      * batch writes what a new record, or a coverage cut at start, needs. Never throws; an error turns the record to
-     * FAILED.
+     * FAILED. From here on the switch of the list of unconfirmed outputs counts.
      */
     void load();
-    //! Reads the node's state once; later the node's notifications keep it.
-    void start();
-    //! The first step of the node's shutdown: from now on the worker reads no undo data.
+    //! Reads the node's state once; later the node's notifications keep it. Then switches the list of unconfirmed
+    //! outputs on when it is asked to be, reading `mempool` (none: the list stays off).
+    void start(CTxMemPool* mempool = nullptr);
+    //! The first step of the node's shutdown: from now on the worker reads no undo data, and the list of unconfirmed
+    //! outputs is stopped (it would read the coins views that Shutdown() resets before it calls stop()).
     void flush();
     //! Writes what is queued, for at most STOP_DEADLINE, then a last batch, and closes the database once the reads in
     //! progress have ended. Later reads find nothing. Does nothing when a listener on the worker thread calls it.
@@ -343,6 +375,17 @@ public:
     bool setMaxSize(uint64_t max_size_bytes) override;
     void requestRebuild() override;
     std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const RecordChange&)> fn) override;
+    MempoolSnapshotRef getMempoolSnapshot() override;
+    std::unique_ptr<interfaces::Handler> requestMempoolTransaction(const uint256& txid, size_t max_row_script,
+                                                                  size_t max_spent_script,
+                                                                  std::function<void(bool found, TxView view)> done) override;
+    void markOwn(const uint256& txid) override;
+    void setMempoolEnabled(bool enabled) override;
+    std::unique_ptr<interfaces::Handler> handleMempoolChanged(std::function<void()> fn) override;
+
+    //! Whether the record holds the block with this hash at this height: its current snapshot shows the height and its
+    //! tip block's ancestor there has the hash. For the list of unconfirmed outputs; any thread, no node lock.
+    bool HoldsBlock(int32_t height, const uint256& hash);
 
     //! Whether setStartOptions has given the record its options. For the chain client of the GUI host, which works
     //! them out itself at verify() when the GUI did not. Any thread.
@@ -401,6 +444,8 @@ private:
     void Unregister();
     void Push(std::unique_ptr<Item> item);
     void Publish(Batch* batch);
+    //! Tells the list of unconfirmed outputs which blocks with rows a batch wrote, after their snapshot is published.
+    void ReportWritten(const std::vector<std::pair<int32_t, uint256>>& written);
     void SendChanges(bool now);
 
     // The worker's steps.
@@ -553,6 +598,8 @@ private:
     //! Only the worker (and load() before it starts the worker) uses it.
     std::unique_ptr<WorkerState> m_w;
     std::unique_ptr<Signals> m_signals;
+    //! The list of unconfirmed outputs. Last, so that it goes first: its thread may ask HoldsBlock until it ends.
+    const std::shared_ptr<MempoolView> m_list;
 };
 
 } // namespace opreturn
