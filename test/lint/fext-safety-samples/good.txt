@@ -16,6 +16,7 @@ class FextMessageModel : public QAbstractListModel { Q_OBJECT
 std::string filesystem_path;
 const int smaller = a < b ? a : b;
 QString text = displayText(mapped);
+if (a) label->setText(tr("A")); else label->setText(tr ("B"));
 widget->setToolTip ( tr ("Copy the text"));
 tabs->setTabToolTip (0,  tr ("Messages"));
 QToolTip::showText (position, tr ("Copied"));

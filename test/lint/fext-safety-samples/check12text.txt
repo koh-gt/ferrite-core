@@ -1,0 +1,8 @@
+// Known-bad sample of check 12 of test/lint/lint-fext-safety.sh: text of banners, labels and buttons in src/qt/fext/.
+banner->setText(text);
+label->setText (name);
+if (a) label->setText(tr("A")); else label->setText(name);
+m_banner->setText(
+    QString{text});
+button->setText(QStringLiteral("x") + tr("y"));
+setText(model->data(index).toString());

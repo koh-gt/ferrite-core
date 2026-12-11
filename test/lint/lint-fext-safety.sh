@@ -39,7 +39,11 @@
 #       setWhatsThis(, setWindowTitle(, setTabToolTip(, setInformativeText(, setDetailedText(, showMessage(,
 #       setAccessibleName(, setAccessibleDescription(, QToolTip::showText(, QWhatsThis::showText(, and
 #       setData( or setItemData( with the tooltip, status tip or What's This role; and shows no QMessageBox
-#       outside src/qt/fext/displaytext.cpp
+#       outside src/qt/fext/displaytext.cpp. In src/qt/fext/ also no setText( (of a banner, a label, a button)
+#       unless its argument starts with tr(, outside the banner's own files (fextbanner.cpp and fextbanner.h,
+#       which declare and define its setText) and displaytext.cpp. It sees the start of each call's argument only:
+#       a name filled into a translation with .arg( passes, and so does a text given to a widget's constructor
+#       (new QLabel(text)), to setPlaceholderText( or to addAction(
 #   13  translates only through tr(): no QObject::tr( or QCoreApplication::translate( outside
 #       src/qt/fext/main.cpp, which copies the GUI's translation function; and every Q_OBJECT class is named
 #       Fext...
@@ -117,6 +121,8 @@ CHECK_12_TAB="${WORD_START}setTabToolTip[[:space:]]*\\("
 CHECK_12_TAB_TR="${WORD_START}setTabToolTip[[:space:]]*\\([^,]*,[[:space:]]*tr[[:space:]]*\\("
 CHECK_12_SHOW="(QToolTip|QWhatsThis)::showText[[:space:]]*\\(|${WORD_START}(setData|setItemData)[[:space:]]*\\(.*Qt::(ToolTipRole|StatusTipRole|WhatsThisRole)"
 CHECK_12_BOX="${WORD_START}QMessageBox${WORD_END}"
+CHECK_12_TEXT="${WORD_START}setText[[:space:]]*\\("
+CHECK_12_TEXT_TR="${WORD_START}setText[[:space:]]*\\([[:space:]]*tr[[:space:]]*\\("
 CHECK_13="(QObject::tr|QCoreApplication::translate)[[:space:]]*\\("
 # The first argument may hold parentheses one level deep, as in .arg(QString::number(n)).arg(b).
 CHECK_14="\\.arg[[:space:]]*\\(([^()]|\\([^()]*\\))*\\)[[:space:]]*\\.arg[[:space:]]*\\("
@@ -202,6 +208,20 @@ find_12() {
     grep_lines "${CHECK_12_SHOW}" "$@" | grep -v -E -- "${WORD_START}tr[[:space:]]*\\("
 }
 find_12_box() { grep_lines "${CHECK_12_BOX}" "$@"; }
+# Each setText( call is judged on its own, by the start of its argument (cut from the statement with the name or
+# call that begins it): a statement that holds a translated call and another call is found for the other.
+find_12_text() {
+    local line call
+    local start="${WORD_START}setText[[:space:]]*\\([[:space:]]*[A-Za-z0-9_:]*[[:space:]]*\\(?"
+    grep_lines "${CHECK_12_TEXT}" "$@" | while IFS= read -r line; do
+        while IFS= read -r call; do
+            if ! grep -q -E -- "${CHECK_12_TEXT_TR}" <<< "${call}"; then
+                echo "${line}"
+                break
+            fi
+        done < <(grep -o -E -- "${start}" <<< "${line#*:*:}")
+    done
+}
 find_13() {
     grep_lines "${CHECK_13}" "$@"
     [ $# -eq 0 ] && return
@@ -266,6 +286,7 @@ run_check() {
 
 RECORD_FILES=$(git ls-files -- 'src/opreturn/*')
 FEXT_FILES=$(git ls-files -- 'src/fext/*' 'src/qt/fext/*' 'src/qt/forms/fext*.ui')
+FEXT_QT_FILES=$(git ls-files -- 'src/qt/fext/*')
 # The files of qt/libfext_qt.a (src/Makefile.qt.include, BITCOIN_QT_FEXT_H and BITCOIN_QT_FEXT_CPP).
 LIBFEXT_QT_FILES="src/qt/fext/fextextension.cpp src/qt/fext/fextextension.h src/qt/fext/fextunits.cpp src/qt/fext/fextunits.h"
 FEXT_FORMS=$(git ls-files -- 'src/qt/forms/fext*.ui')
@@ -288,6 +309,7 @@ check_sample find_9 9 "wallet calls"
 check_sample find_10 10 "regular expressions and thread pools"
 check_sample find_11 11 "transactions and wallet headers"
 check_sample find_12 12 "text in tooltips and titles"
+check_sample find_12_text 12text "text of banners, labels and buttons"
 check_sample find_13 13 "translation"
 check_sample find_14 14 "chained arg"
 check_sample find_15 15 "functor invokeMethod"
@@ -303,7 +325,7 @@ if [ ! -f "${SAMPLES}/check12box.txt" ] || [ -z "$(find_12_box "${SAMPLES}/check
     echo "Check 12 (message boxes) does not find what it looks for in ${SAMPLES}/check12box.txt."
     EXIT_CODE=1
 fi
-for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_11_calls find_12 find_12_box find_13 find_14 find_15 find_16 find_17 find_18 find_19; do
+for finder in find_1 find_3 find_4 find_5 find_6 find_7 find_8 find_9 find_10 find_11 find_11_calls find_12 find_12_box find_12_text find_13 find_14 find_15 find_16 find_17 find_18 find_19; do
     OUTPUT=$(${finder} "${SAMPLES}/good.txt")
     if [ -n "${OUTPUT}" ]; then
         echo "${finder} finds lines in ${SAMPLES}/good.txt, which breaks no check:"
@@ -344,6 +366,8 @@ run_check find_11 11 "build or send transactions, or include wallet headers" "${
 run_check find_11_calls 11 "build or send transactions" "${FEXT}" "$(tr ' ' '\n' <<< "${LIBFEXT_QT_FILES}")"
 run_check find_12 12 "put text other than translations into tooltips, titles or status lines" "${FEXT}" "${FEXT_FILES}"
 run_check find_12_box 12 "show a QMessageBox except in src/qt/fext/displaytext.cpp" "${FEXT}" "${FEXT_FILES}" src/qt/fext/displaytext.cpp
+run_check find_12_text 12 "put text other than translations into banners, labels or buttons" "${FEXT}" "${FEXT_QT_FILES}" \
+    src/qt/fext/fextbanner.cpp src/qt/fext/fextbanner.h src/qt/fext/displaytext.cpp
 run_check find_13 13 "translate except through tr(), or name a Q_OBJECT class without Fext" "${FEXT}" "${FEXT_FILES}" src/qt/fext/main.cpp
 run_check find_14 14 "chain .arg( calls" "${FEXT}" "${FEXT_FILES}"
 run_check find_15 15 "use the functor form of QMetaObject::invokeMethod" "${FEXT}" "${FEXT_FILES}"
