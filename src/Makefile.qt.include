@@ -483,6 +483,18 @@ $(QT_FEXT_QRC_CPP): $(QT_FEXT_QRC)
 	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(RCC) -name fext $< | \
 	  $(SED) -e '/^\*\*.*Created:/d' -e '/^\*\*.*by:/d' > $@
 
+# The FEXT tab's texts, for translators: lupdate over the FEXT files alone (with the source directory, to find the
+# headers they include), into a catalogue of their own. The tab ships in English; ferrite-qt's catalogues (the
+# target translate above) never hold a FEXT text. The catalogue is a source of the library that holds the forms, as
+# ferrite-qt's catalogues are of its library, so that a source archive (make dist) has it.
+QT_FEXT_TS = qt/fext/locale/fext_en.ts
+qt_libfext_qt_strict_a_SOURCES += $(QT_FEXT_TS)
+
+translate-fext: $(BITCOIN_QT_FEXT_H) $(BITCOIN_QT_FEXT_STRICT_H) $(BITCOIN_QT_FEXT_CPP) $(BITCOIN_QT_FEXT_STRICT_CPP) $(QT_FEXT_FORMS_UI)
+	@test -n $(LUPDATE) || echo "lupdate is required for updating translations"
+	@$(MKDIR_P) $(srcdir)/qt/fext/locale
+	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(LUPDATE) -I $(srcdir) $^ -locations relative -no-obsolete -ts $(srcdir)/$(QT_FEXT_TS)
+
 CLEAN_QT_FEXT = $(nodist_qt_libfext_qt_a_SOURCES) $(nodist_qt_libfext_qt_strict_a_SOURCES) $(QT_FEXT_FORMS_H) qt/fext/*.gcda qt/fext/*.gcno
 
 CLEANFILES += $(CLEAN_QT_FEXT)
