@@ -24,6 +24,7 @@ widget->setToolTip(
     tr("Copy the text"));
 label->setText(tr("%1 sent").arg(count) + QStringLiteral(" ") +
                tr("%1 left").arg(rest));
+label->setText(fext::StateText(state, reason));
 lock.unlock();
 wallet->requestUnlock();
    <property name="plainText">

@@ -6,3 +6,4 @@ m_banner->setText(
     QString{text});
 button->setText(QStringLiteral("x") + tr("y"));
 setText(model->data(index).toString());
+label->setText(fext::AddressText(destination));

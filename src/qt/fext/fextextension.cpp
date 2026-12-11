@@ -12,6 +12,7 @@
 #include <qt/bitcoingui.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextpage.h>
+#include <qt/fext/fextsettings.h>
 #include <qt/fext/fextunits.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/optionsmodel.h>
@@ -97,38 +98,8 @@ void FextExtension::guarded(Hook hook, Body body)
 
 opreturn::StoredChoices FextExtension::ReadStoredChoices(const QSettings& settings)
 {
-    opreturn::StoredChoices stored;
-    // A settings file in the INI format and the Windows registry give a stored boolean back as its text.
-    const QVariant record{settings.value(QStringLiteral("fext/record"))};
-    if (record.type() == QVariant::Bool) {
-        stored.record = record.toBool();
-    } else if (record.type() == QVariant::String) {
-        const QString text{record.toString()};
-        if (text == QStringLiteral("true")) stored.record = true;
-        if (text == QStringLiteral("false")) stored.record = false;
-    }
-    // ... and a whole number as its decimal text.
-    const QVariant max_size{settings.value(QStringLiteral("fext/maxSize"))};
-    bool ok{false};
-    qlonglong mib{0};
-    switch (max_size.type()) {
-    case QVariant::Int:
-    case QVariant::LongLong:
-    case QVariant::String:
-        mib = max_size.toLongLong(&ok);
-        break;
-    case QVariant::UInt:
-    case QVariant::ULongLong: {
-        const qulonglong value{max_size.toULongLong(&ok)};
-        ok = ok && value <= qulonglong(std::numeric_limits<qlonglong>::max());
-        mib = qlonglong(value);
-        break;
-    }
-    default:
-        break;
-    }
-    if (ok) stored.max_size_mib = static_cast<int64_t>(mib);
-    return stored;
+    // The tab's settings are read in one place.
+    return fext::ReadStoredChoices(settings);
 }
 
 void FextExtension::attachNode(NodeContext& node)
@@ -150,12 +121,15 @@ void FextExtension::attachNode(NodeContext& node)
         // Otherwise an option has a value that may not be set: the index's chain client works the options out from
         // the arguments at verify(), which init calls next, and stops start-up with the error.
 
-        // The types the index's notifications and the loader's results cross threads with, then the index to the
-        // pages, which start their loader threads now.
+        // The types the index's notifications and the loader's results cross threads with, then the options the
+        // program was started with and the index to the pages, which start their loader threads now.
         fext::RegisterLoaderMetaTypes();
+        m_start_options = fext::ReadStartOptions(*node.args);
         m_node_attached = true;
         for (Tab& tab : m_tabs) {
-            if (tab.page) tab.page->attachRecord(record);
+            if (!tab.page) continue;
+            tab.page->setStartOptions(m_start_options);
+            tab.page->attachRecord(record);
         }
     });
 }
@@ -192,7 +166,10 @@ QWidget* FextExtension::wrapCentralWidget(BitcoinGUI& gui, WalletFrame& frame)
         m_tabs.erase(std::remove_if(m_tabs.begin(), m_tabs.end(), [](const Tab& tab) { return !tab.page; }), m_tabs.end());
         m_tabs.push_back(Tab{page, stack, &frame, nullptr, nullptr});
         // In the program the page is made before the node is set up; a page made later gets the index at once.
-        if (m_node_attached) page->attachRecord(opreturn::GetRecord());
+        if (m_node_attached) {
+            page->setStartOptions(m_start_options);
+            page->attachRecord(opreturn::GetRecord());
+        }
         undo.keep();
         return container;
     });

@@ -12,11 +12,14 @@
 
 #include <atomic>
 
+#include <QAbstractButton>
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFont>
 #include <QImage>
+#include <QMessageBox>
 #include <QPainter>
 #include <QSettings>
 #include <QThread>
@@ -406,6 +409,29 @@ QString PageFixture::kinds() const
     return kinds;
 }
 
+MessageBoxAnswerer::MessageBoxAnswerer(const QString& button)
+{
+    QObject::connect(&m_timer, &QTimer::timeout, [this, button] {
+        for (QWidget* widget : QApplication::topLevelWidgets()) {
+            QMessageBox* const box{qobject_cast<QMessageBox*>(widget)};
+            if (!box || !box->isVisible()) continue;
+            texts << box->text();
+            formats << box->textFormat();
+            for (QAbstractButton* candidate : box->buttons()) {
+                if (!button.isEmpty() && candidate->text().remove(QLatin1Char('&')) == button) {
+                    candidate->click();
+                    return;
+                }
+            }
+            // No button of that text: another box than the case expects, which fails on what it checks instead of
+            // waiting for the box to go.
+            box->reject();
+            return;
+        }
+    });
+    m_timer.start(10);
+}
+
 namespace {
 //! The log that records Qt's messages now, if any.
 std::atomic<QtMessageLog*> g_message_log{nullptr};
@@ -433,7 +459,8 @@ void QtMessageLog::Handle(QtMsgType type, const QMessageLogContext&, const QStri
 {
     QtMessageLog* const log{g_message_log.load()};
     if (!log || (type != QtWarningMsg && type != QtCriticalMsg && type != QtFatalMsg)) return;
-    if (text == QStringLiteral("This plugin does not support propagateSizeHints()")) return;
+    // "This plugin does not support propagateSizeHints()", "... raise()": what the headless platform lacks.
+    if (text.startsWith(QStringLiteral("This plugin does not support ")) && text.endsWith(QStringLiteral("()"))) return;
     std::lock_guard<std::mutex> lock{log->m_mutex};
     log->m_messages << text;
 }

@@ -12,6 +12,7 @@
 #include <opreturn/format.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextstyle.h>
+#include <qt/fext/fexttexts.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -161,13 +162,7 @@ public:
     };
 
     //! Why a gap row's heights have no data: the reasons of opreturn::GapReason, and the heights below the floor.
-    enum class GapKind {
-        PENDING,
-        PRUNED,
-        UNREADABLE,
-        SKIPPED,
-        TRIMMED,
-    };
+    using GapKind = fext::GapKind;
 
     enum Role {
         //! RowKind, as an int.

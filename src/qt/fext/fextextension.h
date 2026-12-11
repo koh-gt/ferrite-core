@@ -6,6 +6,7 @@
 #define BITCOIN_QT_FEXT_FEXTEXTENSION_H
 
 #include <opreturn/options.h>
+#include <qt/fext/fextsettings.h>
 #include <qt/guiextension.h>
 
 #include <memory>
@@ -88,9 +89,10 @@ public:
 
     /**
      * The FEXT tab's choices for the OP_RETURN record stored in the GUI settings: whether to keep it (fext/record,
-     * a boolean) and its size limit in MiB (fext/maxSize, a whole number), each read in the form QSettings stores
-     * it in. A value of another type counts as no choice; whether a size limit may be set is for the record's
-     * options to say (opreturn::ResolveOptions).
+     * a boolean), whether to keep its list of unconfirmed outputs (fext/mempool, a boolean) and its size limit in
+     * MiB (fext/maxSize, a whole number), each read in the form QSettings stores it in (fext::ReadStoredChoices). A
+     * value of another type counts as no choice; whether a size limit may be set is for the record's options to say
+     * (opreturn::ResolveOptions).
      */
     static opreturn::StoredChoices ReadStoredChoices(const QSettings& settings);
 
@@ -122,8 +124,9 @@ private:
     void followDisplayUnits();
 
     std::vector<Tab> m_tabs;
-    //! attachNode has run: a page made after it gets the index at once.
+    //! attachNode has run: a page made after it gets the index at once, and the options the program started with.
     bool m_node_attached{false};
+    fext::StartOptions m_start_options;
     //! The style of the tab action's icon, as the main window makes its own (made at the first tab action).
     std::unique_ptr<const PlatformStyle> m_platform_style;
 };

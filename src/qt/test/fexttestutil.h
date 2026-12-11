@@ -23,6 +23,7 @@
 #include <QMetaObject>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QtGlobal>
 
 class FextPage;
@@ -215,9 +216,9 @@ private:
 
 /**
  * Records every warning Qt writes while it lives (qWarning, qCritical and qFatal, from Qt itself or from any code),
- * from any thread. One at a time. It leaves out the one warning that the headless platforms of the tests
- * (offscreen and minimal) write whenever a window is shown, "This plugin does not support propagateSizeHints()":
- * it says what the platform lacks, not what the code under test did.
+ * from any thread. One at a time. It leaves out the warnings that the headless platforms of the tests (offscreen
+ * and minimal) write when a window is shown or raised, "This plugin does not support propagateSizeHints()" and the
+ * like: they say what the platform lacks, not what the code under test did.
  */
 class QtMessageLog
 {
@@ -234,6 +235,22 @@ private:
     QtMessageHandler m_previous;
     mutable std::mutex m_mutex;
     QStringList m_messages;
+};
+
+/**
+ * While it lives, answers every message box that shows: clicks its button with this text, or, for an empty text or a
+ * box without such a button, closes it as Escape would (Cancel, or the only button). It keeps the boxes' texts and
+ * text formats.
+ */
+class MessageBoxAnswerer
+{
+public:
+    explicit MessageBoxAnswerer(const QString& button);
+    QStringList texts;
+    QList<Qt::TextFormat> formats;
+
+private:
+    QTimer m_timer;
 };
 
 //! Processes events until the condition holds, at most `timeout_ms`; whether it holds.

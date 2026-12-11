@@ -4,16 +4,24 @@
 
 #include <qt/test/fextpagetests.h>
 
+#include <opreturn/names.h>
 #include <qt/fext/fextcarddelegate.h>
+#include <qt/fext/fexthistorydialog.h>
+#include <qt/fext/fextloader.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
+#include <qt/fext/fextpendingswitch.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
+#include <qt/fext/fexttexts.h>
 #include <qt/guiutil.h>
 #include <qt/test/fexttestutil.h>
 #include <test/util/opreturn.h>
+#include <util/system.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -21,14 +29,24 @@
 #include <vector>
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QDate>
+#include <QDateTime>
 #include <QHeaderView>
 #include <QImage>
 #include <QItemSelectionModel>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QLocale>
+#include <QPointer>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSpinBox>
 #include <QTest>
 #include <QToolButton>
+#include <QWheelEvent>
 
 using namespace fexttest;
 using opreturn::GapReason;
@@ -123,6 +141,54 @@ bool HasInk(const QImage& image, const QRect& rect)
     return false;
 }
 
+//! Turns the mouse wheel one notch down over a widget, as a user does who scrolls over it without clicking it.
+void WheelDown(QWidget& widget)
+{
+    // A notch of a mouse wheel, in eighths of a degree.
+    constexpr int NOTCH{120};
+    const QPointF position{widget.rect().center()};
+    const QPointF global{widget.mapToGlobal(widget.rect().center())};
+    // The constructor of Qt 5.9 is deprecated from Qt 5.15 on, and the one that replaces it is not in Qt 5.9.
+#if QT_VERSION >= QT_VERSION_CHECK(5, 12, 0)
+    QWheelEvent wheel(position, global, QPoint(), QPoint(0, -NOTCH), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+#else
+    QWheelEvent wheel(position, global, QPoint(), QPoint(0, -NOTCH), -NOTCH, Qt::Vertical, Qt::NoButton, Qt::NoModifier);
+#endif
+    QApplication::sendEvent(&widget, &wheel);
+}
+
+//! The history dialog the page opened, once it shows.
+FextHistoryDialog* OpenHistory(FextPage& page)
+{
+    page.openHistory();
+    FextHistoryDialog* dialog{page.findChild<FextHistoryDialog*>()};
+    if (!dialog || !WaitFor([&] { return dialog->isVisible(); })) return nullptr;
+    return dialog;
+}
+
+template <typename Widget>
+Widget* Child(QWidget& parent, const char* name)
+{
+    return parent.findChild<Widget*>(QString::fromLatin1(name));
+}
+
+int Requests(const FakeRecord& record, FakeRecord::Request::Kind kind)
+{
+    const std::vector<FakeRecord::Request> requests{record.Requests()};
+    return int(std::count_if(requests.begin(), requests.end(), [&](const FakeRecord::Request& r) { return r.kind == kind; }));
+}
+
+FakeRecord::Request LastRequest(const FakeRecord& record)
+{
+    const std::vector<FakeRecord::Request> requests{record.Requests()};
+    return requests.empty() ? FakeRecord::Request{} : requests.back();
+}
+
+void NodeKnown(FakeRecord& record)
+{
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_known = true; });
+    record.Notify(Change(RecordChange::STATUS));
+}
 } // namespace
 
 void FextPageTests::initTestCase()
@@ -472,4 +538,592 @@ void FextPageTests::cardHeaderNotFromText()
     }
     f.page->cardView()->scrollToTop();
     Shot(*f.page, QStringLiteral("cards-hostile-samples"));
+}
+
+//! The history dialog shows the index's state and reason, its size against its limit, its messages and blocks, and
+//! the missing ranges of the history newest first with the text of each reason, at most the newest 100 of them: with
+//! the most ranges a snapshot holds (MAX_GAP_RANGES, 12,003) it lists 100 and says how many older ones it leaves
+//! out. Under each switch whose option was set at start, a note names the option with its value.
+void FextPageTests::historyShowsTheRecord()
+{
+    FextHistoryDialog dialog{nullptr};
+    FextHistoryDialog::Facts facts;
+    facts.has_status = true;
+    facts.attached = true;
+    facts.status.state = opreturn::State::BACKFILLING;
+    facts.status.node_known = true;
+    facts.status.size_bytes = 412 * (uint64_t{1} << 20);
+    facts.status.cap_bytes = uint64_t{1} << 30;
+    facts.status.rows = 1234567;
+    facts.status.blocks = 1;
+    facts.status.live_tip = 30000;
+    facts.status.oldest_visible = 25;
+    facts.status.oldest_visible_time = 1700000000;
+    auto visibility = std::make_shared<opreturn::Visibility>();
+    std::vector<opreturn::GapRange> gaps;
+    for (int32_t i = 0; i < int32_t(opreturn::MAX_GAP_RANGES); ++i) {
+        gaps.push_back({2 * i + 1, 2 * i + 1, i % 2 ? GapReason::PRUNED : GapReason::PENDING});
+    }
+    visibility->gaps = std::make_shared<const std::vector<opreturn::GapRange>>(std::move(gaps));
+    visibility->coverage = std::make_shared<const std::vector<opreturn::HeightRange>>();
+    facts.visibility = visibility;
+    facts.record_kept = true;
+    facts.options.record_setting = QStringLiteral("-opreturnindex=1");
+    facts.options.max_size_setting = QStringLiteral("-opreturnmaxsize=1024");
+    facts.status.explicit_options = opreturn::EXPLICIT_MAXSIZE;
+    dialog.showFacts(facts);
+    QCOMPARE(Child<QLabel>(dialog, "stateValue")->text(), QStringLiteral("Reading older blocks"));
+    QCOMPARE(Child<QLabel>(dialog, "sizeValue")->text(), QStringLiteral("412 MiB of 1.0 GiB"));
+    QCOMPARE(Child<QLabel>(dialog, "messagesValue")->text(), QStringLiteral("1,234,567 (in 1 block)"));
+    QCOMPARE(Child<QLabel>(dialog, "historyValue")->text(), QStringLiteral("From block 25 (%1) to block 30,000").arg(fext::DateText(1700000000)));
+    const QListWidget& list{*Child<QListWidget>(dialog, "gapList")};
+    QCOMPARE(list.count(), FextHistoryDialog::MAX_LISTED_RANGES);
+    QCOMPARE(list.item(0)->text(), QStringLiteral("History not read yet: blocks 24,005 to 24,005"));
+    QCOMPARE(list.item(1)->text(), QStringLiteral("History missing: blocks 24,003 to 24,003 (pruned before FEXT read them)"));
+    QCOMPARE(list.item(99)->text(), QStringLiteral("History missing: blocks 23,807 to 23,807 (pruned before FEXT read them)"));
+    QCOMPARE(Child<QLabel>(dialog, "gapsMore")->text(), QStringLiteral("11,903 older ranges are not listed."));
+    // One range more than are listed; a size and a limit a byte above a unit, rounded up.
+    auto one_more = std::make_shared<opreturn::Visibility>(*visibility);
+    one_more->gaps = std::make_shared<const std::vector<opreturn::GapRange>>(visibility->gaps->end() - (FextHistoryDialog::MAX_LISTED_RANGES + 1), visibility->gaps->end());
+    facts.visibility = one_more;
+    facts.status.size_bytes = (uint64_t{1} << 20) + 1;
+    facts.status.cap_bytes = (uint64_t{1} << 30) + 1;
+    dialog.showFacts(facts);
+    QCOMPARE(Child<QLabel>(dialog, "gapsMore")->text(), QStringLiteral("1 older range is not listed."));
+    QCOMPARE(Child<QLabel>(dialog, "sizeValue")->text(), QStringLiteral("2 MiB of 1.1 GiB"));
+    facts.visibility = visibility;
+    facts.status.size_bytes = 412 * (uint64_t{1} << 20);
+    facts.status.cap_bytes = uint64_t{1} << 30;
+    dialog.showFacts(facts);
+    // The notes: only under the switch whose option is set.
+    QVERIFY(Child<QLabel>(dialog, "recordNote")->isHidden());
+    QVERIFY(Child<QLabel>(dialog, "mempoolNote")->isHidden());
+    QVERIFY(!Child<QLabel>(dialog, "sizeLimitNote")->isHidden());
+    QCOMPARE(Child<QLabel>(dialog, "sizeLimitNote")->text(),
+             QStringLiteral("Set by -opreturnmaxsize=1024 (in ferrite.conf or on the command line). Your choice here lasts until the program restarts."));
+    QCOMPARE(Child<QSpinBox>(dialog, "sizeLimit")->value(), 1024);
+    dialog.resize(640, 620);
+    Shot(dialog, QStringLiteral("history-12003-ranges"));
+
+    // A trimmed history, few ranges, no limit; the record failed; each note shown.
+    auto trimmed = std::make_shared<opreturn::Visibility>(*visibility);
+    trimmed->gaps = std::make_shared<const std::vector<opreturn::GapRange>>(std::vector<opreturn::GapRange>{{40, 49, GapReason::UNREADABLE}, {60, 61, GapReason::SKIPPED}});
+    trimmed->floor = 20;
+    facts.visibility = trimmed;
+    facts.status.state = opreturn::State::FAILED;
+    facts.status.reason = opreturn::FailReason::WRITE_FAILED;
+    facts.status.cap_bytes = 0;
+    facts.status.explicit_options = opreturn::EXPLICIT_RECORD | opreturn::EXPLICIT_MEMPOOL | opreturn::EXPLICIT_MAXSIZE;
+    facts.options.mempool_setting = QStringLiteral("-opreturnmempool=0");
+    dialog.showFacts(facts);
+    QCOMPARE(Child<QLabel>(dialog, "stateValue")->text(), QStringLiteral("Failed: it could not be written"));
+    QCOMPARE(Child<QLabel>(dialog, "sizeValue")->text(), QStringLiteral("412 MiB (no limit)"));
+    QCOMPARE(list.count(), 3);
+    QCOMPARE(list.item(0)->text(), QStringLiteral("History not read in this session: blocks 60 to 61 (tried again at the next start)"));
+    QCOMPARE(list.item(1)->text(), QStringLiteral("History missing: blocks 40 to 49 (could not be read; tried again at the next start)"));
+    QCOMPARE(list.item(2)->text(), QStringLiteral("History missing: blocks 0 to 19 (removed to stay under the size limit)"));
+    QVERIFY(Child<QLabel>(dialog, "gapsMore")->isHidden());
+    for (const char* note : {"recordNote", "mempoolNote", "sizeLimitNote"}) QVERIFY(!Child<QLabel>(dialog, note)->isHidden());
+    QCOMPARE(Child<QLabel>(dialog, "mempoolNote")->text(),
+             QStringLiteral("Set by -opreturnmempool=0 (in ferrite.conf or on the command line). Your choice here lasts until the program restarts."));
+    Shot(dialog, QStringLiteral("history-failed-with-notes"));
+    // Each state's name.
+    const std::vector<std::pair<opreturn::State, QString>> states{
+        {opreturn::State::OFF, "Off"}, {opreturn::State::OPENING, "Opening"}, {opreturn::State::RUNNING, "Up to date with the node"},
+        {opreturn::State::PAUSED_LOW_DISK, "Paused: not enough disk space"}, {opreturn::State::STOPPING, "Stopping"}, {opreturn::State::STOPPED, "Stopped"}};
+    for (const auto& state : states) {
+        facts.status.state = state.first;
+        facts.status.reason = opreturn::FailReason::NONE;
+        dialog.showFacts(facts);
+        QCOMPARE(Child<QLabel>(dialog, "stateValue")->text(), state.second);
+    }
+}
+
+//! Sizes are rounded up before their unit is chosen: a size just below a unit is 1 of it. Dates and numbers follow the
+//! default locale (the program's language), not the system's.
+void FextPageTests::sizeAndDateTexts()
+{
+    const std::vector<std::pair<uint64_t, QString>> sizes{
+        {0, "0 B"}, {1023, "1,023 B"}, {1024, "1 KiB"}, {1025, "2 KiB"}, {(uint64_t{1} << 20) - 1, "1 MiB"}, {(uint64_t{1} << 20) + 1, "2 MiB"},
+        {(uint64_t{1} << 30) - 1, "1.0 GiB"}, {(uint64_t{1} << 30) + 1, "1.1 GiB"}, {uint64_t{3} << 29, "1.5 GiB"},
+        {(uint64_t{1} << 40) - 1, "1.0 TiB"}, {(uint64_t{1} << 40) + 1, "1.1 TiB"}, {uint64_t{5000} << 40, "5,000.0 TiB"}};
+    for (const auto& size : sizes) QCOMPARE(fext::SizeText(size.first), size.second);
+    const QDate date{QDateTime::fromMSecsSinceEpoch(qint64{1700000000} * 1000).date()};
+    QLocale::setDefault(QLocale(QLocale::German, QLocale::Germany));
+    const QString german_date{fext::DateText(1700000000)};
+    const QString german_number{fext::NumberText(1234567)};
+    QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
+    QCOMPARE(german_date, QLocale(QLocale::German, QLocale::Germany).toString(date, QLocale::ShortFormat));
+    QCOMPARE(german_number, QStringLiteral("1.234.567"));
+    QCOMPARE(fext::DateText(1700000000), QLocale(QLocale::English, QLocale::UnitedStates).toString(date, QLocale::ShortFormat));
+    QVERIFY(german_date != fext::DateText(1700000000));
+}
+
+//! The dialog's switches call the index's only while the index acts on them: not before the node is known, not once
+//! the index has stopped, and the record's not while it has failed (Rebuild makes it again). A choice is stored when
+//! the user makes it; the switch shows it until the index carries it out, and what the index reports after that or
+//! after a while; a notification in between does not turn it back.
+void FextPageTests::historySwitchesFollowTheIndex()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 9);
+    record.Show({{0, 9}});
+    record.SetMempool(true);
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextHistoryDialog* const dialog{OpenHistory(*f.page)};
+    QVERIFY(dialog);
+    QCheckBox& keep{*Child<QCheckBox>(*dialog, "recordSwitch")};
+    QCheckBox& unconfirmed{*Child<QCheckBox>(*dialog, "mempoolSwitch")};
+    QSpinBox& limit{*Child<QSpinBox>(*dialog, "sizeLimit")};
+    QPushButton& rebuild{*Child<QPushButton>(*dialog, "rebuildButton")};
+    // Before the node is known the index would ignore every switch.
+    QVERIFY(keep.isChecked() && unconfirmed.isChecked());
+    for (QWidget* control : std::vector<QWidget*>{&keep, &unconfirmed, &limit, &rebuild}) QVERIFY(!control->isEnabled());
+    NodeKnown(record);
+    QVERIFY(WaitFor([&] { return keep.isEnabled(); }));
+    QVERIFY(unconfirmed.isEnabled() && limit.isEnabled() && rebuild.isEnabled());
+
+    // A choice the index does not carry out, and no notification: once the hold has ended the switch shows what the
+    // index reports (the page does not ask while the index runs).
+    unconfirmed.click();
+    QVERIFY(!unconfirmed.isChecked());
+    QVERIFY(LastRequest(record).kind == FakeRecord::Request::Kind::MEMPOOL_ENABLED && !LastRequest(record).enabled);
+    QVERIFY(WaitFor([&] { return unconfirmed.isChecked(); }, FextPendingSwitch::HOLD_MS + 1000));
+
+    // Off: asked, stored, shown as asked though the index has not done it and a notification came in between.
+    keep.click();
+    QCOMPARE(int(Requests(record, FakeRecord::Request::Kind::RECORD_ENABLED)), 1);
+    QVERIFY(!LastRequest(record).enabled && !LastRequest(record).ignored);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/record")), QVariant{false});
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(f.settle());
+    QVERIFY(!keep.isChecked());
+    // The index carries it out: still off, and stays so.
+    record.RaiseRemovals();
+    record.Show({});
+    record.SetState(opreturn::State::OFF);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(f.settle());
+    QVERIFY(!keep.isChecked());
+    QCOMPARE(Child<QLabel>(*dialog, "stateValue")->text(), QStringLiteral("Off"));
+    // Off, the record is not rebuilt: the dialog does not offer it, and the page does not do it when asked.
+    QVERIFY(!rebuild.isEnabled() && keep.isEnabled());
+    {
+        MessageBoxAnswerer answer{QStringLiteral("Rebuild")};
+        Q_EMIT dialog->rebuildRequested();
+        QVERIFY(f.settle());
+        QVERIFY(answer.texts.isEmpty());
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::REBUILD), 0);
+    // On again, and the index does not do it: after the hold the switch shows what the index reports (the page asks
+    // once a second while the index is off).
+    keep.click();
+    QVERIFY(keep.isChecked());
+    QVERIFY(LastRequest(record).enabled);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/record")), QVariant{true});
+    QTest::qWait(FextPendingSwitch::HOLD_MS + 200);
+    QVERIFY(WaitFor([&] { return !keep.isChecked(); }, 3000));
+
+    // Unconfirmed messages off: asked and stored; the list goes off when the index says so.
+    unconfirmed.click();
+    QVERIFY(LastRequest(record).kind == FakeRecord::Request::Kind::MEMPOOL_ENABLED && !LastRequest(record).enabled);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/mempool")), QVariant{false});
+    record.SetMempool(false);
+    QVERIFY(WaitFor([&] { return !unconfirmed.isChecked(); }));
+
+    // Failed: the record's switch is off-limits, the others stay.
+    record.SetState(opreturn::State::FAILED, opreturn::FailReason::READ_FAILED);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return !keep.isEnabled(); }));
+    QVERIFY(unconfirmed.isEnabled() && limit.isEnabled() && rebuild.isEnabled());
+    // Stopping (a switch is made once the run has ended): offered. Stopped with the node: nothing.
+    record.SetState(opreturn::State::STOPPING);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return keep.isEnabled(); }));
+    record.SetState(opreturn::State::STOPPED);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return !keep.isEnabled() && !unconfirmed.isEnabled() && !limit.isEnabled() && !rebuild.isEnabled(); }));
+    // Every request the page made was one the index acts on.
+    for (const FakeRecord::Request& request : record.Requests()) QVERIFY(!request.ignored);
+    Shot(*dialog, QStringLiteral("history-index-stopped"));
+}
+
+//! The size limit is chosen in MiB and given to the index in bytes, at the limits of the box too; a value the index
+//! may not take is refused at once, leaves the index's limit shown and stores nothing. A limit above what may be
+//! set (the default of a large pruned node) is shown as it is; one that is not a whole number of MiB is rounded up.
+//! A notification that does not change the limit leaves what the user is typing alone.
+void FextPageTests::historySizeLimitInBytes()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_known = true; });
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextHistoryDialog* const dialog{OpenHistory(*f.page)};
+    QVERIFY(dialog);
+    QSpinBox& limit{*Child<QSpinBox>(*dialog, "sizeLimit")};
+    QCOMPARE(limit.value(), 0);
+    QCOMPARE(limit.text(), QStringLiteral("No limit"));
+    const auto choose = [&](const QString& typed) {
+        limit.setFocus();
+        limit.selectAll();
+        QTest::keyClicks(&limit, typed);
+        QTest::keyClick(&limit, Qt::Key_Return);
+    };
+    for (const int64_t mib : {int64_t{2048}, opreturn::MAX_MAX_SIZE_MIB, opreturn::MIN_MAX_SIZE_MIB, int64_t{0}}) {
+        choose(QString::number(mib));
+        const FakeRecord::Request request{LastRequest(record)};
+        QVERIFY(request.kind == FakeRecord::Request::Kind::MAX_SIZE && !request.ignored);
+        QCOMPARE(request.bytes, uint64_t(mib) * 1048576);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(), qlonglong(mib));
+        QVERIFY(WaitFor([&] { return limit.value() == int(mib); }));
+        QCOMPARE(record.getStatus().cap_bytes, uint64_t(mib) * 1048576);
+    }
+    // 1 to 99 MiB may not be set: refused at once, without a call of the index; the limit shown is the index's,
+    // nothing is stored.
+    choose(QStringLiteral("2048"));
+    for (const QString& refused : {QStringLiteral("99"), QStringLiteral("1")}) {
+        const size_t requests{record.Requests().size()};
+        choose(refused);
+        QCOMPARE(record.Requests().size(), requests);
+        QCOMPARE(limit.value(), 2048);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(), qlonglong{2048});
+    }
+    // The limit of a large pruned node, above what may be set, and one that is not a whole number of MiB.
+    record.EditStatus([](opreturn::RecordStatus& status) { status.cap_bytes = uint64_t{5000000} << 20; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return limit.value() == 5000000; }));
+    record.EditStatus([](opreturn::RecordStatus& status) { status.cap_bytes = (uint64_t{1} << 30) + 1; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return limit.value() == 1025; }));
+    // Typing, and a notification that does not change the limit: the typed text stays.
+    limit.setFocus();
+    limit.selectAll();
+    QTest::keyClicks(&limit, QStringLiteral("777"));
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(f.settle());
+    QCOMPARE(limit.text(), QStringLiteral("777 MiB"));
+}
+
+//! The mouse wheel does not change the size limit while its box does not have the keyboard focus. A limit below the
+//! record's size, which removes the oldest messages at once, is asked first: refused, nothing is asked of the index
+//! and the box shows the index's limit again; accepted, the limit is set and stored. A limit above the size, and no
+//! limit, are set without a question.
+void FextPageTests::historySizeLimitAsks()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.pruned = true;
+        status.size_bytes = uint64_t{1900} << 20;
+        status.cap_bytes = uint64_t{2048} << 20;
+    });
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextHistoryDialog* const dialog{OpenHistory(*f.page)};
+    QVERIFY(dialog);
+    dialog->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(dialog));
+    QSpinBox& limit{*Child<QSpinBox>(*dialog, "sizeLimit")};
+    QCOMPARE(limit.value(), 2048);
+    Child<QPushButton>(*dialog, "closeButton")->setFocus();
+    QVERIFY(!limit.hasFocus());
+    // Before Qt delivers a wheel event of the window system to a widget whose focus policy takes the wheel
+    // (WheelFocus, a spin box's default), it gives that widget the focus, and the box would then step. An event the
+    // test sends gives no focus, so the box's policy (StrongFocus, in the form) is checked as such.
+    QCOMPARE(limit.focusPolicy(), Qt::StrongFocus);
+    // A notch where the pointer over the box is, on its line edit (from which the event goes on to the box), and on
+    // the box itself.
+    QLineEdit* const edit{limit.findChild<QLineEdit*>()};
+    QVERIFY(edit);
+    WheelDown(*edit);
+    WheelDown(limit);
+    QVERIFY(f.settle());
+    QCOMPARE(limit.value(), 2048);
+    QVERIFY(!limit.hasFocus());
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 0);
+    // With the focus, the wheel steps it: 1,948 MiB, above the size.
+    limit.setFocus();
+    QVERIFY(limit.hasFocus());
+    WheelDown(limit);
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 1);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{1948} << 20);
+    QVERIFY(WaitFor([&] { return limit.value() == 1948; }));
+    // Below the size: asked, and refused.
+    const auto question = [](const QString& limit_text) {
+        return QStringLiteral("Lower the size limit of the FEXT record to %1? The record takes 1.9 GiB now: its oldest messages are removed to "
+                              "bring it under the limit. A node that keeps only the newest blocks cannot bring them back. Your wallet is not "
+                              "affected.")
+            .arg(limit_text);
+    };
+    // A step down to 1,848 MiB: the question names the limit as the box shows it, not as a size rounded up to a tenth
+    // of a GiB ("1.9 GiB", which is also the record's size).
+    {
+        MessageBoxAnswerer answer{QString{}};
+        QTest::keyClick(&limit, Qt::Key_Down);
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("1,848 MiB"))});
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 1);
+    QVERIFY(WaitFor([&] { return limit.value() == 1948; }));
+    const auto choose = [&](const QString& typed) {
+        limit.setFocus();
+        limit.selectAll();
+        QTest::keyClicks(&limit, typed);
+        QTest::keyClick(&limit, Qt::Key_Return);
+    };
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("1000"));
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("1,000 MiB"))});
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 1);
+    QCOMPARE(limit.value(), 1948);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(), qlonglong{1948});
+    // Asked, and accepted.
+    {
+        MessageBoxAnswerer answer{QStringLiteral("Lower the limit")};
+        choose(QStringLiteral("1000"));
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("1,000 MiB"))});
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 2);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{1000} << 20);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(), qlonglong{1000});
+    QVERIFY(WaitFor([&] { return limit.value() == 1000; }));
+    // A value the index may not take, below the size: refused at once, not asked.
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("50"));
+        QVERIFY(answer.texts.isEmpty());
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 2);
+    QCOMPARE(limit.value(), 1000);
+    QCOMPARE(QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(), qlonglong{1000});
+    // No limit: nothing is removed, nothing asked.
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("0"));
+        QVERIFY(answer.texts.isEmpty());
+    }
+    QCOMPARE(Requests(record, FakeRecord::Request::Kind::MAX_SIZE), 3);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{0});
+}
+
+//! The question names what the page knows. A first limit below the record's size is asked with "Set"; a limit above
+//! the present one removes nothing more and is not asked, even while the size measured last is above it. While the
+//! record is off since the start nothing has measured it: the dialog says that its size is not known, and a first
+//! limit or one below the present limit is asked with a text that names no size. Refused, nothing is asked of the
+//! index and nothing is stored; accepted, the limit is set and stored.
+void FextPageTests::historySizeLimitQuestions()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.size_bytes = uint64_t{1900} << 20;
+    });
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextHistoryDialog* const dialog{OpenHistory(*f.page)};
+    QVERIFY(dialog);
+    QSpinBox& limit{*Child<QSpinBox>(*dialog, "sizeLimit")};
+    const QLabel& size{*Child<QLabel>(*dialog, "sizeValue")};
+    QCOMPARE(size.text(), QStringLiteral("1.9 GiB (no limit)"));
+    const auto choose = [&](const QString& typed) {
+        limit.setFocus();
+        limit.selectAll();
+        QTest::keyClicks(&limit, typed);
+        QTest::keyClick(&limit, Qt::Key_Return);
+    };
+    const auto limit_calls = [&] { return Requests(record, FakeRecord::Request::Kind::MAX_SIZE); };
+    const auto stored = [] { return QSettings().value(QStringLiteral("fext/maxSize")).toLongLong(); };
+    // A first limit, below the size.
+    {
+        MessageBoxAnswerer answer{QStringLiteral("Set the limit")};
+        choose(QStringLiteral("1000"));
+        QCOMPARE(answer.texts, QStringList{QStringLiteral("Set a size limit of 1,000 MiB for the FEXT record? The record takes 1.9 GiB now: its oldest "
+                                                          "messages are removed to bring it under the limit. A node that keeps only the newest blocks "
+                                                          "cannot bring them back. Your wallet is not affected.")});
+    }
+    QCOMPARE(limit_calls(), 1);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{1000} << 20);
+    QVERIFY(WaitFor([&] { return limit.value() == 1000; }));
+    // A higher one while the size measured last is still above it.
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("1500"));
+        QVERIFY(answer.texts.isEmpty());
+    }
+    QCOMPARE(limit_calls(), 2);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{1500} << 20);
+    QVERIFY(WaitFor([&] { return limit.value() == 1500; }));
+    choose(QStringLiteral("0"));
+    QCOMPARE(limit_calls(), 3);
+    QVERIFY(WaitFor([&] { return limit.value() == 0; }));
+
+    // Off since the start: the record's files were never measured.
+    record.SetState(opreturn::State::OFF);
+    record.EditStatus([](opreturn::RecordStatus& status) { status.size_bytes = 0; });
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return size.text() == QStringLiteral("Not known while the record is off"); }));
+    Shot(*dialog, QStringLiteral("history-size-not-known"));
+    const auto question = [](const QString& limit_text) {
+        return QStringLiteral("Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to "
+                              "bring it under the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them "
+                              "back. Your wallet is not affected.")
+            .arg(limit_text);
+    };
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("100"));
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("100 MiB"))});
+    }
+    QCOMPARE(limit_calls(), 3);
+    QCOMPARE(limit.value(), 0);
+    QCOMPARE(stored(), qlonglong{0});
+    {
+        MessageBoxAnswerer answer{QStringLiteral("Set the limit")};
+        choose(QStringLiteral("100"));
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("100 MiB"))});
+    }
+    QCOMPARE(limit_calls(), 4);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{100} << 20);
+    QCOMPARE(stored(), qlonglong{100});
+    QVERIFY(WaitFor([&] { return limit.value() == 100; }));
+    // Above the present limit: not asked. Below it: asked.
+    {
+        MessageBoxAnswerer answer{QString{}};
+        choose(QStringLiteral("2000"));
+        QVERIFY(answer.texts.isEmpty());
+    }
+    QCOMPARE(limit_calls(), 5);
+    QVERIFY(WaitFor([&] { return limit.value() == 2000; }));
+    {
+        MessageBoxAnswerer answer{QStringLiteral("Set the limit")};
+        choose(QStringLiteral("1500"));
+        QCOMPARE(answer.texts, QStringList{question(QStringLiteral("1,500 MiB"))});
+    }
+    QCOMPARE(limit_calls(), 6);
+    QCOMPARE(LastRequest(record).bytes, uint64_t{1500} << 20);
+    QCOMPARE(stored(), qlonglong{1500});
+}
+
+//! An open history dialog follows the index (a new state shows at its next notification) and goes with the page;
+//! when the program quits it keeps the last state and offers no switch. Rebuild asks first, then asks the index.
+void FextPageTests::historyFollowsAndGoesWithThePage()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_known = true; });
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    FextHistoryDialog* dialog{OpenHistory(*f.page)};
+    QVERIFY(dialog);
+    // Opened again: the same dialog, raised.
+    QCOMPARE(OpenHistory(*f.page), dialog);
+    QCOMPARE(int(f.page->findChildren<FextHistoryDialog*>().size()), 1);
+    record.SetState(opreturn::State::PAUSED_LOW_DISK);
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return Child<QLabel>(*dialog, "stateValue")->text() == QStringLiteral("Paused: not enough disk space"); }));
+    record.SetState(opreturn::State::RUNNING);
+    record.Notify(Change(RecordChange::STATUS));
+    {
+        MessageBoxAnswerer accept{QStringLiteral("Rebuild")};
+        Child<QPushButton>(*dialog, "rebuildButton")->click();
+        QCOMPARE(accept.texts.size(), 1);
+    }
+    QCOMPARE(int(Requests(record, FakeRecord::Request::Kind::REBUILD)), 1);
+    // The program quits: the page lets go of the index; the dialog keeps the state and offers nothing.
+    QVERIFY(QMetaObject::invokeMethod(QCoreApplication::instance(), "aboutToQuit", Qt::DirectConnection));
+    QCOMPARE(Child<QLabel>(*dialog, "stateValue")->text(), QStringLiteral("Up to date with the node"));
+    QVERIFY(!Child<QCheckBox>(*dialog, "recordSwitch")->isEnabled());
+    QVERIFY(!Child<QPushButton>(*dialog, "rebuildButton")->isEnabled());
+    Child<QCheckBox>(*dialog, "mempoolSwitch")->click();
+    QCOMPARE(int(Requests(record, FakeRecord::Request::Kind::MEMPOOL_ENABLED)), 0);
+    // The page goes, and its dialog with it.
+    const QPointer<FextHistoryDialog> watched{dialog};
+    f.page.reset();
+    QVERIFY(!watched);
+    QVERIFY(WaitFor([] { return FextLoader::RunningThreads() == 0; }));
+}
+
+//! The choices for the index stored in the GUI settings are read in each form QSettings gives them back in, fext/mempool
+//! as fext/record. When a page is made, a stored choice that is bad (of another type, other text, or a size limit
+//! that may not be set) is removed, which is the key's default; good ones stay.
+void FextPageTests::storedChoicesChecked()
+{
+    QSettings settings;
+    for (const QVariant& value : {QVariant{false}, QVariant{QStringLiteral("false")}}) {
+        settings.setValue(QStringLiteral("fext/record"), value);
+        settings.setValue(QStringLiteral("fext/mempool"), value);
+        settings.setValue(QStringLiteral("fext/maxSize"), QVariant{QStringLiteral("+4096")});
+        const opreturn::StoredChoices choices{fext::ReadStoredChoices(settings)};
+        QVERIFY(choices.record && !*choices.record);
+        QVERIFY(choices.mempool && !*choices.mempool);
+        QVERIFY(choices.max_size_mib && *choices.max_size_mib == 4096);
+        PageFixture f(false);
+        QCOMPARE(settings.value(QStringLiteral("fext/record")), value);
+        QCOMPARE(settings.value(QStringLiteral("fext/mempool")), value);
+        QCOMPARE(settings.value(QStringLiteral("fext/maxSize")), QVariant{QStringLiteral("+4096")});
+    }
+    struct Bad {
+        const char* key;
+        QVariant value;
+    };
+    for (const Bad& bad : std::vector<Bad>{{"fext/record", QVariant{1}}, {"fext/record", QVariant{QStringLiteral("False")}},
+                                          {"fext/mempool", QVariant{QStringLiteral("yes")}}, {"fext/mempool", QVariant{2.0}},
+                                          {"fext/maxSize", QVariant{50}}, {"fext/maxSize", QVariant{QStringLiteral("2048 MiB")}},
+                                          {"fext/maxSize", QVariant{qlonglong{opreturn::MAX_MAX_SIZE_MIB} + 1}},
+                                          {"fext/maxSize", QVariant{std::numeric_limits<qulonglong>::max()}}, {"fext/maxSize", QVariant{-100}}}) {
+        settings.setValue(QString::fromLatin1(bad.key), bad.value);
+        PageFixture f(false);
+        QVERIFY2(!QSettings().contains(QString::fromLatin1(bad.key)), bad.key);
+    }
+    settings.setValue(QStringLiteral("fext/maxSize"), 0);
+    PageFixture f(false);
+    QCOMPARE(settings.value(QStringLiteral("fext/maxSize")).toInt(), 0);
+}
+
+//! The options the program was started with, as the tab shows them: each switch's option with its value under
+//! whichever name was set (-noX is 0, a size limit as the number it reads), its first name alone when not set;
+//! -blocksonly, and the rebuild option when it is true under either name.
+void FextPageTests::startOptionsRead()
+{
+    {
+        ArgsManager args;
+        const fext::StartOptions options{fext::ReadStartOptions(args)};
+        QVERIFY(!options.blocks_only && !options.reindex);
+        QCOMPARE(options.record_setting, QStringLiteral("-opreturnindex"));
+        QCOMPARE(options.mempool_setting, QStringLiteral("-opreturnmempool"));
+        QCOMPARE(options.max_size_setting, QStringLiteral("-opreturnmaxsize"));
+    }
+    using opreturn::Option;
+    // The options as ferrite.conf or the command line sets them: (name, value).
+    using Settings = std::vector<std::pair<std::string, std::string>>;
+    const auto start = [](const Settings& settings) {
+        ArgsManager args;
+        for (const auto& setting : settings) args.ForceSetArg(setting.first, setting.second);
+        return fext::ReadStartOptions(args);
+    };
+    {
+        const fext::StartOptions options{start({{opreturn::OptionAlias(Option::INDEX), "0"},
+                                                {opreturn::OptionAlias(Option::MEMPOOL), "1"},
+                                                {opreturn::OptionAlias(Option::MAX_SIZE), "+0100"},
+                                                {opreturn::OptionAlias(Option::REINDEX), "1"},
+                                                {"-blocksonly", "1"}})};
+        QVERIFY(options.blocks_only && options.reindex);
+        QCOMPARE(options.record_setting, QStringLiteral("-opreturnindex=0"));
+        QCOMPARE(options.mempool_setting, QStringLiteral("-opreturnmempool=1"));
+        QCOMPARE(options.max_size_setting, QStringLiteral("-opreturnmaxsize=100"));
+    }
+    const fext::StartOptions options{start({{opreturn::OptionName(Option::INDEX), "1"},
+                                            {opreturn::OptionName(Option::MEMPOOL), "0"},
+                                            {opreturn::OptionName(Option::MAX_SIZE), "2048"},
+                                            {opreturn::OptionName(Option::REINDEX), "0"}})};
+    QVERIFY(!options.blocks_only && !options.reindex);
+    QCOMPARE(options.record_setting, QStringLiteral("-opreturnindex=1"));
+    QCOMPARE(options.mempool_setting, QStringLiteral("-opreturnmempool=0"));
+    QCOMPARE(options.max_size_setting, QStringLiteral("-opreturnmaxsize=2048"));
 }

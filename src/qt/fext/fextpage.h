@@ -8,7 +8,9 @@
 #include <amount.h>
 #include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
+#include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextpendingswitch.h>
 #include <qt/fext/fextsettings.h>
 
 #include <functional>
@@ -16,6 +18,7 @@
 #include <set>
 
 #include <QByteArray>
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
@@ -31,6 +34,7 @@ class FextPage;
 
 QT_BEGIN_NAMESPACE
 class QButtonGroup;
+class QMenu;
 class QPushButton;
 QT_END_NAMESPACE
 
@@ -60,8 +64,15 @@ QT_END_NAMESPACE
  *     after the read it may be in, holding the index until then (the GUI thread does not wait for it); the index
  *     is let go of. The page never stops the index.
  *
- * Threads. Everything here runs on the GUI thread. The page calls only the members of the index that never wait
- * (getStatus, requestRebuild, the two handle... members, and its model getRemovals); every read is the loader's. The index's
+ * The page is also the one place that calls the index's switches (keep the record, show unconfirmed messages, the
+ * size limit, Rebuild) and stores the user's choices: the history dialog (fexthistorydialog.h), which the page's More
+ * menu and some banners open, shows the facts the page gives it and signals what the user chooses. A switch is
+ * offered only while the index acts on it (RecordStatus::node_known, and the index has not stopped); the page does
+ * not assume its effect, but shows what the index then reports (fextpendingswitch.h).
+ *
+ * Threads. Everything here runs on the GUI thread. The page calls only the members of the index that never wait:
+ * getStatus, getVisibility, getMempoolSnapshot, the switches (setRecordEnabled, setMempoolEnabled, setMaxSize,
+ * requestRebuild), the two handle... members, and its model getRemovals; every read is the loader's. The index's
  * notifications and the loader's results come as queued calls of onRecordChanged, onMempoolChanged and
  * onLoaderResult. While the index is off or has failed, it sends no notification when the node's state changes, so
  * the page asks getStatus() once a second then.
@@ -81,6 +92,11 @@ public:
     void attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record);
     //! How the Burned column writes an amount (in libfext_qt.a, which may use the wallet's display unit).
     void setAmountFormatter(std::function<QString(CAmount)> formatter);
+    //! The options the program was started with, which the page shows (the notes under the switches). The
+    //! extension gives them with the index.
+    void setStartOptions(const fext::StartOptions& options);
+    //! Opens the history dialog ("History on this computer"), or raises it when it is open.
+    void openHistory();
 
     //! For tests: the list's model and table, and whether a loader thread runs.
     FextMessageModel* messageModel() const { return m_model; }
@@ -136,6 +152,25 @@ private:
     void applyColumns();
     //! Undoes attachRecord: no listener with the index, no loader, no record. Idempotent.
     void detach();
+    void setUpPageMenu();
+    //! Asks the index's state (a cheap call) and shows it: the banners and the open dialogs.
+    void refreshStatus();
+    //! The facts the history dialog shows, and gives them to it when it is open.
+    FextHistoryDialog::Facts historyFacts();
+    void showHistoryFacts();
+    //! The user's choices in the dialogs: each calls the index's switch, when it acts on it, and stores the choice.
+    bool switchesAct() const;
+    void switchRecord(bool keep);
+    void switchMempool(bool show);
+    void chooseSizeLimit(qint64 mib);
+    //! A question to confirm before a switch acts, with the text of the button that accepts it; no text: none.
+    struct Question {
+        QString text;
+        QString accept;
+    };
+    //! The question before the size limit `mib` (MiB, one the index may take) is set: none while the limit cannot
+    //! remove anything, and a text that names the record's size only while it is known.
+    Question sizeLimitQuestion(qint64 mib) const;
     void restoreTableState();
     void saveTableState();
     void rebuild();
@@ -162,6 +197,18 @@ private:
     QTimer m_status_timer;
     //! Tells the model the screen's rows once the event that moved them is handled.
     QTimer m_viewport_timer;
+
+    //! The page was handed the index once: m_status is the index's, also after shutdown().
+    bool m_had_record{false};
+    fext::StartOptions m_start_options;
+    //! What the two switches of the index show while the index has not carried out a choice.
+    FextPendingSwitch m_record_switch;
+    FextPendingSwitch m_mempool_switch;
+    //! Shows the facts again once a choice's hold has ended (FextPendingSwitch::HOLD_MS): an index that does not
+    //! carry a choice out may send no notification.
+    QTimer m_hold_timer;
+    QMenu* m_page_menu;
+    QPointer<FextHistoryDialog> m_history;
 
     FextBanner* m_opening_banner;
     FextBanner* m_failed_banner;

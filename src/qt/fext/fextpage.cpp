@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <QAction>
 #include <QButtonGroup>
 #include <QCoreApplication>
 #include <QEvent>
@@ -34,8 +35,8 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
-#include <QThread>
 #include <QShortcut>
+#include <QThread>
 #include <QToolButton>
 
 namespace {
@@ -50,6 +51,11 @@ constexpr int STATUS_POLL_MS{1000};
 constexpr int MESSAGE_SHARE{40};
 //! Below this width Paid by is shortened whatever the columns leave.
 constexpr int SHORT_PAYER_WIDTH{700};
+//! A mebibyte: the size limit is shown and stored in MiB, and the index takes it in bytes.
+constexpr uint64_t MIB{uint64_t{1} << 20};
+//! How long after a choice of a switch the page shows the facts again: a little after the hold has ended, so that
+//! the switch then shows what the index reports.
+constexpr int HOLD_LOOK_MS{FextPendingSwitch::HOLD_MS + 100};
 //! The GUI settings key of the table's columns: their order, widths and which are hidden (QHeaderView::saveState).
 QString TableStateKey()
 {
@@ -85,7 +91,7 @@ QString Number(int64_t number)
 
 FextPage::FextPage(QWidget* parent)
     : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this)),
-      m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this))
+      m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this)), m_page_menu(new QMenu(this))
 {
     // The banners are made before the form, so that Tab reaches their buttons before the table, as they lie on the
     // page (the focus chain follows the order in which widgets are made; moving them into the banner area below
@@ -107,15 +113,17 @@ FextPage::FextPage(QWidget* parent)
     ui->bannerLayout->addWidget(m_catching_up_banner);
 
     m_status_timer.setInterval(STATUS_POLL_MS);
-    fext::SafeConnect(&m_status_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] {
-        if (!m_record || m_shut_down) return;
-        m_status = m_record->getStatus();
-        updateBanners();
-    });
+    fext::SafeConnect(&m_status_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { refreshStatus(); });
 
     setUpTable();
     setUpCards();
     setUpViewSwitch();
+    setUpPageMenu();
+    // Precise: a coarse timer may fire a little early, while the hold has not ended yet.
+    m_hold_timer.setSingleShot(true);
+    m_hold_timer.setTimerType(Qt::PreciseTimer);
+    m_hold_timer.setInterval(HOLD_LOOK_MS);
+    fext::SafeConnect(&m_hold_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { refreshStatus(); });
     // The tab's settings, each checked as it is read (a bad stored value is replaced by its default).
     QSettings settings;
     const fext::TabSettings tab_settings{fext::ReadTabSettings(settings)};
@@ -127,6 +135,8 @@ FextPage::FextPage(QWidget* parent)
 FextPage::~FextPage()
 {
     shutdown();
+    // The dialogs go first, while the page they signal is still whole.
+    delete m_history.data();
     // QWidget's destructor runs after this one and makes the page's widgets signal: it hides a page shown as a window
     // before it deletes them, and the table then lays out its header again (a column just shown or hidden is resized,
     // and its header sends sectionResized). Nothing of theirs may reach the page once its members are gone.
@@ -252,6 +262,14 @@ void FextPage::setUpViewSwitch()
     });
 }
 
+void FextPage::setUpPageMenu()
+{
+    ui->pageMenuButton->setMenu(m_page_menu);
+    QAction* const history{m_page_menu->addAction(tr("History on this computer…"))};
+    history->setObjectName(QStringLiteral("historyAction"));
+    fext::SafeConnect(history, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { openHistory(); });
+}
+
 void FextPage::showView(fext::ListView view)
 {
     QSettings settings;
@@ -336,6 +354,7 @@ void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
         // Listening first and looking second, so that no change between the two goes unnoticed.
         m_status = m_record->getStatus();
         m_model->start(m_loader.get(), m_record.get());
+        m_had_record = true;
     } catch (...) {
         // Nothing of a half-made attachment stays: no listener with the index, no loader, the page as it was.
         detach();
@@ -365,14 +384,173 @@ void FextPage::setAmountFormatter(std::function<QString(CAmount)> formatter)
     m_model->setAmountFormatter(std::move(formatter));
 }
 
+void FextPage::setStartOptions(const fext::StartOptions& options)
+{
+    m_start_options = options;
+    updateBanners();
+    showHistoryFacts();
+}
+
+void FextPage::refreshStatus()
+{
+    if (!m_record || m_shut_down) return;
+    m_status = m_record->getStatus();
+    updateBanners();
+    showHistoryFacts();
+}
+
+void FextPage::openHistory()
+{
+    if (!m_history) {
+        // A child of the page: it goes with the page, and calls nothing itself.
+        m_history = new FextHistoryDialog(this);
+        m_history->setAttribute(Qt::WA_DeleteOnClose);
+        fext::SafeConnect(m_history.data(), &FextHistoryDialog::recordSwitched, this, GuardPlace::PAGE, [this](bool keep) { switchRecord(keep); });
+        fext::SafeConnect(m_history.data(), &FextHistoryDialog::mempoolSwitched, this, GuardPlace::PAGE, [this](bool show) { switchMempool(show); });
+        fext::SafeConnect(m_history.data(), &FextHistoryDialog::sizeLimitChosen, this, GuardPlace::PAGE, [this](qint64 mib) { chooseSizeLimit(mib); });
+        fext::SafeConnect(m_history.data(), &FextHistoryDialog::rebuildRequested, this, GuardPlace::PAGE, [this] { rebuild(); });
+    }
+    if (m_record && !m_shut_down) m_status = m_record->getStatus();
+    showHistoryFacts();
+    // A dialog shown anew comes on top by itself; one already open is brought there.
+    if (m_history->isVisible()) m_history->raise();
+    m_history->show();
+    m_history->activateWindow();
+}
+
+FextHistoryDialog::Facts FextPage::historyFacts()
+{
+    FextHistoryDialog::Facts facts;
+    facts.has_status = m_had_record;
+    facts.attached = m_record && !m_shut_down;
+    facts.status = m_status;
+    facts.options = m_start_options;
+    // The current snapshots: pointer copies, which wait for nothing.
+    if (facts.attached) {
+        facts.visibility = m_record->getVisibility();
+        facts.mempool_on = bool(m_record->getMempoolSnapshot());
+    }
+    const opreturn::State state{m_status.state};
+    const bool record_kept{state != State::OFF && state != State::STOPPING && state != State::STOPPED};
+    facts.record_kept = m_record_switch.shown(record_kept);
+    facts.mempool_on = m_mempool_switch.shown(facts.mempool_on);
+    return facts;
+}
+
+void FextPage::showHistoryFacts()
+{
+    if (m_history) m_history->showFacts(historyFacts());
+}
+
+bool FextPage::switchesAct() const
+{
+    // Before init has loaded the index, and once it has stopped, the index ignores its switches.
+    return m_record && !m_shut_down && m_status.node_known && m_status.state != State::STOPPED;
+}
+
+void FextPage::switchRecord(bool keep)
+{
+    if (m_record && !m_shut_down) m_status = m_record->getStatus();
+    // A failed index is not switched in either direction: Rebuild makes it again.
+    if (switchesAct() && m_status.state != State::FAILED) {
+        m_record->setRecordEnabled(keep);
+        m_record_switch.request(keep);
+        m_hold_timer.start();
+        // The choice is stored when the user makes it, for the next start, not when the index carries it out.
+        QSettings settings;
+        fext::WriteRecordChoice(settings, keep);
+    }
+    showHistoryFacts();
+}
+
+void FextPage::switchMempool(bool show)
+{
+    if (m_record && !m_shut_down) m_status = m_record->getStatus();
+    if (switchesAct()) {
+        m_record->setMempoolEnabled(show);
+        m_mempool_switch.request(show);
+        m_hold_timer.start();
+        QSettings settings;
+        fext::WriteMempoolChoice(settings, show);
+    }
+    showHistoryFacts();
+}
+
+void FextPage::chooseSizeLimit(qint64 mib)
+{
+    if (m_record && !m_shut_down) m_status = m_record->getStatus();
+    // The index takes bytes; the dialog's box is in MiB. A value it may not take (1 to 99 MiB, or above the largest)
+    // is refused at once, without a question, and then nothing changes and nothing is stored.
+    const bool settable{mib == 0 || (mib >= opreturn::MIN_MAX_SIZE_MIB && mib <= opreturn::MAX_MAX_SIZE_MIB)};
+    // A limit below the size of the record's files removes its oldest heights, and a higher limit later brings nothing
+    // back (on a node that keeps only the newest blocks, nothing does): the user confirms first, as for Rebuild.
+    // Refused, the box shows the index's limit again.
+    const Question question{switchesAct() && settable ? sizeLimitQuestion(mib) : Question{}};
+    if (!question.text.isEmpty()) {
+        const QPointer<FextPage> self{this};
+        const bool confirmed{fext::AskToConfirm(this, question.text, question.accept)};
+        // The box ran an event loop: the program may be quitting by now.
+        if (!self) return;
+        if (!confirmed || m_shut_down || !m_record) {
+            if (m_history) m_history->refuseSizeLimit();
+            return;
+        }
+        m_status = m_record->getStatus();
+    }
+    const bool taken{switchesAct() && settable && m_record->setMaxSize(uint64_t(mib) * MIB)};
+    if (taken) {
+        QSettings settings;
+        fext::WriteSizeLimitChoice(settings, mib);
+        m_status = m_record->getStatus();
+        showHistoryFacts();
+    } else if (m_history) {
+        m_history->refuseSizeLimit();
+    }
+}
+
+FextPage::Question FextPage::sizeLimitQuestion(qint64 mib) const
+{
+    const uint64_t limit{uint64_t(mib) * MIB};
+    const uint64_t present{m_status.cap_bytes};
+    // No limit removes nothing, and neither does a limit above the present one (it only leaves more of the record).
+    if (mib == 0 || (present > 0 && limit >= present)) return {};
+    // The size is what the record's worker last measured, 0 before its first measurement. A record that runs measures
+    // a moment after its start; one that is off since the start, opening or failed has not, although its files are
+    // there: the question then names no size, and the limit removes what is above it once the record runs.
+    const State state{m_status.state};
+    const bool size_known{m_status.size_bytes > 0 || (state != State::OFF && state != State::OPENING && state != State::FAILED)};
+    if (!size_known) {
+        return {tr("Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to bring it under "
+                   "the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them back. Your wallet is not "
+                   "affected.")
+                    .arg(fext::LimitText(mib)),
+                tr("Set the limit")};
+    }
+    if (limit >= m_status.size_bytes) return {};
+    const QString size{fext::SizeText(m_status.size_bytes)};
+    if (present > 0) {
+        return {tr("Lower the size limit of the FEXT record to %1? The record takes %2 now: its oldest messages are removed to bring it under the "
+                   "limit. A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.")
+                    .arg(fext::LimitText(mib), size),
+                tr("Lower the limit")};
+    }
+    return {tr("Set a size limit of %1 for the FEXT record? The record takes %2 now: its oldest messages are removed to bring it under the limit. "
+               "A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.")
+                .arg(fext::LimitText(mib), size),
+            tr("Set the limit")};
+}
+
 void FextPage::shutdown()
 {
     if (m_shut_down) return;
     m_shut_down = true;
+    m_hold_timer.stop();
     m_status_timer.stop();
     // No notification and no result reaches the page from here on; calls already queued find it shut down.
     detach();
     saveTableState();
+    // An open dialog keeps the last state it was shown, and offers no switch any more.
+    showHistoryFacts();
 }
 
 void FextPage::onRecordChanged(opreturn::RecordChange change)
@@ -381,9 +559,8 @@ void FextPage::onRecordChanged(opreturn::RecordChange change)
     assert(QThread::currentThread() == thread());
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
-        m_status = m_record->getStatus();
         m_model->applyRecordChange(change);
-        updateBanners();
+        refreshStatus();
     });
 }
 
@@ -391,7 +568,10 @@ void FextPage::onMempoolChanged()
 {
     assert(QThread::currentThread() == thread());
     fext::Guard(GuardPlace::PAGE, [&] {
-        if (!m_shut_down) m_model->applyMempoolChange();
+        if (m_shut_down || !m_record) return;
+        m_model->applyMempoolChange();
+        // Whether the list is kept, for the switches.
+        showHistoryFacts();
     });
 }
 
@@ -432,7 +612,7 @@ void FextPage::updateBanners()
     }
     m_failed_banner->setVisible(failed);
     // Before init has loaded the index a rebuild would be ignored, so it is offered only once the node is known.
-    m_rebuild_button->setEnabled(failed && m_status.node_known);
+    m_rebuild_button->setEnabled(failed && switchesAct());
 
     const bool catching_up{attached && m_status.node_known && m_status.initial_download};
     if (catching_up) {
@@ -459,7 +639,9 @@ void FextPage::rebuild()
     // The state is asked now: the switch is offered only while the index will act on it.
     m_status = m_record->getStatus();
     updateBanners();
-    if (!m_status.node_known) return;
+    // Not while the record is off: it would run for this session against the stored choice, and be off, and stale,
+    // at the next start (the history dialog does not offer it then).
+    if (!switchesAct() || m_status.state == State::OFF) return;
     const QString question{m_status.pruned ?
         tr("Rebuild the FEXT record? It is deleted and made again from the blocks on this computer. This node keeps only the newest blocks, so the messages of older blocks are lost for good. Your wallet is not affected.") :
         tr("Rebuild the FEXT record? It is deleted and made again from the blocks on this computer, which can take a while. Your wallet is not affected.")};

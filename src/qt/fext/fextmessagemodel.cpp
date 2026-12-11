@@ -33,21 +33,6 @@ RowKey Before(int32_t height) { return {height, 0}; }
 //! The position just before a key: a forward read from there reads the key first.
 RowKey PositionBefore(const RowKey& key) { return key.n > 0 ? RowKey{key.height, key.n - 1} : After(key.height - 1); }
 
-FextMessageModel::GapKind KindOf(opreturn::GapReason reason)
-{
-    switch (reason) {
-    case opreturn::GapReason::PENDING:
-        return FextMessageModel::GapKind::PENDING;
-    case opreturn::GapReason::PRUNED:
-        return FextMessageModel::GapKind::PRUNED;
-    case opreturn::GapReason::UNREADABLE:
-        return FextMessageModel::GapKind::UNREADABLE;
-    case opreturn::GapReason::SKIPPED:
-        return FextMessageModel::GapKind::SKIPPED;
-    }
-    return FextMessageModel::GapKind::PENDING;
-}
-
 //! A number as the list shows it, with the separators of the locale.
 QString Number(int64_t number)
 {
@@ -234,21 +219,8 @@ QVariant FextMessageModel::gapData(const RowKey& entry, int column, int role) co
     if (role != Qt::DisplayRole && role != Qt::AccessibleTextRole) return {};
     const auto it = m_gap_rows.find(entry.height);
     if (it == m_gap_rows.end()) return {};
-    const QString lo{Number(entry.height)};
-    const QString hi{Number(it->second.hi)};
-    switch (it->second.kind) {
-    case GapKind::PENDING:
-        return tr("History not read yet: blocks %1 to %2").arg(lo, hi);
-    case GapKind::SKIPPED:
-        return tr("History not read in this session: blocks %1 to %2 (tried again at the next start)").arg(lo, hi);
-    case GapKind::PRUNED:
-        return tr("History missing: blocks %1 to %2 (pruned before FEXT read them)").arg(lo, hi);
-    case GapKind::UNREADABLE:
-        return tr("History missing: blocks %1 to %2 (could not be read; tried again at the next start)").arg(lo, hi);
-    case GapKind::TRIMMED:
-        return tr("History missing: blocks %1 to %2 (removed to stay under the size limit)").arg(lo, hi);
-    }
-    return {};
+    // The text the history dialog lists the range with too.
+    return fext::GapText(it->second.kind, entry.height, it->second.hi);
 }
 
 QVariant FextMessageModel::failedData(const RowKey& entry, int column, int role) const
@@ -1056,7 +1028,7 @@ std::vector<RowKey> FextMessageModel::gapChanges(const VisibilityRef& visibility
             if (!m_older_end && Before(gap->lo) < m_older_pos) continue;
             const bool within{m_newer_end ? gap->hi <= m_newer_tip : !(m_newer_pos < After(gap->hi))};
             if (!within) break;
-            wanted.emplace(gap->lo, GapRow{gap->hi, KindOf(gap->reason)});
+            wanted.emplace(gap->lo, GapRow{gap->hi, fext::KindOf(gap->reason)});
         }
     }
     // Remove the gap rows that are not wanted, change the reason of those whose heights stay, add the others.

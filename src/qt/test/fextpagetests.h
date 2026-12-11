@@ -9,7 +9,8 @@
 
 /**
  * The FEXT page around its list, on the test double of the OP_RETURN index: the chat cards and the switch between
- * the two views. (FextViewTests holds the cases of the list itself: the loader, the model and the table.)
+ * the two views, the history dialog with the index's switches, and the tab's stored settings. (FextViewTests holds
+ * the cases of the list itself: the loader, the model and the table.)
  *
  * Every case fails on a Qt warning written while it runs: init() installs a handler that records them, cleanup()
  * checks that none came. Every case begins and ends with no FEXT setting stored.
@@ -29,6 +30,16 @@ private Q_SLOTS:
     void cardsShowEveryKindOfRow();
     void cardsShowFailedReads();
     void cardHeaderNotFromText();
+
+    void historyShowsTheRecord();
+    void sizeAndDateTexts();
+    void historySwitchesFollowTheIndex();
+    void historySizeLimitInBytes();
+    void historySizeLimitAsks();
+    void historySizeLimitQuestions();
+    void historyFollowsAndGoesWithThePage();
+    void storedChoicesChecked();
+    void startOptionsRead();
 };
 
 #endif // BITCOIN_QT_TEST_FEXTPAGETESTS_H

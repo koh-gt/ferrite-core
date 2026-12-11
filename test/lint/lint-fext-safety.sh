@@ -40,7 +40,8 @@
 #       setAccessibleName(, setAccessibleDescription(, QToolTip::showText(, QWhatsThis::showText(, and
 #       setData( or setItemData( with the tooltip, status tip or What's This role; and shows no QMessageBox
 #       outside src/qt/fext/displaytext.cpp. In src/qt/fext/ also no setText( (of a banner, a label, a button)
-#       unless its argument starts with tr(, outside the banner's own files (fextbanner.cpp and fextbanner.h,
+#       unless its argument starts with tr( or with a call of one of the shared texts of src/qt/fext/fexttexts.h
+#       (each a translation, see that file), outside the banner's own files (fextbanner.cpp and fextbanner.h,
 #       which declare and define its setText) and displaytext.cpp. It sees the start of each call's argument only:
 #       a name filled into a translation with .arg( passes, and so does a text given to a widget's constructor
 #       (new QLabel(text)), to setPlaceholderText( or to addAction(
@@ -122,7 +123,11 @@ CHECK_12_TAB_TR="${WORD_START}setTabToolTip[[:space:]]*\\([^,]*,[[:space:]]*tr[[
 CHECK_12_SHOW="(QToolTip|QWhatsThis)::showText[[:space:]]*\\(|${WORD_START}(setData|setItemData)[[:space:]]*\\(.*Qt::(ToolTipRole|StatusTipRole|WhatsThisRole)"
 CHECK_12_BOX="${WORD_START}QMessageBox${WORD_END}"
 CHECK_12_TEXT="${WORD_START}setText[[:space:]]*\\("
-CHECK_12_TEXT_TR="${WORD_START}setText[[:space:]]*\\([[:space:]]*tr[[:space:]]*\\("
+# The functions of src/qt/fext/fexttexts.h: each returns a translation of a constant text, with numbers or an option
+# of the command line filled in, and never a string from the chain. Named one by one: displaytext.h's functions
+# (TxidText, AddressText) also end in "Text" and turn chain data into text.
+SHARED_TEXTS='GapText|NumberText|BlocksText|SizeText|DateText|StateText|ExplicitOptionNote'
+CHECK_12_TEXT_TR="${WORD_START}setText[[:space:]]*\\([[:space:]]*(tr|fext::(${SHARED_TEXTS}))[[:space:]]*\\("
 CHECK_13="(QObject::tr|QCoreApplication::translate)[[:space:]]*\\("
 # The first argument may hold parentheses one level deep, as in .arg(QString::number(n)).arg(b).
 CHECK_14="\\.arg[[:space:]]*\\(([^()]|\\([^()]*\\))*\\)[[:space:]]*\\.arg[[:space:]]*\\("

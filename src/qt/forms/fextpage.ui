@@ -109,6 +109,22 @@
        </property>
       </widget>
      </item>
+     <item>
+      <widget class="QToolButton" name="pageMenuButton">
+       <property name="accessibleName">
+        <string>More actions of the FEXT tab</string>
+       </property>
+       <property name="text">
+        <string>More</string>
+       </property>
+       <property name="popupMode">
+        <enum>QToolButton::InstantPopup</enum>
+       </property>
+       <property name="autoRaise">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
     </layout>
    </item>
    <item>
@@ -137,6 +153,7 @@
  <tabstops>
   <tabstop>viewTableButton</tabstop>
   <tabstop>viewCardsButton</tabstop>
+  <tabstop>pageMenuButton</tabstop>
   <tabstop>tableView</tabstop>
   <tabstop>cardView</tabstop>
  </tabstops>
