@@ -46,6 +46,7 @@
 #include <script/sigcache.h>
 #include <script/standard.h>
 #include <shutdown.h>
+#include <softfork_upgrade.h>
 #include <sync.h>
 #include <timedata.h>
 #include <torcontrol.h>
@@ -1085,12 +1086,14 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         nLocalServices = ServiceFlags(nLocalServices | NODE_COMPACT_FILTERS);
     }
 
-    // if using block pruning, then disallow txindex
     if (args.GetArg("-prune", 0)) {
         if (args.GetBoolArg("-txindex", DEFAULT_TXINDEX))
             return InitError(_("Prune mode is incompatible with -txindex."));
         if (!g_enabled_filter_types.empty()) {
             return InitError(_("Prune mode is incompatible with -blockfilterindex."));
+        }
+        if (args.GetBoolArg("-reindex-chainstate", false)) {
+            return InitError(_("Prune mode is incompatible with -reindex-chainstate. Use full -reindex instead."));
         }
     }
 
@@ -1912,6 +1915,13 @@ bool AppInitMain(const util::Ref& context, NodeContext& node, interfaces::BlockA
     if (ShutdownRequested()) {
         LogPrintf("Shutdown requested. Exiting.\n");
         return false;
+    }
+
+    // Tell the operator if this data directory was used without soft-fork rules that are active now. The GUI reads
+    // the warnings when it sets up its windows, after init.
+    {
+        LOCK(cs_main);
+        WarnAboutSoftForkUpgrade(::ChainActive().Tip(), chainman.BlockIndex(), chainparams.GetConsensus(), fHavePruned);
     }
 
     fs::path est_path = GetDataDir() / FEE_ESTIMATES_FILENAME;

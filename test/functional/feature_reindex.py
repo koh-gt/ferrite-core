@@ -7,6 +7,7 @@
 - Start a single node and generate 3 blocks.
 - Stop the node and restart it with -reindex. Verify that the node has reindexed up to block 3.
 - Stop the node and restart it with -reindex-chainstate. Verify that the node has reindexed up to block 3.
+- Start the node in prune mode with -reindex-chainstate: it refuses to start.
 """
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -32,6 +33,13 @@ class ReindexTest(BitcoinTestFramework):
         self.reindex(True)
         self.reindex(False)
         self.reindex(True)
+
+        self.log.info("Prune mode refuses -reindex-chainstate")
+        self.stop_nodes()
+        self.nodes[0].assert_start_raises_init_error(
+            expected_msg='Error: Prune mode is incompatible with -reindex-chainstate. Use full -reindex instead.',
+            extra_args=['-prune=550', '-reindex-chainstate'],
+        )
 
 if __name__ == '__main__':
     ReindexTest().main()

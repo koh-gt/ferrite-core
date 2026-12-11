@@ -11,6 +11,10 @@
 struct bilingual_str;
 
 void SetMiscWarning(const bilingual_str& warning);
+/** Set the warning about a data directory that was used without the rules of an active soft fork (see
+ *  softfork_upgrade.h); an empty string clears it. Unlike the miscellaneous warning, which later warnings
+ *  replace, this one keeps its own place for the life of the process. Thread safe. */
+void SetSoftForkUpgradeWarning(const bilingual_str& warning);
 void SetfLargeWorkForkFound(bool flag);
 bool GetfLargeWorkForkFound();
 void SetfLargeWorkInvalidChainFound(bool flag);
