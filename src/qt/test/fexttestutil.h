@@ -7,13 +7,16 @@
 
 #include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
+#include <opreturn/script.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <test/util/opreturn.h>
+#include <tinyformat.h>
 #include <uint256.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -144,6 +147,122 @@ struct PageFixture {
     QString kinds() const;
 };
 
+//! The text of these code points in UTF-8, `count` code points long (the list repeated).
+std::string Utf8Repeated(const std::vector<uint>& code_points, int count);
+
+/**
+ * A record of `heights` blocks with one message each, made up as it is read, for measurements with a history of
+ * millions of messages (FakeRecord keeps its rows in memory). The messages of the oldest LONG_ROWS heights are 200
+ * code points of stacked marks, emoji sequences or Arabic, after the height; the others are short. Rows are read as
+ * the index reads them; everything else finds nothing. Shared by the measurements of the list (FextViewTests) and of
+ * the cards (FextPageTests).
+ */
+class SyntheticRecord final : public interfaces::OpReturnRecord
+{
+public:
+    static constexpr int32_t LONG_ROWS{2000};
+
+    explicit SyntheticRecord(int32_t heights) : m_heights(heights)
+    {
+        // A letter with four marks above and below it; a family, a flag and a thumb with a skin tone, each one
+        // sequence; Arabic words.
+        m_samples.push_back(Utf8Repeated({'a', 0x0301, 0x0308, 0x0323, 0x0330}, 200));
+        m_samples.push_back(Utf8Repeated({0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467, 0x200D, 0x1F466, 0x1F1E9, 0x1F1EA, 0x1F44D, 0x1F3FD, ' '}, 200));
+        m_samples.push_back(Utf8Repeated({0x0645, 0x0631, 0x062D, 0x0628, 0x0627, ' ', 0x0628, 0x0627, 0x0644, 0x0639, 0x0627, 0x0644, 0x0645, ' '}, 200));
+        auto visibility = std::make_shared<opreturn::Visibility>();
+        visibility->coverage = std::make_shared<const std::vector<opreturn::HeightRange>>(std::vector<opreturn::HeightRange>{{0, heights - 1}});
+        visibility->gaps = std::make_shared<const std::vector<opreturn::GapRange>>();
+        visibility->live_tip = heights - 1;
+        visibility->generation = 1;
+        m_visibility = visibility;
+    }
+    opreturn::RowView Row(int32_t height) const
+    {
+        opreturn::RowView row;
+        row.key = {height, 0};
+        row.txpos = 1;
+        const std::vector<unsigned char> script{Script(height < LONG_ROWS ? strprintf("%d %s", height, m_samples[height % m_samples.size()]) : strprintf("message number %d", height))};
+        const opreturn::ParsedScript parsed{opreturn::ParseOpReturn(script, opreturn::PARSE_FACTS)};
+        row.flags = parsed.flags;
+        row.script_size = uint32_t(script.size());
+        row.data_size = uint32_t(parsed.data_size);
+        row.script_prefix = script;
+        row.tx = Brief(uint32_t(height + 1), 1700000000 + uint32_t(height));
+        return row;
+    }
+    opreturn::RecordStatus getStatus() override
+    {
+        opreturn::RecordStatus status;
+        status.state = opreturn::State::RUNNING;
+        status.node_known = true;
+        status.live_tip = m_heights - 1;
+        status.coverage = m_visibility->coverage;
+        return status;
+    }
+    opreturn::VisibilityRef getVisibility() override { return m_visibility; }
+    uint64_t getRemovals() override { return 0; }
+    opreturn::RowBatch readRows(const opreturn::RowRequest& request) override
+    {
+        ++reads;
+        opreturn::RowBatch batch;
+        batch.next = request.from;
+        batch.generation = 1;
+        const int32_t lo{std::max(0, request.heights.lo)};
+        const int32_t hi{std::min(m_heights - 1, request.heights.hi)};
+        if (request.older) {
+            // The rows before `from`: (h, 0) < from.
+            int32_t h{std::min(request.from.n == 0 ? request.from.height - 1 : request.from.height, hi)};
+            for (; h >= lo && batch.rows.size() < request.max_rows; --h) {
+                batch.rows.push_back(Row(h));
+                batch.next = {h, 0};
+            }
+            batch.end = h < lo;
+        } else {
+            int32_t h{std::max(request.from.height + 1, lo)};
+            for (; h <= hi && batch.rows.size() < request.max_rows; ++h) {
+                batch.rows.push_back(Row(h));
+                batch.next = {h, 0};
+            }
+            batch.end = h > hi;
+        }
+        return batch;
+    }
+    opreturn::ReadResult readRow(const opreturn::RowKey& key, opreturn::RowView& out, const opreturn::VisibilityRef&) override
+    {
+        ++reads;
+        if (key.n != 0 || key.height < 0 || key.height >= m_heights) return opreturn::ReadResult::NOT_FOUND;
+        out = Row(key.height);
+        return opreturn::ReadResult::FOUND;
+    }
+    opreturn::ReadResult readScript(const opreturn::RowKey&, size_t, size_t, std::vector<unsigned char>&, const opreturn::VisibilityRef&) override { return opreturn::ReadResult::NOT_FOUND; }
+    opreturn::ReadResult readTransaction(const opreturn::TxKey&, size_t, size_t, opreturn::TxView&, const opreturn::VisibilityRef&) override { return opreturn::ReadResult::NOT_FOUND; }
+    opreturn::ReadResult readBlock(int32_t, opreturn::BlockView&, const opreturn::VisibilityRef&) override { return opreturn::ReadResult::NOT_FOUND; }
+    opreturn::ReadResult findTransaction(const uint256&, opreturn::TxKey&, const opreturn::VisibilityRef&) override { return opreturn::ReadResult::NOT_FOUND; }
+    opreturn::ReadResult findHeightForTime(int64_t, int32_t&, const opreturn::VisibilityRef&) override { return opreturn::ReadResult::NOT_FOUND; }
+    bool waitForTip(int) override { return false; }
+    opreturn::MempoolSnapshotRef getMempoolSnapshot() override { return nullptr; }
+    std::unique_ptr<interfaces::Handler> requestMempoolTransaction(const uint256&, size_t, size_t, std::function<void(bool, opreturn::TxView)> done) override
+    {
+        done(false, {});
+        return interfaces::MakeHandler([] {});
+    }
+    void markOwn(const uint256&) override {}
+    void setStartOptions(const opreturn::Options&) override {}
+    void setRecordEnabled(bool) override {}
+    void setMempoolEnabled(bool) override {}
+    bool setMaxSize(uint64_t) override { return false; }
+    void requestRebuild() override {}
+    std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const opreturn::RecordChange&)>) override { return interfaces::MakeHandler([] {}); }
+    std::unique_ptr<interfaces::Handler> handleMempoolChanged(std::function<void()>) override { return interfaces::MakeHandler([] {}); }
+
+    std::atomic<uint64_t> reads{0};
+
+private:
+    std::vector<std::string> m_samples;
+    const int32_t m_heights;
+    opreturn::VisibilityRef m_visibility;
+};
+
 /**
  * A record that forwards every call to a FakeRecord, and runs a test's function once at a moment of the loader's
  * thread (never of the GUI thread): between a refresh's look at the unconfirmed list and its look at the index, in
@@ -260,6 +379,9 @@ public:
 private:
     QTimer m_timer;
 };
+
+//! The resident memory of the process, in KiB (Linux), or 0.
+long ResidentKiB();
 
 //! Processes events until the condition holds, at most `timeout_ms`; whether it holds.
 bool WaitFor(const std::function<bool()>& condition, int timeout_ms = 10000);

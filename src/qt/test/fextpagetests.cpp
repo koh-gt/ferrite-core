@@ -24,6 +24,7 @@
 #include <qt/guiutil.h>
 #include <qt/test/fexttestutil.h>
 #include <test/util/opreturn.h>
+#include <tinyformat.h>
 #include <util/system.h>
 #include <validation.h>
 
@@ -45,6 +46,7 @@
 #include <QCheckBox>
 #include <QDate>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFrame>
 #include <QHeaderView>
@@ -2394,4 +2396,100 @@ void FextPageTests::accessibleNames()
     int first_controls{0};
     const QString first_failure{check(first, first_controls)};
     QVERIFY2(first_failure.isEmpty(), qPrintable(first_failure));
+}
+
+namespace {
+//! Whether every message row on a view's screen shows its text, not a placeholder.
+bool ScreenRead(const FextTableView& view)
+{
+    const int first{view.rowAt(0)};
+    int last{view.rowAt(view.viewport()->height() - 1)};
+    if (first < 0) return false;
+    if (last < 0) last = view.model()->rowCount() - 1;
+    for (int row = first; row <= last; ++row) {
+        if (view.model()->index(row, FextMessageModel::MESSAGE_COLUMN).data().toString() == QString(QChar(0x2026))) return false;
+    }
+    return true;
+}
+} // namespace
+
+//! Measurements of the chat cards with a history of a million messages, every row of it in the window: the switch
+//! from the table to the cards and back, the time to paint while scrolling the cards a screen at a time (from the
+//! middle, and through the oldest rows, whose messages are the longest), and the memory the switch costs. Run only
+//! with FEXT_MEASURE set; it prints what it measured.
+void FextPageTests::largeHistoryCards()
+{
+    if (qEnvironmentVariableIsEmpty("FEXT_MEASURE")) QSKIP("set FEXT_MEASURE to measure");
+    const int32_t heights{1000000};
+    const auto record = std::make_shared<SyntheticRecord>(heights);
+    FextPage page;
+    page.resize(1000, 680);
+    page.show();
+    page.attachRecord(record);
+    FextTableView& table{*page.tableView()};
+    FextTableView& cards{*page.cardView()};
+    // Every row into the window, by growing it at the top; then the middle of the history on the screen.
+    QVERIFY(WaitFor([&] {
+        table.verticalScrollBar()->setValue(0);
+        return page.messageModel()->rowCount() >= heights && page.messageModel()->settled();
+    }, 600000));
+    table.verticalScrollBar()->setValue(table.verticalScrollBar()->maximum() / 2);
+    QVERIFY(WaitFor([&] { table.viewport()->repaint(); return ScreenRead(table); }));
+    const long memory_table{ResidentKiB()};
+
+    // The switch: the model set on the cards (and taken from the table), and the first screen of cards painted.
+    QElapsedTimer timer;
+    timer.start();
+    page.showView(fext::ListView::CARDS);
+    const qint64 switch_ms{timer.elapsed()};
+    QVERIFY(WaitFor([&] { cards.viewport()->repaint(); return ScreenRead(cards); }));
+    const qint64 to_cards_ms{timer.elapsed()};
+    const long memory_cards{ResidentKiB()};
+
+    // Scrolling up a screen of cards at a time.
+    std::vector<double> frames;
+    int placeholder_frames{0};
+    for (int step = 0; step < 300; ++step) {
+        cards.verticalScrollBar()->setValue(cards.verticalScrollBar()->value() - cards.viewport()->height());
+        QCoreApplication::processEvents();
+        timer.restart();
+        cards.viewport()->repaint();
+        frames.push_back(timer.nsecsElapsed() / 1e6);
+        if (!ScreenRead(cards)) ++placeholder_frames;
+    }
+    std::sort(frames.begin(), frames.end());
+
+    // Down a screen of cards at a time through the oldest rows, whose messages are long and each its own text (the
+    // cards' worst case, as the table's case measures it): the paint of each screen the first time it is drawn, with
+    // its cells read before (the view does not paint while they are read).
+    cards.verticalScrollBar()->setValue(0);
+    QVERIFY(WaitFor([&] { cards.viewport()->repaint(); return ScreenRead(cards); }));
+    std::vector<double> long_frames;
+    QWidget& viewport{*cards.viewport()};
+    for (int step = 0; step < 50; ++step) {
+        viewport.setUpdatesEnabled(false);
+        cards.verticalScrollBar()->setValue(cards.verticalScrollBar()->value() + viewport.height());
+        QVERIFY(WaitFor([&] { return ScreenRead(cards); }));
+        QVERIFY(cards.rowAt(viewport.height() - 1) < SyntheticRecord::LONG_ROWS);
+        viewport.setUpdatesEnabled(true);
+        timer.restart();
+        viewport.repaint();
+        long_frames.push_back(timer.nsecsElapsed() / 1e6);
+    }
+    std::sort(long_frames.begin(), long_frames.end());
+
+    // And back to the table.
+    timer.restart();
+    page.showView(fext::ListView::TABLE);
+    const qint64 back_ms{timer.elapsed()};
+    QVERIFY(WaitFor([&] { table.viewport()->repaint(); return ScreenRead(table); }));
+    const qint64 to_table_ms{timer.elapsed()};
+    const std::string line{strprintf("FEXT measurement, cards, %d messages in the window: switch to the cards %d ms (first screen %d ms), memory %d KiB "
+                                     "more; frames %d: median %.2f ms, max %.2f ms, with a placeholder %d; frames of 200 code points (marks, emoji, "
+                                     "Arabic) %d: median %.2f ms, max %.2f ms; back to the table %d ms (first screen %d ms)",
+                                     page.messageModel()->rowCount(), (long long)switch_ms, (long long)to_cards_ms, memory_cards - memory_table,
+                                     int(frames.size()), frames[frames.size() / 2], frames.back(), placeholder_frames, int(long_frames.size()),
+                                     long_frames[long_frames.size() / 2], long_frames.back(), (long long)back_ms, (long long)to_table_ms)};
+    qInfo("%s", line.c_str());
+    page.shutdown();
 }

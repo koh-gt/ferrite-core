@@ -54,6 +54,7 @@ private Q_SLOTS:
     void unreadFromTheStart();
     void unreadCutByFailedRead();
     void accessibleNames();
+    void largeHistoryCards();
 };
 
 #endif // BITCOIN_QT_TEST_FEXTPAGETESTS_H

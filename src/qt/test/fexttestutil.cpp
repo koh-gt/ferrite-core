@@ -17,6 +17,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFont>
 #include <QImage>
 #include <QMessageBox>
@@ -481,6 +482,22 @@ void QtMessageLog::Handle(QtMsgType type, const QMessageLogContext& context, con
     if (text.startsWith(QStringLiteral("This plugin does not support ")) && text.endsWith(QStringLiteral("()"))) return;
     std::lock_guard<std::mutex> lock{log->m_mutex};
     log->m_messages << text;
+}
+
+std::string Utf8Repeated(const std::vector<uint>& code_points, int count)
+{
+    std::vector<uint> text;
+    while (int(text.size()) < count) text.push_back(code_points[text.size() % code_points.size()]);
+    const QByteArray bytes{QString::fromUcs4(text.data(), int(text.size())).toUtf8()};
+    return std::string(bytes.constData(), size_t(bytes.size()));
+}
+
+long ResidentKiB()
+{
+    QFile statm(QStringLiteral("/proc/self/statm"));
+    if (!statm.open(QIODevice::ReadOnly)) return 0;
+    const QList<QByteArray> fields{statm.readAll().split(' ')};
+    return fields.size() > 1 ? fields[1].toLong() * 4 : 0;
 }
 
 bool WaitFor(const std::function<bool()>& condition, int timeout_ms)

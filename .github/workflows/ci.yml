@@ -363,7 +363,9 @@ jobs:
       - name: FEXT measurement
         # How long the FEXT tab takes on the release Qt with a history of a million messages: the first screen,
         # the frames while scrolling, the memory of a full window, and the longest the GUI thread is busy when a
-        # window of a million rows is read again, loses half its rows, or is emptied. The lines are printed for
-        # comparison between runs; they have no pass mark.
-        run: FEXT_MEASURE=1 FEXT_TEST_CLASS=FextViewTests src/qt/test/test_ferrite-qt-fext largeHistory | grep -F "FEXT measurement"
+        # window of a million rows is read again, loses half its rows, or is emptied; and the same history as chat
+        # cards. The lines are printed for comparison between runs; they have no pass mark.
+        run: |
+          FEXT_MEASURE=1 FEXT_TEST_CLASS=FextViewTests src/qt/test/test_ferrite-qt-fext largeHistory | grep -F "FEXT measurement"
+          FEXT_MEASURE=1 FEXT_TEST_CLASS=FextPageTests src/qt/test/test_ferrite-qt-fext largeHistoryCards | grep -F "FEXT measurement"
         timeout-minutes: 10
