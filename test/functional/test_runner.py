@@ -293,6 +293,7 @@ BASE_SCRIPTS = [
     'feature_loadblock.py',
     'feature_opreturn_index.py',
     'feature_opreturn_backfill.py',
+    'feature_opreturn_mempool.py',
     'p2p_dos_header_tree.py',
     'p2p_unrequested_blocks.py',
     'p2p_blockfilters.py',
