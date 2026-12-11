@@ -67,6 +67,8 @@ private Q_SLOTS:
     void guiNeverWaitsForCsMain();
     void recordConstructedForGuiHost();
     void watchOnlyBalances();
+    void unreadOnTheButton();
+    void resetClearsFextKeys();
     void cleanupTestCase();
 
 private:

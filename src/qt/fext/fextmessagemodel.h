@@ -13,6 +13,7 @@
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
+#include <qt/fext/fextunread.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -131,6 +132,10 @@
  * usual text in widestTexts(); its default width in the page's COLUMN_WIDTHS (fextpage.cpp, which a static_assert
  * ties to COLUMN_COUNT) and whether it is hidden at first; and, if it needs a fact the list does not have, a field
  * of FextRowData filled by the loader's RowData() and UnconfirmedRows().
+ *
+ * The count of new messages (fextunread.h). While the page is not seen it counts the messages the window receives
+ * at its newest end and the unconfirmed rows that come, from what each result brings: it reads nothing of its own,
+ * so its cost per result is one look-up per new row (at most the rows of the result).
  *
  * Threads: the GUI thread only. Results come from the loader through the page as queued calls.
  */
@@ -289,6 +294,14 @@ public:
     Anchor anchorAt(int row) const;
     int rowOf(const Anchor& anchor) const;
 
+    /**
+     * Starts counting new messages (fextunread.h), with what the list shows now as seen, and every height up to
+     * `seen_tip` (-1: none) too; or stops and forgets the count. Before the window has been read, what the first
+     * read brings counts as seen: the history the program starts with is not new.
+     */
+    void setUnreadCounting(bool counting, int32_t seen_tip = -1);
+    const FextUnreadCount& unread() const { return m_unread; }
+
     //! Whether every read asked for has been answered and applied, and no retry is waiting. For tests.
     bool settled() const;
     //! A smaller window, so that a test can reach the cap. For tests.
@@ -310,6 +323,8 @@ public:
 Q_SIGNALS:
     //! An end of the window was reached or left, or it was emptied, without rows being inserted or removed.
     void windowChanged();
+    //! The count of new messages, or its mark of being cut short, changed.
+    void unreadChanged();
 
 private:
     // ---- the window ----
@@ -355,6 +370,11 @@ private:
     //! When the window holds more than its cap, drops WINDOW_DROP entries at the end far from the screen.
     void enforceCap();
     void setUnconfirmed(std::vector<FextRowData> rows);
+    /**
+     * Counts the confirmed rows a REFRESH brought above the count's tip (the rows of blocks that came, not older
+     * history read later), with their ids where the result has their cells.
+     */
+    void countNewRows(const FextJobResult& result);
     void setNewerEnd(bool reached);
     //! Grows the window at an end the screen is near (see setViewport); nothing before the page told the screen.
     void growIfNeeded();
@@ -443,6 +463,11 @@ private:
     //! The heights of the window's failed rows, so that the retry timer does not walk the window to find them.
     std::set<int32_t> m_failed_heights;
     std::vector<FextRowData> m_unconfirmed;
+    FextUnreadCount m_unread;
+    //! Counting was asked before the window was read: the first REFRESH that shows a tip gives the count its start.
+    bool m_unread_start_pending{false};
+    //! The `seen_tip` of the start that waits for that read.
+    int32_t m_unread_seen_tip{-1};
 
     bool m_initialized{false}; //!< the window has been read once since it was last emptied
     opreturn::RowKey m_older_pos;

@@ -131,9 +131,11 @@ FextPage::FextPage(QWidget* parent)
     fext::SafeConnect(&m_hold_timer, &QTimer::timeout, this, GuardPlace::PAGE, [this] { refreshStatus(); });
     // The tab's settings, each checked as it is read (a bad stored value is replaced by its default).
     QSettings settings;
-    const fext::TabSettings tab_settings{fext::ReadTabSettings(settings)};
-    if (tab_settings.view != m_view) showView(tab_settings.view);
-    setUpIntroCard(tab_settings.intro_shown);
+    m_settings = fext::ReadTabSettings(settings);
+    if (m_settings.view != m_view) showView(m_settings.view);
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) list->setFollowNewest(m_settings.follow_newest);
+    setUpIntroCard(m_settings.intro_shown);
+    fext::SafeConnect(m_model, &FextMessageModel::unreadChanged, this, GuardPlace::PAGE, [this] { emitUnread(); });
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
 }
@@ -143,6 +145,7 @@ FextPage::~FextPage()
     shutdown();
     // The dialogs go first, while the page they signal is still whole.
     delete m_history.data();
+    delete m_settings_dialog.data();
     // QWidget's destructor runs after this one and makes the page's widgets signal: it hides a page shown as a window
     // before it deletes them, and the table then lays out its header again (a column just shown or hidden is resized,
     // and its header sends sectionResized). Nothing of theirs may reach the page once its members are gone.
@@ -274,12 +277,17 @@ void FextPage::setUpPageMenu()
     QAction* const history{m_page_menu->addAction(tr("History on this computer…"))};
     history->setObjectName(QStringLiteral("historyAction"));
     fext::SafeConnect(history, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { openHistory(); });
+    QAction* const settings{m_page_menu->addAction(tr("FEXT settings…"))};
+    settings->setObjectName(QStringLiteral("settingsAction"));
+    fext::SafeConnect(settings, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { openSettings(); });
 }
 
 void FextPage::showView(fext::ListView view)
 {
     QSettings settings;
     fext::WriteView(settings, view);
+    m_settings.view = view;
+    showSettingsFacts();
     ui->viewTableButton->setChecked(view == fext::ListView::TABLE);
     ui->viewCardsButton->setChecked(view == fext::ListView::CARDS);
     if (view == m_view) return;
@@ -367,6 +375,10 @@ void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
         throw;
     }
     updateBanners();
+    // The program makes the page as the hidden second page of a stack, and a page that was never shown gets no show
+    // or hide event: it begins counting now, from its first read, not when the user first opens the tab (unless the
+    // status says that the node is still catching up).
+    updateUnreadCounting();
     m_viewport_timer.start();
 }
 
@@ -395,6 +407,7 @@ void FextPage::setStartOptions(const fext::StartOptions& options)
     m_start_options = options;
     updateBanners();
     showHistoryFacts();
+    showSettingsFacts();
 }
 
 void FextPage::refreshStatus()
@@ -403,6 +416,89 @@ void FextPage::refreshStatus()
     m_status = m_record->getStatus();
     updateBanners();
     showHistoryFacts();
+    showSettingsFacts();
+    // Whether the node is still catching up.
+    updateUnreadCounting();
+}
+
+void FextPage::openSettings()
+{
+    if (!m_settings_dialog) {
+        // A child of the page, as the history dialog.
+        m_settings_dialog = new FextSettingsDialog(this);
+        m_settings_dialog->setAttribute(Qt::WA_DeleteOnClose);
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::viewChosen, this, GuardPlace::PAGE, [this](fext::ListView view) { showView(view); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::showUnreadChosen, this, GuardPlace::PAGE, [this](bool show) { chooseShowUnread(show); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::mempoolSwitched, this, GuardPlace::PAGE, [this](bool show) { switchMempool(show); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::followNewestChosen, this, GuardPlace::PAGE, [this](bool follow) { chooseFollowNewest(follow); });
+    }
+    if (m_record && !m_shut_down) m_status = m_record->getStatus();
+    showSettingsFacts();
+    if (m_settings_dialog->isVisible()) m_settings_dialog->raise();
+    m_settings_dialog->show();
+    m_settings_dialog->activateWindow();
+}
+
+void FextPage::showSettingsFacts()
+{
+    if (!m_settings_dialog) return;
+    FextSettingsDialog::Facts facts;
+    facts.settings = m_settings;
+    const bool mempool_on{m_record && !m_shut_down && m_record->getMempoolSnapshot()};
+    facts.mempool_on = m_mempool_switch.shown(mempool_on);
+    facts.mempool_switchable = switchesAct();
+    facts.mempool_explicit = m_status.explicit_options & opreturn::EXPLICIT_MEMPOOL;
+    facts.mempool_setting = m_start_options.mempool_setting;
+    m_settings_dialog->showSettings(facts);
+}
+
+void FextPage::chooseShowUnread(bool show)
+{
+    m_settings.show_unread = show;
+    QSettings settings;
+    fext::WriteShowUnread(settings, show);
+    updateUnreadCounting();
+    showSettingsFacts();
+}
+
+void FextPage::chooseFollowNewest(bool follow)
+{
+    m_settings.follow_newest = follow;
+    QSettings settings;
+    fext::WriteFollowNewest(settings, follow);
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) list->setFollowNewest(follow);
+    showSettingsFacts();
+}
+
+void FextPage::updateUnreadCounting()
+{
+    // Seen: the page is the stack's current page and its window is not minimised.
+    const bool seen{isVisible() && !window()->isMinimized()};
+    // The blocks a node connects while it catches up (its initial download, after a long time off) are not new to
+    // the user: nothing counts then, and the start of the count that follows counts above the node's tip when it had
+    // caught up, which the index may not have reached yet (the block of the notification that ends the catch-up).
+    // Every other start counts above the tip the list was last brought up to: what an index behind a node that is not
+    // catching up (paused for low disk space, or busy) writes later was never shown, and counts.
+    const bool catching_up{m_status.node_known && m_status.initial_download};
+    if (m_unread_catching_up && !catching_up) m_unread_catch_up_tip = m_status.node_tip;
+    m_unread_catching_up = catching_up;
+    const bool counting{!seen && !catching_up && m_settings.show_unread && !m_shut_down};
+    const bool starts{counting && !m_model->unread().counting()};
+    m_model->setUnreadCounting(counting, m_unread_catch_up_tip);
+    if (starts) m_unread_catch_up_tip = -1;
+    emitUnread();
+}
+
+void FextPage::emitUnread()
+{
+    if (m_shut_down) return;
+    const FextUnreadCount& unread{m_model->unread()};
+    // Only a change: each signal sets the button's text and its accessible name, of which a screen reader is told,
+    // and the page looks at the count at every notification of the index (up to four a second, NOTIFY_INTERVAL).
+    if (unread.count() == m_unread_signalled_count && unread.cut() == m_unread_signalled_cut) return;
+    m_unread_signalled_count = unread.count();
+    m_unread_signalled_cut = unread.cut();
+    Q_EMIT unreadChanged(unread.count(), unread.cut());
 }
 
 void FextPage::openHistory()
@@ -480,6 +576,7 @@ void FextPage::switchMempool(bool show)
         fext::WriteMempoolChoice(settings, show);
     }
     showHistoryFacts();
+    showSettingsFacts();
 }
 
 void FextPage::chooseSizeLimit(qint64 mib)
@@ -558,6 +655,9 @@ void FextPage::shutdown()
     saveTableState();
     // An open dialog keeps the last state it was shown, and offers no switch any more.
     showHistoryFacts();
+    showSettingsFacts();
+    // Nothing is counted any more; the button keeps what it shows while the program quits.
+    m_model->setUnreadCounting(false);
 }
 
 void FextPage::onRecordChanged(opreturn::RecordChange change)
@@ -580,6 +680,7 @@ void FextPage::onMempoolChanged()
         // Whether the list is kept, for the switches, and what it dropped, for a banner.
         updateBanners();
         showHistoryFacts();
+        showSettingsFacts();
     });
 }
 
@@ -742,6 +843,7 @@ void FextPage::resizeEvent(QResizeEvent* event)
 bool FextPage::eventFilter(QObject* watched, QEvent* event)
 {
     return fext::Guard(GuardPlace::PAGE, false, [&] {
+        if (watched == m_watched_window && event->type() == QEvent::WindowStateChange) updateUnreadCounting();
         // The table's width is known only once the page's layout has resized it, after the page's own resize.
         if (watched == ui->tableView->viewport() && event->type() == QEvent::Resize) applyColumns();
         // The intro's text wraps anew when the width of its area changes.
@@ -756,6 +858,8 @@ void FextPage::changeEvent(QEvent* event)
         QWidget::changeEvent(event);
         // The page's palette: the table's takes it on after the page hears of the change.
         if (event->type() == QEvent::PaletteChange) m_model->setIconColor(palette().color(QPalette::Text));
+        // A page that is its own window (in tests) is minimised itself.
+        if (event->type() == QEvent::WindowStateChange) updateUnreadCounting();
         if (event->type() == QEvent::FontChange) {
             ui->tableView->verticalHeader()->setDefaultSectionSize(fext::RowHeight(ui->tableView->font()));
             ui->tableView->horizontalHeader()->setMinimumSectionSize(fext::RowHeight(ui->tableView->font()));
@@ -771,6 +875,21 @@ void FextPage::showEvent(QShowEvent* event)
     fext::Guard(GuardPlace::PAGE, [&] {
         QWidget::showEvent(event);
         m_viewport_timer.start();
+        // The window is known once the page is shown in it.
+        if (window() != m_watched_window) {
+            if (m_watched_window) m_watched_window->removeEventFilter(this);
+            m_watched_window = window();
+            if (m_watched_window != this) m_watched_window->installEventFilter(this);
+        }
+        updateUnreadCounting();
+    });
+}
+
+void FextPage::hideEvent(QHideEvent* event)
+{
+    fext::Guard(GuardPlace::PAGE, [&] {
+        QWidget::hideEvent(event);
+        updateUnreadCounting();
     });
 }
 

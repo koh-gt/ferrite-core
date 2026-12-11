@@ -14,6 +14,7 @@
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextunits.h>
+#include <qt/fext/fextunread.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
@@ -34,6 +35,7 @@
 #include <QString>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QVariant>
 
@@ -69,6 +71,37 @@ private:
     WalletFrame& m_frame;
 };
 } // namespace
+
+void FextExtension::ShowUnread(QAction& action, int count, bool cut)
+{
+    // "FEXT (3)", "FEXT (12+)" when the count may be short, "FEXT (99+)" from FextUnreadCount::MAX_COUNT on, and
+    // "FEXT (+)" when nothing was counted but messages may have come that could not be counted. Only the text changes
+    // (no badge is painted, and no "&", so the shortcut stays Alt+5).
+    const bool full{count >= FextUnreadCount::MAX_COUNT};
+    const QString number{full ? QString::number(FextUnreadCount::MAX_COUNT - 1) + QStringLiteral("+") :
+                         count == 0 ? QStringLiteral("+") :
+                                      QString::number(count) + (cut ? QStringLiteral("+") : QString{})};
+    const bool none{count == 0 && !cut};
+    if (none) {
+        action.setText(tr("FEXT"));
+    } else {
+        action.setText(tr("FEXT (%1)").arg(number));
+    }
+    // What a screen reader says of the toolbar button: "FEXT, 3 new messages", not the text with its brackets.
+    for (QWidget* const widget : action.associatedWidgets()) {
+        QToolButton* const button{qobject_cast<QToolButton*>(widget)};
+        if (!button) continue;
+        if (none) {
+            button->setAccessibleName(tr("FEXT"));
+        } else if (count == 0) {
+            button->setAccessibleName(tr("FEXT, there may be new messages"));
+        } else if (count == 1 && !cut) {
+            button->setAccessibleName(tr("FEXT, 1 new message"));
+        } else {
+            button->setAccessibleName(tr("FEXT, %1 new messages").arg(number));
+        }
+    }
+}
 
 FextExtension::FextExtension() = default;
 FextExtension::~FextExtension() = default;
@@ -197,6 +230,9 @@ void FextExtension::addTabActions(BitcoinGUI& gui, QActionGroup& tabs)
         action->setShortcut(QKeySequence(Qt::ALT + Qt::Key_5));
         tabs.addAction(action);
         tab->action = action;
+        // The number of new messages while the page is not seen, on the action and its toolbar button.
+        fext::SafeConnect(tab->page.data(), &FextPage::unreadChanged, action, fext::GuardPlace::TAB_SWITCH,
+                          [action](int count, bool cut) { ShowUnread(*action, count, cut); });
 
         // Whichever tab is chosen, the stack shows its page: the FEXT page for the FEXT action, the wallet frame
         // (which shows the right wallet page itself) for the others.

@@ -30,6 +30,7 @@ class FextPage;
 
 QT_BEGIN_NAMESPACE
 class QImage;
+class QStackedWidget;
 class QWidget;
 QT_END_NAMESPACE
 
@@ -114,9 +115,15 @@ private:
  * model (ModelMirror).
  */
 struct PageFixture {
-    explicit PageFixture(bool attach = true);
+    //! Where the page is: a window of its own, shown; or, as the program makes it, the second page of a shown stack
+    //! whose first page shows, so that the page itself has never been shown (stack->setCurrentWidget shows it).
+    enum class Place { WINDOW, HIDDEN_IN_STACK };
+
+    explicit PageFixture(bool attach = true, Place place = Place::WINDOW);
     ~PageFixture();
 
+    //! The stack of HIDDEN_IN_STACK, null otherwise. It goes after the page, which leaves it when destroyed.
+    std::unique_ptr<QStackedWidget> stack;
     std::shared_ptr<FakeRecord> record;
     std::unique_ptr<FextPage> page;
     std::unique_ptr<ModelMirror> mirror;
@@ -217,7 +224,7 @@ private:
 
 /**
  * Records every warning Qt writes while it lives (qWarning, qCritical and qFatal, from Qt itself or from any code),
- * from any thread. One at a time. It leaves out the warnings that the headless platforms of the tests (offscreen
+ * from any thread, and passes every message on as before. One at a time. It leaves out the warnings that the headless platforms of the tests (offscreen
  * and minimal) write when a window is shown or raised, "This plugin does not support propagateSizeHints()" and the
  * like: they say what the platform lacks, not what the code under test did.
  */

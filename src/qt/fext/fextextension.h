@@ -96,6 +96,9 @@ public:
      */
     static opreturn::StoredChoices ReadStoredChoices(const QSettings& settings);
 
+    //! Shows the number of new messages of the FEXT page on its tab action and its toolbar button (FextPage::unreadChanged).
+    static void ShowUnread(QAction& action, int count, bool cut);
+
     FextExtension();
     ~FextExtension();
 

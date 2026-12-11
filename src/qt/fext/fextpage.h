@@ -13,6 +13,7 @@
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextpendingswitch.h>
 #include <qt/fext/fextsettings.h>
+#include <qt/fext/fextsettingsdialog.h>
 
 #include <functional>
 #include <memory>
@@ -72,6 +73,14 @@ QT_END_NAMESPACE
  * offered only while the index acts on it (RecordStatus::node_known, and the index has not stopped); the page does
  * not assume its effect, but shows what the index then reports (fextpendingswitch.h).
  *
+ * The tab's settings (fextsettings.h) are read once, when the page is made, and apply at once when the settings
+ * dialog (fextsettingsdialog.h, More > FEXT settings…) changes them. While the page is not seen (another tab is
+ * shown, or the window is minimised), the model counts the new messages (fextunread.h) and the page tells the FEXT
+ * button (unreadChanged); when it is seen again the count is 0. A page made hidden, as the program makes it, counts
+ * from its first read. While the node is still catching up (RecordStatus::initial_download) nothing is counted, and
+ * the count that starts once it has caught up starts above the node's tip; any other start, above the newest block
+ * the list shows.
+ *
  * Threads. Everything here runs on the GUI thread. The page calls only the members of the index that never wait:
  * getStatus, getVisibility, getMempoolSnapshot, the switches (setRecordEnabled, setMempoolEnabled, setMaxSize,
  * requestRebuild), the two handle... members, and its model getRemovals; every read is the loader's. The index's
@@ -99,6 +108,10 @@ public:
     void setStartOptions(const fext::StartOptions& options);
     //! Opens the history dialog ("History on this computer"), or raises it when it is open.
     void openHistory();
+    //! Opens the settings dialog ("FEXT settings"), or raises it when it is open.
+    void openSettings();
+    //! The tab's settings as the page applies them now.
+    const fext::TabSettings& settings() const { return m_settings; }
 
     //! For tests: the list's model and table, and whether a loader thread runs.
     FextMessageModel* messageModel() const { return m_model; }
@@ -114,6 +127,13 @@ public:
     void showView(fext::ListView view);
     fext::ListView view() const { return m_view; }
 
+Q_SIGNALS:
+    /**
+     * The number of new messages for the FEXT button changed: `count` (at most FextUnreadCount::MAX_COUNT) and
+     * whether it may be short (`cut`). 0 and false while the page is seen, and while the count is switched off.
+     */
+    void unreadChanged(int count, bool cut);
+
 public Q_SLOTS:
     //! Lets go of the index and stops the loader; see the class comment. Idempotent.
     void shutdown();
@@ -126,8 +146,10 @@ public Q_SLOTS:
 protected:
     void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void changeEvent(QEvent* event) override;
-    //! The table's viewport resized: the columns follow its width. The intro's area resized: its text wraps anew.
+    //! The table's viewport resized: the columns follow its width. The intro's area resized: its text wraps anew. The
+    //! window the page is in minimised or shown again: the count of new messages follows (updateUnreadCounting).
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
@@ -180,6 +202,13 @@ private:
     //! The question before the size limit `mib` (MiB, one the index may take) is set: none while the limit cannot
     //! remove anything, and a text that names the record's size only while it is known.
     Question sizeLimitQuestion(qint64 mib) const;
+    //! The settings dialog's facts, and its choices.
+    void showSettingsFacts();
+    void chooseShowUnread(bool show);
+    void chooseFollowNewest(bool follow);
+    //! Counts new messages exactly while the page is not seen and the setting asks for it.
+    void updateUnreadCounting();
+    void emitUnread();
     void restoreTableState();
     void saveTableState();
     void rebuild();
@@ -218,6 +247,17 @@ private:
     QTimer m_hold_timer;
     QMenu* m_page_menu;
     QPointer<FextHistoryDialog> m_history;
+    QPointer<FextSettingsDialog> m_settings_dialog;
+    fext::TabSettings m_settings;
+    //! The window watched for being minimised (the page's window; it can change when the page is put elsewhere).
+    QPointer<QWidget> m_watched_window;
+    //! The node was catching up when the count was last looked at (updateUnreadCounting); and the node's tip when it
+    //! had caught up, for the start of the count that follows only (-1 once that start has taken it, or none).
+    bool m_unread_catching_up{false};
+    int32_t m_unread_catch_up_tip{-1};
+    //! The count and its mark the page last signalled (unreadChanged); the FEXT button starts with neither.
+    int m_unread_signalled_count{0};
+    bool m_unread_signalled_cut{false};
 
     //! What the banners were last decided from.
     fext::BannerFacts m_banner_facts;

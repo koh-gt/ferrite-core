@@ -15,9 +15,11 @@
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextpendingswitch.h>
 #include <qt/fext/fextsettings.h>
+#include <qt/fext/fextsettingsdialog.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fexttexts.h>
+#include <qt/fext/fextunread.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiutil.h>
 #include <qt/test/fexttestutil.h>
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -35,7 +38,10 @@
 #include <utility>
 #include <vector>
 
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QDate>
 #include <QDateTime>
@@ -50,16 +56,19 @@
 #include <QLocale>
 #include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QTest>
 #include <QToolButton>
 #include <QWheelEvent>
 
 using namespace fexttest;
 using opreturn::GapReason;
+using opreturn::MempoolRemovalReason;
 using opreturn::RecordChange;
 using Column = FextMessageModel::Column;
 
@@ -226,6 +235,69 @@ public:
 bool BannersAre(FextPage& page, const std::vector<fext::BannerId>& banners)
 {
     return WaitFor([&] { return ShownBanners(page) == banners; });
+}
+
+//! The last count of new messages a page signalled for its button.
+class UnreadWatch
+{
+public:
+    explicit UnreadWatch(FextPage& page)
+    {
+        m_connection = QObject::connect(&page, &FextPage::unreadChanged, [this](int count, bool cut) {
+            last_count = count;
+            last_cut = cut;
+            ++signals;
+        });
+    }
+    ~UnreadWatch() { QObject::disconnect(m_connection); }
+    int last_count{0};
+    bool last_cut{false};
+    int signals{0};
+
+private:
+    QMetaObject::Connection m_connection;
+};
+
+/**
+ * A block of messages at `height`, one per transaction of `txids`, as the index adds it and says so; the snapshot
+ * covers `coverage` (which holds the height) above `floor`.
+ */
+void BlockArrives(FakeRecord& record, int32_t height, const std::vector<uint32_t>& txids, std::vector<opreturn::HeightRange> coverage, int32_t floor = -1)
+{
+    uint32_t row{0};
+    for (const uint32_t txid : txids) AddMessage(record, height, row++, "message of " + std::to_string(txid), txid);
+    record.Show(std::move(coverage), floor);
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {height, height}));
+}
+
+//! Every key of the GUI settings outside the group "fext/", with its value.
+std::map<QString, QVariant> PlainSettings()
+{
+    QSettings settings;
+    std::map<QString, QVariant> plain;
+    for (const QString& key : settings.allKeys()) {
+        if (!key.startsWith(QStringLiteral("fext/"))) plain.emplace(key, settings.value(key));
+    }
+    return plain;
+}
+
+/**
+ * Whether Tab reaches a control. Of the checkable buttons of an exclusive group (Table and Chat, the views of the
+ * settings), Qt puts one in the Tab order, the checked or focused one, and the arrow keys move between them: the
+ * group is reached when one of them is.
+ */
+bool ReachedByTab(const QWidget& widget)
+{
+    const QAbstractButton* const button{qobject_cast<const QAbstractButton*>(&widget)};
+    QList<QAbstractButton*> group;
+    if (button && button->isCheckable() && button->group() && button->group()->exclusive()) group = button->group()->buttons();
+    if (button && button->isCheckable() && button->autoExclusive() && button->parentWidget()) {
+        for (QAbstractButton* const sibling : button->parentWidget()->findChildren<QAbstractButton*>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (sibling->autoExclusive()) group << sibling;
+        }
+    }
+    if (group.isEmpty()) return widget.focusPolicy() & Qt::TabFocus;
+    return std::any_of(group.begin(), group.end(), [](const QAbstractButton* member) { return member->focusPolicy() & Qt::TabFocus; });
 }
 
 //! The guard place that the test hook makes throw once; -1: none.
@@ -1724,4 +1796,602 @@ void FextPageTests::guardCaughtShowsBanner()
     PageFixture g(false);
     QTest::qWait(1500);
     QVERIFY(ShownBanners(*g.page) == std::vector<BannerId>{BannerId::OPENING});
+}
+
+//! Each setting of the tab applies at once from the settings dialog, is stored, and is read back by a page made
+//! afterwards: the view, the number on the FEXT button, unconfirmed messages (the index's switch, offered only while
+//! the index acts on it) and following new messages at the bottom. A stored value of the wrong type is replaced by
+//! its default. Nothing outside the group "fext/" of the GUI settings is written.
+void FextPageTests::settingsLive()
+{
+    QSettings().setValue(QStringLiteral("nDisplayUnit"), 2);
+    const std::map<QString, QVariant> plain{PlainSettings()};
+    {
+        PageFixture f(false);
+        AddMessageRun(*f.record, 0, 99);
+        f.record->Show({{0, 99}});
+        f.record->SetMempool(true);
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        f.page->openSettings();
+        FextSettingsDialog* const dialog{f.page->findChild<FextSettingsDialog*>()};
+        QVERIFY(dialog && WaitFor([&] { return dialog->isVisible(); }));
+        QRadioButton& cards{*Child<QRadioButton>(*dialog, "viewCards")};
+        QCheckBox& unread{*Child<QCheckBox>(*dialog, "showUnread")};
+        QCheckBox& unconfirmed{*Child<QCheckBox>(*dialog, "mempoolSwitch")};
+        QCheckBox& follow{*Child<QCheckBox>(*dialog, "followNewest")};
+        QVERIFY(Child<QRadioButton>(*dialog, "viewTable")->isChecked() && unread.isChecked() && follow.isChecked());
+        QVERIFY(unconfirmed.isChecked() && !unconfirmed.isEnabled());
+        Shot(*dialog, QStringLiteral("settings-dialog"));
+        // The view, at once.
+        cards.click();
+        QCOMPARE(f.page->view(), fext::ListView::CARDS);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/view")), QVariant{QStringLiteral("cards")});
+        // The button's number: off at once, also while the page is hidden and counts; a hidden page then counts
+        // nothing.
+        UnreadWatch watch{*f.page};
+        f.page->hide();
+        BlockArrives(*f.record, 100, {101}, {{0, 100}});
+        QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+        unread.click();
+        QVERIFY(!f.page->settings().show_unread);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/showUnread")), QVariant{false});
+        QVERIFY(!f.model().unread().counting());
+        QCOMPARE(watch.last_count, 0);
+        BlockArrives(*f.record, 101, {102}, {{0, 101}});
+        QVERIFY(f.settle());
+        QCOMPARE(watch.last_count, 0);
+        QVERIFY(!f.model().unread().counting());
+        f.page->show();
+        // Unconfirmed messages: offered once the index acts on the switch, asked, stored. The option set at start
+        // is named under the switch.
+        QVERIFY(Child<QLabel>(*dialog, "mempoolNote")->isHidden());
+        fext::StartOptions options;
+        options.mempool_setting = QStringLiteral("-opreturnmempool=1");
+        f.page->setStartOptions(options);
+        f.record->EditStatus([](opreturn::RecordStatus& status) { status.explicit_options = opreturn::EXPLICIT_MEMPOOL; });
+        NodeKnown(*f.record);
+        QVERIFY(WaitFor([&] { return unconfirmed.isEnabled(); }));
+        QVERIFY(!Child<QLabel>(*dialog, "mempoolNote")->isHidden());
+        QCOMPARE(Child<QLabel>(*dialog, "mempoolNote")->text(),
+                 QStringLiteral("Set by -opreturnmempool=1 (in ferrite.conf or on the command line). Your choice here lasts until the program restarts."));
+        unconfirmed.click();
+        QVERIFY(LastRequest(*f.record).kind == FakeRecord::Request::Kind::MEMPOOL_ENABLED && !LastRequest(*f.record).enabled);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/mempool")), QVariant{false});
+        // Following new messages: off, a list at its bottom stays where it is when one comes.
+        follow.click();
+        QCOMPARE(QSettings().value(QStringLiteral("fext/followNewest")), QVariant{false});
+        FextTableView& view{*f.page->shownView()};
+        view.verticalScrollBar()->setValue(view.verticalScrollBar()->maximum());
+        QVERIFY(f.settle());
+        const int top{view.rowAt(0)};
+        BlockArrives(*f.record, 102, {103}, {{0, 102}});
+        QVERIFY(f.settle());
+        QCOMPARE(view.rowAt(0), top);
+        QVERIFY(view.verticalScrollBar()->value() < view.verticalScrollBar()->maximum());
+        Shot(*dialog, QStringLiteral("settings-dialog-changed"));
+    }
+    // Read back by a new page, which applies them: the list at its bottom stays where it is when a message comes.
+    {
+        PageFixture f(false);
+        QCOMPARE(f.page->view(), fext::ListView::CARDS);
+        QVERIFY(!f.page->settings().show_unread);
+        QVERIFY(!f.page->settings().follow_newest);
+        QVERIFY(fext::ReadStoredChoices(QSettings()).mempool == Optional<bool>{false});
+        AddMessageRun(*f.record, 0, 99);
+        f.record->Show({{0, 99}});
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        FextTableView& view{*f.page->shownView()};
+        view.verticalScrollBar()->setValue(view.verticalScrollBar()->maximum());
+        QVERIFY(f.settle());
+        const int top{view.rowAt(0)};
+        BlockArrives(*f.record, 100, {101}, {{0, 100}});
+        QVERIFY(f.settle());
+        QCOMPARE(view.rowAt(0), top);
+        QVERIFY(!AtBottom(view));
+    }
+    // Bad values: the defaults, written back.
+    QSettings().setValue(QStringLiteral("fext/showUnread"), QStringLiteral("x"));
+    QSettings().setValue(QStringLiteral("fext/followNewest"), 3);
+    {
+        PageFixture f(false);
+        QVERIFY(f.page->settings().show_unread);
+        QVERIFY(f.page->settings().follow_newest);
+        QCOMPARE(QSettings().value(QStringLiteral("fext/showUnread")), QVariant{true});
+        QCOMPARE(QSettings().value(QStringLiteral("fext/followNewest")), QVariant{true});
+    }
+    QVERIFY(PlainSettings() == plain);
+    QSettings().remove(QStringLiteral("nDisplayUnit"));
+}
+
+//! A new height whose rows cannot be read may hold new messages that the count cannot check: it says that it may be
+//! short ("FEXT (1+)").
+void FextPageTests::unreadCutByFailedRead()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 3);
+    record.Show({{0, 3}});
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    UnreadWatch watch{*f.page};
+    f.page->hide();
+    QVERIFY(f.model().unread().counting());
+    // Block 4 brings a message that is read, block 5 one whose rows cannot be read: the list shows a failed row.
+    AddMessage(record, 4, 0, "read", 5);
+    AddMessage(record, 5, 0, "not read", 6);
+    record.FailRow({5, 0});
+    record.Show({{0, 5}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {4, 5}));
+    QVERIFY(WaitFor([&] { return f.kinds() == QStringLiteral("MMMMMF") && watch.last_count == 1; }));
+    QVERIFY(watch.last_cut);
+}
+
+//! While the page is not seen (hidden, or its window minimised) the button counts each new message once, by its
+//! transaction and output: one that arrives unconfirmed is not counted again when its block arrives, nor when a
+//! reorganisation returns it to the list and another block takes it; a trim and older history read later count
+//! nothing, and neither does what the page showed before it was hidden. When the page is seen the count is 0. It
+//! stops at 100 ("99+"), and says when it may be short. A page made hidden does not count the history it starts
+//! with.
+void FextPageTests::unreadCounting()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 3);
+    AddMessageRun(record, 6, 9);
+    record.Show({{0, 3}, {6, 9}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(400, "seen before"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    UnreadWatch watch{*f.page};
+    f.page->hide();
+    QVERIFY(f.model().unread().counting());
+    // A block with two messages.
+    BlockArrives(record, 10, {1010, 1011}, {{0, 3}, {6, 10}});
+    QVERIFY(WaitFor([&] { return watch.last_count == 2; }));
+    // An unconfirmed message, then its block: once.
+    record.PutUnconfirmed(Unconfirmed(500, "hand-over"));
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return watch.last_count == 3; }));
+    BlockArrives(record, 11, {500}, {{0, 3}, {6, 11}});
+    record.RemoveUnconfirmed(Txid(500), MempoolRemovalReason::CONFIRMED, FakeRecord::BlockHash(11));
+    record.PublishMempool();
+    QVERIFY(f.settle());
+    QCOMPARE(watch.last_count, 3);
+    // The message seen while unconfirmed before the page was hidden: its block counts nothing.
+    BlockArrives(record, 12, {400}, {{0, 3}, {6, 12}});
+    record.RemoveUnconfirmed(Txid(400), MempoolRemovalReason::CONFIRMED, FakeRecord::BlockHash(12));
+    record.PublishMempool();
+    QVERIFY(f.settle());
+    QCOMPARE(watch.last_count, 3);
+    // A reorganisation: block 12 and 11 leave; 500 returns to the list; a longer chain takes it again with a new one.
+    record.RaiseRemovals();
+    record.EraseRows({11, 12});
+    record.Show({{0, 3}, {6, 10}});
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {11, 12}));
+    record.PutUnconfirmed(Unconfirmed(500, "hand-over"));
+    record.PublishMempool();
+    QVERIFY(f.settle());
+    QCOMPARE(watch.last_count, 3);
+    AddMessage(record, 11, 0, "replacing block", 1100);
+    AddMessage(record, 12, 0, "replacing block", 1200);
+    AddMessage(record, 13, 0, "hand-over", 500);
+    AddMessage(record, 13, 1, "new on the longer chain", 1300);
+    record.Show({{0, 3}, {6, 13}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {11, 13}));
+    record.RemoveUnconfirmed(Txid(500), MempoolRemovalReason::CONFIRMED, FakeRecord::BlockHash(13));
+    record.PublishMempool();
+    QVERIFY(f.settle());
+    // Blocks 11 and 12 replace blocks already counted: not counted again; 13 brings one new message.
+    QCOMPARE(watch.last_count, 4);
+    // Older history read later, and a trim: nothing.
+    AddMessage(record, 4, 0, "read later", 1004);
+    record.Show({{0, 4}, {6, 13}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {4, 4}));
+    record.RaiseRemovals();
+    record.EraseRows({0, 2});
+    record.Show({{3, 4}, {6, 13}}, 3);
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {0, 2}));
+    QVERIFY(f.settle());
+    QCOMPARE(watch.last_count, 4);
+    QVERIFY(!watch.last_cut);
+    // Notifications that change nothing signal nothing: a signal sets the button's text and accessible name again.
+    const int signals_before{watch.signals};
+    for (int i = 0; i < 10; ++i) record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(f.settle());
+    QCOMPARE(watch.signals, signals_before);
+    // Seen: 0.
+    f.page->show();
+    QVERIFY(WaitFor([&] { return watch.last_count == 0; }));
+    QVERIFY(!f.model().unread().counting());
+
+    // The window minimised counts too.
+    f.page->setWindowState(Qt::WindowMinimized);
+    QVERIFY(WaitFor([&] { return f.model().unread().counting(); }));
+    BlockArrives(record, 14, {1400}, {{3, 4}, {6, 14}}, 3);
+    QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+    f.page->setWindowState(Qt::WindowNoState);
+    QVERIFY(WaitFor([&] { return watch.last_count == 0; }));
+
+    // 150 messages in one block: 99+.
+    f.page->hide();
+    std::vector<uint32_t> many;
+    for (uint32_t i = 0; i < 150; ++i) many.push_back(2000 + i);
+    BlockArrives(record, 15, many, {{3, 4}, {6, 15}}, 3);
+    QVERIFY(WaitFor([&] { return watch.last_count == FextUnreadCount::MAX_COUNT; }));
+    f.page->show();
+    QVERIFY(WaitFor([&] { return watch.last_count == 0; }));
+
+    // A block of 300 messages, of which the 256 newest were seen unconfirmed: the 44 older have no cells in the
+    // refresh, so the count says that it may be short.
+    std::vector<uint32_t> block;
+    for (uint32_t i = 0; i < 300; ++i) block.push_back(3000 + i);
+    for (uint32_t i = 44; i < 300; ++i) record.PutUnconfirmed(Unconfirmed(block[i], "seen"));
+    record.PublishMempool();
+    QVERIFY(f.settle());
+    f.page->hide();
+    BlockArrives(record, 16, block, {{3, 4}, {6, 16}}, 3);
+    QVERIFY(WaitFor([&] { return watch.last_cut; }));
+    QCOMPARE(watch.last_count, 0);
+    f.page->show();
+
+    // A page made hidden: the history it starts with is not new.
+    PageFixture g(false);
+    g.page->hide();
+    UnreadWatch hidden{*g.page};
+    AddMessageRun(*g.record, 0, 49);
+    g.record->Show({{0, 49}});
+    g.page->attachRecord(g.record);
+    QVERIFY(g.settle());
+    QCOMPARE(hidden.last_count, 0);
+    BlockArrives(*g.record, 50, {5050}, {{0, 50}});
+    QVERIFY(WaitFor([&] { return hidden.last_count == 1; }));
+
+    // A reorganisation moves a message the page showed before it was hidden into a block above the tip: it is not new.
+    // (The message that only the replacing block at the same height holds is not counted either; see fextunread.h.)
+    PageFixture h(false);
+    FakeRecord& moved{*h.record};
+    AddMessageRun(moved, 0, 9);
+    AddMessage(moved, 10, 0, "seen in block 10", 1010);
+    moved.Show({{0, 10}});
+    h.page->attachRecord(h.record);
+    QVERIFY(h.settle());
+    UnreadWatch reorganised{*h.page};
+    h.page->hide();
+    QVERIFY(h.model().unread().counting());
+    moved.RaiseRemovals();
+    moved.EraseRows({10, 10});
+    moved.Show({{0, 9}});
+    moved.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {10, 10}));
+    QVERIFY(h.settle());
+    moved.SetBlock(10, BlockId(1100), 1700000010);
+    AddMessage(moved, 10, 0, "only in the replacing block", 1100);
+    AddMessage(moved, 11, 0, "seen in block 10", 1010);
+    moved.Show({{0, 11}});
+    moved.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {10, 11}));
+    QVERIFY(h.settle());
+    QCOMPARE(h.kinds(), QStringLiteral("MMMMMMMMMMMM"));
+    QCOMPARE(reorganised.last_count, 0);
+    QVERIFY(!reorganised.last_cut);
+}
+
+//! The program makes the page as the hidden second page of a stack, and the count runs from the page's first read,
+//! before the user has ever opened the tab: what that read brings (the history and the unconfirmed messages) is not
+//! new, what comes afterwards is. A window read anew while the page counts (the index switched off and on) counts the
+//! blocks above the count's tip only, and older blocks read first after the page is hidden count nothing. While the
+//! node is still catching up nothing counts, nor do the blocks it connected meanwhile: the count starts once it has
+//! caught up, above the node's tip then, also when it starts later or waits for the index's first tip. Blocks that an
+//! index behind a node that is not catching up writes later count. A message of the first read that a
+//! reorganisation moves into a newer block is not new.
+void FextPageTests::unreadFromTheStart()
+{
+    {
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        AddMessageRun(record, 0, 9);
+        record.Show({{0, 9}});
+        record.SetMempool(true);
+        record.PutUnconfirmed(Unconfirmed(400, "there at the start"));
+        record.PublishMempool();
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        QVERIFY(!f.page->isVisible());
+        QCOMPARE(f.kinds(), QStringLiteral("MMMMMMMMMMU"));
+        QVERIFY(f.model().unread().counting());
+        QCOMPARE(watch.last_count, 0);
+        // A new unconfirmed message, before any notification of the index; then a block with a message.
+        record.PutUnconfirmed(Unconfirmed(500, "new"));
+        record.PublishMempool();
+        QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+        BlockArrives(record, 10, {1010}, {{0, 10}});
+        QVERIFY(WaitFor([&] { return watch.last_count == 2; }));
+        // Off and on again with two new blocks: the window is read anew, and only those two count.
+        record.RaiseRemovals();
+        record.Show({});
+        record.SetState(opreturn::State::OFF);
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("UU"));
+        AddMessage(record, 11, 0, "while off", 1011);
+        AddMessage(record, 12, 0, "while off", 1012);
+        record.Show({{0, 12}});
+        record.SetState(opreturn::State::RUNNING);
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("MMMMMMMMMMMMMUU"));
+        QCOMPARE(watch.last_count, 4);
+        // Opened: 0.
+        f.stack->setCurrentWidget(f.page.get());
+        QVERIFY(WaitFor([&] { return watch.last_count == 0; }));
+        QVERIFY(!f.model().unread().counting());
+    }
+    {
+        // The index has no block yet when the page first reads it, only unconfirmed messages: they are not new either,
+        // nor are they when the first blocks come; a later unconfirmed message is.
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        record.Show({});
+        record.SetMempool(true);
+        record.PutUnconfirmed(Unconfirmed(400, "there at the start"));
+        record.PublishMempool();
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("U"));
+        QCOMPARE(watch.last_count, 0);
+        AddMessageRun(record, 0, 9);
+        record.Show({{0, 9}});
+        record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {0, 9}));
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("MMMMMMMMMMU"));
+        QCOMPARE(watch.last_count, 0);
+        record.PutUnconfirmed(Unconfirmed(500, "new"));
+        record.PublishMempool();
+        QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+    }
+    {
+        // Older blocks read first after the page is hidden.
+        PageFixture f(false);
+        FakeRecord& record{*f.record};
+        AddMessageRun(record, 5, 9);
+        record.Show({{5, 9}});
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        UnreadWatch watch{*f.page};
+        f.page->hide();
+        QVERIFY(f.model().unread().counting());
+        AddMessageRun(record, 0, 4);
+        record.Show({{0, 9}});
+        record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {0, 4}));
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("MMMMMMMMMM"));
+        QCOMPARE(watch.last_count, 0);
+        QVERIFY(!watch.last_cut);
+    }
+    {
+        // The index behind a node that is not catching up (paused for low disk space, or busy): the blocks it writes
+        // later were never shown, and they count.
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        AddMessageRun(record, 0, 9);
+        record.Show({{0, 9}});
+        record.EditStatus([](opreturn::RecordStatus& status) {
+            status.node_known = true;
+            status.node_tip = 12;
+            status.header_tip = 12;
+        });
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        QVERIFY(f.model().unread().counting());
+        for (int32_t height = 10; height <= 12; ++height) BlockArrives(record, height, {uint32_t(1000 + height)}, {{0, height}});
+        QVERIFY(f.settle());
+        QCOMPARE(watch.last_count, 3);
+        record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 13; });
+        BlockArrives(record, 13, {1013}, {{0, 13}});
+        QVERIFY(WaitFor([&] { return watch.last_count == 4; }));
+    }
+    {
+        // The node catches up while the page is seen; the count that starts when the user leaves the tab later counts
+        // above the node's tip when it had caught up: the blocks connected after that, which the index writes later,
+        // count; those connected before do not.
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        AddMessageRun(record, 0, 9);
+        record.Show({{0, 9}});
+        record.EditStatus([](opreturn::RecordStatus& status) {
+            status.node_known = true;
+            status.initial_download = true;
+            status.node_tip = 9;
+            status.header_tip = 20;
+        });
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        f.stack->setCurrentWidget(f.page.get());
+        QVERIFY(WaitFor([&] { return f.page->isVisible(); }));
+        record.EditStatus([](opreturn::RecordStatus& status) {
+            status.initial_download = false;
+            status.node_tip = 11;
+        });
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(f.settle());
+        record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 13; });
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(f.settle());
+        f.stack->setCurrentIndex(0);
+        QVERIFY(WaitFor([&] { return f.model().unread().counting(); }));
+        for (int32_t height = 10; height <= 13; ++height) BlockArrives(record, height, {uint32_t(1000 + height)}, {{0, height}});
+        QVERIFY(f.settle());
+        QCOMPARE(watch.last_count, 2);
+    }
+    {
+        // A message of the tip block that the first read brought, which a reorganisation then moves one block up: it
+        // was seen, by its transaction and output.
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        AddMessageRun(record, 0, 9);
+        AddMessage(record, 10, 0, "in the tip block", 1010);
+        record.Show({{0, 10}});
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        QVERIFY(f.model().unread().counting());
+        record.RaiseRemovals();
+        record.EraseRows({10, 10});
+        record.Show({{0, 9}});
+        record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::STATUS, {0, -1}, {10, 10}));
+        QVERIFY(f.settle());
+        record.SetBlock(10, BlockId(1100), 1700000010);
+        AddMessage(record, 10, 0, "in the replacing block", 1100);
+        AddMessage(record, 11, 0, "in the tip block", 1010);
+        record.Show({{0, 11}});
+        record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {10, 11}));
+        QVERIFY(f.settle());
+        QCOMPARE(f.kinds(), QStringLiteral("MMMMMMMMMMMM"));
+        QCOMPARE(watch.last_count, 0);
+    }
+    {
+        // The node catches up while the index has no tip yet. Once the node has caught up (tip 12) the count waits for
+        // the index's first tip (9), and then starts above the node's tip: blocks 10 to 12, which the index writes
+        // later, were connected while the node caught up and are not new; block 13 is.
+        PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+        FakeRecord& record{*f.record};
+        record.Show({});
+        record.EditStatus([](opreturn::RecordStatus& status) {
+            status.node_known = true;
+            status.initial_download = true;
+            status.node_tip = 5;
+            status.header_tip = 12;
+        });
+        UnreadWatch watch{*f.page};
+        f.page->attachRecord(f.record);
+        QVERIFY(f.settle());
+        record.EditStatus([](opreturn::RecordStatus& status) {
+            status.initial_download = false;
+            status.node_tip = 12;
+        });
+        record.Notify(Change(RecordChange::STATUS));
+        QVERIFY(f.settle());
+        QVERIFY(f.model().unread().counting());
+        AddMessageRun(record, 0, 9);
+        record.Show({{0, 9}});
+        record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {0, 9}));
+        QVERIFY(f.settle());
+        for (int32_t height = 10; height <= 12; ++height) BlockArrives(record, height, {uint32_t(1000 + height)}, {{0, height}});
+        QVERIFY(f.settle());
+        QCOMPARE(watch.last_count, 0);
+        record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 13; });
+        BlockArrives(record, 13, {1013}, {{0, 13}});
+        QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+    }
+    // The node catching up.
+    PageFixture f(false, PageFixture::Place::HIDDEN_IN_STACK);
+    FakeRecord& record{*f.record};
+    AddMessageRun(record, 0, 9);
+    record.Show({{0, 9}});
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.initial_download = true;
+        status.node_tip = 9;
+        status.header_tip = 20;
+    });
+    UnreadWatch watch{*f.page};
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    QVERIFY(!f.model().unread().counting());
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 10; });
+    BlockArrives(record, 10, {1010}, {{0, 10}});
+    QVERIFY(f.settle());
+    QCOMPARE(watch.last_count, 0);
+    // It has caught up, in the notification of a block it connected while it caught up: that block is not new.
+    record.EditStatus([](opreturn::RecordStatus& status) {
+        status.initial_download = false;
+        status.node_tip = 11;
+    });
+    BlockArrives(record, 11, {1011}, {{0, 11}});
+    QVERIFY(f.settle());
+    QVERIFY(f.model().unread().counting());
+    QCOMPARE(watch.last_count, 0);
+    // The next block is.
+    record.EditStatus([](opreturn::RecordStatus& status) { status.node_tip = 12; });
+    BlockArrives(record, 12, {1012}, {{0, 12}});
+    QVERIFY(WaitFor([&] { return watch.last_count == 1; }));
+}
+
+//! Every control of the tab, of its banners and of its two dialogs has an accessible name and is reached by the
+//! keyboard (Tab); the views name themselves, and the dialogs' titles say what they are.
+void FextPageTests::accessibleNames()
+{
+    PageFixture f(false);
+    f.record->SetState(opreturn::State::FAILED, opreturn::FailReason::INTERNAL);
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    f.page->openHistory();
+    f.page->openSettings();
+    FextHistoryDialog* const history{f.page->findChild<FextHistoryDialog*>()};
+    FextSettingsDialog* const settings{f.page->findChild<FextSettingsDialog*>()};
+    QVERIFY(history && settings);
+    QCOMPARE(history->windowTitle(), QStringLiteral("History on this computer"));
+    QCOMPARE(settings->windowTitle(), QStringLiteral("FEXT settings"));
+    // The controls a user works (buttons, boxes, views and the table's header), and every other widget that takes the
+    // keyboard focus (the introduction's scroll area). A spin box's line edit is the spin box's own. (A button of an
+    // exclusive group may take no focus while another of the group does: see ReachedByTab.) What the page never shows
+    // (the views' hidden headers and corner buttons, the view that is not shown, the banners that do not apply now;
+    // their buttons are checked below) is not reached. The first failure, or nothing.
+    const auto check = [](QWidget& root, int& controls) -> QString {
+        for (QWidget* const widget : root.findChildren<QWidget*>()) {
+            const bool takes_focus{widget->focusPolicy() != Qt::NoFocus && !qobject_cast<QAbstractSpinBox*>(widget->parentWidget())};
+            const bool control{qobject_cast<QAbstractButton*>(widget) || qobject_cast<QAbstractSpinBox*>(widget) ||
+                               qobject_cast<QAbstractItemView*>(widget) || qobject_cast<QHeaderView*>(widget)};
+            if (!takes_focus && !control) continue;
+            if (!widget->isVisibleTo(&root)) continue;
+            ++controls;
+            const QString name{widget->objectName() + QStringLiteral(" (") + QString::fromLatin1(widget->metaObject()->className()) + QStringLiteral(")")};
+            if (widget->accessibleName().isEmpty()) return name + QStringLiteral(" has no accessible name");
+            if (!ReachedByTab(*widget)) return name + QStringLiteral(" is not reached by Tab");
+        }
+        return {};
+    };
+    int controls{0};
+    const QString failure{check(*f.page, controls)};
+    QVERIFY2(failure.isEmpty(), qPrintable(failure));
+    QVERIFY2(controls >= 19, qPrintable(QString::number(controls)));
+    // The banners name themselves, and so do their buttons, shown or not.
+    for (FextBanner* const banner : f.page->findChildren<FextBanner*>()) {
+        QVERIFY(!banner->accessibleName().isEmpty());
+        for (QPushButton* const button : banner->findChildren<QPushButton*>()) {
+            QVERIFY2(!button->accessibleName().isEmpty(), qPrintable(button->text()));
+            QVERIFY(button->focusPolicy() & Qt::TabFocus);
+        }
+    }
+    // Tab goes from the view switch to More and into the list; the arrow keys move within the switch.
+    delete history;
+    delete settings;
+    f.page->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(f.page.get()));
+    QToolButton* const table{Child<QToolButton>(*f.page, "viewTableButton")};
+    table->setFocus();
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Right);
+    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(Child<QToolButton>(*f.page, "viewCardsButton")));
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Space);
+    QCOMPARE(f.page->view(), fext::ListView::CARDS);
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(Child<QToolButton>(*f.page, "pageMenuButton")));
+    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.page->cardView()));
+
+    // The introduction of a first start: its text scrolls with the keys, so its area takes the focus.
+    QSettings().remove(QStringLiteral("fext/introShown"));
+    FextPage first;
+    first.resize(1000, 680);
+    first.show();
+    QVERIFY(Child<QScrollArea>(first, "introScroll")->isVisibleTo(&first));
+    int first_controls{0};
+    const QString first_failure{check(first, first_controls)};
+    QVERIFY2(first_failure.isEmpty(), qPrintable(first_failure));
 }

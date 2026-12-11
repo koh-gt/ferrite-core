@@ -49,6 +49,9 @@ public:
     using RowHeight = int (*)(const QFont& font);
     //! Gives every row the height `height` returns for the view's font, now and whenever the font changes.
     void setRowHeight(RowHeight height);
+    //! Whether a screen at the bottom of the newest end follows new messages (the setting fext/followNewest; true
+    //! by default). Off, the first row on the screen stays where it is and new messages come in below the screen.
+    void setFollowNewest(bool follow) { m_follow_setting = follow; }
 
     //! Where the list is on the screen.
     struct Place {
@@ -77,6 +80,7 @@ private:
     FextMessageModel* m_message_model{nullptr};
     bool m_span_rows{true};
     RowHeight m_row_height{nullptr};
+    bool m_follow_setting{true};
     bool m_anchor_pending{true};
     //! The screen showed the bottom of a list that reaches the newest message. At first the view shows the bottom.
     bool m_follow_newest{true};

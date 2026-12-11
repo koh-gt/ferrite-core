@@ -51,6 +51,10 @@ struct TabSettings {
     ListView view{ListView::TABLE};
     //! The introduction to FEXT was closed for good (fext/introShown).
     bool intro_shown{false};
+    //! The FEXT button shows the number of new messages while the page is not seen (fext/showUnread).
+    bool show_unread{true};
+    //! A list scrolled to its bottom follows new messages (fext/followNewest).
+    bool follow_newest{true};
 };
 
 /**
@@ -63,6 +67,9 @@ TabSettings ReadTabSettings(QSettings& settings);
 void WriteView(QSettings& settings, ListView view);
 //! Stores that the introduction was closed for good.
 void WriteIntroShown(QSettings& settings);
+//! Store the choices of the settings dialog.
+void WriteShowUnread(QSettings& settings, bool show);
+void WriteFollowNewest(QSettings& settings, bool follow);
 
 /**
  * The choices for the index, each read in the form QSettings stores it in: fext/record and fext/mempool when a

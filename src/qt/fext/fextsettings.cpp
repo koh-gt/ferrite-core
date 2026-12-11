@@ -25,6 +25,8 @@ namespace {
 //! The keys, all in the group "fext/" of the GUI settings.
 QString ViewKey() { return QStringLiteral("fext/view"); }
 QString IntroShownKey() { return QStringLiteral("fext/introShown"); }
+QString ShowUnreadKey() { return QStringLiteral("fext/showUnread"); }
+QString FollowNewestKey() { return QStringLiteral("fext/followNewest"); }
 QString RecordKey() { return QStringLiteral("fext/record"); }
 QString MempoolKey() { return QStringLiteral("fext/mempool"); }
 QString MaxSizeKey() { return QStringLiteral("fext/maxSize"); }
@@ -38,6 +40,19 @@ Optional<bool> ReadBool(const QVariant& value)
         if (value.toString() == QStringLiteral("false")) return false;
     }
     return nullopt;
+}
+
+/**
+ * A boolean key of the tab: its stored value, or `fallback` when the key is missing; a value that is not a boolean
+ * is replaced by `fallback` (the bad-value rule).
+ */
+bool ReadBoolKey(QSettings& settings, const QString& key, bool fallback)
+{
+    if (!settings.contains(key)) return fallback;
+    const Optional<bool> value{ReadBool(settings.value(key))};
+    if (value) return *value;
+    settings.setValue(key, fallback);
+    return fallback;
 }
 
 //! A stored whole number in the forms QSettings gives back, as far as it fits an int64_t.
@@ -118,15 +133,10 @@ TabSettings ReadTabSettings(QSettings& settings)
             WriteView(settings, read.view);
         }
     }
-    // fext/introShown: a boolean; anything else is the default, false, and is replaced by it.
-    if (settings.contains(IntroShownKey())) {
-        const Optional<bool> intro_shown{ReadBool(settings.value(IntroShownKey()))};
-        if (intro_shown) {
-            read.intro_shown = *intro_shown;
-        } else {
-            settings.setValue(IntroShownKey(), false);
-        }
-    }
+    // The booleans, each with its default.
+    read.intro_shown = ReadBoolKey(settings, IntroShownKey(), false);
+    read.show_unread = ReadBoolKey(settings, ShowUnreadKey(), true);
+    read.follow_newest = ReadBoolKey(settings, FollowNewestKey(), true);
     return read;
 }
 
@@ -138,6 +148,16 @@ void WriteView(QSettings& settings, ListView view)
 void WriteIntroShown(QSettings& settings)
 {
     settings.setValue(IntroShownKey(), true);
+}
+
+void WriteShowUnread(QSettings& settings, bool show)
+{
+    settings.setValue(ShowUnreadKey(), show);
+}
+
+void WriteFollowNewest(QSettings& settings, bool follow)
+{
+    settings.setValue(FollowNewestKey(), follow);
 }
 
 opreturn::StoredChoices ReadStoredChoices(const QSettings& settings)

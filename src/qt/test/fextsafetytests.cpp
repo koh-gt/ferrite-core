@@ -6,8 +6,10 @@
 
 #include <fext/log.h>
 
+#include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
+#include <qt/fext/fextsettingsdialog.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/test/fexttestutil.h>
 #include <test/util/opreturn.h>
@@ -53,15 +55,17 @@ void AddHostileMessages(FakeRecord& record)
     record.Show({{0, height - 1}});
 }
 
-//! Every row of the page's table scrolled into view once, so that each cell is read and painted.
+//! Every row of the page's list, in the view it shows (the table or the cards), scrolled into view once, so that each
+//! cell is read and painted.
 void ShowEveryRow(PageFixture& f)
 {
-    FextTableView& view{*f.page->tableView()};
+    FextTableView& view{*f.page->shownView()};
+    const int column{f.page->view() == fext::ListView::CARDS ? int(FextMessageModel::CARD_COLUMN) : int(FextMessageModel::MESSAGE_COLUMN)};
     // The rows first: the loader reads them after the page gets the index.
     QVERIFY(f.settle());
     QVERIFY(f.model().rowCount() > 0);
     for (int row = 0; row < f.model().rowCount(); ++row) {
-        view.scrollTo(f.model().index(row, FextMessageModel::MESSAGE_COLUMN));
+        view.scrollTo(f.model().index(row, column));
         f.settle();
         // Painted now, whether or not the window is exposed yet (a repaint() would wait for that).
         view.viewport()->grab();
@@ -114,8 +118,8 @@ void FextSafetyTests::cleanup()
     QVERIFY2(messages.isEmpty(), qPrintable("Qt complained: " + messages.join(" | ")));
 }
 
-//! Every label of the tab, with each banner shown, is plain text and offers no link, and the tab has no widget that
-//! shows rich text.
+//! Every label of the tab, with each banner shown, the chat cards and its two dialogs open, is plain text and offers
+//! no link, and the tab has no widget that shows rich text.
 void FextSafetyTests::widgetsArePlain()
 {
     PageFixture f(false);
@@ -130,6 +134,11 @@ void FextSafetyTests::widgetsArePlain()
     });
     f.page->attachRecord(f.record);
     f.messages();
+    f.page->showView(fext::ListView::CARDS);
+    f.page->openHistory();
+    f.page->openSettings();
+    ShowEveryRow(f);
+    QVERIFY(f.page->findChild<FextHistoryDialog*>() && f.page->findChild<FextSettingsDialog*>());
     for (const QLabel* label : f.page->findChildren<QLabel*>()) {
         QCOMPARE(label->textFormat(), Qt::PlainText);
         QVERIFY(!(label->textInteractionFlags() & (Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard)));
@@ -142,18 +151,31 @@ void FextSafetyTests::widgetsArePlain()
     Shot(*f.page, "hostile-with-banners");
 }
 
-//! No widget of the tab has a part of a message in its accessible name or description, and the message cells'
-//! accessible text is their display text, which went through the display rules.
+//! No widget of the tab, of its chat cards or of its two dialogs has a part of a message in its accessible name or
+//! description; the message cells' and the cards' accessible text is their display text, which went through the
+//! display rules, and a card's description and header are the program's.
 void FextSafetyTests::accessibleTextPlain()
 {
     PageFixture f(false);
     AddHostileMessages(*f.record);
     f.page->attachRecord(f.record);
     ShowEveryRow(f);
+    f.page->showView(fext::ListView::CARDS);
+    ShowEveryRow(f);
+    f.page->openHistory();
+    f.page->openSettings();
+    QVERIFY(f.page->findChild<FextHistoryDialog*>() && f.page->findChild<FextSettingsDialog*>());
     for (const QWidget* widget : f.page->findChildren<QWidget*>()) {
         QVERIFY(!widget->accessibleName().contains(Marker()));
         QVERIFY(!widget->accessibleDescription().contains(Marker()));
     }
+    for (int row = 0; row < f.model().rowCount(); ++row) {
+        const QModelIndex card{f.model().index(row, FextMessageModel::CARD_COLUMN)};
+        QCOMPARE(card.data(Qt::AccessibleTextRole).toString(), card.data(Qt::DisplayRole).toString());
+        QVERIFY(!card.data(Qt::AccessibleDescriptionRole).toString().contains(Marker()));
+        QVERIFY(!card.data(FextMessageModel::CardHeaderRole).toString().contains(Marker()));
+    }
+    f.page->showView(fext::ListView::TABLE);
     // Every row's cells read.
     const QStringList texts{f.messages()};
     int with_marker{0};

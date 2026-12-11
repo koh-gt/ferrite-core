@@ -79,7 +79,7 @@ void FextTableView::noteAnchor()
     if (m_anchor_pending || !m_message_model) return;
     m_anchor_pending = true;
     const QScrollBar* const bar{verticalScrollBar()};
-    m_follow_newest = m_message_model->reachesNewestEnd() && bar->value() >= bar->maximum();
+    m_follow_newest = m_follow_setting && m_message_model->reachesNewestEnd() && bar->value() >= bar->maximum();
     const int row{rowAt(0)};
     m_anchor = m_message_model->anchorAt(row);
     m_anchor_offset = row >= 0 ? rowViewportPosition(row) : 0;
@@ -91,7 +91,8 @@ void FextTableView::updateGeometries()
         // The screen showed the newest end and the view only changes its size (a banner came or went above it): it
         // keeps showing the newest end.
         QScrollBar* const scroll{verticalScrollBar()};
-        const bool at_newest_end{m_message_model && m_message_model->reachesNewestEnd() && scroll->maximum() > 0 && scroll->value() >= scroll->maximum()};
+        const bool at_newest_end{m_follow_setting && m_message_model && m_message_model->reachesNewestEnd() && scroll->maximum() > 0 &&
+                                 scroll->value() >= scroll->maximum()};
         QTableView::updateGeometries();
         if (!m_anchor_pending && at_newest_end) scroll->setValue(scroll->maximum());
         if (!m_anchor_pending || !m_message_model) return;

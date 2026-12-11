@@ -22,6 +22,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QSettings>
+#include <QStackedWidget>
 #include <QThread>
 #include <QWidget>
 
@@ -316,16 +317,28 @@ QString ModelMirror::difference() const
     return {};
 }
 
-PageFixture::PageFixture(bool attach) : record(std::make_shared<FakeRecord>())
+PageFixture::PageFixture(bool attach, Place place) : record(std::make_shared<FakeRecord>())
 {
     // Each page begins with the table's default columns, whatever an earlier test stored, and without the
     // introduction to FEXT, which a first start shows above the list.
     QSettings().remove("fext/tableState");
     QSettings().setValue("fext/introShown", true);
-    page = std::make_unique<FextPage>();
+    if (place == Place::HIDDEN_IN_STACK) {
+        stack = std::make_unique<QStackedWidget>();
+        stack->addWidget(new QWidget(stack.get()));
+        page = std::make_unique<FextPage>(stack.get());
+        stack->addWidget(page.get());
+        stack->setCurrentIndex(0);
+        stack->resize(1000, 680);
+        stack->show();
+    } else {
+        page = std::make_unique<FextPage>();
+    }
     mirror = std::make_unique<ModelMirror>(*page->messageModel());
-    page->resize(1000, 680);
-    page->show();
+    if (!stack) {
+        page->resize(1000, 680);
+        page->show();
+    }
     if (attach) page->attachRecord(record);
 }
 
@@ -457,10 +470,13 @@ QStringList QtMessageLog::messages() const
     return m_messages;
 }
 
-void QtMessageLog::Handle(QtMsgType type, const QMessageLogContext&, const QString& text)
+void QtMessageLog::Handle(QtMsgType type, const QMessageLogContext& context, const QString& text)
 {
     QtMessageLog* const log{g_message_log.load()};
-    if (!log || (type != QtWarningMsg && type != QtCriticalMsg && type != QtFatalMsg)) return;
+    if (!log) return;
+    // Every message still goes where it went before (the test's output).
+    if (log->m_previous) log->m_previous(type, context, text);
+    if (type != QtWarningMsg && type != QtCriticalMsg && type != QtFatalMsg) return;
     // "This plugin does not support propagateSizeHints()", "... raise()": what the headless platform lacks.
     if (text.startsWith(QStringLiteral("This plugin does not support ")) && text.endsWith(QStringLiteral("()"))) return;
     std::lock_guard<std::mutex> lock{log->m_mutex};

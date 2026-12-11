@@ -34,8 +34,10 @@
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
+#include <qt/fext/fextsettings.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fextunits.h>
+#include <qt/fext/fextunread.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiconstants.h>
 #include <qt/guiextension.h>
@@ -104,6 +106,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 #include <QVBoxLayout>
@@ -1770,6 +1773,111 @@ void FextHookTests::watchOnlyBalances()
     window.removeWallet(&wallet_model);
     frame->setClientModel(nullptr);
     QSettings{}.remove(key);
+}
+
+//! The FEXT tab action shows the page's number of new messages in its text ("FEXT (3)", "FEXT (99+)", "FEXT (12+)"
+//! when the count may be short, "FEXT (+)" when only messages that could not be counted came), and its toolbar button
+//! tells a screen reader "FEXT, 3 new messages"; with none, both say "FEXT". The shortcut stays. The count runs from the start of the program: a block's new message reaches the
+//! button of a window whose FEXT tab was never opened.
+void FextHookTests::unreadOnTheButton()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    auto fake = std::make_shared<opreturn::test::FakeRecord>();
+    fexttest::AddMessageRun(*fake, 0, 9);
+    fake->Show({{0, 9}});
+    fake->SetMempool(true);
+    opreturn::SetRecord(fake);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    QAction* const action{window.findChild<QAction*>("fextAction")};
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(action && page);
+    QToolButton* const button{qobject_cast<QToolButton*>(window.findChild<QToolBar*>()->widgetForAction(action))};
+    QVERIFY(button);
+    const AtExit undo{[&] {
+        window.hide();
+        page->shutdown();
+        opreturn::SetRecord(nullptr);
+    }};
+    // As GuiMain: the window shows, and the node's base initialization gives the page the index.
+    window.show();
+    NodeContext node_context;
+    node_context.args = &gArgs;
+    extension.attachNode(node_context);
+    FextMessageModel& model{*page->messageModel()};
+    QVERIFY(fexttest::WaitFor([&] { return model.rowCount() == 10 && model.settled(); }));
+    QVERIFY(!page->isVisible());
+    QCOMPARE(action->text(), QStringLiteral("FEXT"));
+    // An unconfirmed message, the first news after the start; then a block's.
+    fake->PutUnconfirmed(fexttest::Unconfirmed(500, "new"));
+    fake->PublishMempool();
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT (1)"); }));
+    QCOMPARE(button->accessibleName(), QStringLiteral("FEXT, 1 new message"));
+    fexttest::AddMessage(*fake, 10, 0, "new", 11);
+    fake->Show({{0, 10}});
+    fake->Notify(fexttest::Change(opreturn::RecordChange::ROWS_ADDED | opreturn::RecordChange::STATUS, {10, 10}));
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT (2)"); }));
+    QCOMPARE(button->accessibleName(), QStringLiteral("FEXT, 2 new messages"));
+    // The tab opened: no number.
+    action->trigger();
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT"); }));
+    QVERIFY(page->isVisible());
+
+    // Each form of the number.
+    struct Case {
+        int count;
+        bool cut;
+        QString text;
+        QString name;
+    };
+    for (const Case& c : std::vector<Case>{{3, false, "FEXT (3)", "FEXT, 3 new messages"},
+                                           {1, false, "FEXT (1)", "FEXT, 1 new message"},
+                                           {1, true, "FEXT (1+)", "FEXT, 1+ new messages"},
+                                           {12, true, "FEXT (12+)", "FEXT, 12+ new messages"},
+                                           {0, true, "FEXT (+)", "FEXT, there may be new messages"},
+                                           {FextUnreadCount::MAX_COUNT, false, "FEXT (99+)", "FEXT, 99+ new messages"},
+                                           {FextUnreadCount::MAX_COUNT, true, "FEXT (99+)", "FEXT, 99+ new messages"},
+                                           {0, false, "FEXT", "FEXT"}}) {
+        QVERIFY(QMetaObject::invokeMethod(page, "unreadChanged", Qt::DirectConnection, Q_ARG(int, c.count), Q_ARG(bool, c.cut)));
+        QCOMPARE(action->text(), c.text);
+        QCOMPARE(button->accessibleName(), c.name);
+        QCOMPARE(action->shortcut(), QKeySequence(Qt::ALT + Qt::Key_5));
+    }
+}
+
+//! Options > Reset (OptionsModel::Reset) clears the FEXT tab's settings with every other GUI setting, and a page made
+//! afterwards has the defaults: the table, the count of new messages on, following new messages, the introduction,
+//! and no stored choice for the index.
+void FextHookTests::resetClearsFextKeys()
+{
+    // The reset keeps a copy of the settings in the data directory: the testing setup's own.
+    const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+    {
+        QSettings settings;
+        settings.setValue("fext/view", "cards");
+        settings.setValue("fext/showUnread", false);
+        settings.setValue("fext/followNewest", false);
+        settings.setValue("fext/introShown", true);
+        settings.setValue("fext/record", false);
+        settings.setValue("fext/mempool", false);
+        settings.setValue("fext/maxSize", 2048);
+    }
+    {
+        OptionsModel options;
+        options.Reset();
+    }
+    for (const QString& key : QSettings().allKeys()) QVERIFY2(!key.startsWith("fext/"), qPrintable(key));
+    FextPage page;
+    QVERIFY(page.view() == fext::ListView::TABLE);
+    QVERIFY(page.settings().show_unread && page.settings().follow_newest && !page.settings().intro_shown);
+    const opreturn::StoredChoices stored{FextExtension::ReadStoredChoices(QSettings{})};
+    QVERIFY(!stored.record && !stored.mempool && !stored.max_size_mib);
+    // The reset marks itself; the plain program reads that at its next start.
+    QSettings().remove("fReset");
+    QSettings().remove("strDataDir");
 }
 
 int GuiMainReportingAttachNode(int argc, char* argv[], const char* settings_dir)

@@ -575,6 +575,18 @@ void FextMessageModel::applyNewWindow(const FextJobResult& result)
     m_initialized = visibility->live_tip >= 0;
     m_handled_removals = visibility->removals;
     m_visibility = visibility;
+    // What a first read brings is seen; what a window read anew brings above the count's tip is new.
+    if (m_unread_start_pending && m_initialized) {
+        m_unread_start_pending = false;
+        // Seen: the unconfirmed rows, and the newest confirmed rows read (at most NEWEST_ROWS_READ), by their ids.
+        std::vector<FextUnreadCount::MessageId> seen;
+        for (const FextRowData& row : result.unconfirmed) seen.emplace_back(row.txid, row.vout);
+        for (const auto& row : result.rows) {
+            if (row.second.read == FextRowData::Read::LOADED) seen.emplace_back(row.second.txid, row.second.vout);
+        }
+        m_unread.start(std::max(visibility->live_tip, m_unread_seen_tip), seen);
+    }
+    countNewRows(result);
     // The cells first, so that the rows have them when they appear.
     cacheRows(result.rows, result.update_count);
     std::vector<RowKey> entries{result.keys};
@@ -647,6 +659,9 @@ void FextMessageModel::applyRefresh(const FextJobResult& result)
         m_newer_tip = visibility->live_tip;
     }
     m_visibility = visibility;
+    // The count of new messages looks at a read that reached the newest row (a failed one returned above: it brings
+    // no keys, and the heights it was to read are not read).
+    if (result.reached_newest) countNewRows(result);
     // 3. The cells first, then the keys, the failed rows and the gap rows as the snapshot has them, inserted
     //    together.
     cacheRows(result.rows, result.update_count);
@@ -1117,6 +1132,7 @@ void FextMessageModel::setUnconfirmed(std::vector<FextRowData> rows)
     }
     // 3. The rows that came, run by run, and the new cells of those that stayed.
     size_t at{0};
+    bool unread_changed{false};
     size_t i{0};
     while (i < rows.size()) {
         if (at < m_unconfirmed.size() && id(m_unconfirmed[at]) == id(rows[i])) {
@@ -1125,6 +1141,10 @@ void FextMessageModel::setUnconfirmed(std::vector<FextRowData> rows)
         }
         size_t j{i};
         while (j < rows.size() && !(at < m_unconfirmed.size() && id(m_unconfirmed[at]) == id(rows[j]))) ++j;
+        // The rows that came: each new to the count unless it was seen or counted (by its transaction and output).
+        if (!m_unread_start_pending) {
+            for (size_t k = i; k < j; ++k) unread_changed |= m_unread.unconfirmedArrived({rows[k].txid, rows[k].vout});
+        }
         beginInsertRows(QModelIndex(), int(base + at), int(base + at + (j - i)) - 1);
         m_unconfirmed.insert(m_unconfirmed.begin() + at, std::make_move_iterator(rows.begin() + i), std::make_move_iterator(rows.begin() + j));
         endInsertRows();
@@ -1133,6 +1153,62 @@ void FextMessageModel::setUnconfirmed(std::vector<FextRowData> rows)
     }
     // A fee or a payer found, or a block that holds a transaction: the cells of the rows that stayed change.
     if (!m_unconfirmed.empty()) Q_EMIT dataChanged(index(int(base), 0), index(int(base + m_unconfirmed.size()) - 1, COLUMN_COUNT - 1));
+    if (unread_changed) Q_EMIT unreadChanged();
+}
+
+void FextMessageModel::setUnreadCounting(bool counting, int32_t seen_tip)
+{
+    if (counting == m_unread.counting()) return;
+    const bool had{m_unread.count() > 0 || m_unread.cut()};
+    if (!counting) {
+        m_unread.reset();
+        m_unread_start_pending = false;
+        if (had) Q_EMIT unreadChanged();
+        return;
+    }
+    // Seen: the unconfirmed rows shown, and the blocks up to the tip the window was last brought up to or up to
+    // `seen_tip`, whichever is higher. And the newest confirmed rows read (the cells cached at the newest end, at most
+    // NEWEST_ROWS_READ), by their ids: a reorganisation can move one of them into a block above that tip.
+    std::vector<FextUnreadCount::MessageId> seen;
+    seen.reserve(m_unconfirmed.size() + fext::NEWEST_ROWS_READ);
+    for (const FextRowData& row : m_unconfirmed) seen.emplace_back(row.txid, row.vout);
+    size_t newest{0};
+    for (auto cached = m_cache.rbegin(); cached != m_cache.rend() && newest < fext::NEWEST_ROWS_READ; ++cached) {
+        if (cached->second.data.read != FextRowData::Read::LOADED) continue;
+        seen.emplace_back(cached->second.data.txid, cached->second.data.vout);
+        ++newest;
+    }
+    m_unread.start(std::max<int32_t>(m_initialized ? m_newer_tip : -1, seen_tip), seen);
+    m_unread_start_pending = !m_initialized;
+    m_unread_seen_tip = seen_tip;
+}
+
+void FextMessageModel::countNewRows(const FextJobResult& result)
+{
+    if (!m_unread.counting() || m_unread_start_pending || !result.visibility) return;
+    // The cells the result has: those of its newest new rows (at most NEWEST_ROWS_READ of them).
+    std::map<RowKey, const FextRowData*> cells;
+    for (const auto& row : result.rows) {
+        if (row.second.read == FextRowData::Read::LOADED) cells.emplace(row.first, &row.second);
+    }
+    bool changed{false};
+    for (const RowKey& key : result.keys) {
+        if (key.height <= m_unread.tip()) continue;
+        const auto cell = cells.find(key);
+        if (cell == cells.end()) {
+            changed |= m_unread.confirmedArrived(nullptr);
+        } else {
+            const FextUnreadCount::MessageId id{cell->second->txid, cell->second->vout};
+            changed |= m_unread.confirmedArrived(&id);
+        }
+    }
+    // A height whose rows could not be read (the list shows a failed row there) may hold new messages that cannot be
+    // checked: the count may be short. Read again later, they are below the tip and do not count.
+    for (const int32_t height : result.failed_heights) {
+        if (height > m_unread.tip()) changed |= m_unread.confirmedArrived(nullptr);
+    }
+    m_unread.tipRead(result.visibility->live_tip);
+    if (changed) Q_EMIT unreadChanged();
 }
 
 void FextMessageModel::setNewerEnd(bool reached)
