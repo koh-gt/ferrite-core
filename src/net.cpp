@@ -698,6 +698,13 @@ bool CNode::ReceiveMsgBytes(const char *pch, unsigned int nBytes, bool& complete
     return true;
 }
 
+std::chrono::seconds CNode::GetLargeMessageAge(std::chrono::seconds now)
+{
+    LOCK(cs_vRecv);
+    const std::chrono::seconds start{m_deserializer->GetLargeMessageStart()};
+    return start.count() == 0 ? std::chrono::seconds{0} : now - start;
+}
+
 bool LargeMessageBudget::Reserve(uint64_t length)
 {
     LOCK(m_mutex);
@@ -800,6 +807,7 @@ bool V1TransportDeserializer::CountLargeMessageBytes(unsigned int bytes)
         LogPrint(BCLog::NET, "LARGE MESSAGES TOTAL (%s, %u bytes, %u received), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, nDataPos, m_node_id);
         return false;
     }
+    if (m_large_message_counted == 0) m_large_message_start = GetTime<std::chrono::seconds>();
     m_large_message_counted += bytes;
     return true;
 }
@@ -1338,6 +1346,9 @@ void CConnman::InactivityCheck(CNode *pnode)
     int64_t nTime = GetSystemTimeInSeconds();
     if (nTime - pnode->nTimeConnected > m_peer_connect_timeout)
     {
+        // For how long the peer's message that counts against the large message budget has been unfinished, if it is
+        // sending one: the ping timeout below does not end it for a peer too old for pings that ask for a reply
+        const std::chrono::seconds large_message_age{pnode->GetLargeMessageAge(GetTime<std::chrono::seconds>())};
         if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
         {
             LogPrint(BCLog::NET, "socket no message in first %i seconds, %d %d from %d\n", m_peer_connect_timeout, pnode->nLastRecv != 0, pnode->nLastSend != 0, pnode->GetId());
@@ -1361,6 +1372,11 @@ void CConnman::InactivityCheck(CNode *pnode)
         else if (pnode->nPingNonceSent && pnode->m_ping_start.load() + std::chrono::seconds{TIMEOUT_INTERVAL} < GetTime<std::chrono::microseconds>())
         {
             LogPrintf("ping timeout: %fs\n", 0.000001 * count_microseconds(GetTime<std::chrono::microseconds>() - pnode->m_ping_start.load()));
+            pnode->fDisconnect = true;
+        }
+        else if (large_message_age > LARGE_MESSAGE_TIMEOUT)
+        {
+            LogPrint(BCLog::NET, "large message unfinished for %is, disconnecting peer=%d\n", count_seconds(large_message_age), pnode->GetId());
             pnode->fDisconnect = true;
         }
         else if (!pnode->fSuccessfullyConnected)

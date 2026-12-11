@@ -1118,6 +1118,52 @@ BOOST_AUTO_TEST_CASE(v1_transport_large_message_end_of_message)
     BOOST_CHECK(deserializer.Complete());
 }
 
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_start)
+{
+    // A counted message starts (for the time limit LARGE_MESSAGE_TIMEOUT) when its first bytes are counted, keeps that
+    // start while the rest arrives, and has none again once it stops counting, whether it completes or is refused.
+    // A header alone, a message up to MAX_PROTOCOL_MESSAGE_LENGTH and a peer without a budget have no start.
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    LargeMessageBudget budget{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
+    const std::vector<char> zeros(large, 0);
+    uint32_t out_err_raw_size{0};
+
+    V1TransportDeserializer counted{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    SetMockTime(1000);
+    BOOST_CHECK_EQUAL(ReadMessageHeader(counted, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 0);
+    SetMockTime(1100);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 1100);
+    SetMockTime(1200);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), large - 2), (int)large - 2);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 1100);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), 1), 1);
+    BOOST_REQUIRE(counted.Complete());
+    counted.GetMessage(std::chrono::microseconds{0}, out_err_raw_size);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 0);
+
+    LargeMessageBudget small_budget{10};
+    V1TransportDeserializer refused{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &small_budget};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(refused, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(refused.Read(zeros.data(), 10), 10);
+    BOOST_CHECK_EQUAL(refused.GetLargeMessageStart().count(), 1200);
+    BOOST_CHECK_EQUAL(refused.Read(zeros.data(), 1), -1);
+    BOOST_CHECK_EQUAL(refused.GetLargeMessageStart().count(), 0);
+
+    V1TransportDeserializer small{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(small, NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH), header_size);
+    BOOST_CHECK_EQUAL(small.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(small.GetLargeMessageStart().count(), 0);
+    V1TransportDeserializer uncounted{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, nullptr};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(uncounted, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(uncounted.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(uncounted.GetLargeMessageStart().count(), 0);
+    SetMockTime(0);
+}
+
 //! Decode a fixed seed list the way the node reads it (ConvertSeeds in net.cpp).
 static std::vector<std::string> DecodeFixedSeeds(const std::vector<uint8_t>& seeds)
 {
