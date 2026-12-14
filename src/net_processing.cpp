@@ -454,6 +454,10 @@ struct CNodeState {
 static std::map<NodeId, CNodeState> mapNodeState GUARDED_BY(cs_main);
 
 static CNodeState *State(NodeId pnode) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    // Even a look-up needs the lock: other threads change the map under it,
+    // such as the socket thread erasing a disconnected peer's entry. With
+    // lock-order checks (--enable-debug) a call without it stops here.
+    AssertLockHeld(cs_main);
     std::map<NodeId, CNodeState>::iterator it = mapNodeState.find(pnode);
     if (it == mapNodeState.end())
         return nullptr;
@@ -2109,6 +2113,20 @@ void static ProcessGetData(CNode& pfrom, Peer& peer, const ChainstateManager& ch
     const std::chrono::seconds mempool_req = pfrom.m_tx_relay != nullptr ? pfrom.m_tx_relay->m_last_mempool_req.load()
                                                                           : std::chrono::seconds::min();
 
+    // Whether the transactions we send may carry MWEB data. The flag is in the
+    // peer's entry of mapNodeState, which is guarded by cs_main: the socket
+    // thread erases the entries of disconnected peers from that map, so even a
+    // look-up without the lock can run into an erase and crash. The flag is
+    // set when the peer's version message is handled, before any getdata, and
+    // does not change, so it is read once per call, and the lock is not held
+    // while the transactions are sent. A missing entry reads as "no MWEB".
+    bool peer_has_mweb = false;
+    if (it != peer.m_getdata_requests.end() && it->IsGenTxMsg()) {
+        LOCK(cs_main);
+        const CNodeState* state = State(pfrom.GetId());
+        peer_has_mweb = state != nullptr && state->fHaveMWEB;
+    }
+
     // Process as many TX items from the front of the getdata queue as
     // possible, since they're common and it's efficient to batch process
     // them.
@@ -2128,7 +2146,7 @@ void static ProcessGetData(CNode& pfrom, Peer& peer, const ChainstateManager& ch
         CTransactionRef tx = FindTxForGetData(mempool, pfrom, ToGenTxid(inv), mempool_req, now);
         if (tx) {
             // WTX and WITNESS_TX imply we serialize with witness
-            int nSendFlags = (inv.IsMsgTx() ? SERIALIZE_TRANSACTION_NO_WITNESS | SERIALIZE_NO_MWEB : (State(pfrom.GetId())->fHaveMWEB ? 0 : SERIALIZE_NO_MWEB));
+            int nSendFlags = (inv.IsMsgTx() ? SERIALIZE_TRANSACTION_NO_WITNESS | SERIALIZE_NO_MWEB : (peer_has_mweb ? 0 : SERIALIZE_NO_MWEB));
             connman.PushMessage(&pfrom, msgMaker.Make(nSendFlags, NetMsgType::TX, *tx));
             mempool.RemoveUnbroadcastTx(tx->GetHash());
             // As we're going to send tx, make sure its unconfirmed parents are made requestable.

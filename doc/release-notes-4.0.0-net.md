@@ -26,3 +26,6 @@ P2P: with `-debug=net` the node logs `LARGE MESSAGES TOTAL (<type>, <length> byt
 when it disconnects a peer because of the total (v3.3.1 logged
 `HEADER ERROR - LARGE MESSAGES TOTAL (<type>, <length> bytes), peer=<id>`), and
 `large message unfinished for <n>s, disconnecting peer=<id>` when it disconnects a peer because of the time limit.
+
+P2P: a look-up of a peer's state could race with the removal of a disconnecting peer's state on another thread and
+stop the node. Every look-up of a peer's state now holds the lock that guards these states.
