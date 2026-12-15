@@ -57,6 +57,10 @@ static_assert (MAX_BLOCK_RELAY_ONLY_ANCHORS <= static_cast<size_t>(MAX_BLOCK_REL
 static_assert(
     MAX_BLOCK_MESSAGE_LENGTH > MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB,
     "MAX_BLOCK_MESSAGE_LENGTH must exceed MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB.");
+// Otherwise no inbound peer could ever send a block message of the maximum length, even with no other peer counted
+static_assert(
+    MAX_INBOUND_LARGE_MESSAGES_TOTAL >= MAX_BLOCK_MESSAGE_LENGTH,
+    "MAX_INBOUND_LARGE_MESSAGES_TOTAL must hold at least one message of MAX_BLOCK_MESSAGE_LENGTH.");
 /** Anchor IP address database file name */
 const char* const ANCHORS_DATABASE_FILENAME = "anchors.dat";
 
@@ -694,6 +698,13 @@ bool CNode::ReceiveMsgBytes(const char *pch, unsigned int nBytes, bool& complete
     return true;
 }
 
+std::chrono::seconds CNode::GetLargeMessageAge(std::chrono::seconds now)
+{
+    LOCK(cs_vRecv);
+    const std::chrono::seconds start{m_deserializer->GetLargeMessageStart()};
+    return start.count() == 0 ? std::chrono::seconds{0} : now - start;
+}
+
 bool LargeMessageBudget::Reserve(uint64_t length)
 {
     LOCK(m_mutex);
@@ -753,14 +764,8 @@ int V1TransportDeserializer::readHeader(const char *pch, unsigned int nBytes)
         return -1;
     }
 
-    // count a message over MAX_PROTOCOL_MESSAGE_LENGTH against the budget for this peer's large messages
-    if (m_large_message_budget && hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
-        if (!m_large_message_budget->Reserve(hdr.nMessageSize)) {
-            LogPrint(BCLog::NET, "HEADER ERROR - LARGE MESSAGES TOTAL (%s, %u bytes), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, m_node_id);
-            return -1;
-        }
-        m_large_message_length = hdr.nMessageSize;
-    }
+    // A message over MAX_PROTOCOL_MESSAGE_LENGTH counts against this peer's large message budget only as its bytes
+    // arrive (readData), not for the length announced here, so a peer cannot hold budget it has not used
 
     // switch state to reading message data
     in_data = true;
@@ -773,6 +778,8 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
 
+    if (!CountLargeMessageBytes(nCopy)) return -1;
+
     if (vRecv.size() < nDataPos + nCopy) {
         // Allocate up to 256 KiB ahead, but never more than the total message size.
         vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
@@ -783,6 +790,26 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     nDataPos += nCopy;
 
     return nCopy;
+}
+
+/**
+ * Count the next bytes of the message being received against this peer's large message budget, before they are
+ * stored (see LargeMessageBudget). Only messages over MAX_PROTOCOL_MESSAGE_LENGTH of a peer that has a budget count.
+ *
+ * @param[in] bytes  The number of payload bytes about to be stored.
+ * @return  False if they would take the budget's total over its limit: nothing is counted, and the caller must
+ *          refuse the input. True otherwise, also when the message does not count.
+ */
+bool V1TransportDeserializer::CountLargeMessageBytes(unsigned int bytes)
+{
+    if (m_large_message_budget == nullptr || hdr.nMessageSize <= MAX_PROTOCOL_MESSAGE_LENGTH) return true;
+    if (!m_large_message_budget->Reserve(bytes)) {
+        LogPrint(BCLog::NET, "LARGE MESSAGES TOTAL (%s, %u bytes, %u received), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, nDataPos, m_node_id);
+        return false;
+    }
+    if (m_large_message_counted == 0) m_large_message_start = GetTime<std::chrono::seconds>();
+    m_large_message_counted += bytes;
+    return true;
 }
 
 const uint256& V1TransportDeserializer::GetMessageHash() const
@@ -1183,7 +1210,10 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     }
 
     const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
-    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion, &m_inbound_large_messages);
+    // The operator trusts noban peers, as the node trusts the outbound peers it chooses: their large messages are not
+    // counted, so the budget never refuses them (see LargeMessageBudget)
+    LargeMessageBudget* const large_message_budget{NetPermissions::HasFlag(permissionFlags, PF_NOBAN) ? nullptr : &m_inbound_large_messages};
+    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion, large_message_budget);
     pnode->AddRef();
     pnode->m_permissionFlags = permissionFlags;
     // If this flag is present, the user probably expect that RPC and QT report it as whitelisted (backward compatibility)
@@ -1316,6 +1346,9 @@ void CConnman::InactivityCheck(CNode *pnode)
     int64_t nTime = GetSystemTimeInSeconds();
     if (nTime - pnode->nTimeConnected > m_peer_connect_timeout)
     {
+        // For how long the peer's message that counts against the large message budget has been unfinished, if it is
+        // sending one: the ping timeout below does not end it for a peer too old for pings that ask for a reply
+        const std::chrono::seconds large_message_age{pnode->GetLargeMessageAge(GetTime<std::chrono::seconds>())};
         if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
         {
             LogPrint(BCLog::NET, "socket no message in first %i seconds, %d %d from %d\n", m_peer_connect_timeout, pnode->nLastRecv != 0, pnode->nLastSend != 0, pnode->GetId());
@@ -1339,6 +1372,11 @@ void CConnman::InactivityCheck(CNode *pnode)
         else if (pnode->nPingNonceSent && pnode->m_ping_start.load() + std::chrono::seconds{TIMEOUT_INTERVAL} < GetTime<std::chrono::microseconds>())
         {
             LogPrintf("ping timeout: %fs\n", 0.000001 * count_microseconds(GetTime<std::chrono::microseconds>() - pnode->m_ping_start.load()));
+            pnode->fDisconnect = true;
+        }
+        else if (large_message_age > LARGE_MESSAGE_TIMEOUT)
+        {
+            LogPrint(BCLog::NET, "large message unfinished for %is, disconnecting peer=%d\n", count_seconds(large_message_age), pnode->GetId());
             pnode->fDisconnect = true;
         }
         else if (!pnode->fSuccessfullyConnected)
