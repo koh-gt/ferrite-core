@@ -1383,6 +1383,27 @@ static MWEB::WalletTxInfo SpendOfMWEBCoin(const CWallet& wallet, const mw::Hash&
     return MWEB::WalletTxInfo(spent_id);
 }
 
+void CWallet::RecordMWEBSpend(const mw::Hash& spent_id, const uint256& block_hash, int block_height, bool flush_on_close)
+{
+    // The record is added with AddToWallet(), which marks no conflict, hence this loop. SyncTransaction() adds an
+    // entry only where the wallet's debit is above 0, so it would not record the spend of a coin of value 0.
+    const auto range = mapTxSpends.equal_range(spent_id);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (mapWallet.count(it->second) == 0) {
+            continue;
+        }
+        WalletLogPrintf("MWEB output %s, spent in block %s, conflicts with wallet transaction %s\n", spent_id.ToHex(), block_hash.ToString(), it->second.ToString());
+        MarkConflicted(block_hash, block_height, it->second);
+    }
+    AddToWallet(
+        MakeTransactionRef(),
+        boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
+        {CWalletTx::Status::CONFIRMED, block_height, block_hash, 0},
+        /* update_wtx= */ nullptr,
+        flush_on_close
+    );
+}
+
 void CWallet::blockConnected(const CBlock& block, int height)
 {
     const uint256& block_hash = block.GetHash();
@@ -1414,19 +1435,7 @@ void CWallet::blockConnected(const CBlock& block, int height)
                 // descendants, as conflicted with this block.
                 const CWalletTx* spend = FindMWEBSpendInBlock(spent_id, txs_in_block);
                 if (spend == nullptr) {
-                    const auto range = mapTxSpends.equal_range(spent_id);
-                    for (auto it = range.first; it != range.second; ++it) {
-                        if (mapWallet.count(it->second) == 0) {
-                            continue;
-                        }
-                        WalletLogPrintf("MWEB output %s, spent in block %s, conflicts with wallet transaction %s\n", spent_id.ToHex(), block_hash.ToString(), it->second.ToString());
-                        MarkConflicted(block_hash, height, it->second);
-                    }
-                    AddToWallet(
-                        MakeTransactionRef(),
-                        boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
-                        {CWalletTx::Status::CONFIRMED, height, block_hash, 0}
-                    );
+                    RecordMWEBSpend(spent_id, block_hash, height, /* flush_on_close= */ true);
                 } else if (spend->IsPartialMWEB()) {
                     SyncTransaction(
                         spend->tx,
@@ -1514,18 +1523,50 @@ void CWallet::blockDisconnected(const CBlock& block, int height)
     }
 
     if (!block.mweb_block.IsNull()) {
+        // Every wallet entry that spends one of the wallet's MWEB coins that this block spends, and is confirmed in
+        // this block or marked as conflicted with it, becomes unconfirmed, and so do its descendants whose status
+        // names this block (MarkConflicted() marks them with it). The block that takes this one's place confirms or
+        // marks them again. A status left with this block would make the transaction unconfirmed at the next load
+        // (LoadToWallet()), with its other inputs counted as spent: MarkConflicted() does not move a transaction to
+        // another block at the same height. An entry whose status names another block is left alone.
+        // This is the MWEB part of Bitcoin Core #27145; for transparent coins this version keeps the older behaviour.
+        // Cost: one walk over the wallet entries that spend each of the wallet's coins in the block, and over the
+        // wallet's spends of the outputs of each entry that becomes unconfirmed.
+        const uint256& block_hash = block.GetHash();
+        std::set<uint256> todo;
+        std::set<uint256> done;
         mw::Coin coin;
         for (const mw::Hash& spent_id : block.mweb_block.GetSpentIDs()) {
             if (GetCoin(spent_id, coin) && coin.IsMine()) {
-                std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(spent_id);
-                // MWEB: We just choose the first spend. In the future, we may need a better approach for handling conflicted txs
-                if (range.first != range.second) {
-                    auto tx_iter = mapWallet.find(range.first->second);
-                    SyncTransaction(
-                        tx_iter->second.tx,
-                        tx_iter->second.mweb_wtx_info,
-                        {CWalletTx::Status::UNCONFIRMED, /* block height */ 0, /* block hash */ {}, /* index */ 0}
-                    );
+                const auto range = mapTxSpends.equal_range(spent_id);
+                for (auto it = range.first; it != range.second; ++it) {
+                    todo.insert(it->second);
+                }
+            }
+        }
+        while (!todo.empty()) {
+            const uint256 hash = *todo.begin();
+            todo.erase(todo.begin());
+            done.insert(hash);
+            const auto wtx_it = mapWallet.find(hash);
+            if (wtx_it == mapWallet.end()) {
+                continue;
+            }
+            const CWalletTx& wtx = wtx_it->second;
+            if (wtx.m_confirm.hashBlock != block_hash || !(wtx.isConfirmed() || wtx.isConflicted())) {
+                continue;
+            }
+            SyncTransaction(
+                wtx.tx,
+                wtx.mweb_wtx_info,
+                {CWalletTx::Status::UNCONFIRMED, /* block height */ 0, /* block hash */ {}, /* index */ 0}
+            );
+            for (const CTxOutput& output : wtx.GetOutputs()) {
+                const auto spends = mapTxSpends.equal_range(output.GetIndex());
+                for (auto it = spends.first; it != spends.second; ++it) {
+                    if (done.count(it->second) == 0) {
+                        todo.insert(it->second);
+                    }
                 }
             }
         }
@@ -2273,24 +2314,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                                 fUpdate
                             );
                         } else {
-                            // The record is added with AddToWallet(), which marks no conflict, hence this loop.
-                            // SyncTransaction() adds an entry only where the wallet's debit is above 0, so it would not
-                            // record the spend of a coin of value 0.
-                            const auto range = mapTxSpends.equal_range(spent_id);
-                            for (auto it = range.first; it != range.second; ++it) {
-                                if (mapWallet.count(it->second) == 0) {
-                                    continue;
-                                }
-                                WalletLogPrintf("MWEB output %s, spent in block %s, conflicts with wallet transaction %s\n", spent_id.ToHex(), block_hash.ToString(), it->second.ToString());
-                                MarkConflicted(block_hash, block_height, it->second);
-                            }
-                            AddToWallet(
-                                MakeTransactionRef(),
-                                boost::make_optional(SpendOfMWEBCoin(*this, spent_id)),
-                                {CWalletTx::Status::CONFIRMED, block_height, block_hash, 0},
-                                nullptr,
-                                false
-                            );
+                            RecordMWEBSpend(spent_id, block_hash, block_height, /* flush_on_close= */ false);
                         }
 
                         CWalletTx* prev = FindPrevTx(spent_id);

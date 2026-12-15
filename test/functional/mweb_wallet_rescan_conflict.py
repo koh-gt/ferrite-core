@@ -12,8 +12,8 @@ change, which does not exist, and counted its other inputs as spent. A wallet th
 transaction unconfirmed, with its other inputs counted as spent, and after abandontransaction showed the coin that
 the block spent. Now the wallet records the spend and marks the transaction conflicted, as for a transparent coin,
 when the block arrives and in a rescan, and it shows the balances and coins of a copy that never made it, also
-after the block is disconnected and connected again, after a restart and after a second rescan. A transaction that
-the block holds stays confirmed.
+after the block is disconnected and connected again, after another block that holds the same transaction takes its
+place, after a restart and after a second rescan. A transaction that the block holds stays confirmed.
 
 Six copies of a wallet, restored from its seed on a node that does not broadcast their transactions, each spend two
 coins that the original holds as well; the original then spends one of them in a block. Of each three copies, one
@@ -68,6 +68,13 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
             'balances': wallet.getbalances()['mine'],
             'unspent': unspent,
         }
+
+    def view(self, wallet):
+        """What a rescan and a reload must leave as it is: balances, coins, and every entry with its confirmations."""
+        entries = sorted((entry['txid'], entry.get('category', ''), str(entry.get('amount', '')),
+                          entry.get('confirmations'), entry.get('abandoned', False))
+                         for entry in wallet.listwallettransactions())
+        return {'state': self.state(wallet), 'entries': entries}
 
     def spend_records(self, wallet):
         """The wallet's entries for spends of its MWEB coins by transactions that it does not have."""
@@ -232,6 +239,20 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         copy_node.syncwithvalidationinterfacequeue()
         self.check_copies(copies)
 
+        self.log.info("They keep it when another block that holds the same transaction takes the block's place")
+        # The commonest reorganisation: a competing block at the same height holds the same transaction. The miner
+        # mines the transaction again while the copies' node is apart, and that node drops the block for it.
+        self.disconnect_nodes(0, 1)
+        node.invalidateblock(block)
+        node.sendrawtransaction(self.original.gettransaction(txid)['hex'])
+        competing = node.generatetoaddress(1, funder.getnewaddress())[0]
+        copy_node.invalidateblock(block)
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        copy_node.syncwithvalidationinterfacequeue()
+        assert_equal(self.original.gettransaction(txid)['blockhash'], competing)
+        self.check_copies(copies)
+
         self.log.info("And after a restart and another rescan")
         self.restart_node(1, extra_args=['-keypool=100'])
         self.connect_nodes(0, 1)
@@ -267,6 +288,14 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         assert_equal(copies['following_kept'].gettransaction(sent)['confirmations'], 1)
         for wallet in copies.values():
             assert_equal(self.state(wallet), self.state(self.original))
+
+        self.log.info("A rescan and a reload of each wallet change nothing")
+        for name, wallet_node in [(name, copy_node) for name in COPIES] + [('original', node)]:
+            before = self.view(wallet_node.get_wallet_rpc(name))
+            wallet_node.get_wallet_rpc(name).rescanblockchain()
+            wallet_node.unloadwallet(name)
+            wallet_node.loadwallet(name)
+            assert_equal(self.view(wallet_node.get_wallet_rpc(name)), before)
 
 
 if __name__ == '__main__':

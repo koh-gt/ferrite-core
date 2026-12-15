@@ -828,6 +828,15 @@ private:
     /* Mark a transaction (and its in-wallet descendants) as conflicting with a particular block. */
     void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
 
+    /**
+     * Record the spend of the wallet's MWEB coin @p spent_id by a transaction that the wallet does not have, in the
+     * block @p block_hash at @p block_height, and mark every wallet transaction that spends the coin, and its
+     * descendants, as conflicted with that block. For a block when it is connected and in a rescan, where
+     * FindMWEBSpendInBlock() finds no entry for the spend. @p flush_on_close is passed to AddToWallet().
+     * Cost: one MarkConflicted() for each wallet entry that spends the coin.
+     */
+    void RecordMWEBSpend(const mw::Hash& spent_id, const uint256& block_hash, int block_height, bool flush_on_close) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     /* Mark a transaction's inputs dirty, thus forcing the outputs to be recomputed */
     void MarkInputsDirty(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
