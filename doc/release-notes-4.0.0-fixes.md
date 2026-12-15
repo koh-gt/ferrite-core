@@ -48,16 +48,27 @@ In these notes a transparent coin, input or address is one that is not in the MW
   that followed the chain left it unconfirmed with its inputs counted as spent, and after
   `abandontransaction` showed the coin that the block spent as unspent. A wallet restored from its seed with
   an earlier version that then tried to send holds such a transaction, and so can a wallet that shares its
-  seed with another wallet.
+  seed with another wallet. When such a block is disconnected, every transaction of the wallet that it
+  confirmed or marked as conflicted for that spend, and the record of the spend, become unconfirmed, and the
+  block that takes its place marks them again (the MWEB part of Bitcoin Core #27145). Before, only the first
+  did: after a reorganisation to another block with the same spend and a restart, a second transaction of the
+  wallet on the coin showed as unconfirmed, with its other inputs counted as spent, until `rescanblockchain`.
+  This version does not include Bitcoin Core #27145 for transparent coins: after a reorganisation and a
+  restart, a transaction of the wallet that conflicted with a replaced block can show as unconfirmed, with
+  its inputs counted as spent, until `rescanblockchain` is run.
+* Two transactions on one output (Ferrite fix): where two transactions of the wallet spend the same output,
+  as a payment and its replacement, or an abandoned transaction and the one sent after it, the wallet now
+  marks both as conflicted when a block conflicts with the transaction that created the output, and abandons
+  both when that transaction is abandoned. Before, it marked only the first: the other stayed unconfirmed,
+  or not abandoned, and its inputs counted as spent.
 * `removeprunedfunds` (Bitcoin Core #34358): removing a transaction made the wallet forget, until it was
   loaded again, that other transactions spend the same coins: a transaction that conflicts with the
   removed one, or a spend of an MWEB coin that the wallet knows from a block. It showed those coins as
   unspent and could try to spend them again. It now forgets only the spends of the transaction that is
   removed.
-* `removeprunedfunds` and MWEB coins (Ferrite fix): after `removeprunedfunds` removed the transaction that
-  created an MWEB coin of the wallet, the next payment that spent that coin stopped the node where a rescan
-  had found the coin again, or where another entry of the wallet listed the same coin. The payment is now
-  made.
+* `removeprunedfunds` and MWEB coins (Ferrite fix): after `removeprunedfunds` removed a transaction that
+  created an MWEB coin of the wallet, a later payment that spent that coin could stop the node. The payment
+  is now made.
 * ferrite-qt, wallets without private keys (Ferrite fix): "Create Unsigned" could prepare a payment to an
   MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
   was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to
@@ -74,11 +85,15 @@ A wallet can also hold transactions of these kinds from an earlier version:
   bumped again.
 * A transaction that spends an MWEB coin which another transaction spent in a block is marked as
   conflicted by one `rescanblockchain` with this version, also where the rescan of an earlier version had
-  marked it as confirmed. Nothing else is needed: the wallet then shows the coins that are unspent. The
-  conflicted transaction can stay in the wallet or be removed with `removeprunedfunds`;
-  `abandontransaction` does not apply to it.
+  marked it as confirmed, which an earlier version also does when it loads a wallet that this version has
+  used, as loading rescans the blocks that the wallet has not seen. Nothing else is needed: the wallet then
+  shows the coins that are unspent. The conflicted transaction can stay in the wallet or be removed with
+  `removeprunedfunds`; `abandontransaction` does not apply to it.
 
 ### Updated RPCs
+* Every RPC call (Ferrite fix): a character beyond U+FFFF that a JSON string escapes as a UTF-16 surrogate
+  pair (`\uXXXX\uXXXX`), for example in a label or a comment, is now read as that character; for half of
+  these characters the server read the character 0x10000 lower, such as U+14B62 for U+24B62.
 * `sendtoaddress`, `sendmany`: new error -6 "The transparent (non-MWEB) inputs are worth less than their share
   of the fee. ..." (was: the node stopped). `bumpfee`: the same text after "Unable to create transaction. ",
   code -4.
@@ -107,5 +122,14 @@ A wallet can also hold transactions of these kinds from an earlier version:
   followed the chain, after which the coin that the block spent was shown as unspent).
 * `removeprunedfunds`: coins that another transaction of the wallet spends stay spent in `listunspent` and
   `getbalances` (was: unspent until the wallet was loaded again). After the removal of the transaction
-  that created an MWEB coin, `sendtoaddress` and `sendmany` spend that coin (was: the node stopped, after
-  a rescan or where another entry listed the coin).
+  that created an MWEB coin, `sendtoaddress` and `sendmany` spend that coin (was: the node could stop).
+* A block that spends an MWEB coin of the wallet, when it is disconnected: the wallet's transactions that it
+  confirmed or marked as conflicted for that spend, and the record of the spend, have 0 `confirmations` (was:
+  only the first; a record kept positive `confirmations` for a block no longer in the chain). After another
+  block with the same spend takes its place and a restart, the wallet's transactions that conflict with that
+  spend keep negative `confirmations`, and `getbalances` and `listunspent` count their other inputs (was: a
+  second such transaction could show 0 confirmations and hide its other inputs until `rescanblockchain`).
+* `gettransaction`, `listtransactions`, `listsinceblock`, `getbalances`, `listunspent`: the second wallet
+  transaction on an output of a transaction that is conflicted or abandoned now has negative `confirmations`,
+  or `abandoned` true, and its inputs count as unspent again (was: 0 confirmations, not abandoned, its inputs
+  counted as spent).
