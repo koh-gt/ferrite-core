@@ -5640,16 +5640,20 @@ BOOST_AUTO_TEST_CASE(pruned_sync_coalesced)
     size_t backfill_batches = 0;
     hooks.before_write = [&](const BatchInfo& info) {
         LOCK(mutex);
-        if (info.sync) synced.emplace_back(Clock::now(), info.kind);
-        if (info.kind == BatchInfo::Kind::BACKFILL) {
-            last_rows = Clock::now();
-            ++backfill_batches;
-        }
+        // One reading of the clock for both: a batch of older blocks that is synced itself is its own sync, and
+        // with two readings it would count as written after it.
+        const Clock::time_point now = Clock::now();
+        if (info.sync) synced.emplace_back(now, info.kind);
+        if (info.kind == BatchInfo::Kind::BACKFILL) ++backfill_batches;
+        // Only rows of older blocks are owed a sync: a batch of older blocks without rows (the test chain's first
+        // blocks have none) is not synced, and a wait for a sync after it could only end at the next stop.
+        if (info.older_rows) last_rows = now;
     };
     m_backfill = true;
     std::shared_ptr<Record> record = Start(hooks);
     BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
-    // The write after the last rows is synced. (The bound waits for it; a loaded machine may take a few seconds.)
+    // The last rows of older blocks are synced: with their own batch, or with the write that follows within about a
+    // second.
     BOOST_REQUIRE(WaitUntil([&] { LOCK(mutex); return !synced.empty() && synced.back().first >= last_rows; }));
     record->stop();
     LOCK(mutex);

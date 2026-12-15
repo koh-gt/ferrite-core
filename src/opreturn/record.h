@@ -187,6 +187,8 @@ struct BatchInfo {
     const CBlockIndex* tip{nullptr}; //!< the record's tip block after it
     size_t bytes{0};                 //!< about the bytes it writes
     bool sync{false};                //!< it is written with sync
+    bool older_rows{false};          //!< it writes rows of older blocks (on a node that prunes, they are synced
+                                     //!< within PRUNED_SYNC_INTERVAL; a batch of older blocks without rows is not)
     uint64_t logical_bytes{0};       //!< the record's count of its bytes after it (Stats::logical_bytes)
 };
 

@@ -1966,6 +1966,7 @@ bool Record::WriteBatch(Batch& batch)
     batch.info.tip = w.tip;
     batch.info.bytes = batch.batch.SizeEstimate();
     batch.info.logical_bytes = w.stats.logical_bytes;
+    batch.info.older_rows = batch.backfill_rows;
     const Clock::time_point now = Clock::now();
     batch.info.sync = batch.info.kind == BatchInfo::Kind::LAST || now - w.last_sync >= SYNC_INTERVAL;
     if (m_pruned && (batch.backfill_rows || w.sync_owed || batch.info.kind == BatchInfo::Kind::SYNC)) {
