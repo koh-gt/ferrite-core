@@ -3328,9 +3328,12 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
     // Notify that old coins are spent
     for (const CTxInput& txin : tx->GetInputs()) {
         CWalletTx* coin = FindPrevTx(txin);
-        // The wallet chose the coin, so it should find the entry that holds it. Should it not, only this
-        // notification is skipped: the transaction is in the wallet already.
         if (coin == nullptr) {
+            // The wallet chose the coin, so it should find the entry that holds it. Should it not, the transaction
+            // is in the wallet already, but the entry whose cached balance still counts the coin is unknown here:
+            // mark every entry dirty. This walks the wallet once, on a path that should not be taken.
+            WalletLogPrintf("CommitTransaction: no wallet entry found for input %s\n", txin.ToString());
+            MarkDirty();
             continue;
         }
         coin->MarkDirty();
