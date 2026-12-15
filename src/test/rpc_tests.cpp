@@ -237,6 +237,25 @@ BOOST_AUTO_TEST_CASE(json_parse_errors)
     BOOST_CHECK_THROW(ParseNonRFCJSONValue("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNL"), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(json_parse_surrogate_pairs)
+{
+    // A character beyond U+FFFF that a JSON string escapes as a UTF-16 surrogate pair is read as the same character
+    // written in UTF-8: one of plane 1 (U+1D11E), one of plane 2 (U+24B62) and the last code point (U+10FFFF).
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"\"\\ud834\\udd1e\"", "\"\xf0\x9d\x84\x9e\""},
+        {"\"\\ud852\\udf62\"", "\"\xf0\xa4\xad\xa2\""},
+        {"\"\\udbff\\udfff\"", "\"\xf4\x8f\xbf\xbf\""},
+    };
+    for (const auto& c : cases) {
+        UniValue escaped;
+        UniValue utf8;
+        BOOST_CHECK(escaped.read(c.first));
+        BOOST_CHECK(utf8.read(c.second));
+        BOOST_CHECK_EQUAL(escaped.get_str(), utf8.get_str());
+        BOOST_CHECK_EQUAL(escaped.get_str(), c.second.substr(1, c.second.size() - 2));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(rpc_ban)
 {
     BOOST_CHECK_NO_THROW(CallRPC(std::string("clearbanned")));
