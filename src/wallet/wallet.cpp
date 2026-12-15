@@ -1186,10 +1186,12 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
             wtx.MarkDirty();
             batch.WriteTx(wtx);
             NotifyTransactionChanged(this, wtx.GetHash(), CT_UPDATED);
-            // Iterate over all its outputs, and mark transactions in the wallet that spend them abandoned too
+            // Iterate over all its outputs, and mark every transaction in the wallet that spends one of them abandoned
+            // too. An output can have more than one spender in the wallet: a payment and its replacement, or a
+            // transaction that was abandoned and the one sent after it.
             for (const CTxOutput& output : wtx.GetOutputs()) {
-                auto iter = mapTxSpends.find(output.GetIndex());
-                if (iter != mapTxSpends.end()) {
+                const auto range = mapTxSpends.equal_range(output.GetIndex());
+                for (auto iter = range.first; iter != range.second; ++iter) {
                     if (!done.count(iter->second)) {
                         todo.insert(iter->second);
                     }
@@ -1284,10 +1286,11 @@ void CWallet::MarkConflicted(const uint256& hashBlock, int conflicting_height, c
             wtx.setConflicted();
             wtx.MarkDirty();
             batch.WriteTx(wtx);
-            // Iterate over all its outputs, and mark transactions in the wallet that spend them conflicted too
+            // Iterate over all its outputs, and mark every transaction in the wallet that spends one of them
+            // conflicted too, as for AbandonTransaction(): an output can have more than one spender in the wallet.
             for (const CTxOutput& output : wtx.GetOutputs()) {
-                auto iter = mapTxSpends.find(output.GetIndex());
-                if (iter != mapTxSpends.end()) {
+                const auto range = mapTxSpends.equal_range(output.GetIndex());
+                for (auto iter = range.first; iter != range.second; ++iter) {
                     if (!done.count(iter->second)) {
                         todo.insert(iter->second);
                     }
