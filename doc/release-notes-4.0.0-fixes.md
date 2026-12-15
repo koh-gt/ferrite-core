@@ -87,6 +87,20 @@ In these notes a transparent coin, input or address is one that is not in the MW
   at the block stays beside it, so that `listwallettransactions` and `txcount` show that spend twice, once as
   conflicted. Balances are not affected. Known issue, not changed in this release: in rare cases an MWEB coin
   of the wallet can be listed under a transaction that is never confirmed.
+* An MWEB coin hidden after a reorganisation (Ferrite fix, also in 3.3.0): where a block spent one of the
+  wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
+  the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
+  `getbalance`, `getbalances`, `listunspent`, `listaddressgroupings`, coin selection and the coin control of
+  ferrite-qt. Such a spend now counts only while a block holds it, or while the wallet has the transaction
+  that makes it, for example from its node's memory pool. So the coin is shown again, and can be spent, as
+  soon as the block is disconnected, unless that transaction returns to the memory pool. If a block holds the
+  spend again, the coin is spent again, and a payment that the wallet made from the coin in the meantime is
+  marked as conflicted; no coin is lost. A wallet that shares its seed with another should not pay from such
+  a coin until the other wallet's payment is settled. While no block spends the coin, the wallet's record of
+  the dropped spend stays with 0 confirmations in `gettransaction`, `listwallettransactions` and the
+  transaction list of ferrite-qt, which shows it as unconfirmed, or as abandoned after `abandontransaction`
+  with the record's ID. Version 3.3.0 counts such a record as a spend unless it is abandoned, so a wallet that
+  goes back to 3.3.0 can hide the coin again.
 * ferrite-qt, wallets without private keys (Ferrite fix): "Create Unsigned" could prepare a payment to an
   MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
   was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to

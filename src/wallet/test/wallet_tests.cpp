@@ -938,6 +938,40 @@ BOOST_AUTO_TEST_CASE(MWEBSpendInBlock)
     BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
 }
 
+// The record of a spend of an MWEB coin by a transaction that the wallet does not have counts as a spend only while
+// a block holds it. A transaction of the wallet that spends the coin counts while it is unconfirmed too.
+BOOST_AUTO_TEST_CASE(MWEBSpendRecordCountsInBlockOnly)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const test::Tx funding = test::Tx::CreatePegIn(10'000);
+    const mw::Hash spent_id = funding.GetOutputs().front().GetOutputID();
+    CMutableTransaction spend;
+    spend.mweb_tx = MWEB::Tx{test::TxBuilder()
+        .AddInput(funding.GetOutputs().front())
+        .AddOutput(9'000)
+        .AddPlainKernel(1'000)
+        .Build()
+        .GetTransaction()};
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+    const CWalletTx::Confirmation conflicted{CWalletTx::Status::CONFLICTED, 1, uint256S("01"), 0};
+
+    LOCK(wallet.cs_wallet);
+    wallet.SetLastBlockProcessed(1, uint256S("01"));
+    const auto record = [&](const CWalletTx::Confirmation& confirm) {
+        BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo(spent_id), confirm) != nullptr);
+    };
+    record(confirmed);
+    BOOST_CHECK(wallet.IsSpent(spent_id));
+    record(unconfirmed);
+    BOOST_CHECK(!wallet.IsSpent(spent_id));
+    record(conflicted);
+    BOOST_CHECK(!wallet.IsSpent(spent_id));
+
+    BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(std::move(spend)), boost::none, unconfirmed) != nullptr);
+    BOOST_CHECK(wallet.IsSpent(spent_id));
+}
+
 // An MWEB transaction that creates one coin (the first output of @p funding), and the entry that the wallet makes for
 // that coin when it finds the coin in a block without the transaction.
 static std::pair<CTransactionRef, MWEB::WalletTxInfo> MWEBTxAndCoinEntry(const test::Tx& funding = test::Tx::CreatePegIn(10'000))

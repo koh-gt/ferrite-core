@@ -576,6 +576,14 @@ bool CWallet::IsSpent(const OutputIndex& idx) const
         std::map<uint256, CWalletTx>::const_iterator mit = mapWallet.find(wtxid);
         if (mit != mapWallet.end()) {
             int depth = mit->second.GetDepthInMainChain();
+            // The record of a spend of an MWEB coin by a transaction that the wallet does not have (see
+            // RecordMWEBSpend()) counts only while a block of the chain holds the spend. After a reorganisation
+            // drops that block it is unconfirmed, and the coin is shown as unspent: if the spend comes back in
+            // a block, that block confirms the record again; if it comes back through the memory pool, the
+            // wallet learns the transaction, which spends one of its coins, and that transaction hides the coin.
+            if (mit->second.IsPartialMWEB() && depth <= 0) {
+                continue;
+            }
             if (depth > 0  || (depth == 0 && !mit->second.isAbandoned()))
                 return true; // Spent
         }
