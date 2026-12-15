@@ -196,12 +196,11 @@ signature scheme, and P2MR does not protect a spend while it waits for confirmat
   On mainnet, `contrib/devtools/p2mr_census.py` found `<number>` such unspent outputs at block `<height>`.
 * **Relay.** Until `p2mr` is active for the next block, spends of P2MR outputs are not relayed
   (`bad-txns-nonstandard-inputs`), as before; payments to P2MR outputs are. Once it is active, nodes relay and mine
-  valid spends through a leaf of version 0xc0 at depth 1 or more. They do not relay, though blocks may contain,
-  spends at depth zero (a tree whose only leaf is its root, whatever the leaf version), spends with an annex or with
-  an initial stack element of more than 80 bytes in a leaf of version 0xc0, spends through a leaf of another version
-  at any depth, and spends that run an `OP_SUCCESSx` opcode or use a public key of unknown type. Nodes that do not
-  require standard transactions (testnet) relay valid spends through a leaf of version 0xc0 before activation too,
-  and refuse invalid ones.
+  valid spends through a leaf of version 0xc0 at any depth, also of a tree whose only leaf is its root. They do not
+  relay, though blocks may contain, spends with an annex or with an initial stack element of more than 80 bytes in a
+  leaf of version 0xc0, spends through a leaf of another version at any depth, and spends that run an `OP_SUCCESSx`
+  opcode or use a public key of unknown type. Nodes that do not require standard transactions (testnet) relay valid
+  spends through a leaf of version 0xc0 before activation too, and refuse invalid ones.
 * **libbitcoinconsensus does not verify P2MR spends.** `bitcoinconsensus_verify_script` has no flag for the P2MR rules
   and treats a spend of a P2MR output as valid whatever its witness, as before.
 * **Older versions** show P2MR outputs as `witness_unknown`, do not relay or mine spends of them, and accept such
@@ -315,7 +314,7 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   help of `decodescript` lists the new type after `witness_v1_taproot`.
 * `testmempoolaccept`, `sendrawtransaction`: spends of P2MR outputs are refused with `bad-txns-nonstandard-inputs`
   until `p2mr` is active for the next block. Once it is, valid spends are accepted within the relay limits above;
-  spends at depth zero, with an annex or with an initial stack element of more than 80 bytes are refused with
+  spends with an annex or with an initial stack element of more than 80 bytes in a leaf of version 0xc0 are refused with
   `bad-witness-nonstandard`, another leaf version with `non-mandatory-script-verify-flag (Taproot version reserved for
   soft-fork upgrades)`, and invalid spends with `non-mandatory-script-verify-flag (<error>)` or
   `bad-witness-nonstandard`. Three script errors are new: "P2MR witness must contain a script and a control block",

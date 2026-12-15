@@ -125,7 +125,7 @@ class LockInDelayTest(BitcoinTestFramework):
 
         self.log.info("Pay to three P2MR outputs before signalling starts")
         node.generate(20)
-        # Two leaves at depth 1 (a spend at depth zero is never standard).
+        # Two leaves at depth 1.
         self.tree = tree = p2mr_construct([("true", CScript([OP_TRUE])), ("other", CScript([OP_TRUE, OP_TRUE]))])
         self.p2mr_address = program_to_witness(2, tree.merkle_root)
         # The wallet refuses to pay to P2MR outputs until the rules apply, so the transaction is built here.

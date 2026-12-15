@@ -259,8 +259,8 @@ and no release of Ferrite Core has the earlier rule.
 
 A spend through the only leaf of a tree shows that the tree has no other leaf, while a tree of two or more leaves
 keeps the leaves that are not used hidden. For this reason BIP 360 allows wallet and relay policy to discourage trees
-with a single leaf, without changing what is valid. Ferrite Core v4.0.0 does not relay spends at depth zero
-(`bad-witness-nonstandard`); they are valid in blocks.
+with a single leaf, without changing what is valid. Ferrite Core v4.0.0 relays spends at depth zero within the
+same limits as any other spend (see [Relay policy](#relay-policy)).
 
 ### Leaf versions other than 0xc0, and OP_SUCCESSx
 
@@ -277,11 +277,10 @@ are not consensus rules: a block may contain a spend that they refuse.
 - Paying to a P2MR output is standard, before and after activation.
 - Until the rules apply to the next block, every spend of a P2MR output is refused with
   `bad-txns-nonstandard-inputs`, as in earlier versions.
-- Once they apply, a valid spend is relayed unless:
-  - it is at depth zero, has an annex, or has an initial stack element of more than 80 bytes in a 0xc0 leaf:
-    `bad-witness-nonstandard`;
+- Once they apply, a valid spend is relayed, at every depth, unless:
+  - it has an annex, or an initial stack element of more than 80 bytes in a 0xc0 leaf: `bad-witness-nonstandard`;
   - its leaf version is not 0xc0: `non-mandatory-script-verify-flag (Taproot version reserved for soft-fork
-    upgrades)` (at depth zero `bad-witness-nonstandard` comes first);
+    upgrades)`;
   - its leaf, when it runs, meets an `OP_SUCCESSx` opcode or a public key of unknown type, which the relay rules of
     Taproot refuse: `non-mandatory-script-verify-flag (<error>)`;
   - the transaction breaks another relay rule, as any transaction can.
@@ -697,8 +696,8 @@ signature 1d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49
 signed 02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326003401d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49461558788c0931f6495456012e4a4e09556ce0494b620c214f1ba6858822206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
 ```
 
-The witness takes 103 bytes, 32 fewer than that of tree 1, because the control block has no Merkle path. This
-release does not relay spends at depth zero (see [Depth zero](#depth-zero)), but a block may contain this one:
+The witness takes 103 bytes, 32 fewer than that of tree 1, because the control block has no Merkle path. The
+mempool accepts this spend, and a block may contain it:
 
 ```
 $ SIGNED_C=02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326003401d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49461558788c0931f6495456012e4a4e09556ce0494b620c214f1ba6858822206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
@@ -706,8 +705,11 @@ $ ferrite-cli -regtest testmempoolaccept "[\"$SIGNED_C\"]"
 [
   {
     "txid": "ab99d47f98f569b3e8818ee7b179c9d40d990df5379f866e334936d237dd908b",
-    "allowed": false,
-    "reject-reason": "bad-witness-nonstandard"
+    "allowed": true,
+    "vsize": 121,
+    "fees": {
+      "base": 0.00100000
+    }
   }
 ]
 $ ferrite-cli -regtest generateblock rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqx86gzg "[\"$SIGNED_C\"]"

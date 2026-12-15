@@ -18,7 +18,8 @@ The test checks:
   is run like any other: a key and OP_CHECKSIG with its signature, also with an annex and after
   OP_CODESEPARATOR; other leaf versions at depth one and at depth zero, and spends with an
   annex; each one in a block on node 0 and in the mempool of each node, with the result the
-  policy of that node gives (node 0 does not relay spends at depth zero);
+  policy of that node gives (the same at every depth); a signed spend at depth zero is relayed
+  between node 0 and node 1 and mined from the mempool of node 0;
 - every way a spend can break the rules, refused in block proposals and through submitblock on
   node 0, and refused in the mempool of every node with its own reason; among them spends at
   depth zero whose leaf fails: without the signature, with a wrong one, and OP_RETURN;
@@ -417,23 +418,29 @@ class P2MRTest(BitcoinTestFramework):
             # Relayed where the rules apply and where standardness is not required; not standard elsewhere.
             assert_equal(self.mempool_results(tx), [None, None, not_standard])
         # At depth zero (a control block of one byte) the leaf is run as at any depth, so these spends carry the
-        # signature that their leaf checks, also when it follows OP_CODESEPARATOR. Node 0 does not relay spends at
-        # depth zero; the node that skips standardness accepts them.
+        # signature that their leaf checks, also when it follows OP_CODESEPARATOR. They are relayed like the others.
         depth_zero = [
             self.spend(self.key_root_utxos.pop(), lambda tx, spent: self.root_witness(self.key_root_tree, tx, spent)),
             self.spend(self.codesep_root_utxos.pop(), lambda tx, spent: self.root_witness(self.codesep_root_tree, tx, spent, codeseparator_pos=0)),
         ]
         assert_equal(len(self.key_root_tree.leaves["only"].control_block), 1)
         for tx in depth_zero:
-            assert_equal(self.mempool_results(tx), ["bad-witness-nonstandard", None, not_standard])
+            assert_equal(self.mempool_results(tx), [None, None, not_standard])
         # A block whose only spend with a witness is a P2MR spend that checks a signature.
         block = self.mine([spends[0]])
         assert_equal(len(block.vtx), 2)
-        # The node that skips standardness relays such a spend to the node with the rules.
+        # The node that skips standardness relays such a spend to the node with the rules, and the node with the
+        # rules relays the spends at depth zero to it.
         nonstandard.sendrawtransaction(ToHex(spends[1]))
+        for tx in depth_zero:
+            node.sendrawtransaction(ToHex(tx))
         self.wait_until(lambda: spends[1].hash in node.getrawmempool())
-        assert spends[1].hash not in default.getrawmempool()
-        self.mine([spends[1]] + depth_zero)
+        self.wait_until(lambda: all(tx.hash in nonstandard.getrawmempool() for tx in depth_zero))
+        assert not set([spends[1].hash] + [tx.hash for tx in depth_zero]) & set(default.getrawmempool())
+        # What the mempool of node 0 accepted makes a valid block, which every node takes.
+        block_hash = node.generate(1)[0]
+        assert_equal(sorted(node.getblock(block_hash)['tx'][1:]), sorted([spends[1].hash] + [tx.hash for tx in depth_zero]))
+        self.sync_blocks()
         for n in self.nodes:
             assert_equal(n.getrawmempool(), [])
 
@@ -443,9 +450,8 @@ class P2MRTest(BitcoinTestFramework):
             self.spend(self.root_other_utxos.pop(), [root_other.script, root_other.control_block]),
         ]
         assert_equal((len(other_leaf.control_block), len(root_other.control_block)), (33, 1))
-        assert_equal(self.mempool_results(other[0]), [reason(LEAF_VERSION_DISCOURAGED)] * 2 + [not_standard])
-        # At depth zero the witness check of node 0 refuses the spend before its script flags are applied.
-        assert_equal(self.mempool_results(other[1]), ["bad-witness-nonstandard", reason(LEAF_VERSION_DISCOURAGED), not_standard])
+        for tx in other:
+            assert_equal(self.mempool_results(tx), [reason(LEAF_VERSION_DISCOURAGED)] * 2 + [not_standard])
         self.mine(other)
 
         self.log.info("An annex is valid in blocks and not standard; the signature covers it, also at depth zero")
@@ -499,12 +505,12 @@ class P2MRTest(BitcoinTestFramework):
         cases = [
             # At depth zero the leaf is run: without the signature it checks, with a wrong one, with one that does
             # not cover the annex or that was made for another position of OP_CODESEPARATOR, and a leaf that fails.
-            (STACK_OPERATION, "bad-witness-nonstandard", self.key_root_utxos, [key_root.script, key_root.control_block]),
-            (SCHNORR_SIG, "bad-witness-nonstandard", self.key_root_utxos, wrong_root_signature),
+            (STACK_OPERATION, None, self.key_root_utxos, [key_root.script, key_root.control_block]),
+            (SCHNORR_SIG, None, self.key_root_utxos, wrong_root_signature),
             (SCHNORR_SIG, "bad-witness-nonstandard", self.key_root_utxos,
              lambda tx, spent: self.root_witness(self.key_root_tree, tx, spent, annex=b"\x50annex", sign_annex=False)),
-            (SCHNORR_SIG, "bad-witness-nonstandard", self.codesep_root_utxos, lambda tx, spent: self.root_witness(self.codesep_root_tree, tx, spent)),
-            (OP_RETURN_ERROR, "bad-witness-nonstandard", self.root_utxos, [root.script, root.control_block]),
+            (SCHNORR_SIG, None, self.codesep_root_utxos, lambda tx, spent: self.root_witness(self.codesep_root_tree, tx, spent)),
+            (OP_RETURN_ERROR, None, self.root_utxos, [root.script, root.control_block]),
             (EMPTY_WITNESS, None, self.tree_utxos, []),
             (WITNESS_SIZE, "bad-witness-nonstandard", self.tree_utxos, [true_leaf.script]),
             (WITNESS_SIZE, "bad-witness-nonstandard", self.tree_utxos, [true_leaf.script, b"\x50"]),
@@ -514,10 +520,10 @@ class P2MRTest(BitcoinTestFramework):
             (CONTROL_SIZE, None, self.tree_utxos, [true_leaf.script, deep]),
             (CONTROL_PARITY, None, self.tree_utxos, [true_leaf.script, cleared]),
             (CONTROL_PARITY, "bad-witness-nonstandard", self.tree_utxos, [true_leaf.script, cleared, b"\x50"]),
-            (CONTROL_PARITY, "bad-witness-nonstandard", self.root_utxos, [root.script, b"\xc0"]),
+            (CONTROL_PARITY, None, self.root_utxos, [root.script, b"\xc0"]),
             (MISMATCH, None, self.tree_utxos, [tree["key"].script, true_leaf.control_block]),
             (MISMATCH, None, self.tree_utxos, [true_leaf.script, true_leaf.control_block[:-1] + bytes([true_leaf.control_block[-1] ^ 1])]),
-            (MISMATCH, "bad-witness-nonstandard", self.root_utxos, [CScript([OP_TRUE]), root.control_block]),
+            (MISMATCH, None, self.root_utxos, [CScript([OP_TRUE]), root.control_block]),
             (SCHNORR_SIG, None, self.tree_utxos, wrong_signature),
             (EVAL_FALSE, None, self.tree_utxos, [tree["false"].script, tree["false"].control_block]),
             (CLEANSTACK, None, self.tree_utxos, [b"\x01", true_leaf.script, true_leaf.control_block]),

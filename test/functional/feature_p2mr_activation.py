@@ -326,9 +326,18 @@ class P2MRActivationTest(BitcoinTestFramework):
         assert 'p2mr' not in tmpl['vbavailable']
         assert_equal(tmpl['version'] & (1 << DEPLOYMENT_BIT), 0)
         for n in self.nodes:
-            assert_equal(n.testmempoolaccept([ToHex(valid_spend)])[0]['allowed'], True)
-            # Spends at depth zero are valid but not relayed.
-            assert_equal(n.testmempoolaccept([ToHex(valid_root_spend)])[0]['reject-reason'], 'bad-witness-nonstandard')
+            for tx in [valid_spend, valid_root_spend]:
+                assert_equal(n.testmempoolaccept([ToHex(tx)])[0]['allowed'], True)
+        # The spends of the tree whose only leaf is its root that break the rules are refused with their script
+        # error, and a spend of the tree whose only leaf has another leaf version is valid and not relayed.
+        root_control = self.single_leaf_tree.leaves["only"].control_block
+        root_late_spends = [(error, tx) for error, tx in late_spends if tx.wit.vtxinwit and tx.wit.vtxinwit[0].scriptWitness.stack[-1] == root_control]
+        assert_equal(len(root_late_spends), 3)
+        other_version_leaf = self.other_version_tree.leaves["only"]
+        other_version_spend = self.spend(self.other_version_utxos.pop(), lambda tx, spent: [other_version_leaf.script, other_version_leaf.control_block])
+        for n in self.nodes:
+            for error, tx in root_late_spends + [("Taproot version reserved for soft-fork upgrades", other_version_spend)]:
+                assert_equal(n.testmempoolaccept([ToHex(tx)])[0]['reject-reason'], "non-mandatory-script-verify-flag ({})".format(error))
         node.fundrawtransaction(node.createrawtransaction([], {p2mr_address: 1}))
 
         self.log.info("A block at the activation height that spends a P2MR output against the rules is refused")
