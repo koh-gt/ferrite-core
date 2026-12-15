@@ -7,16 +7,20 @@
 The wallet finds the entry that holds an MWEB coin through the origin of the coin's output: the first entry that
 listed it. removeprunedfunds left a removed entry as the origin of its MWEB outputs and kernels. A rescan then lists
 such a coin under a new entry, but the origin still named the removed one, and the next send of the coin stopped the
-node. The same happened without a rescan where two entries list one coin and the one that is the origin is removed.
-Now the removed entry's origins are erased and another entry that lists the output becomes its origin: the payment
-is made and confirmed, and the balance is the coin less the payment and the fee.
+node. Now the removed entry's origins are erased and another entry that lists the output becomes its origin: the
+payment is made and confirmed, and the balance is the coin less the payment and the fee.
+
+A wallet that found a coin in a block and then learned the transaction that created it listed the coin under two
+entries, and removing the one that was the origin had the same effect. The transaction now takes the place of the
+entry for the coin alone (see mweb_wallet_receipt_replaced.py): removeprunedfunds finds no such entry, and the
+payment is made.
 """
 
 from decimal import Decimal
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.fec_util import setup_mweb_chain
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 PAYMENT = Decimal('0.4')
 
@@ -78,7 +82,7 @@ class MWEBWalletRemovePrunedFundsTest(BitcoinTestFramework):
         assert_equal(wallet.getbalance(), change)
         self.check_payment(node, wallet)
 
-        self.log.info("A wallet lists a coin under two entries, and the one that is its origin is removed")
+        self.log.info("A wallet finds a coin in a block and then learns its transaction: one entry lists the coin")
         # The wallet's node sees the payment first in a block, and the wallet adds an entry for the coin alone. A
         # longer chain without that block follows, the sender sends the payment again, and the wallet now adds the
         # whole transaction, which is mined again.
@@ -105,7 +109,7 @@ class MWEBWalletRemovePrunedFundsTest(BitcoinTestFramework):
         self.sync_blocks()
         wallet_node.syncwithvalidationinterfacequeue()
         assert payment in [entry['txid'] for entry in wallet.listwallettransactions()]
-        wallet.removeprunedfunds(coin_entries[0])
+        assert_raises_rpc_error(-8, "Transaction does not exist in wallet.", wallet.removeprunedfunds, coin_entries[0])
         assert_equal(wallet.getbalance(), 1)
         self.check_payment(wallet_node, wallet)
 

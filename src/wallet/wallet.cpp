@@ -650,6 +650,78 @@ bool CWallet::EraseMWEBOrigins(const CWalletTx& wtx)
     return erased;
 }
 
+// A coin that the wallet finds in a block without the transaction that created it gets an entry of its own, under
+// the coin's output ID (a block holds an MWEB transaction only as part of its MWEB data). The wallet can learn that
+// transaction later, for example from its node's memory pool after a reorganisation. Once the transaction is
+// confirmed too, both entries list the coin as confirmed, and every balance, AvailableCoins() and coin selection
+// would count it twice. So the confirmed transaction takes the entry's place. Until then the entry stays: while it
+// is unconfirmed it counts in no balance and in no coin selection, as it is never in the memory pool, and while it
+// is confirmed it is the wallet's record that a block holds the coin. So another transaction that creates the same
+// output, which a memory pool can accept while a block holds the coin, does not take the entry's place while it is
+// unconfirmed. While the wallet runs, the entry stays the coin's origin (after a restart the transaction can be: the
+// origins are then added in the order of the wallet file), and the wallet notes the transaction beside it: the
+// transaction lists the coin too, so a spend of the coin marks it dirty as well (MarkSpentCoinDirty()).
+// Cost: one lookup in mapWallet for each MWEB output of the transaction.
+size_t CWallet::EraseMWEBReceiptsOf(WalletBatch& batch, const CWalletTx& wtx)
+{
+    AssertLockHeld(cs_wallet);
+    if (wtx.IsPartialMWEB()) {
+        return 0;
+    }
+    size_t erased = 0;
+    for (const mw::Hash& output_id : wtx.tx->mweb_tx.GetOutputIDs()) {
+        const auto it = mapWallet.find(uint256(output_id.vec()));
+        if (it == mapWallet.end()) {
+            continue;
+        }
+        const CWalletTx& receipt = it->second;
+        // The entry for a spend of the coin by a transaction that the wallet does not have can use the same hash.
+        if (!receipt.IsPartialMWEB() || !receipt.mweb_wtx_info->received_coin) {
+            continue;
+        }
+        if (!wtx.isConfirmed()) {
+            m_mweb_txs_beside_entries[output_id] = wtx.GetHash();
+            continue;
+        }
+        m_mweb_txs_beside_entries.erase(output_id);
+        const uint256 hash = it->first;
+        WalletLogPrintf("MWEB output %s: transaction %s replaces wallet entry %s\n", output_id.ToHex(), wtx.GetHash().ToString(), hash.ToString());
+        // An entry that stays in the file is erased again by a later load of the wallet at which the transaction is
+        // confirmed.
+        if (!batch.EraseTx(hash)) {
+            WalletLogPrintf("Could not erase wallet entry %s from the wallet file\n", hash.ToString());
+        }
+        // The entry has no inputs, so mapTxSpends does not name it.
+        wtxOrdered.erase(receipt.m_it_wtxOrdered);
+        EraseMWEBOrigins(receipt);
+        mapWallet.erase(it);
+        NotifyTransactionChanged(this, hash, CT_DELETED);
+        ++erased;
+    }
+    if (erased > 0) {
+        AddMWEBOrigins(wtx);
+    }
+    return erased;
+}
+
+// A wallet file that an earlier version wrote can hold both entries for one coin with the transaction confirmed (see
+// EraseMWEBReceiptsOf()). The wallet repairs it when it is loaded, before it takes any block.
+// Cost: one walk over the wallet's entries, and one lookup for each MWEB output of a transaction.
+void CWallet::EraseMWEBReceiptsOfAllTxs()
+{
+    AssertLockHeld(cs_wallet);
+    WalletBatch batch(*database);
+    size_t erased = 0;
+    // EraseMWEBReceiptsOf() erases only entries without a transaction, never the one that 'it' points to, and
+    // erasing another element of a std::map leaves 'it' valid.
+    for (auto it = mapWallet.begin(); it != mapWallet.end(); ++it) {
+        erased += EraseMWEBReceiptsOf(batch, it->second);
+    }
+    if (erased > 0) {
+        WalletLogPrintf("Replaced %u entries of MWEB coins by the transactions that created them\n", erased);
+    }
+}
+
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 {
     if (IsCrypted())
@@ -990,6 +1062,9 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const boost::optional<MWEB::
         if (!batch.WriteTx(wtx))
             return nullptr;
 
+    // After WriteTx(), so that the wallet file never lacks both entries of a coin.
+    EraseMWEBReceiptsOf(batch, wtx);
+
     // Break debit/credit balance caches:
     wtx.MarkDirty();
 
@@ -1139,13 +1214,38 @@ bool CWallet::TransactionCanBeAbandoned(const uint256& hashTx) const
     return wtx && !wtx->isAbandoned() && wtx->GetDepthInMainChain() == 0 && !wtx->InMempool();
 }
 
+// A spend of a coin changes the cached balances of the coin's origin (FindPrevTx()). Where the origin is the entry for
+// an MWEB coin that stays beside the unconfirmed wallet transaction that creates the coin (see EraseMWEBReceiptsOf()),
+// it changes that transaction's too: it lists the coin as well, and would go on counting a spent coin, or leave out a
+// coin whose spend was abandoned, until it is confirmed.
+// Cost: one lookup in mapWallet, and for such an entry one in m_mweb_txs_beside_entries. Where the wallet has noted
+// no such transaction and the entry is unconfirmed (its block is out of the chain), it marks every entry dirty: one
+// walk over the wallet's entries, only for a spend of such a coin.
+CWalletTx* CWallet::MarkSpentCoinDirty(const CTxInput& input)
+{
+    AssertLockHeld(cs_wallet);
+    CWalletTx* origin = FindPrevTx(input);
+    if (origin == nullptr) {
+        return nullptr;
+    }
+    origin->MarkDirty();
+    if (!origin->IsPartialMWEB() || !origin->mweb_wtx_info->received_coin) {
+        return origin;
+    }
+    const auto beside = m_mweb_txs_beside_entries.find(origin->mweb_wtx_info->received_coin->output_id);
+    const auto tx = beside == m_mweb_txs_beside_entries.end() ? mapWallet.end() : mapWallet.find(beside->second);
+    if (tx != mapWallet.end()) {
+        tx->second.MarkDirty();
+    } else if (!origin->isConfirmed()) {
+        MarkDirty();
+    }
+    return origin;
+}
+
 void CWallet::MarkInputsDirty(const CWalletTx& wtx)
 {
     for (const CTxInput& txin : wtx.GetInputs()) {
-        CWalletTx* prev = FindPrevTx(txin);
-        if (prev != nullptr) {
-            prev->MarkDirty();
-        }
+        MarkSpentCoinDirty(txin);
     }
 }
 
@@ -1447,11 +1547,11 @@ void CWallet::blockConnected(const CBlock& block, int height)
                     );
                 }
 
-                // The coin no longer counts in the balances of the entry that received it.
-                CWalletTx* prev = FindPrevTx(spent_id);
-                if (prev != nullptr) {
-                    prev->MarkDirty();
-                }
+                // The coin no longer counts in the balances of the entries that list it. Where the block also holds
+                // the transaction that the coin's entry stays beside, confirming that transaction (below) erases the
+                // entry and marks the transaction, so this call changes a balance only where another transaction
+                // created the same output. It is kept so that every spend of a coin marks every entry that lists it.
+                MarkSpentCoinDirty(spent_id);
             }
         }
 
@@ -2320,10 +2420,8 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                             RecordMWEBSpend(spent_id, block_hash, block_height, /* flush_on_close= */ false);
                         }
 
-                        CWalletTx* prev = FindPrevTx(spent_id);
-                        if (prev != nullptr) {
-                            prev->MarkDirty();
-                        }
+                        // As in blockConnected(): every spend of a coin marks every entry that lists it.
+                        MarkSpentCoinDirty(spent_id);
                     }
                 }
             }
@@ -2608,6 +2706,11 @@ bool CWallet::IsTrusted(const CWalletTx& wtx, std::set<uint256>& trusted_parents
     for (const CTxInput& input : wtx.tx->GetInputs())
     {
         // Transactions not sent by us: not trusted
+        // The parent of an MWEB coin can be the entry for the coin that stays beside the unconfirmed transaction that
+        // creates the coin (see EraseMWEBReceiptsOf()). While that entry is unconfirmed it is not trusted, so neither
+        // is a payment from the coin, and its change is not spent, until the transaction is confirmed: a short wait,
+        // on the side of caution. (A confirmed entry is trusted like any other parent, and after a restart the parent
+        // can be the transaction itself.)
         const CWalletTx* parent = FindPrevTx(input);
         if (parent == nullptr) return false;
         CTxOutput parentOut = parent->tx->GetOutput(input.GetIndex());
@@ -3327,7 +3430,7 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
 
     // Notify that old coins are spent
     for (const CTxInput& txin : tx->GetInputs()) {
-        CWalletTx* coin = FindPrevTx(txin);
+        const CWalletTx* coin = MarkSpentCoinDirty(txin);
         if (coin == nullptr) {
             // The wallet chose the coin, so it should find the entry that holds it. Should it not, the transaction
             // is in the wallet already, but the entry whose cached balance still counts the coin is unknown here:
@@ -3336,7 +3439,6 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
             MarkDirty();
             continue;
         }
-        coin->MarkDirty();
         NotifyTransactionChanged(this, coin->GetHash(), CT_UPDATED);
     }
 
@@ -3362,6 +3464,16 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
 
     fFirstRunRet = false;
     DBErrors nLoadWalletRet = WalletBatch(*database).LoadWallet(this);
+    // Also where some record did not load: the wallet is used all the same. WalletBatch::LoadWallet() rewrites
+    // nothing in such a file, so as not to make it worse. Nor does this repair: it erases only the record of an
+    // entry for a coin, and only where a confirmed transaction that the wallet loaded from the same file lists that
+    // coin; that transaction's record and the coin's own "mweb_coin" record stay. The repair needs the chain:
+    // without one, as in the wallet tool, LoadToWallet() keeps a transaction's stored "confirmed" status although
+    // its block may have left the chain, and the repair could erase an entry beside a transaction that is no longer
+    // confirmed.
+    if (HaveChain() && (nLoadWalletRet == DBErrors::LOAD_OK || nLoadWalletRet == DBErrors::NONCRITICAL_ERROR)) {
+        EraseMWEBReceiptsOfAllTxs();
+    }
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
         if (database->Rewrite("\x04pool"))

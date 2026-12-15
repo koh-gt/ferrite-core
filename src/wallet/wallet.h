@@ -809,6 +809,30 @@ private:
     void AddMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Erase the entries of mapOutputsMWEB and mapKernelsMWEB that name @p wtx. Returns whether one was erased. */
     bool EraseMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Erase the entries for the MWEB coins that @p wtx creates and that the wallet found in a block without it
+     * (MWEB::WalletTxInfo::received_coin), from memory and with @p batch from the wallet file; @p wtx becomes the
+     * origin of those coins. Only a confirmed @p wtx erases them; beside an unconfirmed one they stay, and
+     * m_mweb_txs_beside_entries notes it. Returns how many were erased.
+     */
+    size_t EraseMWEBReceiptsOf(WalletBatch& batch, const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * EraseMWEBReceiptsOf() for every transaction of the wallet, when it is loaded: repairs a file that an earlier
+     * version wrote, and notes the transactions that entries stay beside.
+     */
+    void EraseMWEBReceiptsOfAllTxs() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * For each MWEB coin whose entry stays beside an unconfirmed wallet transaction that creates the coin (see
+     * EraseMWEBReceiptsOf()), that transaction's hash. Memory only: loading the wallet notes them again.
+     * Memory: at most one element for each MWEB output of the wallet's transactions.
+     */
+    std::map<mw::Hash, uint256> m_mweb_txs_beside_entries GUARDED_BY(cs_wallet);
+    /**
+     * Mark dirty the entries whose cached balances count the coin that @p input spends: the coin's origin
+     * (FindPrevTx()) and, where that is an entry that stays beside a transaction, that transaction. Returns the
+     * origin, or nullptr where the wallet has none.
+     */
+    CWalletTx* MarkSpentCoinDirty(const CTxInput& input) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**
      * Add a transaction to the wallet, or update it.  pIndex and posInBlock should

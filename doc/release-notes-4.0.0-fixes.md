@@ -69,6 +69,24 @@ In these notes a transparent coin, input or address is one that is not in the MW
 * `removeprunedfunds` and MWEB coins (Ferrite fix): after `removeprunedfunds` removed a transaction that
   created an MWEB coin of the wallet, a later payment that spent that coin could stop the node. The payment
   is now made.
+* ferrite-qt and removed wallet entries (Ferrite fix, also in 3.3.0): where the wallet removed an entry that
+  the transaction list of ferrite-qt showed, as `removeprunedfunds` does, or as the wallet now does with its
+  entry for an MWEB coin (next item), ferrite-qt read the removed entry and could stop. It no longer reads it.
+* An MWEB coin counted twice (Ferrite fix, also in 3.3.0): a wallet that found one of its MWEB coins in a
+  block without the transaction that created it, and later learned that transaction, for example from its
+  node's memory pool after a reorganisation, counted the coin twice in `getbalance`, `getbalances`,
+  `listunspent` and `listaddressgroupings`, also after a rescan and a restart, and a payment could fail with
+  "MWEB change calculation failed". The transaction now takes the place of the wallet's entry for the coin:
+  `gettransaction` of that entry's ID answers error -5, and `listwallettransactions` and the wallet's
+  transaction count (`txcount` of `getwalletinfo`) show one entry fewer; `listtransactions` is unchanged.
+  The entry stays until the transaction is confirmed; until then the change of a payment from the coin can
+  count as `untrusted_pending` in `getbalances`. Loading a wallet repairs a wallet file that holds both with
+  the transaction confirmed. Not changed: `listtransactions` does not list a coin that the wallet knows
+  only from a block, without the transaction that created it (`listwallettransactions` does); and where the
+  transaction is a payment of another wallet with the same seed, the record of its spend that the wallet made
+  at the block stays beside it, so that `listwallettransactions` and `txcount` show that spend twice, once as
+  conflicted. Balances are not affected. Known issue, not changed in this release: in rare cases an MWEB coin
+  of the wallet can be listed under a transaction that is never confirmed.
 * ferrite-qt, wallets without private keys (Ferrite fix): "Create Unsigned" could prepare a payment to an
   MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
   was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to

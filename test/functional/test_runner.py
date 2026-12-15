@@ -278,6 +278,7 @@ BASE_SCRIPTS = [
     'mweb_wallet_removeprunedfunds.py',
     'mweb_wallet_rescan_conflict.py',
     'mweb_wallet_two_spends.py',
+    'mweb_wallet_receipt_replaced.py',
     'mweb_wallet_restore.py',
     'mweb_wallet_upgrade.py',
     'wallet_listwallettransactions.py',

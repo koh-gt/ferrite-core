@@ -21,6 +21,7 @@
 #include <validation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/test/wallet_test_fixture.h>
+#include <wallet/txrecord.h>
 
 #include <boost/test/unit_test.hpp>
 #include <univalue.h>
@@ -935,6 +936,310 @@ BOOST_AUTO_TEST_CASE(MWEBSpendInBlock)
     BOOST_REQUIRE(in_block != nullptr);
     BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {in_block->GetHash()}) == in_block);
     BOOST_CHECK(wallet.FindMWEBSpendInBlock(spent_id, {}) == spend_entry);
+}
+
+// An MWEB transaction that creates one coin (the first output of @p funding), and the entry that the wallet makes for
+// that coin when it finds the coin in a block without the transaction.
+static std::pair<CTransactionRef, MWEB::WalletTxInfo> MWEBTxAndCoinEntry(const test::Tx& funding = test::Tx::CreatePegIn(10'000))
+{
+    CMutableTransaction mtx;
+    mtx.mweb_tx = MWEB::Tx{funding.GetTransaction()};
+    mw::Coin coin;
+    coin.address_index = 0;
+    coin.amount = funding.GetOutputs().front().GetAmount();
+    coin.output_id = funding.GetOutputs().front().GetOutputID();
+    return {MakeTransactionRef(std::move(mtx)), MWEB::WalletTxInfo(coin)};
+}
+
+static bool HasTxRecord(CWallet& wallet, const uint256& hash)
+{
+    return wallet.GetDatabase().MakeBatch()->Exists(std::make_pair(std::string("tx"), hash));
+}
+
+// The transaction that creates a coin, once it is confirmed, takes the place of the entry for the coin, in memory
+// and in the wallet file, and becomes the coin's origin. An entry for a spend of the coin under the coin's output ID
+// stays.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryReplacedByTx)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const mw::Hash output_id = *tx_and_entry.first->mweb_tx.GetOutputIDs().begin();
+    const uint256 entry_hash = tx_and_entry.second.GetHash();
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+    const CWalletTx::Confirmation confirmed_elsewhere{CWalletTx::Status::CONFIRMED, 2, uint256S("02"), 0};
+
+    LOCK(wallet.cs_wallet);
+    BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed) != nullptr);
+    BOOST_REQUIRE(HasTxRecord(wallet, entry_hash));
+    const CWalletTx* tx = wallet.AddToWallet(tx_and_entry.first, boost::none, confirmed);
+    BOOST_REQUIRE(tx != nullptr);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 0U);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.size(), 1U);
+    // listtransactions and ComputeTimeSmart() walk wtxOrdered: it must not keep the erased entry.
+    BOOST_CHECK_EQUAL(wallet.wtxOrdered.size(), 1U);
+    BOOST_CHECK(!HasTxRecord(wallet, entry_hash));
+    BOOST_CHECK(wallet.FindWalletTx(output_id) == tx);
+
+    const CWalletTx* spend_entry = wallet.AddToWallet(MakeTransactionRef(), MWEB::WalletTxInfo(output_id), unconfirmed);
+    BOOST_REQUIRE(spend_entry != nullptr);
+    BOOST_REQUIRE(spend_entry->GetHash() == entry_hash);
+    BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, confirmed_elsewhere) == tx);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 1U);
+    BOOST_CHECK(HasTxRecord(wallet, entry_hash));
+}
+
+// The entry for a coin stays while the transaction that creates the coin is not confirmed, whether a block holds the
+// coin (the entry is confirmed) or that block was disconnected (it is not), and it stays the coin's origin. It is
+// replaced once the transaction is confirmed.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptUntilTxConfirmed)
+{
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const mw::Hash output_id = *tx_and_entry.first->mweb_tx.GetOutputIDs().begin();
+    const uint256 entry_hash = tx_and_entry.second.GetHash();
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+
+    for (const auto& entry_confirm : {confirmed, unconfirmed}) {
+        CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+        LOCK(wallet.cs_wallet);
+        const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, entry_confirm);
+        BOOST_REQUIRE(entry != nullptr);
+        BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed) != nullptr);
+        BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 1U);
+        BOOST_CHECK(HasTxRecord(wallet, entry_hash));
+        BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+
+        const CWalletTx* tx = wallet.AddToWallet(tx_and_entry.first, boost::none, confirmed);
+        BOOST_REQUIRE(tx != nullptr);
+        BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 0U);
+        BOOST_CHECK(!HasTxRecord(wallet, entry_hash));
+        BOOST_CHECK(wallet.FindWalletTx(output_id) == tx);
+    }
+}
+
+// Another transaction that creates the same output as a coin, which a memory pool can accept while a block holds the
+// coin, does not take the place of the coin's entry while the coin's block is disconnected, nor when the block is back
+// and that transaction is conflicted: the entry stays the coin's origin.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryKeptBesideOtherTx)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const mw::Hash output_id = *tx_and_entry.first->mweb_tx.GetOutputIDs().begin();
+    const uint256 entry_hash = tx_and_entry.second.GetHash();
+    // The coin's output with the kernel of another transaction.
+    const test::Tx other_pegin = test::Tx::CreatePegIn(10'000);
+    CMutableTransaction other;
+    other.mweb_tx = MWEB::Tx{mw::Transaction::Create(other_pegin.GetTransaction()->GetKernelOffset(),
+        other_pegin.GetTransaction()->GetStealthOffset(), {}, tx_and_entry.first->mweb_tx.m_transaction->GetOutputs(),
+        other_pegin.GetKernels())};
+    const CTransactionRef other_tx = MakeTransactionRef(std::move(other));
+    BOOST_REQUIRE(other_tx->GetHash() != tx_and_entry.first->GetHash());
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+    const CWalletTx::Confirmation conflicted{CWalletTx::Status::CONFLICTED, 2, uint256S("02"), 0};
+
+    LOCK(wallet.cs_wallet);
+    const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed);
+    BOOST_REQUIRE(entry != nullptr);
+    BOOST_REQUIRE(wallet.AddToWallet(other_tx, boost::none, unconfirmed) != nullptr);
+    BOOST_CHECK(HasTxRecord(wallet, entry_hash));
+    BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+
+    BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, confirmed) == entry);
+    BOOST_REQUIRE(wallet.AddToWallet(other_tx, boost::none, conflicted) != nullptr);
+    BOOST_CHECK(HasTxRecord(wallet, entry_hash));
+    BOOST_CHECK(wallet.FindWalletTx(output_id) == entry);
+}
+
+// removeprunedfunds of a coin's entry that stays beside the unconfirmed transaction that creates the coin makes that
+// transaction the coin's origin.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryRemovedBesideTx)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const mw::Hash output_id = *tx_and_entry.first->mweb_tx.GetOutputIDs().begin();
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+
+    LOCK(wallet.cs_wallet);
+    const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, confirmed);
+    BOOST_REQUIRE(entry != nullptr);
+    const CWalletTx* tx = wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed);
+    BOOST_REQUIRE(tx != nullptr);
+    BOOST_REQUIRE(wallet.FindWalletTx(output_id) == entry);
+    std::vector<uint256> remove{tx_and_entry.second.GetHash()};
+    std::vector<uint256> removed;
+    BOOST_REQUIRE(wallet.ZapSelectTx(remove, removed) == DBErrors::LOAD_OK);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.size(), 1U);
+    BOOST_CHECK(wallet.FindWalletTx(output_id) == tx);
+}
+
+// A payment of 9'000, with a fee of 1'000, from the first coin of @p funding.
+static CTransactionRef MWEBPaymentFrom(const test::Tx& funding)
+{
+    CMutableTransaction payment;
+    payment.mweb_tx = MWEB::Tx{test::TxBuilder()
+        .AddInput(funding.GetOutputs().front())
+        .AddOutput(9'000)
+        .AddPlainKernel(1'000)
+        .Build()
+        .GetTransaction()};
+    return MakeTransactionRef(std::move(payment));
+}
+
+// The entry for a coin that stays beside the unconfirmed transaction that creates the coin is the coin's origin, and
+// that transaction counts the coin in its balance too. A payment from the coin takes the coin out of the balance at
+// once, and abandoning the payment brings it back. The wallet finds that transaction without a walk over its entries;
+// where it does not know the transaction (here: loaded without the walk that loading a wallet makes), it marks every
+// entry dirty. A payment from a coin whose entry is confirmed and stands beside no transaction marks no other entry.
+BOOST_AUTO_TEST_CASE(MWEBCoinSpentBesideTx)
+{
+    const test::Tx funding = test::Tx::CreatePegIn(10'000);
+    const auto tx_and_entry = MWEBTxAndCoinEntry(funding);
+    const mw::Coin& coin = *tx_and_entry.second.received_coin;
+    const CTransactionRef payment = MWEBPaymentFrom(funding);
+    // Another coin of the wallet, confirmed: its cached balance shows whether every entry was marked dirty.
+    const test::Tx other_funding = test::Tx::CreatePegIn(10'000);
+    const auto other_tx_and_entry = MWEBTxAndCoinEntry(other_funding);
+    const mw::Coin& other_coin = *other_tx_and_entry.second.received_coin;
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 0, genesis_hash, 0};
+
+    for (const bool tx_known : {true, false}) {
+        CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+        LOCK(wallet.cs_wallet);
+        wallet.SetLastBlockProcessed(0, genesis_hash);
+        wallet.GetMWWallet()->LoadToWallet(coin);
+        wallet.GetMWWallet()->LoadToWallet(other_coin);
+        const CWalletTx* other = wallet.AddToWallet(MakeTransactionRef(), other_tx_and_entry.second, confirmed);
+        BOOST_REQUIRE(other != nullptr);
+        BOOST_REQUIRE(wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed) != nullptr);
+        if (tx_known) {
+            BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, unconfirmed) != nullptr);
+        } else {
+            BOOST_REQUIRE(wallet.LoadToWallet(tx_and_entry.first->GetHash(), [&](CWalletTx& wtx, bool) {
+                wtx.SetTx(tx_and_entry.first);
+                return true;
+            }));
+        }
+        const CWalletTx& tx = wallet.mapWallet.at(tx_and_entry.first->GetHash());
+        BOOST_REQUIRE(wallet.FindWalletTx(coin.output_id) != &tx);
+        // As after the transaction came back through the memory pool: the balance counts the coin through it.
+        tx.fInMempool = true;
+        const auto balance = [&] {
+            const CWallet::Balance balance = wallet.GetBalance();
+            return balance.m_mine_trusted + balance.m_mine_untrusted_pending;
+        };
+        BOOST_REQUIRE_EQUAL(balance(), other_coin.amount + coin.amount);
+        BOOST_REQUIRE(!other->m_is_cache_empty);
+
+        wallet.CommitTransaction(payment, {}, {});
+        BOOST_CHECK_EQUAL(other->m_is_cache_empty, !tx_known);
+        BOOST_CHECK_EQUAL(balance(), other_coin.amount);
+        BOOST_REQUIRE(wallet.AbandonTransaction(payment->GetHash()));
+        BOOST_CHECK_EQUAL(balance(), other_coin.amount + coin.amount);
+
+        wallet.CommitTransaction(MWEBPaymentFrom(other_funding), {}, {});
+        BOOST_CHECK(!tx.m_is_cache_empty);
+        BOOST_CHECK_EQUAL(balance(), coin.amount);
+    }
+}
+
+// The transaction list of the GUI holds a record of each entry that it lists until it handles the notification that
+// the wallet erased the entry, which is queued. Such a record keeps the entry's ID and time, and no longer reads the
+// entry: it gives the ID and time of the entry that it was made for whatever the memory of that entry holds later,
+// and a record whose entry the wallet erased finds no entry to read.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryErasedWhileListed)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const uint256 entry_hash = tx_and_entry.second.GetHash();
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    const CWalletTx::Confirmation unconfirmed;
+    const CWalletTx::Confirmation confirmed{CWalletTx::Status::CONFIRMED, 0, genesis_hash, 0};
+
+    LOCK(wallet.cs_wallet);
+    // An entry of the test's own, whose memory then holds another entry, as the memory of an erased entry can.
+    CWalletTx held(&wallet, MakeTransactionRef(), tx_and_entry.second);
+    held.nTimeReceived = 1;
+    const WalletTxRecord held_record(&wallet, &held);
+    held.mweb_wtx_info = MWEBTxAndCoinEntry().second;
+    held.nTimeReceived = 2;
+    BOOST_REQUIRE(held.GetHash() != entry_hash);
+    BOOST_CHECK(held_record.GetTxHash() == entry_hash);
+    BOOST_CHECK_EQUAL(held_record.GetTxTime(), 1);
+
+    wallet.SetLastBlockProcessed(0, genesis_hash);
+    const CWalletTx* entry = wallet.AddToWallet(MakeTransactionRef(), tx_and_entry.second, unconfirmed);
+    BOOST_REQUIRE(entry != nullptr);
+    WalletTxRecord record(&wallet, entry);
+    BOOST_REQUIRE(!record.GetTxString().empty());
+    BOOST_REQUIRE(wallet.AddToWallet(tx_and_entry.first, boost::none, confirmed) != nullptr);
+    BOOST_REQUIRE_EQUAL(wallet.mapWallet.count(entry_hash), 0U);
+    BOOST_CHECK(!record.UpdateStatusIfNeeded(genesis_hash));
+    BOOST_CHECK(record.GetTxString().empty());
+}
+
+// A wallet file that holds both the entry for a coin and the confirmed transaction that creates it, as earlier
+// versions wrote it, keeps the transaction only once the wallet is loaded, also where another record does not load.
+// Where the transaction's block is no longer in the chain, the transaction is unconfirmed once loaded, and the entry
+// stays. Without a chain, as in the wallet tool, the file and the entries stay as they are.
+BOOST_AUTO_TEST_CASE(MWEBCoinEntryRepairedOnLoad)
+{
+    const auto tx_and_entry = MWEBTxAndCoinEntry();
+    const uint256 entry_hash = tx_and_entry.second.GetHash();
+    const uint256 tx_hash = tx_and_entry.first->GetHash();
+    const uint256 genesis_hash = WITH_LOCK(::cs_main, return ::ChainActive().Genesis()->GetBlockHash());
+    const CWalletTx::Confirmation in_chain{CWalletTx::Status::CONFIRMED, 0, genesis_hash, 0};
+    const CWalletTx::Confirmation out_of_chain{CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+    const auto write_both = [&](CWallet& wallet, const CWalletTx::Confirmation& tx_confirm, bool with_bad_record) {
+        CWalletTx entry(&wallet, MakeTransactionRef(), tx_and_entry.second);
+        entry.nOrderPos = 0;
+        CWalletTx tx(&wallet, tx_and_entry.first);
+        tx.m_confirm = tx_confirm;
+        tx.nOrderPos = 1;
+        BOOST_REQUIRE(WalletBatch(wallet.GetDatabase()).WriteTx(entry));
+        BOOST_REQUIRE(WalletBatch(wallet.GetDatabase()).WriteTx(tx));
+        if (with_bad_record) {
+            // A spend entry with a hash of its own under another key is refused (see MWEBSpendRecordUnderOtherKey).
+            CWalletTx spend(&wallet, MakeTransactionRef(), MWEB::WalletTxInfo::SpendWithOwnHash(mw::Hash{std::vector<uint8_t>(32, 0x5a)}));
+            spend.nOrderPos = 2;
+            BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Write(std::make_pair(std::string("mweb_spend"), uint256::ONE), spend));
+        }
+    };
+    bool first_run;
+
+    for (const bool with_bad_record : {false, true}) {
+        CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+        write_both(wallet, in_chain, with_bad_record);
+        BOOST_CHECK(wallet.LoadWallet(first_run) == (with_bad_record ? DBErrors::NONCRITICAL_ERROR : DBErrors::LOAD_OK));
+        LOCK(wallet.cs_wallet);
+        BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 0U);
+        BOOST_CHECK_EQUAL(wallet.mapWallet.count(tx_hash), 1U);
+        BOOST_CHECK_EQUAL(wallet.wtxOrdered.size(), 1U);
+        BOOST_CHECK(!HasTxRecord(wallet, entry_hash));
+        BOOST_CHECK(HasTxRecord(wallet, tx_hash));
+    }
+
+    {
+        CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+        write_both(wallet, out_of_chain, false);
+        BOOST_CHECK(wallet.LoadWallet(first_run) == DBErrors::LOAD_OK);
+        LOCK(wallet.cs_wallet);
+        BOOST_REQUIRE_EQUAL(wallet.mapWallet.count(tx_hash), 1U);
+        BOOST_CHECK(!wallet.mapWallet.at(tx_hash).isConfirmed());
+        BOOST_CHECK_EQUAL(wallet.mapWallet.count(entry_hash), 1U);
+        BOOST_CHECK(HasTxRecord(wallet, entry_hash));
+    }
+
+    CWallet tool_wallet(nullptr, "", CreateMockWalletDatabase());
+    write_both(tool_wallet, in_chain, false);
+    BOOST_CHECK(tool_wallet.LoadWallet(first_run) == DBErrors::LOAD_OK);
+    LOCK(tool_wallet.cs_wallet);
+    BOOST_CHECK_EQUAL(tool_wallet.mapWallet.count(entry_hash), 1U);
+    BOOST_CHECK(HasTxRecord(tool_wallet, entry_hash));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
