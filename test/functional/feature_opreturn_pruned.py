@@ -14,7 +14,11 @@ switched on: it reads the blocks the node still has, and every height whose
 block is gone is a gap with the reason "pruned" (a line in the log counts
 them). Restarted with -reindex and the same limit, node 0 writes nothing below its
 floor and nothing again above it, its files stay within the limit, and it does
-not trim.
+not trim. Node 2 prunes by hand with the index on from the start, so that the
+index records the blocks before the node deletes them: for a deleted block,
+getblockopreturns still gives its outputs and the proof that gettxoutproof
+makes on node 0, which verifytxoutproof accepts, and gettxopreturns its
+transaction.
 
 The outputs are random bytes, so that the index's files do not compress. A
 node prunes only a chain of at least 1,000 blocks on regtest, and keeps the
@@ -43,12 +47,20 @@ OUTPUT_BYTES = 100000
 
 class OpReturnPrunedTest(BitcoinTestFramework):
     def set_test_params(self):
-        self.num_nodes = 2
+        self.num_nodes = 3
         self.setup_clean_chain = True
         self.extra_args = [
             ['-opreturnindex=1', '-opreturnmaxsize={}'.format(LIMIT_MIB), '-vbparams=mweb:-2:0'],
             ['-opreturnindex=0', '-prune=1', '-vbparams=mweb:-2:0'],
+            ['-opreturnindex=1', '-prune=1', '-vbparams=mweb:-2:0'],
         ]
+
+    def setup_network(self):
+        # A node that prunes serves only its newest blocks, so both take the chain from node 0, not from each other.
+        self.setup_nodes()
+        self.connect_nodes(1, 0)
+        self.connect_nodes(2, 0)
+        self.sync_all()
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -93,7 +105,7 @@ class OpReturnPrunedTest(BitcoinTestFramework):
             node.generateblock(output=address, transactions=[signed])
 
     def run_test(self):
-        node, pruned = self.nodes
+        node, pruned, recorder = self.nodes
         node.generate(110)
         self.log.info("Node 0 mines more OP_RETURN outputs than its index's size limit")
         self.mine_large_blocks(LARGE_BLOCKS)
@@ -160,7 +172,23 @@ class OpReturnPrunedTest(BitcoinTestFramework):
         # The default limit of a node that prunes by hand is 1 GiB, which these blocks do not reach.
         assert TRIM_LINE.search(self.debug_log(1)) is None
 
-        for i in range(2):
+        self.log.info("Node 2 recorded the blocks before it deleted them: it still answers for them, with the proof")
+        self.sync_blocks([node, recorder], timeout=600)
+        self.wait_until(lambda: recorder.getopreturninfo()['synced'], timeout=300)
+        recorder.pruneblockchain(tip)
+        height = start + 1
+        assert recorder.getblockchaininfo()['pruneheight'] > height
+        blockhash = recorder.getblockhash(height)
+        answer = recorder.getblockopreturns(blockhash, 2)
+        assert_equal([answer['recorded'], answer['opreturns']], [True, OUTPUTS_PER_BLOCK])
+        txid = answer['rows'][0]['txid']
+        assert_equal(answer['proof'], node.gettxoutproof([txid], blockhash))
+        assert_equal(recorder.verifytxoutproof(answer['proof']), [txid])
+        found = recorder.gettxopreturns(txid, 2)
+        assert_equal([found['blockhash'], found['opreturns']], [blockhash, OUTPUTS_PER_BLOCK])
+        assert_equal(recorder.decoderawtransaction(found['hex'])['txid'], txid)
+
+        for i in range(3):
             assert 'OP_RETURN index: state FAILED' not in self.debug_log(i)
 
 

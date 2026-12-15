@@ -8,6 +8,7 @@
 
 #include <chain.h>
 #include <core_io.h>
+#include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
 #include <key_io.h>
 #include <merkleblock.h>
@@ -26,6 +27,7 @@
 #include <streams.h>
 #include <sync.h>
 #include <tinyformat.h>
+#include <txmempool.h>
 #include <univalue.h>
 #include <util/strencodings.h>
 #include <validation.h>
@@ -33,7 +35,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -314,6 +318,33 @@ const FailureText& Describe(Failure failure)
         static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, "Block is not in the active chain"};
         return text;
     }
+    case Failure::TXID: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "txid must be 64 hex digits"};
+        return text;
+    }
+    case Failure::TX_NOT_FOUND: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY,
+                                      strprintf("No such transaction with OP_RETURN outputs in %s or the mempool", RECORD_NOUN)};
+        return text;
+    }
+    case Failure::TX_NOT_FOUND_YET: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, strprintf("No such transaction with OP_RETURN outputs "
+            "in %s or the mempool; %s has not read every block yet, see getopreturninfo", RECORD_NOUN, RECORD_NOUN)};
+        return text;
+    }
+    case Failure::SLOW_CALLS: {
+        static const FailureText text{RPC_MISC_ERROR, "Too many slow OP_RETURN calls are running, try again"};
+        return text;
+    }
+    case Failure::MEMPOOL_TIMEOUT: {
+        static const FailureText text{RPC_MISC_ERROR, "Timed out reading the transaction from the mempool, try again"};
+        return text;
+    }
+    case Failure::TX_DAMAGED: {
+        static const FailureText text{RPC_INTERNAL_ERROR, strprintf("Transaction does not hash to its txid. This error is "
+            "unexpected and indicates that %s is damaged.", RECORD_NOUN)};
+        return text;
+    }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -366,6 +397,7 @@ HeightBounds ParseHeights(const UniValue& from, const UniValue& to)
 uint256 ParseHash(const UniValue& value, Failure failure)
 {
     uint256 hash;
+    // A txid is written as a block hash is: the same digits in the same byte order.
     if (!value.isStr() || !DecodeBlockHash(value.get_str(), hash)) Throw(failure);
     return hash;
 }
@@ -511,15 +543,24 @@ UniValue FlagsToUniv(uint16_t flags)
     return names;
 }
 
+namespace {
+//! Adds "address" to an object for a script that has one, as the tree's other calls find addresses: none for a script
+//! of MWEB (a peg-in or the HogEx output), of several keys, or that is not standard. The node encodes the address
+//! itself, so it holds only base58 or bech32 characters.
+void PushAddress(UniValue& object, const CScript& script)
+{
+    CTxDestination destination;
+    if (ExtractDestination(script, destination)) object.pushKV("address", EncodeDestination(destination));
+}
+} // namespace
+
 UniValue PaidByToUniv(const TxBrief& tx)
 {
     UniValue paid_by(UniValue::VOBJ);
     switch (tx.paid_by_kind) {
     case PaidByKind::SCRIPT: {
         paid_by.pushKV("type", "script");
-        // The node encodes the address itself, so it holds only base58 or bech32 characters.
-        CTxDestination destination;
-        if (ExtractDestination(tx.paid_by, destination)) paid_by.pushKV("address", EncodeDestination(destination));
+        PushAddress(paid_by, tx.paid_by);
         paid_by.pushKV("script", HexStr(tx.paid_by));
         return paid_by;
     }
@@ -1093,19 +1134,17 @@ std::string BudgetHelp()
                      "2 its data once more. Its first output is returned whatever its size.", MAX_ANSWER_BYTES);
 }
 
-//! The fields of a row in the help of the calls that list rows of blocks; `pending` says what "pending" means there.
-std::vector<RPCResult> RowResults(const std::string& pending)
+//! Appends `more` to `results`.
+void Append(std::vector<RPCResult>& results, const std::vector<RPCResult>& more)
+{
+    for (const RPCResult& result : more) results.push_back(result);
+}
+
+//! The facts of an output in the help: those of a row of a block, and of an output of gettxopreturns.
+std::vector<RPCResult> OutputResults()
 {
     return {
-        {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
-        {RPCResult::Type::NUM, "vout", "The output number"},
-        {RPCResult::Type::NUM, "height", "The height of the block"},
-        {RPCResult::Type::STR_HEX, "blockhash", "The hash of the block"},
-        {RPCResult::Type::NUM_TIME, "blocktime", "The block time expressed in " + UNIX_EPOCH_TIME +
-            ", as the miner set it"},
-        {RPCResult::Type::NUM, "blockindex", "The index of the transaction in the block"},
-        {RPCResult::Type::STR_AMOUNT, "value", "The amount this output burns in " + CURRENCY_UNIT +
-            " (normally 0)"},
+        {RPCResult::Type::STR_AMOUNT, "value", "The amount this output burns in " + CURRENCY_UNIT + " (normally 0)"},
         {RPCResult::Type::NUM, "script_size", "The size of the output script in bytes"},
         {RPCResult::Type::NUM, "data_size", "The size of the data in bytes"},
         {RPCResult::Type::ARR, "flags", "Facts about the script, any of: \"push_only\", "
@@ -1114,6 +1153,25 @@ std::vector<RPCResult> RowResults(const std::string& pending)
             {
                 {RPCResult::Type::STR, "", "A flag"},
             }},
+    };
+}
+
+//! The data and the script of an output in the help, at verbosity 1 and 2.
+std::vector<RPCResult> ScriptResults()
+{
+    return {
+        {RPCResult::Type::STR_HEX, "data", /* optional */ true, "(verbosity 1 and 2) The data: the bytes "
+            "of every data push after OP_RETURN, joined; for a script that is not push-only, every byte "
+            "after OP_RETURN"},
+        {RPCResult::Type::STR_HEX, "script", /* optional */ true, "(verbosity 2) The whole output script"},
+    };
+}
+
+//! The facts of a transaction in the help, and what paid for it; `pending` and `unavailable` say what these two
+//! kinds of payer mean in the call.
+std::vector<RPCResult> TxResults(const std::string& pending, const std::string& unavailable)
+{
+    return {
         {RPCResult::Type::NUM, "inputs", "The number of inputs of the transaction"},
         {RPCResult::Type::NUM, "outputs", "The number of outputs of the transaction"},
         {RPCResult::Type::NUM, "opreturns", "The number of OP_RETURN outputs of the transaction"},
@@ -1126,17 +1184,34 @@ std::vector<RPCResult> RowResults(const std::string& pending)
             {
                 {RPCResult::Type::STR, "type", "\"script\", \"coinbase\" (new coins), \"hogex\" (the "
                     "transaction is the block's MWEB integrating transaction), \"pending\" (" + pending + ") or "
-                    "\"unavailable\" (the block's undo data was pruned or could not be read)"},
+                    "\"unavailable\" (" + unavailable + ")"},
                 {RPCResult::Type::STR, "address", /* optional */ true, "The address of that script, "
                     "when it has one"},
                 {RPCResult::Type::STR_HEX, "script", /* optional */ true, "The script of the spent coin "
                     "(type \"script\" only)"},
             }},
-        {RPCResult::Type::STR_HEX, "data", /* optional */ true, "(verbosity 1 and 2) The data: the bytes "
-            "of every data push after OP_RETURN, joined; for a script that is not push-only, every byte "
-            "after OP_RETURN"},
-        {RPCResult::Type::STR_HEX, "script", /* optional */ true, "(verbosity 2) The whole output script"},
     };
+}
+
+//! Why the payer of a confirmed transaction is "unavailable".
+const std::string UNAVAILABLE_CONFIRMED{"the block's undo data was pruned or could not be read"};
+
+//! The fields of a row in the help of the calls that list rows of blocks; `pending` says what "pending" means there.
+std::vector<RPCResult> RowResults(const std::string& pending)
+{
+    std::vector<RPCResult> results{
+        {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+        {RPCResult::Type::NUM, "vout", "The output number"},
+        {RPCResult::Type::NUM, "height", "The height of the block"},
+        {RPCResult::Type::STR_HEX, "blockhash", "The hash of the block"},
+        {RPCResult::Type::NUM_TIME, "blocktime", "The block time expressed in " + UNIX_EPOCH_TIME +
+            ", as the miner set it"},
+        {RPCResult::Type::NUM, "blockindex", "The index of the transaction in the block"},
+    };
+    Append(results, OutputResults());
+    Append(results, TxResults(pending, UNAVAILABLE_CONFIRMED));
+    Append(results, ScriptResults());
+    return results;
 }
 
 std::string ListDescription()
@@ -1174,7 +1249,8 @@ RPCHelpMan listopreturns()
                 "desc). Empty to start at from_height (order asc) or at to_height (order desc)."},
             {"count", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_COUNT), strprintf("The largest number of "
                 "outputs to return, from 1 to %d. ", MAX_COUNT) + BudgetHelp()},
-            {"from_height", RPCArg::Type::NUM, /* default */ "0", "The lowest block height to include."},
+            {"from_height", RPCArg::Type::NUM, /* default */ "0", "The lowest block height to include, from 0 to "
+                "2147483647."},
             {"to_height", RPCArg::Type::NUM, /* default */ strprintf("the tip of %s", noun), "The highest block height to "
                 "include, from 0 to 2147483647 and not below from_height; a height above the tip counts as the tip."},
             {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
@@ -1437,6 +1513,406 @@ RPCHelpMan getblockopreturns()
     };
 }
 
+//! The arguments of gettxopreturns, checked in the order of their positions.
+struct TxArgs {
+    uint256 txid;
+    int verbosity{DEFAULT_VERBOSITY};
+};
+
+TxArgs ParseTxArgs(const UniValue& params)
+{
+    TxArgs args;
+    args.txid = ParseHash(params[0], Failure::TXID);
+    args.verbosity = ParseVerbosity(params[1]);
+    return args;
+}
+
+//! The bytes of the spent coins' scripts longer than SPENT_SCRIPT_INLINE_SIZE that a read of a transaction may take
+//! in all: at verbosity 2, which lists the coins, MAX_ANSWER_BYTES; below, enough for the first input's coin, which
+//! pays (a coin with a longer script than MAX_SCRIPT_SIZE cannot be spent).
+size_t SpentScriptBudget(int verbosity)
+{
+    return verbosity >= 2 ? MAX_ANSWER_BYTES : size_t(MAX_SCRIPT_SIZE);
+}
+
+//! Whether a read gave the whole script of every output, as gettxopreturns asks for: the facts of its rows and the
+//! transaction's hex are made from them.
+bool WholeScripts(const TxView& view)
+{
+    return std::all_of(view.vout.begin(), view.vout.end(), [](const TxOutView& out) { return out.script.size() == out.script_size; });
+}
+
+//! Where a confirmed transaction is on the active chain.
+struct TxPlace {
+    int32_t height{0};
+    uint256 block_hash;
+    int32_t confirmations{0};
+};
+
+//! What paid for a transaction, from its first input, as the index writes it into the brief of a row.
+TxBrief PaidBy(const TxView& view)
+{
+    TxBrief brief;
+    if (view.tx_flags & TX_COINBASE) {
+        brief.paid_by_kind = PaidByKind::COINBASE;
+    } else if (view.tx_flags & TX_HOGEX) {
+        brief.paid_by_kind = PaidByKind::HOGEX;
+    } else if (!view.vin.empty()) {
+        const TxInView& first = view.vin[0];
+        switch (first.spent_state) {
+        case SpentState::KNOWN:
+            // Read whole: SpentScriptBudget leaves room for the first input's coin.
+            brief.paid_by_kind = PaidByKind::SCRIPT;
+            brief.paid_by = first.spent.out.scriptPubKey;
+            break;
+        case SpentState::UNAVAILABLE: brief.paid_by_kind = PaidByKind::UNAVAILABLE; break;
+        case SpentState::NONE: brief.paid_by_kind = PaidByKind::COINBASE; break;
+        case SpentState::PENDING: break;
+        }
+    }
+    return brief;
+}
+
+//! The coin an input spends, as `prevouts` lists it.
+UniValue PrevoutToUniv(const TxInView& in)
+{
+    UniValue entry(UniValue::VOBJ);
+    switch (in.spent_state) {
+    case SpentState::KNOWN: {
+        const CScript& script = in.spent.out.scriptPubKey;
+        entry.pushKV("state", "known");
+        entry.pushKV("value", ValueFromAmount(in.spent.out.nValue));
+        // A script the read left out for its budget is longer than any script that has an address.
+        if (script.size() == in.spent_script_size) {
+            PushAddress(entry, script);
+            entry.pushKV("script", HexStr(script));
+        }
+        entry.pushKV("script_size", uint64_t(in.spent_script_size));
+        // A coin that an unconfirmed transaction made has no block yet: the mempool gives it the height MEMPOOL_HEIGHT,
+        // which is no block's, so the field is left out.
+        if (in.spent.nHeight != MEMPOOL_HEIGHT) entry.pushKV("height", uint64_t(in.spent.nHeight));
+        entry.pushKV("coinbase", bool(in.spent.fCoinBase));
+        return entry;
+    }
+    case SpentState::UNAVAILABLE: entry.pushKV("state", "unavailable"); return entry;
+    case SpentState::NONE: entry.pushKV("state", "none"); return entry;
+    case SpentState::PENDING: break;
+    }
+    entry.pushKV("state", "pending");
+    return entry;
+}
+
+/**
+ * The OP_RETURN outputs of a transaction, as gettxopreturns lists them: in output order, at most MAX_COUNT, and while
+ * they hold at most MAX_ANSWER_BYTES of scripts counted as listopreturns counts them, with `bytes` already counted
+ * (the paying script); the first whatever its size. The facts of each are made from its whole script, as the index
+ * makes them. Sets `more` when outputs are left out.
+ */
+UniValue TxRowsToUniv(const TxView& view, int verbosity, size_t bytes, bool& more)
+{
+    UniValue rows(UniValue::VARR);
+    more = false;
+    for (size_t n = 0; n < view.vout.size(); ++n) {
+        const TxOutView& out = view.vout[n];
+        if (!out.is_row) continue;
+        if (rows.size() >= size_t(MAX_COUNT)) {
+            more = true;
+            break;
+        }
+        const ParsedScript parsed = ParseOpReturn(out.script, verbosity >= 1 ? PARSE_DATA : PARSE_FACTS);
+        const size_t row_bytes = (verbosity >= 1 ? size_t(out.script_size) : 0) + (verbosity >= 2 ? parsed.data_size : 0);
+        if (!rows.empty() && bytes + row_bytes > MAX_ANSWER_BYTES) {
+            more = true;
+            break;
+        }
+        bytes += row_bytes;
+        UniValue row(UniValue::VOBJ);
+        row.pushKV("vout", uint64_t(n));
+        row.pushKV("value", ValueFromAmount(out.value));
+        row.pushKV("script_size", uint64_t(out.script_size));
+        row.pushKV("data_size", uint64_t(parsed.data_size));
+        row.pushKV("flags", FlagsToUniv(parsed.flags));
+        if (verbosity >= 1) row.pushKV("data", HexStr(parsed.data));
+        if (verbosity >= 2) row.pushKV("script", HexStr(out.script));
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+//! The transaction in the form whose hash is its txid: without witnesses and without its MWEB part. Throws
+//! Failure::TX_DAMAGED when what was read does not hash to the txid.
+std::string TxHex(const TxView& view)
+{
+    CMutableTransaction rebuilt;
+    if (!view.ToMutableTransaction(rebuilt)) Throw(Failure::TX_DAMAGED);
+    const CTransaction tx(rebuilt);
+    if (tx.GetHash() != view.txid) Throw(Failure::TX_DAMAGED);
+    return EncodeHexTx(tx, SERIALIZE_TRANSACTION_NO_WITNESS | SERIALIZE_NO_MWEB);
+}
+
+//! The answer of gettxopreturns for a transaction: confirmed at `place`, or unconfirmed without one.
+UniValue TxViewToUniv(const TxView& view, int verbosity, const Optional<TxPlace>& place)
+{
+    UniValue answer(UniValue::VOBJ);
+    answer.pushKV("txid", view.txid.GetHex());
+    answer.pushKV("confirmations", place ? place->confirmations : 0);
+    if (place) {
+        answer.pushKV("height", place->height);
+        answer.pushKV("blockhash", place->block_hash.GetHex());
+        answer.pushKV("blocktime", uint64_t(view.block_time));
+        answer.pushKV("blockindex", uint64_t(view.key.txpos));
+    }
+    answer.pushKV("version", view.version);
+    answer.pushKV("locktime", uint64_t(view.locktime));
+    answer.pushKV("size", uint64_t(view.size));
+    answer.pushKV("weight", uint64_t(view.weight));
+    answer.pushKV("coinbase", (view.tx_flags & TX_COINBASE) != 0);
+    answer.pushKV("hogex", (view.tx_flags & TX_HOGEX) != 0);
+    answer.pushKV("pegin", (view.tx_flags & TX_HAS_PEGIN) != 0);
+    answer.pushKV("inputs", uint64_t(view.vin.size()));
+    answer.pushKV("outputs", uint64_t(view.vout.size()));
+    answer.pushKV("opreturns", uint64_t(std::count_if(view.vout.begin(), view.vout.end(), [](const TxOutView& out) { return out.is_row; })));
+    answer.pushKV("vsize", uint64_t(view.vsize));
+    // As in a row: a transaction that moves coins into MWEB pays part of its fee there.
+    if (view.fee >= 0 && !(view.tx_flags & TX_HAS_PEGIN)) answer.pushKV("fee", ValueFromAmount(view.fee));
+    const TxBrief paid_by = PaidBy(view);
+    answer.pushKV("paid_by", PaidByToUniv(paid_by));
+    bool more{false};
+    answer.pushKV("rows", TxRowsToUniv(view, verbosity, paid_by.paid_by.size(), more));
+    answer.pushKV("more", more);
+    if (verbosity >= 2) {
+        answer.pushKV("hex", TxHex(view));
+        UniValue prevouts(UniValue::VARR);
+        for (size_t i = 0; i < view.vin.size() && i < MAX_PREVOUTS; ++i) prevouts.push_back(PrevoutToUniv(view.vin[i]));
+        answer.pushKV("prevouts", prevouts);
+    }
+    return answer;
+}
+
+/**
+ * The steps of gettxopreturns under the one-chain rule (AnswerFromOneChain): there is nothing to check before the
+ * read; the transaction is looked up by its txid and read between the holds, and the second hold takes the hash of
+ * its block and the number of confirmations. A transaction the index does not hold gets no answer here (null).
+ */
+class TxSteps final : public OneChainSteps
+{
+    interfaces::OpReturnRecord& m_record;
+    const TxArgs& m_args;
+    // What one build found. Start forgets it, but for the snapshot.
+    VisibilityRef m_snapshot; //!< of the last read, for the check of an answer that found nothing
+    bool m_found{false};
+    TxView m_view;
+    Optional<TxPlace> m_place;
+
+public:
+    TxSteps(interfaces::OpReturnRecord& record, const TxArgs& args) : m_record{record}, m_args{args} {}
+
+    //! The snapshot the last build read with.
+    const VisibilityRef& Snapshot() const { return m_snapshot; }
+
+    bool Start(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        m_found = false;
+        m_view = TxView{};
+        m_place = nullopt;
+        return true;
+    }
+
+    bool Read(const VisibilityRef& v) override
+    {
+        m_snapshot = v;
+        TxKey key;
+        const ReadResult where = m_record.findTransaction(m_args.txid, key, v);
+        if (where == ReadResult::NOT_FOUND) return true;
+        // Found by its txid but then not read whole, or read as another transaction: the index is damaged.
+        m_found = where == ReadResult::FOUND &&
+                  m_record.readTransaction(key, MAX_OUTPUT_SCRIPT_SIZE, SpentScriptBudget(m_args.verbosity), m_view, v) == ReadResult::FOUND &&
+                  m_view.txid == m_args.txid && WholeScripts(m_view);
+        return m_found;
+    }
+
+    bool LookUp(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        if (!m_found) return true;
+        const CBlockIndex* const index = chain[m_view.key.height];
+        if (!index) return false;
+        m_place = TxPlace{m_view.key.height, index->GetBlockHash(), chain.Height() - m_view.key.height + 1};
+        return true;
+    }
+
+    UniValue Answer(const Visibility& v) override
+    {
+        if (!m_found) return NullUniValue;
+        return TxViewToUniv(m_view, m_args.verbosity, m_place);
+    }
+};
+
+//! The slow calls running now; at most MAX_SLOW_CALLS.
+std::atomic<int> g_slow_calls{0};
+
+//! One of the MAX_SLOW_CALLS slots, held while the object lives. Throws Failure::SLOW_CALLS at once when none is free.
+class SlowSlot
+{
+public:
+    SlowSlot()
+    {
+        int running = g_slow_calls.load();
+        do {
+            if (running >= MAX_SLOW_CALLS) Throw(Failure::SLOW_CALLS);
+        } while (!g_slow_calls.compare_exchange_weak(running, running + 1));
+    }
+    ~SlowSlot() { --g_slow_calls; }
+    SlowSlot(const SlowSlot&) = delete;
+    SlowSlot& operator=(const SlowSlot&) = delete;
+};
+
+/**
+ * The unconfirmed transaction with this txid, from the node's mempool through the index's list of unconfirmed
+ * outputs; none when the mempool does not hold it or it has no OP_RETURN output. Holds a slow slot while it waits, at
+ * most `wait`; when the wait runs out it withdraws the request, by releasing its handle, and throws
+ * Failure::MEMPOOL_TIMEOUT.
+ */
+Optional<TxView> AskMempool(interfaces::OpReturnRecord& record, const TxArgs& args, std::chrono::milliseconds wait)
+{
+    const SlowSlot slot;
+    // The answer comes on the index's thread for unconfirmed outputs. `done` only hands it on, through a promise that
+    // it owns a share of, so that it stays safe to call after this call has given up.
+    auto promise = std::make_shared<std::promise<std::pair<bool, TxView>>>();
+    std::future<std::pair<bool, TxView>> reply = promise->get_future();
+    std::unique_ptr<interfaces::Handler> request = record.requestMempoolTransaction(
+        args.txid, MAX_OUTPUT_SCRIPT_SIZE, SpentScriptBudget(args.verbosity),
+        [promise](bool found, TxView view) { promise->set_value({found, std::move(view)}); });
+    if (reply.wait_for(wait) != std::future_status::ready) {
+        request.reset();
+        Throw(Failure::MEMPOOL_TIMEOUT);
+    }
+    std::pair<bool, TxView> answer = reply.get();
+    if (!answer.first) return nullopt;
+    return std::move(answer.second);
+}
+
+//! Whether the snapshot's tip is the active chain's tip: with no height left to read, it has then read every block.
+bool AtActiveTip(const Visibility& v) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const CBlockIndex* const tip = ::ChainActive().Tip();
+    return tip && v.live_tip == tip->nHeight && v.live_tip_hash == tip->GetBlockHash();
+}
+
+//! Whether the snapshot leaves no height below its tip that the index will still read on its own: in this run
+//! ("pending") or at its next start ("unreadable", "skipped"; a reason this program does not know reads as
+//! "pending"). Only "pruned" heights (their blocks were deleted; -reindex fetches them again) and "trimmed" ones
+//! (removed for the size limit) may be left: the index does not read those again on its own, so a "not found"
+//! with them is as complete as this node can give. One pass over at most MAX_GAP_RANGES + 1 gaps.
+bool NothingLeftToRead(const Visibility& v)
+{
+    const std::vector<AnswerGap> gaps = SnapshotGaps(v);
+    return std::all_of(gaps.begin(), gaps.end(), [](const AnswerGap& gap) {
+        return gap.kind == GapKind::PRUNED || gap.kind == GapKind::TRIMMED;
+    });
+}
+
+std::string TxDescription()
+{
+    const std::string noun{RECORD_NOUN};
+    return EXPERIMENTAL +
+        strprintf("\nReturns one transaction that has OP_RETURN outputs, with those outputs, from %s\n", noun) +
+        "or, while it is unconfirmed, from this node's mempool.\n"
+        "It needs no -txindex and works for a transaction in a block this node has pruned.\n"
+        "The witness commitment of a coinbase is not included and not counted; a coinbase without other OP_RETURN\n"
+        "outputs is not found.\n" +
+        strprintf("A transaction in a block %s has not read is not found. While the gaps of getopreturninfo hold\n", noun) +
+        strprintf("a \"pending\", \"unreadable\" or \"skipped\" range (blocks %s reads on its own, now or at its next\n", noun) +
+        strprintf("start) or %s is not at the node's best block, the error message adds that %s\n", noun, noun) +
+        "has not read every block yet. A \"pruned\" or \"trimmed\" range does not count: it is not read again on its own.\n" +
+        strprintf("While the list of unconfirmed OP_RETURN outputs (%s) is off, only %s is searched.\n",
+                  OptionName(Option::MEMPOOL), noun) +
+        "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
+}
+
+RPCHelpMan gettxopreturns()
+{
+    std::vector<RPCResult> results{
+        {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+        {RPCResult::Type::NUM, "confirmations", "The number of confirmations; 0 while the transaction is unconfirmed"},
+        {RPCResult::Type::NUM, "height", /* optional */ true, "The height of the block (confirmed only)"},
+        {RPCResult::Type::STR_HEX, "blockhash", /* optional */ true, "The hash of the block (confirmed only)"},
+        {RPCResult::Type::NUM_TIME, "blocktime", /* optional */ true, "The block time expressed in " + UNIX_EPOCH_TIME +
+            ", as the miner set it (confirmed only)"},
+        {RPCResult::Type::NUM, "blockindex", /* optional */ true, "The index of the transaction in the block (confirmed only)"},
+        {RPCResult::Type::NUM, "version", "The version"},
+        {RPCResult::Type::NUM, "locktime", "The lock time"},
+        {RPCResult::Type::NUM, "size", "The serialized transaction size"},
+        {RPCResult::Type::NUM, "weight", "The transaction's weight"},
+        {RPCResult::Type::BOOL, "coinbase", "Whether this is a coinbase transaction"},
+        {RPCResult::Type::BOOL, "hogex", "Whether this is the block's MWEB integrating transaction (HogEx). Its first "
+            "input spends the HogEx output of the block before, and its outputs after the first are peg-outs"},
+        {RPCResult::Type::BOOL, "pegin", "Whether an output of the transaction moves coins into MWEB (a peg-in)"},
+    };
+    Append(results, TxResults("not looked up yet", UNAVAILABLE_CONFIRMED + "; for an unconfirmed transaction, the node "
+                                                    "does not have the coin"));
+    std::vector<RPCResult> row{{RPCResult::Type::NUM, "vout", "The output number"}};
+    Append(row, OutputResults());
+    Append(row, ScriptResults());
+    Append(results, {
+        {RPCResult::Type::ARR, "rows", strprintf("The OP_RETURN outputs of the transaction in output order, at most %d. "
+            "The rows also end before the bytes they count would pass %d: the paying script, once; at verbosity 1 and 2 "
+            "the whole output script of each output (the data is read from it); at verbosity 2 its data once more. "
+            "The first output is returned whatever its size.", MAX_COUNT, MAX_ANSWER_BYTES),
+            {
+                {RPCResult::Type::OBJ, "", "", row},
+            }},
+        {RPCResult::Type::BOOL, "more", "true when the transaction has more OP_RETURN outputs than \"rows\" holds. "
+            "listopreturns with from_height and to_height equal to \"height\" returns the outputs of the whole block, "
+            "these among them"},
+        {RPCResult::Type::STR_HEX, "hex", /* optional */ true, "(verbosity 2) The transaction without witness and MWEB "
+            "data. Its hash is the txid; decoderawtransaction decodes it"},
+        {RPCResult::Type::ARR, "prevouts", /* optional */ true, strprintf("(verbosity 2) The coins the inputs spend, in "
+            "input order, for at most the first %d inputs", MAX_PREVOUTS),
+            {
+                {RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR, "state", "\"known\", \"pending\" (not looked up yet), \"unavailable\" ("
+                            + UNAVAILABLE_CONFIRMED + "; for an unconfirmed transaction, the node does not have the coin) "
+                            "or \"none\" (a coinbase input)"},
+                        {RPCResult::Type::STR_AMOUNT, "value", /* optional */ true, "The value of the coin in " +
+                            CURRENCY_UNIT + " (known only)"},
+                        {RPCResult::Type::STR, "address", /* optional */ true, "The address of the coin's script, when it "
+                            "has one (known only)"},
+                        {RPCResult::Type::STR_HEX, "script", /* optional */ true, strprintf("The script of the coin (known "
+                            "only). Scripts longer than %d bytes are given, in input order, while they come to at most %d "
+                            "bytes in all; after that they are left out (see script_size)", SPENT_SCRIPT_INLINE_SIZE,
+                            MAX_ANSWER_BYTES)},
+                        {RPCResult::Type::NUM, "script_size", /* optional */ true, "The size of the coin's script in bytes, "
+                            "also when the script is left out (known only)"},
+                        {RPCResult::Type::NUM, "height", /* optional */ true, "The height of the block that created the "
+                            "coin (known only; absent when an unconfirmed transaction created the coin)"},
+                        {RPCResult::Type::BOOL, "coinbase", /* optional */ true, "Whether a coinbase transaction created "
+                            "the coin (known only)"},
+                    }},
+            }},
+    });
+    return RPCHelpMan{"gettxopreturns",
+        TxDescription(),
+        {
+            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
+            {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
+                "output script, 1 to add the data in hex, 2 to also add the whole output script in hex, the transaction "
+                "in hex and the coins it spends"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", results},
+        RPCExamples{
+            HelpExampleCli("gettxopreturns", "\"b738799e786e333d6bae6ee5fb1486234927a79b79b3753d3bab67b83e9999e1\"") +
+            HelpExampleRpc("gettxopreturns", "\"b738799e786e333d6bae6ee5fb1486234927a79b79b3753d3bab67b83e9999e1\", 2")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
+            if (!record) Throw(Failure::OFF);
+            return TxAnswer(*record, request.params);
+        },
+    };
+}
+
 } // namespace
 
 UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps,
@@ -1474,6 +1950,36 @@ UniValue BlockAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
     return AnswerFromOneChain(record, steps, deadline);
 }
 
+UniValue TxAnswer(interfaces::OpReturnRecord& record, const UniValue& params, std::chrono::milliseconds wait_budget,
+                  std::chrono::milliseconds mempool_wait)
+{
+    const auto deadline = std::chrono::steady_clock::now() + wait_budget;
+    CheckReadable(record.getStatus().state);
+    const TxArgs args = ParseTxArgs(params);
+    TxSteps steps(record, args);
+    UniValue answer = AnswerFromOneChain(record, steps, deadline);
+    if (!answer.isNull()) return answer;
+    // Not in the index. The mempool is asked only while the list of unconfirmed outputs is kept.
+    if (record.getMempoolSnapshot()) {
+        if (const Optional<TxView> view = AskMempool(record, args, mempool_wait)) {
+            if (!WholeScripts(*view)) Throw(Failure::UNREADABLE);
+            return TxViewToUniv(*view, args.verbosity, nullopt);
+        }
+    }
+    // Found nowhere. The answer is complete only when the index had read, at one instant, every block of the active
+    // chain that it will read on its own: its snapshot has no height left to read, and, after the mempool was asked,
+    // its tip is still the active chain's tip (a block that took the transaction from the mempool meanwhile would be
+    // newer).
+    const Visibility& v = *steps.Snapshot();
+    const bool complete = NothingLeftToRead(v) && WITH_LOCK(cs_main, return AtActiveTip(v));
+    Throw(complete ? Failure::TX_NOT_FOUND : Failure::TX_NOT_FOUND_YET);
+}
+
+int SlowCallsRunning()
+{
+    return g_slow_calls.load();
+}
+
 } // namespace rpc
 } // namespace opreturn
 
@@ -1486,6 +1992,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         "getopreturninfo",        &opreturn::rpc::getopreturninfo, {} },
     { "blockchain",         "listopreturns",          &opreturn::rpc::listopreturns, {"order","cursor","count","from_height","to_height","verbosity"} },
     { "blockchain",         "getblockopreturns",      &opreturn::rpc::getblockopreturns, {"blockhash","verbosity"} },
+    { "blockchain",         "gettxopreturns",         &opreturn::rpc::gettxopreturns, {"txid","verbosity"} },
 };
 // clang-format on
     for (const auto& c : commands) {

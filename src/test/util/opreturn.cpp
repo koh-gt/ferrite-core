@@ -329,6 +329,12 @@ void FakeRecord::BeforeGetRemovals(std::function<void()> fn)
     m_before_get_removals = std::move(fn);
 }
 
+std::vector<size_t> FakeRecord::SpentScriptLimits() const
+{
+    LOCK(m_mutex);
+    return m_spent_script_limits;
+}
+
 std::vector<VisibilityRef> FakeRecord::ReadSnapshots() const
 {
     LOCK(m_mutex);
@@ -963,6 +969,7 @@ ReadResult FakeRecord::readTransaction(const TxKey& key, size_t max_row_script, 
 {
     const VisibilityRef v = Use(visibility);
     LOCK(m_mutex);
+    m_spent_script_limits.push_back(max_spent_script);
     if (Closed()) return ReadResult::NOT_FOUND;
     if (TakeFailure(Read::TRANSACTION)) return ReadResult::FAILED;
     const auto it = m_txs.find({key.height, key.txpos});
@@ -1071,7 +1078,11 @@ std::unique_ptr<interfaces::Handler> FakeRecord::requestMempoolTransaction(
     request->max_row_script = max_row_script;
     request->max_spent_script = max_spent_script;
     request->done = std::move(done);
-    WITH_LOCK(m_mutex, m_tx_requests.push_back(request));
+    {
+        LOCK(m_mutex);
+        m_tx_requests.push_back(request);
+        m_spent_script_limits.push_back(max_spent_script);
+    }
     const std::weak_ptr<TxRequest> weak = request;
     return interfaces::MakeHandler(std::function<void()>{[weak] {
         if (const std::shared_ptr<TxRequest> held = weak.lock()) held->withdrawn = true;

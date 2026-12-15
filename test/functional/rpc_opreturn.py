@@ -15,12 +15,22 @@ has no wallet; it follows node 0's chain.
   begins with the EXPERIMENTAL line;
 - named: calls with named parameters, through ferrite-cli -named;
 - whitelist: a user whose -rpcwhitelist names a call may call it, and one
-  whose list does not name it is refused (HTTP 403);
+  whose list does not name it is refused (HTTP 403): the two calls that
+  neither list names are refused to both users;
 - paging: listopreturns in both orders, through ferrite-cli with every
   numeric argument, gives exactly the OP_RETURN outputs that getblock shows;
 - block: getblockopreturns, through ferrite-cli, gives each block's
   OP_RETURN outputs and the proof that gettxoutproof makes for their
   transactions, which verifytxoutproof accepts; and its errors;
+- tx (last): gettxopreturns, through ferrite-cli, gives each confirmed transaction
+  with OP_RETURN outputs as getrawtransaction shows it, its hex as
+  decoderawtransaction reads it, and the coins it spends with their
+  addresses; an unconfirmed one from the mempool, and the coin of its child
+  without a height until a block holds it; and its errors;
+- mweb (after tx): a peg-in with an OP_RETURN output, and its block with the
+  block's HogEx, through both calls: the peg-in's hex hashes to its txid, it
+  has no fee, and neither the HogEx nor the coinbase, whose only OP_RETURN
+  output is its witness commitment, is found;
 - follow_cases: a follower that works as the help of listopreturns says
   holds exactly the outputs of the active chain after new blocks, a page
   boundary inside a block, a reorganisation below its cursor (and a second
@@ -39,12 +49,16 @@ has no wallet; it follows node 0's chain.
   regtest only that hold the index there).
 """
 
+from decimal import Decimal
 import http.client
 import os
 import shutil
 import urllib.parse
 
 from test_framework.authproxy import JSONRPCException
+from test_framework.fec_util import FIRST_MWEB_HEIGHT
+from test_framework.messages import CTransaction, CTxOut, FromHex
+from test_framework.script import CScript, OP_RETURN
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, str_to_b64str
 
@@ -63,6 +77,8 @@ ALLOWED_USER = 'reader'
 REFUSED_USER = 'counter'
 # The start of a coinbase's witness commitment, which is not an OP_RETURN row: OP_RETURN, a push of 36 bytes, aa21a9ed.
 COMMITMENT_START = '6a24aa21a9ed'
+# The confirmations a coinbase output needs before it can be spent.
+COINBASE_MATURITY = 100
 
 
 def rpc_status(node, user, method, params='[]'):
@@ -80,6 +96,15 @@ def rpc_status(node, user, method, params='[]'):
 def cursor_height(cursor):
     """The height a cursor names (bytes 2 to 5 of its layout); the clients themselves treat cursors as opaque."""
     return int(cursor[4:12], 16)
+
+
+def rpc_error(call, *args):
+    """The code and the message of the error a call gives."""
+    try:
+        call(*args)
+    except JSONRPCException as e:
+        return e.error['code'], e.error['message']
+    raise AssertionError('no error')
 
 
 def chain_rows(node, first, last):
@@ -227,6 +252,9 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.test_follow_after_block_unseen()
         self.test_states()
         self.test_failed()
+        # Last: its wallet transactions would otherwise be undone by the reorganisations of the tests above.
+        self.test_tx()
+        self.test_mweb()
 
     def test_info(self):
         self.log.info("getopreturninfo follows the index as blocks with OP_RETURN outputs connect")
@@ -284,6 +312,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert 'getopreturninfo' in blockchain
         assert 'listopreturns "order" ( "cursor" count from_height to_height verbosity )' in blockchain
         assert 'getblockopreturns "blockhash" ( verbosity )' in blockchain
+        assert 'gettxopreturns "txid" ( verbosity )' in blockchain
         assert '== Opreturn ==' not in listing
         text = node.help('getopreturninfo')
         assert text.startswith('getopreturninfo\n\n{}\n\nReturns the state of the OP_RETURN index (-opreturnindex).\n'.format(EXPERIMENTAL))
@@ -291,7 +320,9 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert text.startswith('listopreturns "order" ( "cursor" count from_height to_height verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
         text = node.help('getblockopreturns')
         assert text.startswith('getblockopreturns "blockhash" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
-        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns']:
+        text = node.help('gettxopreturns')
+        assert text.startswith('gettxopreturns "txid" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
+        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns', 'gettxopreturns']:
             assert all(c == '\n' or ' ' <= c <= '~' for c in node.help(call))
 
     def test_named(self):
@@ -301,6 +332,10 @@ class OpReturnRpcTest(BitcoinTestFramework):
         named = node.cli.listopreturns(order='desc', count=1, verbosity=2)
         assert_equal(named, node.listopreturns('desc', '', 1, 0, None, 2))
         assert_equal(node.listopreturns(order='asc', from_height=111), node.listopreturns('asc', '', 100, 111))
+        blockhash = node.getblockhash(111)
+        assert_equal(node.cli('-named').getblockopreturns(blockhash=blockhash, verbosity=2), node.getblockopreturns(blockhash, 2))
+        txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
+        assert_equal(node.cli('-named').gettxopreturns(txid=txid, verbosity=2), node.gettxopreturns(txid, 2))
 
     def test_whitelist(self):
         self.log.info("-rpcwhitelist: a user may call the index's calls only when the list names them")
@@ -311,6 +346,12 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_equal(rpc_status(node, REFUSED_USER, 'getopreturninfo'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'listopreturns', '["desc"]'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'getblockcount'), 200)
+        # The two calls that the lists do not name are refused to both users: a list allows only what it names.
+        blockhash = node.getbestblockhash()
+        txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
+        for user in [ALLOWED_USER, REFUSED_USER]:
+            assert_equal(rpc_status(node, user, 'getblockopreturns', '["{}"]'.format(blockhash)), 403)
+            assert_equal(rpc_status(node, user, 'gettxopreturns', '["{}"]'.format(txid)), 403)
 
     def test_paging(self):
         self.log.info("listopreturns pages in both orders give exactly the OP_RETURN outputs getblock shows")
@@ -383,6 +424,138 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_raises_rpc_error(-5, 'Block is not in the active chain', node.getblockopreturns, best)
         node.reconsiderblock(best)
         self.wait_for_index(node, tip)
+
+    def test_tx(self):
+        self.log.info("gettxopreturns gives each confirmed transaction with OP_RETURN outputs as getrawtransaction shows it")
+        node = self.nodes[0]
+        # The index was built again by the test before: wait until it has read every block.
+        self.wait_until(lambda: node.getopreturninfo()['synced'])
+        tip = node.getblockcount()
+        txs = {}
+        for blockhash, txid, vout in chain_rows(node, 0, tip):
+            txs.setdefault((blockhash, txid), []).append(vout)
+        for (blockhash, txid), vouts in txs.items():
+            # Through ferrite-cli, with its numeric argument.
+            answer = node.cli.gettxopreturns(txid, 2)
+            assert_equal(node.decoderawtransaction(answer['hex'])['txid'], txid)
+            if answer['coinbase']:
+                assert_equal(answer['prevouts'], [{'state': 'none'}])
+                continue
+            raw = node.getrawtransaction(txid, True, blockhash)
+            block = node.getblock(blockhash)
+            assert_equal([answer[k] for k in ['txid', 'blockhash', 'height', 'confirmations', 'blocktime', 'blockindex']],
+                         [txid, blockhash, block['height'], block['confirmations'], block['time'], block['tx'].index(txid)])
+            assert_equal([answer[k] for k in ['version', 'locktime', 'size', 'vsize', 'weight', 'inputs', 'outputs']],
+                         [raw['version'], raw['locktime'], raw['size'], raw['vsize'], raw['weight'], len(raw['vin']), len(raw['vout'])])
+            assert_equal([r['vout'] for r in answer['rows']], sorted(vouts))
+            assert_equal(answer['opreturns'], len(vouts))
+            assert_equal(len(answer['prevouts']), len(raw['vin']))
+            for prevout, vin in zip(answer['prevouts'], raw['vin']):
+                assert_equal(prevout['state'], 'known')
+                # The coin as the block that made it holds it, found by the height the answer gives.
+                spent = node.getrawtransaction(vin['txid'], True, node.getblockhash(prevout['height']))['vout'][vin['vout']]
+                assert_equal(prevout['script'], spent['scriptPubKey']['hex'])
+                assert_equal(prevout['address'], spent['scriptPubKey']['addresses'][0])
+                assert_equal(prevout['value'], spent['value'])
+            assert_equal(answer['paid_by']['address'], answer['prevouts'][0]['address'])
+        assert len(txs) >= 10, len(txs)
+
+        self.log.info("An unconfirmed transaction comes from the mempool; one without OP_RETURN output is not found")
+        txid = self.send_message(b'unconfirmed')
+        answer = node.gettxopreturns(txid, 2)
+        assert_equal(answer['confirmations'], 0)
+        assert 'height' not in answer and 'blockhash' not in answer
+        assert_equal(node.decoderawtransaction(answer['hex'])['txid'], txid)
+        assert_equal(answer['rows'][0]['data'], b'unconfirmed'.hex())
+
+        self.log.info("A coin that an unconfirmed transaction made has no height until a block holds it")
+        change = [out for out in node.getrawtransaction(txid, True)['vout'] if out['scriptPubKey']['type'] != 'nulldata'][0]
+        raw = node.createrawtransaction([{'txid': txid, 'vout': change['n']}],
+                                        [{'data': b'child'.hex()}, {node.getnewaddress(): change['value'] - Decimal('0.001')}])
+        child = node.sendrawtransaction(node.signrawtransactionwithwallet(raw)['hex'])
+        coin = node.gettxopreturns(child, 2)['prevouts'][0]
+        assert_equal([coin[k] for k in ['state', 'value', 'script', 'coinbase']],
+                     ['known', change['value'], change['scriptPubKey']['hex'], False])
+        assert 'height' not in coin, coin
+
+        plain = node.sendtoaddress(node.getnewaddress(), 1)
+        not_found = 'No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool'
+        assert_equal(rpc_error(node.gettxopreturns, plain), (-5, not_found))
+        self.mine_alone()
+        assert_equal(node.gettxopreturns(txid)['confirmations'], 1)
+        assert_equal(node.gettxopreturns(child, 2)['prevouts'][0]['height'], node.getblockcount())
+        assert_equal(rpc_error(node.gettxopreturns, plain), (-5, not_found))
+        assert_equal(rpc_error(node.gettxopreturns, 'x' * 64), (-8, 'txid must be 64 hex digits'))
+        assert_equal(rpc_error(node.gettxopreturns, txid, -1), (-8, 'verbosity must be 0, 1 or 2'))
+
+    def test_mweb(self):
+        self.log.info("A peg-in with an OP_RETURN output and its block's HogEx go through both calls")
+        node = self.nodes[0]
+        # MWEB is active from FIRST_MWEB_HEIGHT on, and a block from then on cannot be mined before a peg-in.
+        assert node.getblockcount() < FIRST_MWEB_HEIGHT - 1
+        # A wallet with coins of its own, from coinbase outputs that the chain shows unspent: test_node_behind put the
+        # node's data, its wallet among it, back to an older copy, so the first wallet can count a coin as unspent
+        # that the chain has spent.
+        node.createwallet(wallet_name='mweb', load_on_startup=True)
+        wallet = node.get_wallet_rpc('mweb')
+        coins = []
+        height = node.getblockcount() - COINBASE_MATURITY
+        while len(coins) < 5:
+            coinbase = node.getblock(node.getblockhash(height), 2)['tx'][0]
+            if node.gettxout(coinbase['txid'], 0) is not None:
+                coins.append((coinbase['txid'], coinbase['vout'][0]['value']))
+            height -= 1
+        raw = node.createrawtransaction([{'txid': txid, 'vout': 0} for txid, _ in coins],
+                                        [{wallet.getnewaddress(): value - Decimal('0.001')} for _, value in coins])
+        first_wallet = node.get_wallet_rpc(self.default_wallet_name)
+        node.sendrawtransaction(first_wallet.signrawtransactionwithwallet(raw)['hex'])
+        node.generate(FIRST_MWEB_HEIGHT - 1 - node.getblockcount())
+        wallet.sendtoaddress(wallet.getnewaddress(address_type='mweb'), 1)
+        self.mine_alone()
+        # The wallet pegs in canonical coins only for an amount above its MWEB coins, which hold at most the coins
+        # that the peg-in above spent, a small part of its balance. Made without being sent, the peg-in gets an
+        # OP_RETURN output and is signed again.
+        self.restart_node(0, extra_args=[INDEX_ON, '-walletbroadcast=0'])
+        wallet = node.get_wallet_rpc('mweb')
+        amount = (wallet.getbalance() * 9 / 10).quantize(Decimal('0.00000001'))
+        built = wallet.sendtoaddress(wallet.getnewaddress(address_type='mweb'), amount)
+        tx = FromHex(CTransaction(), wallet.gettransaction(built)['hex'])
+        assert tx.mweb_tx is not None and tx.vin
+        tx.vout.append(CTxOut(0, CScript([OP_RETURN, b'peg-in'])))
+        pegin = node.sendrawtransaction(wallet.signrawtransactionwithwallet(tx.serialize_with_mweb().hex())['hex'])
+        self.mine_alone()
+        self.wait_until(lambda: node.getopreturninfo()['synced'])
+        blockhash = node.getbestblockhash()
+        block = node.getblock(blockhash, 2)
+        coinbase, hogex = block['tx'][0]['txid'], block['tx'][-1]['txid']
+        assert_equal([t['txid'] for t in block['tx']], [coinbase, pegin, hogex])
+        assert 'witness_mweb_pegin' in [o['scriptPubKey']['type'] for o in block['tx'][1]['vout']]
+
+        answer = node.gettxopreturns(pegin, 2)
+        assert_equal([answer[k] for k in ['blockhash', 'blockindex', 'pegin', 'hogex', 'coinbase', 'opreturns', 'more']],
+                     [blockhash, 1, True, False, False, 1, False])
+        # A peg-in pays part of its fee in MWEB: no fee is given.
+        assert 'fee' not in answer
+        assert_equal([(r['vout'], r['data']) for r in answer['rows']], [(len(tx.vout) - 1, b'peg-in'.hex())])
+        assert_equal(node.decoderawtransaction(answer['hex'])['txid'], pegin)
+        raw = node.getrawtransaction(pegin, True, blockhash)
+        assert_equal(len(answer['prevouts']), len(raw['vin']))
+        for prevout, vin in zip(answer['prevouts'], raw['vin']):
+            spent = node.getrawtransaction(vin['txid'], True, node.getblockhash(prevout['height']))['vout'][vin['vout']]
+            assert_equal([prevout['state'], prevout['script'], prevout['value']], ['known', spent['scriptPubKey']['hex'], spent['value']])
+        assert_equal(answer['paid_by']['script'], answer['prevouts'][0]['script'])
+
+        listed = node.getblockopreturns(blockhash, 2)
+        assert_equal([listed[k] for k in ['nTx', 'recorded', 'opreturns', 'more']], [3, True, 1, False])
+        assert_equal({(r['blockhash'], r['txid'], r['vout']) for r in listed['rows']}, chain_rows(node, block['height'], block['height']))
+        assert_equal(node.verifytxoutproof(listed['proof']), [pegin])
+        assert_equal(listed['proof'], node.gettxoutproof([pegin], blockhash))
+        # The HogEx has no OP_RETURN output, and the coinbase's only one is its witness commitment: neither is found.
+        assert_equal([o['scriptPubKey']['hex'][:12] for o in block['tx'][0]['vout'] if o['scriptPubKey']['type'] == 'nulldata'],
+                     [COMMITMENT_START])
+        not_found = 'No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool'
+        for txid in [hogex, coinbase]:
+            assert_equal(rpc_error(node.gettxopreturns, txid), (-5, not_found))
 
     def test_follow_cases(self):
         self.log.info("A follower holds exactly the chain's outputs: new blocks, a page boundary inside a block, a restart")

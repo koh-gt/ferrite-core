@@ -17,6 +17,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <consensus/validation.h>
+#include <core_io.h>
 #include <crypto/common.h>
 #include <fs.h>
 #include <interfaces/opreturn.h>
@@ -190,6 +191,7 @@ BOOST_AUTO_TEST_CASE(registration)
     expected.push_back("getopreturninfo");
     expected.push_back("listopreturns");
     expected.push_back("getblockopreturns");
+    expected.push_back("gettxopreturns");
     std::vector<std::string> listed = table.listCommands();
     std::sort(expected.begin(), expected.end());
     std::sort(listed.begin(), listed.end());
@@ -256,6 +258,31 @@ BOOST_AUTO_TEST_CASE(registration)
     // The reason of one block, and what the proof covers.
     BOOST_CHECK(block_help.message.find("\"pruned\" (the block was deleted before the OP_RETURN index read it;") != std::string::npos);
     BOOST_CHECK(block_help.message.find("OP_RETURN outputs, also those after \"rows\" when \"more\" is true, are in the block") != std::string::npos);
+
+    // gettxopreturns: the same rules, and the option of the list of unconfirmed outputs by its name.
+    request.strMethod = "gettxopreturns";
+    const Thrown tx_help = Catch([&] { table.execute(request); });
+    BOOST_CHECK(tx_help.message.rfind("gettxopreturns \"txid\" ( verbosity )\n\n"
+                                      "EXPERIMENTAL warning: this call may be removed or changed in future releases.\n\n"
+                                      "Returns one transaction that has OP_RETURN outputs, with those outputs, from the OP_RETURN index\n", 0) == 0);
+    for (const char c : tx_help.message) BOOST_CHECK(c == '\n' || (c >= 0x20 && c <= 0x7e));
+    BOOST_CHECK(tx_help.message.find("-fext") == std::string::npos);
+    BOOST_CHECK(tx_help.message.find("the record") == std::string::npos);
+    BOOST_CHECK(tx_help.message.find(std::string("(") + OptionName(Option::MEMPOOL) + ") is off") != std::string::npos);
+    // When "not found" adds that the index has not read every block yet: the reasons of gaps that count, and those
+    // that do not.
+    BOOST_CHECK(tx_help.message.find("a \"pending\", \"unreadable\" or \"skipped\" range") != std::string::npos);
+    BOOST_CHECK(tx_help.message.find("A \"pruned\" or \"trimmed\" range does not count") != std::string::npos);
+    // The witness commitment is no OP_RETURN output for the call, and the rule for the coins' long scripts.
+    BOOST_CHECK(tx_help.message.find("The witness commitment of a coinbase is not included and not counted; a coinbase without "
+                                     "other OP_RETURN\noutputs is not found.") != std::string::npos);
+    BOOST_CHECK(tx_help.message.find("Scripts longer than 67 bytes are given, in input order, while they come to at most "
+                                     "1048576 bytes in all; after that they are left out (see script_size)") != std::string::npos);
+    // A coin that an unconfirmed transaction made has no height.
+    BOOST_CHECK(tx_help.message.find("(known only; absent when an unconfirmed transaction created the coin)") != std::string::npos);
+    // What the byte budget of the rows counts: the paying script once, and only the rows are bounded so.
+    BOOST_CHECK(tx_help.message.find("The rows also end before the bytes they count would pass 1048576: the paying script, "
+                                     "once; at verbosity 1 and 2 the whole output script of each output") != std::string::npos);
     request.strMethod = "getopreturninfo";
 
     // A call with an argument, which it does not take, gets the help as its error, as every call of the tree.
@@ -572,14 +599,19 @@ BOOST_AUTO_TEST_CASE(errors_are_constants)
     }
     for (const UniValue& value : WrongShapes()) refuses([&] { ParseHash(value, Failure::BLOCK_HASH); }, blockhash_message);
     for (const UniValue& value : WrongNumbers()) refuses([&] { ParseHash(value, Failure::BLOCK_HASH); }, blockhash_message);
+    // txid: the same check, with its own message.
+    BOOST_CHECK_EQUAL(ParseHash(UniValue(hex), Failure::TXID).GetHex(), hex);
+    for (const UniValue& value : WrongShapes()) refuses([&] { ParseHash(value, Failure::TXID); }, "txid must be 64 hex digits");
 
     // The table: each failure has its code, and every message is printable ASCII.
     for (const Failure failure : {Failure::ORDER, Failure::COUNT, Failure::HEIGHTS, Failure::VERBOSITY, Failure::OFF,
                                   Failure::STARTING, Failure::FAILED, Failure::BLOCK_HASH, Failure::BLOCK_NOT_FOUND,
-                                  Failure::BLOCK_NOT_ACTIVE}) {
+                                  Failure::BLOCK_NOT_ACTIVE, Failure::TXID, Failure::TX_NOT_FOUND, Failure::TX_NOT_FOUND_YET,
+                                  Failure::SLOW_CALLS, Failure::MEMPOOL_TIMEOUT, Failure::TX_DAMAGED}) {
         const FailureText& text = Describe(failure);
         BOOST_CHECK(IsPrintableAscii(text.message));
-        BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_MISC_ERROR || text.code == RPC_INVALID_ADDRESS_OR_KEY);
+        BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_MISC_ERROR || text.code == RPC_INVALID_ADDRESS_OR_KEY ||
+                    text.code == RPC_INTERNAL_ERROR);
         const Thrown thrown = Catch([&] { Throw(failure); });
         BOOST_CHECK_EQUAL(thrown.code, text.code);
         BOOST_CHECK_EQUAL(thrown.message, text.message);
@@ -595,7 +627,7 @@ BOOST_AUTO_TEST_CASE(no_echo)
         for (const std::function<void()>& call : std::vector<std::function<void()>>{
                  [&] { ParseOrder(value); }, [&] { ParseCount(value); }, [&] { ParseVerbosity(value); },
                  [&] { ParseHeights(value, NullUniValue); }, [&] { ParseHeights(NullUniValue, value); },
-                 [&] { ParseHash(value, Failure::BLOCK_HASH); }}) {
+                 [&] { ParseHash(value, Failure::BLOCK_HASH); }, [&] { ParseHash(value, Failure::TXID); }}) {
             const Thrown thrown = Catch(call);
             BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
             BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
@@ -2471,6 +2503,655 @@ BOOST_FIXTURE_TEST_CASE(proof_accepted_by_verifytxoutproof, ChainSetup)
     BOOST_CHECK_EQUAL(CallNode("verifytxoutproof", proof).write(), txid.write());
     WITH_LOCK(cs_main, ::ChainActive()[height]->nStatus |= BLOCK_HAVE_DATA);
     record->stop();
+}
+
+// ---- gettxopreturns ----
+
+namespace {
+
+//! The params of a call of gettxopreturns.
+UniValue TxParams(const uint256& txid, const UniValue& verbosity = NullUniValue)
+{
+    UniValue params(UniValue::VARR);
+    params.push_back(txid.GetHex());
+    params.push_back(verbosity);
+    return params;
+}
+
+//! A key-hash script, which has an address.
+CScript KeyHashScript(unsigned char fill)
+{
+    return CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, fill) << OP_EQUALVERIFY << OP_CHECKSIG;
+}
+
+//! The view the index gives of a transaction at `key`: its fields and outputs, its OP_RETURN outputs as rows, and
+//! each input's coin known, of 0.5 FEC with a key-hash script, made at height 7.
+TxView ViewOf(const CTransaction& tx, const TxKey& key)
+{
+    TxView view;
+    view.key = key;
+    view.txid = tx.GetHash();
+    view.version = tx.nVersion;
+    view.locktime = tx.nLockTime;
+    view.size = uint32_t(::GetSerializeSize(tx, PROTOCOL_VERSION));
+    view.weight = uint32_t(GetTransactionWeight(tx));
+    view.vsize = (view.weight + 3) / 4;
+    view.fee = 1000;
+    for (const CTxIn& in : tx.vin) {
+        TxInView input;
+        input.prevout = in.prevout;
+        input.script_sig = in.scriptSig;
+        input.sequence = in.nSequence;
+        input.spent_state = SpentState::KNOWN;
+        input.spent = Coin(CTxOut(COIN / 2, KeyHashScript(0x42)), 7, false, /* pegout */ false);
+        input.spent_script_size = uint32_t(input.spent.out.scriptPubKey.size());
+        view.vin.push_back(input);
+    }
+    uint32_t row_n{0};
+    for (const CTxOut& out : tx.vout) {
+        TxOutView output;
+        output.value = out.nValue;
+        output.script = out.scriptPubKey;
+        output.script_size = uint32_t(out.scriptPubKey.size());
+        output.is_row = !out.scriptPubKey.empty() && out.scriptPubKey[0] == OP_RETURN;
+        if (output.is_row) output.row_n = row_n++;
+        view.vout.push_back(output);
+    }
+    return view;
+}
+
+//! A transaction with one input and these outputs.
+CMutableTransaction TxWith(const std::vector<CScript>& scripts)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint(uint256S("01"), 0), CScript() << std::vector<unsigned char>(71, 0x30));
+    for (const CScript& script : scripts) tx.vout.emplace_back(0, script);
+    return tx;
+}
+
+//! An OP_RETURN script holding `text`.
+CScript TextOutput(const std::string& text)
+{
+    const std::vector<unsigned char> script = TextScript(text);
+    return CScript(script.begin(), script.end());
+}
+
+struct TxSetup : public ChainSetup {
+    //! Puts a transaction into the fake index at the first position of the block at `height`, with a row of its first
+    //! OP_RETURN output (by which the index finds its txid), and shows heights 0 to 40, the node's tip.
+    TxView Confirm(const TxView& view, int32_t height = 30)
+    {
+        TxView placed = view;
+        placed.key = {height, 0};
+        const auto row = std::find_if(view.vout.begin(), view.vout.end(), [](const TxOutView& out) { return out.is_row; });
+        BOOST_REQUIRE(row != view.vout.end());
+        index.AddRow({height, 0}, std::vector<unsigned char>(row->script.begin(), row->script.end()), Brief(view.txid));
+        index.AddTransaction(placed);
+        index.Show({{0, 40}});
+        return placed;
+    }
+    UniValue Tx(const uint256& txid, const UniValue& verbosity = NullUniValue)
+    {
+        return TxAnswer(index, TxParams(txid, verbosity), std::chrono::milliseconds{50}, std::chrono::seconds{20});
+    }
+    Thrown TxError(const uint256& txid, std::chrono::milliseconds mempool_wait = std::chrono::seconds{20})
+    {
+        return Catch([&] { TxAnswer(index, TxParams(txid), std::chrono::milliseconds{50}, mempool_wait); });
+    }
+    //! The call on another thread, while this one answers the fake's requests for unconfirmed transactions, as the
+    //! index's thread does, until the call has asked.
+    Thrown TxAsked(const uint256& txid, UniValue& answer, const std::function<void()>& while_asked = {})
+    {
+        Thrown thrown;
+        std::thread call([&] { thrown = Catch([&] { answer = Tx(txid, UniValue(2)); }); });
+        BOOST_CHECK(WaitFor([&] { return SlowCallsRunning() == 1; }));
+        if (while_asked) while_asked();
+        BOOST_CHECK(WaitFor([&] { return index.AnswerRequests() == 1; }));
+        call.join();
+        return thrown;
+    }
+};
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(tx_fields, TxSetup)
+{
+    // A confirmed transaction: its block and place from the active chain, its own fields, its OP_RETURN outputs in
+    // output order with the facts the index makes from their scripts, at each verbosity; at verbosity 2 its hex, which
+    // hashes to the txid, and the coins it spends, with their addresses.
+    CMutableTransaction mtx = TxWith({TextOutput("one"), KeyHashScript(0x11), TextOutput("two")});
+    mtx.vin.emplace_back(COutPoint(uint256S("02"), 3), CScript());
+    mtx.nLockTime = 25;
+    const CTransaction tx(mtx);
+    TxView view = ViewOf(tx, {});
+    view.vin[1].spent = Coin(CTxOut(COIN, CScript() << OP_TRUE), 12, true, /* pegout */ false);
+    view.vin[1].spent_script_size = 1;
+    Confirm(view);
+    for (const int verbosity : {0, 1, 2}) {
+        const UniValue answer = Tx(tx.GetHash(), UniValue(verbosity));
+        WriteChecked(answer);
+        BOOST_CHECK_EQUAL(answer["txid"].get_str(), tx.GetHash().GetHex());
+        BOOST_CHECK_EQUAL(answer["confirmations"].get_int(), Tip()->nHeight - 30 + 1);
+        BOOST_CHECK_EQUAL(answer["height"].get_int(), 30);
+        BOOST_CHECK_EQUAL(answer["blockhash"].get_str(), HashAt(30).GetHex());
+        BOOST_CHECK_EQUAL(answer["blocktime"].get_int64(), int64_t(WITH_LOCK(cs_main, return ::ChainActive()[30]->nTime)));
+        BOOST_CHECK_EQUAL(answer["blockindex"].get_int(), 0);
+        BOOST_CHECK_EQUAL(answer["locktime"].get_int(), 25);
+        BOOST_CHECK_EQUAL(answer["weight"].get_int64(), int64_t(view.weight));
+        BOOST_CHECK(!answer["coinbase"].get_bool() && !answer["hogex"].get_bool() && !answer["pegin"].get_bool());
+        BOOST_CHECK_EQUAL(answer["inputs"].get_int(), 2);
+        BOOST_CHECK_EQUAL(answer["outputs"].get_int(), 3);
+        BOOST_CHECK_EQUAL(answer["opreturns"].get_int(), 2);
+        BOOST_CHECK_EQUAL(answer["fee"].getValStr(), "0.00001000");
+        BOOST_CHECK_EQUAL(answer["paid_by"]["type"].get_str(), "script");
+        BOOST_CHECK_EQUAL(answer["paid_by"]["script"].get_str(), HexStr(KeyHashScript(0x42)));
+        BOOST_CHECK(answer["paid_by"].exists("address"));
+        BOOST_REQUIRE_EQUAL(answer["rows"].size(), 2U);
+        BOOST_CHECK_EQUAL(answer["rows"][0]["vout"].get_int(), 0);
+        BOOST_CHECK_EQUAL(answer["rows"][1]["vout"].get_int(), 2);
+        BOOST_CHECK_EQUAL(answer["rows"][1]["data_size"].get_int(), 3);
+        BOOST_CHECK_EQUAL(answer["rows"][1]["flags"].write(), "[\"push_only\",\"utf8\"]");
+        BOOST_CHECK_EQUAL(answer["rows"][1].exists("data"), verbosity >= 1);
+        if (verbosity >= 1) BOOST_CHECK_EQUAL(answer["rows"][1]["data"].get_str(), HexStr(std::string("two")));
+        BOOST_CHECK_EQUAL(answer["rows"][1].exists("script"), verbosity == 2);
+        BOOST_CHECK(!answer["more"].get_bool());
+        BOOST_CHECK_EQUAL(answer.exists("hex"), verbosity == 2);
+        BOOST_CHECK_EQUAL(answer.exists("prevouts"), verbosity == 2);
+    }
+    const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+    CMutableTransaction decoded;
+    BOOST_REQUIRE(DecodeHexTx(decoded, answer["hex"].get_str()));
+    BOOST_CHECK(CTransaction(decoded).GetHash() == tx.GetHash());
+    const UniValue& prevouts = answer["prevouts"];
+    BOOST_REQUIRE_EQUAL(prevouts.size(), 2U);
+    BOOST_CHECK_EQUAL(prevouts[0]["state"].get_str(), "known");
+    BOOST_CHECK_EQUAL(prevouts[0]["value"].getValStr(), "0.50000000");
+    BOOST_CHECK_EQUAL(prevouts[0]["address"].get_str(), answer["paid_by"]["address"].get_str());
+    BOOST_CHECK_EQUAL(prevouts[0]["height"].get_int(), 7);
+    BOOST_CHECK(!prevouts[0]["coinbase"].get_bool());
+    // A script without an address: none is given.
+    BOOST_CHECK(!prevouts[1].exists("address"));
+    BOOST_CHECK_EQUAL(prevouts[1]["script"].get_str(), "51");
+    BOOST_CHECK_EQUAL(prevouts[1]["script_size"].get_int(), 1);
+    BOOST_CHECK(prevouts[1]["coinbase"].get_bool());
+    BOOST_CHECK(index.Requests().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_hex_hashes_to_txid, TxSetup)
+{
+    // The hex of every kind of transaction hashes to its txid: inputs of each kind (their witnesses are not part of
+    // it), a coinbase, the HogEx transaction and a transaction with a peg-in output; and a transaction the index holds
+    // damaged is refused with -32603.
+    std::vector<CMutableTransaction> kinds;
+    CMutableTransaction legacy = TxWith({TextOutput("legacy")});
+    kinds.push_back(legacy);
+    CMutableTransaction native = TxWith({TextOutput("native")});
+    native.vin[0].scriptSig = CScript();
+    native.vin[0].scriptWitness.stack = {std::vector<unsigned char>(71, 0x30), std::vector<unsigned char>(33, 0x02)};
+    kinds.push_back(native);
+    CMutableTransaction wrapped = TxWith({TextOutput("wrapped")});
+    wrapped.vin[0].scriptSig = CScript() << std::vector<unsigned char>(22, 0x00);
+    wrapped.vin[0].scriptWitness.stack = {std::vector<unsigned char>(71, 0x30), std::vector<unsigned char>(33, 0x03)};
+    kinds.push_back(wrapped);
+    CMutableTransaction coinbase;
+    coinbase.vin.emplace_back(COutPoint(), CScript() << 30 << OP_0);
+    coinbase.vout.emplace_back(0, TextOutput("coinbase"));
+    coinbase.vout.emplace_back(50 * COIN, CScript() << OP_TRUE);
+    kinds.push_back(coinbase);
+    CMutableTransaction hogex = TxWith({CScript() << OP_8 << std::vector<unsigned char>(32, 0x08), TextOutput("hogex")});
+    hogex.m_hogEx = true;
+    kinds.push_back(hogex);
+    kinds.push_back(TxWith({TextOutput("pegin"), CScript() << OP_9 << std::vector<unsigned char>(32, 0x09)}));
+    int32_t height = 20;
+    for (const CMutableTransaction& mtx : kinds) {
+        const CTransaction tx(mtx);
+        TxView view = ViewOf(tx, {});
+        if (tx.IsCoinBase()) {
+            view.tx_flags = TX_COINBASE;
+            view.vin[0].spent_state = SpentState::NONE;
+        }
+        if (tx.IsHogEx()) view.tx_flags = TX_HOGEX;
+        Confirm(view, height++);
+        const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+        CMutableTransaction decoded;
+        BOOST_REQUIRE(DecodeHexTx(decoded, answer["hex"].get_str()));
+        BOOST_CHECK(CTransaction(decoded).GetHash() == tx.GetHash());
+        BOOST_CHECK_EQUAL(answer["hex"].get_str(), EncodeHexTx(tx, SERIALIZE_TRANSACTION_NO_WITNESS | SERIALIZE_NO_MWEB));
+        BOOST_CHECK_EQUAL(answer["coinbase"].get_bool(), tx.IsCoinBase());
+        BOOST_CHECK_EQUAL(answer["hogex"].get_bool(), tx.IsHogEx());
+        BOOST_CHECK_EQUAL(answer["paid_by"]["type"].get_str(), tx.IsCoinBase() ? "coinbase" : tx.IsHogEx() ? "hogex" : "script");
+        if (tx.IsCoinBase()) BOOST_CHECK_EQUAL(answer["prevouts"][0]["state"].get_str(), "none");
+    }
+    // Damaged: the index's record of the transaction does not hash to the txid it is kept under.
+    const CTransaction tx(TxWith({TextOutput("damaged")}));
+    TxView view = ViewOf(tx, {});
+    view.locktime = 1;
+    Confirm(view, height);
+    BOOST_CHECK_EQUAL(Tx(tx.GetHash(), UniValue(1))["rows"].size(), 1U);
+    const Thrown damaged = Catch([&] { Tx(tx.GetHash(), UniValue(2)); });
+    BOOST_CHECK_EQUAL(damaged.code, RPC_INTERNAL_ERROR);
+    BOOST_CHECK_EQUAL(damaged.message, "Transaction does not hash to its txid. This error is unexpected and indicates that "
+                                       "the OP_RETURN index is damaged.");
+}
+
+BOOST_FIXTURE_TEST_CASE(pegin_has_no_fee, TxSetup)
+{
+    // A transaction that moves coins into MWEB pays part of its fee there: no fee is given for it, although the index
+    // knows the part paid here.
+    const CTransaction tx(TxWith({TextOutput("pegin"), CScript() << OP_9 << std::vector<unsigned char>(32, 0x09)}));
+    TxView view = ViewOf(tx, {});
+    view.tx_flags = TX_HAS_PEGIN;
+    Confirm(view);
+    const UniValue answer = Tx(tx.GetHash());
+    BOOST_CHECK(answer["pegin"].get_bool());
+    BOOST_CHECK(!answer.exists("fee"));
+}
+
+BOOST_FIXTURE_TEST_CASE(prevouts_states, TxSetup)
+{
+    // Each state of a spent coin; an address only for a script that has one (none for a script of MWEB, of several
+    // keys or one that is not standard); the payer from the first input; the coins of the first 1000 inputs only; and
+    // the scripts longer than 67 bytes left out, with their sizes, once they would pass 1048576 bytes.
+    CMutableTransaction mtx = TxWith({TextOutput("coins")});
+    for (int i = 1; i < 1200; ++i) mtx.vin.emplace_back(COutPoint(uint256S("03"), uint32_t(i)), CScript());
+    const CTransaction tx(mtx);
+    TxView view = ViewOf(tx, {});
+    const CScript hog_addr = CScript() << OP_8 << std::vector<unsigned char>(32, 0x08);
+    const CScript multisig = CScript() << OP_1 << std::vector<unsigned char>(33, 0x02) << std::vector<unsigned char>(33, 0x03) << OP_2 << OP_CHECKMULTISIG;
+    const CScript long_script = CScript() << std::vector<unsigned char>(9996, 0x4c) << OP_DROP << OP_TRUE;
+    view.vin[1].spent = Coin(CTxOut(COIN, hog_addr), 9, false, /* pegout */ false);
+    view.vin[2].spent = Coin(CTxOut(COIN, multisig), 9, false, /* pegout */ false);
+    view.vin[3].spent_state = SpentState::PENDING;
+    view.vin[4].spent_state = SpentState::UNAVAILABLE;
+    for (size_t i = 5; i < view.vin.size(); ++i) view.vin[i].spent = Coin(CTxOut(COIN, long_script), 9, false, /* pegout */ false);
+    for (TxInView& in : view.vin) in.spent_script_size = uint32_t(in.spent.out.scriptPubKey.size());
+    Confirm(view);
+    const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+    const UniValue& prevouts = answer["prevouts"];
+    BOOST_REQUIRE_EQUAL(prevouts.size(), size_t(MAX_PREVOUTS));
+    BOOST_CHECK(prevouts[0].exists("address"));
+    for (const size_t i : {1, 2, 5}) {
+        BOOST_CHECK_EQUAL(prevouts[i]["state"].get_str(), "known");
+        BOOST_CHECK(!prevouts[i].exists("address"));
+        BOOST_CHECK(prevouts[i].exists("script"));
+    }
+    BOOST_CHECK_EQUAL(prevouts[3].write(), "{\"state\":\"pending\"}");
+    BOOST_CHECK_EQUAL(prevouts[4].write(), "{\"state\":\"unavailable\"}");
+    // 104 scripts of 10,000 bytes fit, the 105th does not: from it on none is given.
+    const size_t last_kept = 5 + MAX_ANSWER_BYTES / long_script.size() - 1;
+    BOOST_CHECK(prevouts[last_kept].exists("script"));
+    for (const size_t i : {last_kept + 1, size_t(MAX_PREVOUTS) - 1}) {
+        BOOST_CHECK(!prevouts[i].exists("script"));
+        BOOST_CHECK_EQUAL(prevouts[i]["script_size"].get_int(), int(long_script.size()));
+        BOOST_CHECK_EQUAL(prevouts[i]["state"].get_str(), "known");
+    }
+    // The payer: pending, and unavailable, from the first input.
+    for (const SpentState state : {SpentState::PENDING, SpentState::UNAVAILABLE}) {
+        const CTransaction other(TxWith({TextOutput(state == SpentState::PENDING ? "p" : "u")}));
+        TxView first = ViewOf(other, {});
+        first.vin[0].spent_state = state;
+        Confirm(first, state == SpentState::PENDING ? 31 : 32);
+        BOOST_CHECK_EQUAL(Tx(other.GetHash())["paid_by"].write(), state == SpentState::PENDING ? "{\"type\":\"pending\"}" : "{\"type\":\"unavailable\"}");
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_many_rows, TxSetup)
+{
+    // A transaction with 50,000 OP_RETURN outputs: 1000 are returned, and "more"; and at verbosity 1 the byte budget
+    // ends the rows of long scripts, counted with the paying script.
+    std::vector<CScript> scripts(50000, CScript() << OP_RETURN);
+    const CTransaction tx(TxWith(scripts));
+    Confirm(ViewOf(tx, {}));
+    const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+    BOOST_CHECK_EQUAL(answer["rows"].size(), size_t(MAX_COUNT));
+    BOOST_CHECK_EQUAL(answer["opreturns"].get_int(), 50000);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK_EQUAL(answer["rows"][999]["vout"].get_int(), 999);
+    BOOST_CHECK_EQUAL(answer["rows"][0]["flags"].write(), "[\"push_only\",\"empty\",\"utf8\"]");
+
+    const std::vector<unsigned char> long_row = opreturn::test::MakeScript(100000, 'l');
+    const CTransaction big(TxWith(std::vector<CScript>(12, CScript(long_row.begin(), long_row.end()))));
+    Confirm(ViewOf(big, {}), 31);
+    const UniValue budget = Tx(big.GetHash(), UniValue(1));
+    BOOST_CHECK_EQUAL(budget["rows"].size(), 10U);
+    BOOST_CHECK(budget["more"].get_bool());
+    BOOST_CHECK_EQUAL(Tx(big.GetHash(), UniValue(0))["rows"].size(), 12U);
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_rows_byte_budget, TxSetup)
+{
+    // The rows end at the byte budget as listopreturns' pages do, with the paying script counted once: at verbosity
+    // 1 each row counts its whole script, at verbosity 2 also its data, at verbosity 0 nothing. Each transaction
+    // below has six OP_RETURN outputs, and its first four fill the budget exactly where the expected count is four;
+    // with each script one byte longer, the answer holds three.
+    const size_t paying = KeyHashScript(0x42).size();
+    const size_t quarter = MAX_ANSWER_BYTES / 4;
+    // Outputs of one long push, which at verbosity 2 count their data too, after an output without data that takes
+    // up the rest of the budget.
+    const std::vector<unsigned char> pushed = opreturn::test::MakeScript(quarter / 2, 'd');
+    const size_t pushed_counts = pushed.size() + ParseOpReturn(pushed).data_size;
+    int32_t height = 31;
+    for (const size_t extra : {size_t{0}, size_t{1}}) {
+        for (const bool with_data : {false, true}) {
+            std::vector<CScript> scripts;
+            for (size_t i = 0; i < 6; ++i) {
+                std::vector<unsigned char> script;
+                if (!with_data) {
+                    script = NoDataScript((i == 0 ? quarter - paying : quarter) + extra);
+                } else if (i == 0) {
+                    script = NoDataScript(MAX_ANSWER_BYTES - paying - 3 * pushed_counts + extra);
+                } else {
+                    script = opreturn::test::MakeScript(pushed.size() + extra, 'd');
+                }
+                scripts.emplace_back(script.begin(), script.end());
+            }
+            const CTransaction tx(TxWith(scripts));
+            Confirm(ViewOf(tx, {}), height++);
+            // {verbosity, rows}
+            const std::vector<std::array<size_t, 2>> expected{{0, 6}, {1, with_data ? 6 : 4 - extra}, {2, 4 - extra}};
+            for (const std::array<size_t, 2>& want : expected) {
+                const UniValue answer = Tx(tx.GetHash(), UniValue(uint64_t(want[0])));
+                BOOST_CHECK_MESSAGE(answer["rows"].size() == want[1], strprintf("extra %u, data %d, verbosity %u: %u rows",
+                                    extra, with_data, want[0], answer["rows"].size()));
+                BOOST_CHECK_EQUAL(answer["more"].get_bool(), want[1] < 6);
+            }
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(payer_read_whole, TxSetup)
+{
+    // The paying coin is read whole at every verbosity, also when its script is longer than 67 bytes: below verbosity
+    // 2 the read may take MAX_SCRIPT_SIZE bytes of long coin scripts, enough for the first input's coin and no more
+    // (no coin with a longer script can be spent); at verbosity 2, which lists the coins, MAX_ANSWER_BYTES.
+    const CScript multisig = CScript() << OP_1 << std::vector<unsigned char>(33, 0x02) << std::vector<unsigned char>(33, 0x03) << OP_2 << OP_CHECKMULTISIG;
+    const CScript longest = CScript() << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 5, 0x4c) << OP_DROP << OP_TRUE;
+    BOOST_REQUIRE_EQUAL(longest.size(), size_t(MAX_SCRIPT_SIZE));
+    int32_t height = 31;
+    for (const CScript& payer : {multisig, longest}) {
+        CMutableTransaction mtx = TxWith({TextOutput(strprintf("paid by %u bytes", payer.size()))});
+        mtx.vin.emplace_back(COutPoint(uint256S("07"), 1), CScript());
+        const CTransaction tx(mtx);
+        TxView view = ViewOf(tx, {});
+        view.vin[0].spent.out.scriptPubKey = payer;
+        view.vin[1].spent.out.scriptPubKey = longest;
+        for (TxInView& in : view.vin) in.spent_script_size = uint32_t(in.spent.out.scriptPubKey.size());
+        Confirm(view, height++);
+        for (const int verbosity : {0, 1, 2}) {
+            const size_t reads = index.SpentScriptLimits().size();
+            const UniValue answer = Tx(tx.GetHash(), UniValue(verbosity));
+            BOOST_CHECK_EQUAL(answer["paid_by"]["script"].get_str(), HexStr(payer));
+            const std::vector<size_t> limits = index.SpentScriptLimits();
+            BOOST_REQUIRE_EQUAL(limits.size(), reads + 1);
+            BOOST_CHECK_EQUAL(limits.back(), verbosity >= 2 ? MAX_ANSWER_BYTES : size_t(MAX_SCRIPT_SIZE));
+            if (verbosity >= 2) {
+                BOOST_CHECK_EQUAL(answer["prevouts"][0]["script"].get_str(), HexStr(payer));
+                BOOST_CHECK_EQUAL(answer["prevouts"][1]["script"].get_str(), HexStr(longest));
+            }
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_reads_checked, TxSetup)
+{
+    // What a read gives is checked before it is answered: an index that finds a txid but reads another transaction
+    // there is damaged (-20), and so is a view from the mempool without the whole script of an output.
+    const CTransaction tx(TxWith({TextOutput("stored")}));
+    const uint256 asked = uint256S("0a5c");
+    TxView elsewhere = ViewOf(tx, {33, 0});
+    index.AddRow({33, 0}, TextScript("stored"), Brief(asked));
+    index.AddTransaction(elsewhere);
+    index.Show({{0, 40}});
+    const Thrown other = TxError(asked);
+    BOOST_CHECK_EQUAL(other.code, RPC_DATABASE_ERROR);
+    BOOST_CHECK_EQUAL(other.message, "The OP_RETURN index could not be read");
+
+    const CTransaction unconfirmed(TxWith({TextOutput("cut")}));
+    TxView cut = ViewOf(unconfirmed, {-1, 0});
+    cut.vout[0].script_size += 1;
+    index.SetMempool(true);
+    index.SetMempoolTransaction(unconfirmed.GetHash(), cut);
+    UniValue answer;
+    const Thrown thrown = TxAsked(unconfirmed.GetHash(), answer);
+    BOOST_CHECK_EQUAL(thrown.code, RPC_DATABASE_ERROR);
+    BOOST_CHECK_EQUAL(thrown.message, "The OP_RETURN index could not be read");
+    BOOST_CHECK(answer.isNull());
+}
+
+BOOST_FIXTURE_TEST_CASE(block_and_tx_answers_are_ascii, TxSetup)
+{
+    // As for listopreturns (answers_are_ascii): whatever bytes the outputs, the paying script and the coins' scripts
+    // hold, every answer of getblockopreturns and gettxopreturns, at every verbosity, holds only the bytes 0x20 to
+    // 0x7e and reads back to itself; the bytes are there only as hex.
+    std::vector<std::vector<unsigned char>> scripts;
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) {
+        scripts.push_back(TextScript(std::string(sample.bytes.begin(), sample.bytes.end())));
+        std::vector<unsigned char> raw{OP_RETURN};
+        raw.insert(raw.end(), sample.bytes.begin(), sample.bytes.end());
+        scripts.push_back(raw);
+    }
+    std::vector<CScript> outputs;
+    for (uint32_t n = 0; n < scripts.size(); ++n) {
+        TxBrief brief = Brief(TxidOf({20, n}));
+        brief.paid_by = CScript(scripts[n].begin(), scripts[n].end());
+        index.AddRow({20, n}, scripts[n], brief);
+        outputs.emplace_back(scripts[n].begin(), scripts[n].end());
+    }
+    CMutableTransaction mtx = TxWith(outputs);
+    for (uint32_t n = 1; n < scripts.size(); ++n) mtx.vin.emplace_back(COutPoint(uint256S("08"), n), CScript());
+    const CTransaction tx(mtx);
+    TxView view = ViewOf(tx, {});
+    for (size_t n = 0; n < view.vin.size(); ++n) {
+        view.vin[n].spent.out.scriptPubKey = CScript(scripts[n].begin(), scripts[n].end());
+        view.vin[n].spent_script_size = uint32_t(scripts[n].size());
+    }
+    Confirm(view);
+    for (const int verbosity : {0, 1, 2}) {
+        const UniValue block = Block(index, HashAt(20), UniValue(verbosity));
+        BOOST_CHECK(WriteChecked(block).find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        BOOST_REQUIRE_EQUAL(block["rows"].size(), scripts.size());
+        const UniValue answer = Tx(tx.GetHash(), UniValue(verbosity));
+        BOOST_CHECK(WriteChecked(answer).find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        BOOST_REQUIRE_EQUAL(answer["rows"].size(), scripts.size());
+        BOOST_CHECK_EQUAL(answer["paid_by"]["script"].get_str(), HexStr(scripts[0]));
+        for (size_t i = 0; i < scripts.size(); ++i) {
+            for (const UniValue* row : {&block["rows"][i], &answer["rows"][i]}) {
+                BOOST_CHECK_EQUAL(row->exists("data"), verbosity >= 1);
+                if (verbosity >= 1) BOOST_CHECK_EQUAL((*row)["data"].get_str(), HexStr(ParseOpReturn(scripts[i]).data));
+                if (verbosity >= 2) BOOST_CHECK_EQUAL((*row)["script"].get_str(), HexStr(scripts[i]));
+            }
+            if (verbosity >= 2) BOOST_CHECK_EQUAL(answer["prevouts"][i]["script"].get_str(), HexStr(scripts[i]));
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_peak_memory, TxSetup)
+{
+    // A transaction near the consensus size at verbosity 2, with its peak memory: nine OP_RETURN outputs of 99,000
+    // bytes and 1000 inputs, the first 200 of which spend coins with scripts of 10,000 bytes. Its rows end at the
+    // byte budget (five), the coins' long scripts at theirs (104), and the call stays under 16 MB: listopreturns'
+    // 10 MB and 6 MB for the transaction, its hex and its coins.
+    const std::vector<unsigned char> row = opreturn::test::MakeScript(99000, 'x');
+    CMutableTransaction mtx = TxWith(std::vector<CScript>(9, CScript(row.begin(), row.end())));
+    for (uint32_t n = 1; n < MAX_PREVOUTS; ++n) mtx.vin.emplace_back(COutPoint(uint256S("09"), n), CScript());
+    const CTransaction tx(mtx);
+    BOOST_CHECK_LT(::GetSerializeSize(tx, PROTOCOL_VERSION), size_t(MAX_OUTPUT_SCRIPT_SIZE));
+    const CScript longest = CScript() << std::vector<unsigned char>(MAX_SCRIPT_SIZE - 5, 0x4c) << OP_DROP << OP_TRUE;
+    TxView view = ViewOf(tx, {});
+    for (size_t n = 0; n < 200; ++n) {
+        view.vin[n].spent.out.scriptPubKey = longest;
+        view.vin[n].spent_script_size = uint32_t(longest.size());
+    }
+    Confirm(view);
+    UniValue answer;
+    const size_t grew = HeapGrowth(index, [&] { return Tx(tx.GetHash(), UniValue(2)); }, answer);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 5U);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_REQUIRE_EQUAL(answer["prevouts"].size(), size_t(MAX_PREVOUTS));
+    BOOST_CHECK(answer["prevouts"][103].exists("script"));
+    BOOST_CHECK(!answer["prevouts"][104].exists("script"));
+    BOOST_TEST_MESSAGE(strprintf("gettxopreturns: a transaction of %u bytes at verbosity 2: heap grew by at most %u bytes",
+                                 ::GetSerializeSize(tx, PROTOCOL_VERSION), grew));
+    BOOST_CHECK_LT(grew, 16U << 20);
+}
+
+BOOST_FIXTURE_TEST_CASE(unconfirmed_tx, TxSetup)
+{
+    // A transaction the index does not hold, while the list of unconfirmed outputs is kept: the mempool's view of it,
+    // with 0 confirmations and no block; a coin it spends that another unconfirmed transaction made has no height
+    // (the mempool gives it MEMPOOL_HEIGHT), and a coin of a block has its block's; and none asked for while the
+    // list is off.
+    index.Show({{0, 40}});
+    CMutableTransaction mtx = TxWith({TextOutput("unconfirmed")});
+    mtx.vin.emplace_back(COutPoint(uint256S("04"), 1), CScript());
+    mtx.vin.emplace_back(COutPoint(uint256S("05"), 2), CScript());
+    const CTransaction tx(mtx);
+    TxView view = ViewOf(tx, {-1, 0});
+    view.vin[0].spent_state = SpentState::UNAVAILABLE;
+    view.vin[1].spent.nHeight = MEMPOOL_HEIGHT;
+    view.fee = -1;
+    index.SetMempool(true);
+    index.SetMempoolTransaction(tx.GetHash(), view);
+    UniValue answer;
+    const Thrown thrown = TxAsked(tx.GetHash(), answer);
+    BOOST_CHECK_EQUAL(thrown.code, 0);
+    WriteChecked(answer);
+    BOOST_CHECK_EQUAL(answer["confirmations"].get_int(), 0);
+    for (const char* key : {"height", "blockhash", "blocktime", "blockindex", "fee"}) BOOST_CHECK(!answer.exists(key));
+    BOOST_CHECK_EQUAL(answer["paid_by"]["type"].get_str(), "unavailable");
+    BOOST_CHECK_EQUAL(answer["rows"][0]["data"].get_str(), HexStr(std::string("unconfirmed")));
+    const UniValue& prevouts = answer["prevouts"];
+    BOOST_REQUIRE_EQUAL(prevouts.size(), 3U);
+    BOOST_CHECK_EQUAL(prevouts[1]["state"].get_str(), "known");
+    BOOST_CHECK(!prevouts[1].exists("height"));
+    BOOST_CHECK(!prevouts[1]["coinbase"].get_bool());
+    BOOST_CHECK_EQUAL(prevouts[2]["height"].get_int(), 7);
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+
+    index.SetMempool(false);
+    BOOST_CHECK_EQUAL(TxError(tx.GetHash()).message, "No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool");
+    BOOST_CHECK_EQUAL(index.AnswerRequests(), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(not_found_two_messages, TxSetup)
+{
+    // A transaction found nowhere: the first message only when the index had read every block of the active chain
+    // that it will read on its own; the second while a height is still to be read, now ("pending") or after a restart
+    // ("skipped", "unreadable"), while the index is a block behind the node, and when a block came while the mempool
+    // was asked; a mempool that does not hold it answers "not found" too. A height the index does not read again on
+    // its own ("pruned", and "trimmed" below its floor) leaves the first message.
+    const std::string complete{"No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool"};
+    const std::string not_yet{complete + "; the OP_RETURN index has not read every block yet, see getopreturninfo"};
+    const uint256 txid = uint256S("0abc");
+    index.Show({{0, 40}});
+    const Thrown first = TxError(txid);
+    BOOST_CHECK_EQUAL(first.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(first.message, complete);
+    index.Show({{0, 20}, {25, 40}});
+    BOOST_CHECK_EQUAL(TxError(txid).message, not_yet);
+    index.Show({{0, 39}});
+    BOOST_CHECK_EQUAL(TxError(txid).message, not_yet);
+    for (const GapReason reason : {GapReason::SKIPPED, GapReason::UNREADABLE, GapReason::PRUNED}) {
+        index.SetGapReason({21, 22}, reason);
+        index.Show({{0, 20}, {23, 40}});
+        BOOST_CHECK_EQUAL(TxError(txid).message, reason == GapReason::PRUNED ? complete : not_yet);
+    }
+    index.SetGapReason({21, 22}, GapReason::PENDING);
+    index.Show({{10, 40}}, 10);
+    BOOST_CHECK_EQUAL(TxError(txid).message, complete);
+
+    index.Show({{0, 40}});
+    index.SetMempool(true);
+    UniValue answer;
+    BOOST_CHECK_EQUAL(TxAsked(txid, answer).message, complete);
+    BOOST_CHECK_EQUAL(TxAsked(txid, answer, [&] { MineTo(41); }).message, not_yet);
+}
+
+BOOST_FIXTURE_TEST_CASE(slow_slots, TxSetup)
+{
+    // Two calls wait for the mempool, with a wait longer than the test; a third is refused with -1 by the count of
+    // slots alone: given a slot, it would wait and time out. The two end when the index's thread answers them (neither
+    // transaction is in the mempool). A call whose wait runs out ends with -1 and withdraws its request: the index's
+    // thread finds none to answer. Nothing here depends on how long a step takes.
+    index.Show({{0, 40}});
+    index.SetMempool(true);
+    std::vector<Thrown> waited(2);
+    std::vector<std::thread> calls;
+    for (size_t i = 0; i < 2; ++i) {
+        calls.emplace_back([&, i] {
+            waited[i] = Catch([&] { TxAnswer(index, TxParams(uint256S(strprintf("%x", i + 1))), std::chrono::milliseconds{50}, std::chrono::minutes{2}); });
+        });
+    }
+    BOOST_CHECK(WaitFor([&] { return SlowCallsRunning() == 2; }));
+    const Thrown third = TxError(uint256S("3"), std::chrono::milliseconds{1});
+    BOOST_CHECK_EQUAL(third.code, RPC_MISC_ERROR);
+    BOOST_CHECK_EQUAL(third.message, "Too many slow OP_RETURN calls are running, try again");
+    size_t answered = 0;
+    BOOST_CHECK(WaitFor([&] { return (answered += index.AnswerRequests()) == 2; }));
+    for (std::thread& call : calls) call.join();
+    for (size_t i = 0; i < 2; ++i) {
+        BOOST_CHECK_EQUAL(waited[i].code, RPC_INVALID_ADDRESS_OR_KEY);
+        BOOST_CHECK_EQUAL(waited[i].message, "No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool");
+    }
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+
+    const auto start = std::chrono::steady_clock::now();
+    const Thrown timed_out = TxError(uint256S("4"), std::chrono::milliseconds{50});
+    BOOST_CHECK_GE(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(), 50);
+    BOOST_CHECK_EQUAL(timed_out.code, RPC_MISC_ERROR);
+    BOOST_CHECK_EQUAL(timed_out.message, "Timed out reading the transaction from the mempool, try again");
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+    BOOST_CHECK_EQUAL(index.AnswerRequests(), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_errors, TxSetup)
+{
+    // The argument checks in the order of their positions, an index that cannot answer, a read that fails, and no
+    // echo of either argument; no cs_main while the index is read.
+    const CTransaction tx(TxWith({TextOutput("x")}));
+    Confirm(ViewOf(tx, {}));
+    const auto error = [&](const UniValue& params) {
+        return Catch([&] { TxAnswer(index, params, std::chrono::milliseconds{50}, std::chrono::milliseconds{50}); });
+    };
+    UniValue params(UniValue::VARR);
+    params.push_back(NullUniValue);
+    params.push_back(UniValue(3));
+    BOOST_CHECK_EQUAL(error(params).message, "txid must be 64 hex digits");
+    BOOST_CHECK_EQUAL(error(TxParams(tx.GetHash(), UniValue(3))).message, "verbosity must be 0, 1 or 2");
+    index.SetState(State::FAILED, FailReason::READ_FAILED);
+    BOOST_CHECK_EQUAL(error(TxParams(tx.GetHash())).message, "The OP_RETURN index has failed, see getopreturninfo");
+    index.SetState(State::RUNNING);
+    index.Show({{0, 40}});
+    for (const FakeRecord::Read read : {FakeRecord::Read::FIND_TRANSACTION, FakeRecord::Read::TRANSACTION}) {
+        index.FailNext(read);
+        const Thrown failed = error(TxParams(tx.GetHash()));
+        BOOST_CHECK_EQUAL(failed.code, RPC_DATABASE_ERROR);
+        BOOST_CHECK_EQUAL(failed.message, "The OP_RETURN index could not be read");
+    }
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) {
+        const UniValue value{std::string(sample.bytes.begin(), sample.bytes.end())};
+        UniValue bad(UniValue::VARR);
+        bad.push_back(value);
+        const Thrown thrown = error(bad);
+        BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
+        BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        BOOST_CHECK(error(TxParams(tx.GetHash(), value)).message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+    }
+    size_t reads = 0;
+    bool held = false;
+    index.BeforeRead([&](const VisibilityRef&) {
+        ++reads;
+        std::thread other([&] {
+            TRY_LOCK(cs_main, locked);
+            if (!locked) held = true;
+        });
+        other.join();
+    });
+    Tx(tx.GetHash(), UniValue(2));
+    index.BeforeRead(nullptr);
+    BOOST_CHECK_EQUAL(reads, 2U);
+    BOOST_CHECK(!held);
+    BOOST_CHECK(index.Requests().empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

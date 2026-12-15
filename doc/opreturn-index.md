@@ -5,9 +5,9 @@ read messages, token inscriptions and other data written into OP_RETURN outputs 
 explorers, the relay server of a messenger and indexers of layer-2 tokens read it through RPC calls. The FEXT tab of
 ferrite-qt-fext shows it.
 
-This document describes the index's options, its states, and its RPC calls `getopreturninfo`, `listopreturns` and
-`getblockopreturns`. The calls are marked EXPERIMENTAL in this release: their shapes may change once their first
-users have tried them.
+This document describes the index's options, its states, and its RPC calls `getopreturninfo`, `listopreturns`,
+`getblockopreturns` and `gettxopreturns`. The calls are marked EXPERIMENTAL in this release: their shapes may change
+once their first users have tried them.
 
 ## Switching it on
 
@@ -242,6 +242,55 @@ Its errors are those of `listopreturns` for an index that cannot answer (-1, -20
 Limits and costs: those of one page of `listopreturns` over one height (at most 1000 rows and the same byte budget),
 and at verbosity 2 the proof, at most about 0.6 MB.
 
+## gettxopreturns
+
+`gettxopreturns "txid" ( verbosity )` returns one transaction that has OP_RETURN outputs, with those outputs, from the
+index or, while it is unconfirmed, from the node's mempool. It needs no `-txindex` and works for a transaction in a
+block this node has pruned. Only transactions with an OP_RETURN output are served: it is not a general
+`getrawtransaction`. The witness commitment of a coinbase is not included and not counted; a coinbase without other
+OP_RETURN outputs is not found. `txid` is 64 hex digits; `verbosity` is as for `listopreturns`, and at 2 the answer
+also holds the transaction in hex and the coins it spends.
+
+The answer gives `txid`, `confirmations` (0 while unconfirmed), and for a confirmed transaction `height`,
+`blockhash`, `blocktime` and `blockindex`; then `version`, `locktime`, `size`, `weight`, `vsize`, `coinbase`, `hogex`,
+`pegin`, `inputs`, `outputs`, `opreturns`, `fee` (when known; never for a transaction with a peg-in, which pays part
+of its fee in MWEB) and `paid_by`, as in a row; `rows`, the OP_RETURN outputs in output order; and `more`, true when
+`rows` does not hold all of them (`listopreturns` with `from_height` and `to_height` equal to `height` returns the
+whole block). At verbosity 2, `hex` is the transaction without witness and MWEB data, whose hash is the txid
+(`decoderawtransaction` decodes it), and `prevouts` lists the coins the first 1000 inputs spend, in input order, each
+with its `state` ("known", "pending", "unavailable" or "none" for a coinbase input) and, when known, its `value`,
+`address`, `script`, `script_size`, `height` and `coinbase`. `height` is absent for a coin that an unconfirmed
+transaction made.
+
+A transaction found nowhere gets error -5 with one of two messages. The second adds that the index has not read
+every block yet: it is given while the gaps of `getopreturninfo` hold a "pending", "unreadable" or "skipped" range
+(blocks the index reads on its own, now or at its next start) or the index is not at the node's best block, since
+the transaction can be in a block the index has not read. A "pruned" or "trimmed" range does not count: the index
+does not read those blocks again on its own. The mempool is asked only while the list of unconfirmed outputs
+(`-opreturnmempool`) is on.
+
+| Code | Message |
+|---|---|
+| -8 | txid must be 64 hex digits |
+| -5 | No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool |
+| -5 | No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool; the OP_RETURN index has not read every block yet, see getopreturninfo |
+| -1 | Too many slow OP_RETURN calls are running, try again |
+| -1 | Timed out reading the transaction from the mempool, try again |
+| -32603 | Transaction does not hash to its txid. This error is unexpected and indicates that the OP_RETURN index is damaged. |
+
+and those of `listopreturns` for an index that cannot answer (-1, -20) and for `verbosity`.
+
+Limits and costs: the whole transaction is read, which consensus bounds to 1,000,000 bytes without witnesses. The
+rows end at 1000 outputs and before the bytes they count would pass 1048576: the paying script once, at verbosity 1
+and 2 the whole output script of each output, at verbosity 2 its data once more; the first output is returned
+whatever its size. Coin scripts longer than 67 bytes are given, in input order, while they come to at most 1048576
+bytes in all (below verbosity 2 the read takes only enough of them for the paying coin); after that they are left out
+and `script_size` still gives their size. A call waits at most 2 seconds for the index and, for an unconfirmed
+transaction, at most 2 seconds for the mempool, in one of two slots for such calls: a third call at that moment gets
+-1 at once. A client that goes away does not end its call sooner: the call ends when the mempool answers or the 2
+seconds run out. It takes the node's main lock only for short lookups in the block index, never while it reads the
+index.
+
 ## Rules for clients
 
 - **Later releases may add fields and values.** Ignore result fields you do not know, and read a value you do not
@@ -253,7 +302,7 @@ and at verbosity 2 the proof, at most about 0.6 MB.
 - **A service account.** A user restricted with `-rpcwhitelist` may call only the methods its list names; new calls
   are on nobody's list until an operator adds them. Give each service that reads the index a user of its own
   (`-rpcauth`) whose list names the calls it needs, for example
-  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,gettxopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
 - **Bytes written by others.** Data and scripts are returned in hex only, because anyone can write them and they need
   not be text. Decode `data` as text only when its flags include `utf8`, with a strict UTF-8 decoder, and treat the
   result as untrusted text: never as HTML, a link, a command or a payment request; replace control, direction and

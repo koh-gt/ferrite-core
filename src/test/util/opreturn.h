@@ -152,6 +152,9 @@ public:
     //! The snapshots of the reads made, in order, and how many of them failed.
     std::vector<VisibilityRef> ReadSnapshots() const;
     uint64_t ReadErrors() const;
+    //! The max_spent_script of each readTransaction and requestMempoolTransaction made, in order: the bytes of long
+    //! spent-coin scripts a call allowed itself to read.
+    std::vector<size_t> SpentScriptLimits() const;
 
     // ---- the record's rows, blocks and transactions ----
 
@@ -354,6 +357,7 @@ private:
     std::vector<VisibilityRef> m_read_snapshots GUARDED_BY(m_mutex);
     std::function<void(const VisibilityRef&)> m_before_read GUARDED_BY(m_mutex);
     std::function<void()> m_before_get_removals GUARDED_BY(m_mutex);
+    std::vector<size_t> m_spent_script_limits GUARDED_BY(m_mutex);
     //! FailNext's failures still to come, by read.
     std::map<Read, size_t> m_fail_next GUARDED_BY(m_mutex);
     //! BeforeCalls's hook, run once.

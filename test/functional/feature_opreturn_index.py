@@ -34,7 +34,7 @@ REINDEX_OPTION = 'opreturnreindex'
 INDEX_DIR = os.path.join('indexes', 'opreturn')
 FAILED_LINE = 'OP_RETURN index: state FAILED'
 # The index's rpc calls, which exist while it is kept.
-CALLS = ['getblockopreturns', 'getopreturninfo', 'listopreturns']
+CALLS = ['getblockopreturns', 'getopreturninfo', 'gettxopreturns', 'listopreturns']
 # The node's line when it deletes the database in the index's directory.
 WIPE_LINE = re.compile(r'Wiping LevelDB in .*[/\\]indexes[/\\]opreturn$', re.MULTILINE)
 

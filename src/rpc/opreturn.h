@@ -80,6 +80,13 @@ static constexpr std::chrono::milliseconds WAIT_BUDGET{2000};
 //! a transaction that transaction's first row (which holds the transaction's facts). The index reads newest first in
 //! ranges of the same size.
 static constexpr size_t READ_RANGE_ROWS{64};
+//! The most inputs whose spent coins gettxopreturns lists (`prevouts`).
+static constexpr size_t MAX_PREVOUTS{1000};
+//! The most calls that may wait at once for something slow (gettxopreturns while it waits for the mempool): so that
+//! they never hold more than two of the rpc server's threads. Another call fails at once with Failure::SLOW_CALLS.
+static constexpr int MAX_SLOW_CALLS{2};
+//! The longest gettxopreturns waits for the mempool's answer, after its waits for the index.
+static constexpr std::chrono::milliseconds MEMPOOL_WAIT{2000};
 
 /**
  * Every error the calls make besides the server's own (a wrong number of arguments, the warm-up, an unknown
@@ -104,6 +111,14 @@ enum class Failure : uint8_t {
     BLOCK_HASH,       //!< -8: `blockhash` is not a string of 64 hex digits
     BLOCK_NOT_FOUND,  //!< -5: the node does not know the block
     BLOCK_NOT_ACTIVE, //!< -5: the block is not on the active chain
+    TXID,             //!< -8: `txid` is not a string of 64 hex digits
+    TX_NOT_FOUND,     //!< -5: neither the index nor the mempool holds the transaction, and the index had read every
+                      //!< block of the active chain
+    TX_NOT_FOUND_YET, //!< -5: the same, but the index had not read every block yet
+    SLOW_CALLS,       //!< -1: MAX_SLOW_CALLS slow calls are running
+    MEMPOOL_TIMEOUT,  //!< -1: the mempool did not answer within MEMPOOL_WAIT
+    TX_DAMAGED,       //!< -32603: a transaction rebuilt from the index does not hash to its txid (RPC_INTERNAL_ERROR,
+                      //!< as getblockfilter uses for a damaged index)
 };
 
 //! The code and the message of a failure: constants, which never hold anything a caller sent.
@@ -138,7 +153,7 @@ struct HeightBounds {
 //! `from_height` (0 when null) and `to_height` (not given when null): each 0 to MAX_HEIGHT_ARG, and from not above to.
 HeightBounds ParseHeights(const UniValue& from, const UniValue& to);
 
-//! A hash argument (`blockhash`): a string of exactly 64 hex digits, in either case, as rpc calls print hashes.
+//! A hash argument (`blockhash`, `txid`): a string of exactly 64 hex digits, in either case, as rpc calls print hashes.
 //! Required: anything else, null included, throws `failure`.
 uint256 ParseHash(const UniValue& value, Failure failure);
 
@@ -263,6 +278,29 @@ UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
  */
 UniValue BlockAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
                      std::chrono::milliseconds wait_budget = WAIT_BUDGET);
+
+/**
+ * The answer of gettxopreturns with `params` (the call's arguments, in order) for `record`: from the index, by the
+ * one-chain rule (AnswerFromOneChain), waiting at most `wait_budget` for it; or, when the index does not hold the
+ * transaction and the list of unconfirmed outputs is kept, from the mempool, in one of the MAX_SLOW_CALLS slots,
+ * waiting at most `mempool_wait` for the answer and withdrawing the request when the wait runs out. Throws the call's
+ * errors (Failure).
+ *
+ * Cost, whatever the transaction holds: one lookup of its txid; the whole transaction is read, which consensus
+ * bounds to 1,000,000 bytes without witnesses, with every script of its outputs and one entry per input and output;
+ * of the scripts of the coins its inputs spend, those longer than SPENT_SCRIPT_INLINE_SIZE are read in input order
+ * while they come to at most MAX_ANSWER_BYTES (at verbosity 2) or MAX_SCRIPT_SIZE (below). The answer holds at most
+ * MAX_COUNT rows and MAX_ANSWER_BYTES of their scripts (plus one row), the transaction in hex, and the coins of at most
+ * MAX_PREVOUTS inputs. Waits of at most `wait_budget` and then `mempool_wait`; cs_main in two holds (four when the
+ * answer is built again), each for a few constant-time lookups, never while the index is read, and one more hold for a
+ * constant-time check when the transaction is found nowhere.
+ */
+UniValue TxAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
+                  std::chrono::milliseconds wait_budget = WAIT_BUDGET,
+                  std::chrono::milliseconds mempool_wait = MEMPOOL_WAIT);
+
+//! The slow calls running now, of at most MAX_SLOW_CALLS.
+int SlowCallsRunning();
 
 /**
  * The answer of getopreturninfo for `record`: a copy of its status, of its newest MAX_ANSWER_GAPS gaps and of the
