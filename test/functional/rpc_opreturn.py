@@ -18,6 +18,9 @@ has no wallet; it follows node 0's chain.
   whose list does not name it is refused (HTTP 403);
 - paging: listopreturns in both orders, through ferrite-cli with every
   numeric argument, gives exactly the OP_RETURN outputs that getblock shows;
+- block: getblockopreturns, through ferrite-cli, gives each block's
+  OP_RETURN outputs and the proof that gettxoutproof makes for their
+  transactions, which verifytxoutproof accepts; and its errors;
 - follow_cases: a follower that works as the help of listopreturns says
   holds exactly the outputs of the active chain after new blocks, a page
   boundary inside a block, a reorganisation below its cursor (and a second
@@ -216,6 +219,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.test_named()
         self.test_whitelist()
         self.test_paging()
+        self.test_block()
         self.test_follow_cases()
         self.test_reorg()
         self.test_node_behind()
@@ -279,12 +283,15 @@ class OpReturnRpcTest(BitcoinTestFramework):
         blockchain = blockchain[:blockchain.index('\n\n')].splitlines()
         assert 'getopreturninfo' in blockchain
         assert 'listopreturns "order" ( "cursor" count from_height to_height verbosity )' in blockchain
+        assert 'getblockopreturns "blockhash" ( verbosity )' in blockchain
         assert '== Opreturn ==' not in listing
         text = node.help('getopreturninfo')
         assert text.startswith('getopreturninfo\n\n{}\n\nReturns the state of the OP_RETURN index (-opreturnindex).\n'.format(EXPERIMENTAL))
         text = node.help('listopreturns')
         assert text.startswith('listopreturns "order" ( "cursor" count from_height to_height verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
-        for call in ['getopreturninfo', 'listopreturns']:
+        text = node.help('getblockopreturns')
+        assert text.startswith('getblockopreturns "blockhash" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
+        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns']:
             assert all(c == '\n' or ' ' <= c <= '~' for c in node.help(call))
 
     def test_named(self):
@@ -340,6 +347,42 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, 'verbosity must be 0, 1 or 2', node.listopreturns, 'asc', '', 1, 0, 1, 3)
         assert_raises_rpc_error(-8, 'from_height and to_height must be whole numbers from 0 to 2147483647, and from_height must not be above to_height',
                                 node.listopreturns, 'asc', '', 1, 5, 4)
+
+    def test_block(self):
+        self.log.info("getblockopreturns gives each block's OP_RETURN outputs, and a proof as gettxoutproof makes it")
+        node = self.nodes[0]
+        tip = node.getblockcount()
+        with_rows = 0
+        for height in range(tip + 1):
+            blockhash = node.getblockhash(height)
+            block = node.getblock(blockhash)
+            # Through ferrite-cli, with its numeric argument.
+            answer = node.cli.getblockopreturns(blockhash, 2)
+            assert_equal([answer[k] for k in ['hash', 'height', 'time', 'confirmations', 'nTx', 'recorded', 'more']],
+                         [blockhash, height, block['time'], block['confirmations'], block['nTx'], True, False])
+            expected = chain_rows(node, height, height)
+            assert_equal(answer['opreturns'], len(expected))
+            assert_equal({(r['blockhash'], r['txid'], r['vout']) for r in answer['rows']}, expected)
+            # In block order, as listopreturns returns them.
+            listed = node.listopreturns('desc', '', 1000, height, height, 2)['rows'][::-1]
+            assert_equal([(r['txid'], r['vout'], r['data']) for r in answer['rows']], [(r['txid'], r['vout'], r['data']) for r in listed])
+            if not expected:
+                assert 'proof' not in answer
+                continue
+            with_rows += 1
+            txids = sorted({r['txid'] for r in answer['rows']})
+            assert_equal(sorted(node.verifytxoutproof(answer['proof'])), txids)
+            assert_equal(answer['proof'], node.gettxoutproof(txids, blockhash))
+        assert with_rows >= 3, with_rows
+        self.log.info("Its errors: constant messages, and -5 for a block that is unknown or not on the active chain")
+        best = node.getbestblockhash()
+        assert_raises_rpc_error(-8, 'blockhash must be 64 hex digits', node.getblockopreturns, '<b>' + best[3:])
+        assert_raises_rpc_error(-8, 'verbosity must be 0, 1 or 2', node.getblockopreturns, best, 3)
+        assert_raises_rpc_error(-5, 'Block not found', node.getblockopreturns, 'ab' * 32)
+        node.invalidateblock(best)
+        assert_raises_rpc_error(-5, 'Block is not in the active chain', node.getblockopreturns, best)
+        node.reconsiderblock(best)
+        self.wait_for_index(node, tip)
 
     def test_follow_cases(self):
         self.log.info("A follower holds exactly the chain's outputs: new blocks, a page boundary inside a block, a restart")

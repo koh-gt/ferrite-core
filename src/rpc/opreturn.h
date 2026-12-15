@@ -101,6 +101,9 @@ enum class Failure : uint8_t {
                    //!< getblockfilter uses for a block that is not)
     CHAIN_CHANGED, //!< -1: the chain changed while the call read, twice
     UNREADABLE,    //!< -20: a read of the index's files failed (RPC_DATABASE_ERROR)
+    BLOCK_HASH,       //!< -8: `blockhash` is not a string of 64 hex digits
+    BLOCK_NOT_FOUND,  //!< -5: the node does not know the block
+    BLOCK_NOT_ACTIVE, //!< -5: the block is not on the active chain
 };
 
 //! The code and the message of a failure: constants, which never hold anything a caller sent.
@@ -134,6 +137,10 @@ struct HeightBounds {
 };
 //! `from_height` (0 when null) and `to_height` (not given when null): each 0 to MAX_HEIGHT_ARG, and from not above to.
 HeightBounds ParseHeights(const UniValue& from, const UniValue& to);
+
+//! A hash argument (`blockhash`): a string of exactly 64 hex digits, in either case, as rpc calls print hashes.
+//! Required: anything else, null included, throws `failure`.
+uint256 ParseHash(const UniValue& value, Failure failure);
 
 /**
  * The check every call that reads confirmed rows makes first: throws Failure::OFF, STARTING or FAILED unless the
@@ -242,6 +249,20 @@ UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& s
  */
 UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
                     std::chrono::milliseconds wait_budget = WAIT_BUDGET);
+
+/**
+ * The answer of getblockopreturns with `params` (the call's arguments, in order) for `record`, waiting at most
+ * `wait_budget` for the index in all, by the one-chain rule (AnswerFromOneChain); its second hold of cs_main also
+ * finds the block asked for still on the active chain. Throws the call's errors (Failure).
+ *
+ * Cost, whatever the block holds: the rows of one height, read as listopreturns reads them (at most MAX_COUNT rows
+ * and MAX_ANSWER_BYTES of scripts, plus one row); one read of the block's entry, whose proof holds at most a hash of
+ * 32 bytes and two bits for each transaction of the block, besides the block's header; waits of at most
+ * `wait_budget` in all; cs_main in two holds (four when the answer is built again), each for a few constant-time
+ * lookups in the block index, never while the index is read.
+ */
+UniValue BlockAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
+                     std::chrono::milliseconds wait_budget = WAIT_BUDGET);
 
 /**
  * The answer of getopreturninfo for `record`: a copy of its status, of its newest MAX_ANSWER_GAPS gaps and of the

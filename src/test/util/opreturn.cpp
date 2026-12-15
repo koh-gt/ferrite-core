@@ -323,6 +323,12 @@ void FakeRecord::BeforeRead(std::function<void(const VisibilityRef&)> fn)
     m_before_read = std::move(fn);
 }
 
+void FakeRecord::BeforeGetRemovals(std::function<void()> fn)
+{
+    LOCK(m_mutex);
+    m_before_get_removals = std::move(fn);
+}
+
 std::vector<VisibilityRef> FakeRecord::ReadSnapshots() const
 {
     LOCK(m_mutex);
@@ -845,6 +851,9 @@ VisibilityRef FakeRecord::getVisibility()
 
 uint64_t FakeRecord::getRemovals()
 {
+    // The hook runs without the mutex, so that it may call the fake again.
+    const std::function<void()> hook = WITH_LOCK(m_mutex, return m_before_get_removals);
+    if (hook) hook();
     LOCK(m_mutex);
     return m_removals;
 }

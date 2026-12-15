@@ -82,6 +82,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "listopreturns", 3, "from_height" },
     { "listopreturns", 4, "to_height" },
     { "listopreturns", 5, "verbosity" },
+    { "getblockopreturns", 1, "verbosity" },
     { "addmultisigaddress", 0, "nrequired" },
     { "addmultisigaddress", 1, "keys" },
     { "createmultisig", 0, "nrequired" },

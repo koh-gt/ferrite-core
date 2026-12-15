@@ -5,8 +5,9 @@ read messages, token inscriptions and other data written into OP_RETURN outputs 
 explorers, the relay server of a messenger and indexers of layer-2 tokens read it through RPC calls. The FEXT tab of
 ferrite-qt-fext shows it.
 
-This document describes the index's options, its states, and its RPC calls `getopreturninfo` and `listopreturns`. The calls are marked
-EXPERIMENTAL in this release: their shapes may change once their first users have tried them.
+This document describes the index's options, its states, and its RPC calls `getopreturninfo`, `listopreturns` and
+`getblockopreturns`. The calls are marked EXPERIMENTAL in this release: their shapes may change once their first
+users have tried them.
 
 ## Switching it on
 
@@ -214,6 +215,33 @@ the rest of the range it ends in (at most 63 outputs), and for a range that begi
 transaction's first output; and the scripts only of the outputs it returns. It takes the node's main lock only for
 short lookups in the block index, never while it reads the index.
 
+## getblockopreturns
+
+`getblockopreturns "blockhash" ( verbosity )` returns the OP_RETURN outputs of one block on the active chain. It works
+for a block this node has pruned, when the index recorded the block first. The witness commitment of the block's
+coinbase is not included. `blockhash` is 64 hex digits; `verbosity` is as for `listopreturns`, and at 2 the answer
+also holds a proof.
+
+The answer gives the block's `hash`, `height`, `time` (as the miner set it), `confirmations` and `nTx`, and
+`recorded`: whether the index holds the block. When it does not, `reason` says why, with the reasons of the gaps
+above, and `rows` is empty and says nothing about the block. When it does, `opreturns` is the number of the block's
+OP_RETURN outputs and `rows` lists them in block order, each as `listopreturns` gives it; the call does not wait for
+the coins of a transaction to be looked up, so a row's `paid_by` can be "pending". `more` is true when the block has
+more outputs than `rows` holds, and `next` is then a cursor for `listopreturns` order "asc" that goes on inside the
+block. At verbosity 2, `proof` (only for a block with outputs in the index) proves, in the format of `gettxoutproof`,
+that the transactions of the block's OP_RETURN outputs are in the block; `verifytxoutproof` accepts it.
+
+Its errors are those of `listopreturns` for an index that cannot answer (-1, -20) and for `verbosity`, and:
+
+| Code | Message |
+|---|---|
+| -8 | blockhash must be 64 hex digits |
+| -5 | Block not found |
+| -5 | Block is not in the active chain |
+
+Limits and costs: those of one page of `listopreturns` over one height (at most 1000 rows and the same byte budget),
+and at verbosity 2 the proof, at most about 0.6 MB.
+
 ## Rules for clients
 
 - **Later releases may add fields and values.** Ignore result fields you do not know, and read a value you do not
@@ -225,7 +253,7 @@ short lookups in the block index, never while it reads the index.
 - **A service account.** A user restricted with `-rpcwhitelist` may call only the methods its list names; new calls
   are on nobody's list until an operator adds them. Give each service that reads the index a user of its own
   (`-rpcauth`) whose list names the calls it needs, for example
-  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
 - **Bytes written by others.** Data and scripts are returned in hex only, because anyone can write them and they need
   not be text. Decode `data` as text only when its flags include `utf8`, with a strict UTF-8 decoder, and treat the
   result as untrusted text: never as HTML, a link, a command or a payment request; replace control, direction and

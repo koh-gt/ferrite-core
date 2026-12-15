@@ -118,11 +118,11 @@ static constexpr std::chrono::seconds CALLS_DEADLINE{30};
  * that bound. The members of interfaces::OpReturnRecord never throw.
  *
  * Any thread may call any member. One mutex guards its state; it is never held while the fake calls a listener,
- * the `done` of a request, the code given to BeforeRead, BeforeCalls or EditStatus, so these may call the fake
- * again. Listeners and `done` are called on a thread the fake starts for each set of calls and joins before the
- * member that started it returns; what the calls captured is destroyed on that thread. A set of calls that has not
- * ended after CALLS_DEADLINE ends the test program with a message that names the member: a callback that waits for
- * the test's thread would otherwise hang the run without a word.
+ * the `done` of a request, the code given to BeforeRead, BeforeGetRemovals, BeforeCalls or EditStatus, so these
+ * may call the fake again. Listeners and `done` are called on a thread the fake starts for each set of calls and
+ * joins before the member that started it returns; what the calls captured is destroyed on that thread. A set of
+ * calls that has not ended after CALLS_DEADLINE ends the test program with a message that names the member: a
+ * callback that waits for the test's thread would otherwise hang the run without a word.
  */
 class FakeRecord final : public interfaces::OpReturnRecord
 {
@@ -145,6 +145,9 @@ public:
     void FailScript(const RowKey& key);
     //! Called before each read with the snapshot the read uses (the one given, or the current one).
     void BeforeRead(std::function<void(const VisibilityRef&)> fn);
+    //! Called at the start of each getRemovals, which a call makes after its reads and before its second hold of
+    //! cs_main: a test changes the chain there between the two holds, also for a call that reads nothing.
+    void BeforeGetRemovals(std::function<void()> fn);
 
     //! The snapshots of the reads made, in order, and how many of them failed.
     std::vector<VisibilityRef> ReadSnapshots() const;
@@ -350,6 +353,7 @@ private:
     uint64_t m_read_errors GUARDED_BY(m_mutex){0};
     std::vector<VisibilityRef> m_read_snapshots GUARDED_BY(m_mutex);
     std::function<void(const VisibilityRef&)> m_before_read GUARDED_BY(m_mutex);
+    std::function<void()> m_before_get_removals GUARDED_BY(m_mutex);
     //! FailNext's failures still to come, by read.
     std::map<Read, size_t> m_fail_next GUARDED_BY(m_mutex);
     //! BeforeCalls's hook, run once.

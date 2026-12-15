@@ -10,6 +10,7 @@
 #include <core_io.h>
 #include <interfaces/opreturn.h>
 #include <key_io.h>
+#include <merkleblock.h>
 #include <opreturn/coverage.h>
 #include <opreturn/cursor.h>
 #include <opreturn/format.h>
@@ -22,11 +23,13 @@
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <script/standard.h>
+#include <streams.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <univalue.h>
 #include <util/strencodings.h>
 #include <validation.h>
+#include <version.h>
 
 #include <algorithm>
 #include <array>
@@ -298,6 +301,19 @@ const FailureText& Describe(Failure failure)
         static const FailureText text{RPC_DATABASE_ERROR, strprintf("%s could not be read", NounAtStart())};
         return text;
     }
+    case Failure::BLOCK_HASH: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "blockhash must be 64 hex digits"};
+        return text;
+    }
+    // The texts of getblockfilter for the same two cases.
+    case Failure::BLOCK_NOT_FOUND: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, "Block not found"};
+        return text;
+    }
+    case Failure::BLOCK_NOT_ACTIVE: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, "Block is not in the active chain"};
+        return text;
+    }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -345,6 +361,13 @@ HeightBounds ParseHeights(const UniValue& from, const UniValue& to)
         bounds.to = int32_t(height);
     }
     return bounds;
+}
+
+uint256 ParseHash(const UniValue& value, Failure failure)
+{
+    uint256 hash;
+    if (!value.isStr() || !DecodeBlockHash(value.get_str(), hash)) Throw(failure);
+    return hash;
 }
 
 void CheckReadable(State state)
@@ -544,6 +567,9 @@ struct ListArgs {
     int count{DEFAULT_COUNT};
     HeightBounds heights;
     int verbosity{DEFAULT_VERBOSITY};
+    //! Order "asc" ends a page before a row that may still change (PageReader::Take). False for getblockopreturns,
+    //! which shows a block's rows as they are now.
+    bool final_rows_only{true};
 };
 
 //! Checks the arguments in the order of their positions, so that a request with several wrong ones gets the error
@@ -784,7 +810,8 @@ private:
     {
         // Order "asc" returns only rows that will not change: a row whose transaction still has a coin to look up
         // would show its payer as pending, and a follower would keep it so. The page ends before it.
-        if (!m_args.desc && ((row.tx.tx_flags & TX_SPENT_PENDING) || row.tx.paid_by_kind == PaidByKind::PENDING)) {
+        if (!m_args.desc && m_args.final_rows_only &&
+            ((row.tx.tx_flags & TX_SPENT_PENDING) || row.tx.paid_by_kind == PaidByKind::PENDING)) {
             m_page.waiting = row.key.height;
             if (row.key.n > 0) {
                 m_page.position = {row.key.height, row.key.n - 1};
@@ -1058,6 +1085,60 @@ Optional<UniValue> BuildOnOneChain(interfaces::OpReturnRecord& record, OneChainS
     return steps.Answer(*v);
 }
 
+//! What the byte budget of an answer (MAX_ANSWER_BYTES) counts, as the help texts say it.
+std::string BudgetHelp()
+{
+    return strprintf("An answer also ends before it holds more than %d bytes of scripts: the paying script of each "
+                     "output, at verbosity 1 and 2 its whole output script (the data is read from it), and at verbosity "
+                     "2 its data once more. Its first output is returned whatever its size.", MAX_ANSWER_BYTES);
+}
+
+//! The fields of a row in the help of the calls that list rows of blocks; `pending` says what "pending" means there.
+std::vector<RPCResult> RowResults(const std::string& pending)
+{
+    return {
+        {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+        {RPCResult::Type::NUM, "vout", "The output number"},
+        {RPCResult::Type::NUM, "height", "The height of the block"},
+        {RPCResult::Type::STR_HEX, "blockhash", "The hash of the block"},
+        {RPCResult::Type::NUM_TIME, "blocktime", "The block time expressed in " + UNIX_EPOCH_TIME +
+            ", as the miner set it"},
+        {RPCResult::Type::NUM, "blockindex", "The index of the transaction in the block"},
+        {RPCResult::Type::STR_AMOUNT, "value", "The amount this output burns in " + CURRENCY_UNIT +
+            " (normally 0)"},
+        {RPCResult::Type::NUM, "script_size", "The size of the output script in bytes"},
+        {RPCResult::Type::NUM, "data_size", "The size of the data in bytes"},
+        {RPCResult::Type::ARR, "flags", "Facts about the script, any of: \"push_only\", "
+            "\"parse_error\", \"empty\", \"utf8\" (the data is well-formed UTF-8), \"multi_push\", "
+            "\"number_push\", \"over_83\" (the script is longer than 83 bytes)",
+            {
+                {RPCResult::Type::STR, "", "A flag"},
+            }},
+        {RPCResult::Type::NUM, "inputs", "The number of inputs of the transaction"},
+        {RPCResult::Type::NUM, "outputs", "The number of outputs of the transaction"},
+        {RPCResult::Type::NUM, "opreturns", "The number of OP_RETURN outputs of the transaction"},
+        {RPCResult::Type::NUM, "vsize", "The virtual size of the transaction"},
+        {RPCResult::Type::STR_AMOUNT, "fee", /* optional */ true, "The fee of the transaction in " +
+            CURRENCY_UNIT + ". Omitted when it is not known, and for a transaction that moves coins "
+            "into MWEB, whose fee is partly paid there"},
+        {RPCResult::Type::OBJ, "paid_by", "The coin that the first input of the transaction spends. "
+            "It says which coins paid, not who wrote the data",
+            {
+                {RPCResult::Type::STR, "type", "\"script\", \"coinbase\" (new coins), \"hogex\" (the "
+                    "transaction is the block's MWEB integrating transaction), \"pending\" (" + pending + ") or "
+                    "\"unavailable\" (the block's undo data was pruned or could not be read)"},
+                {RPCResult::Type::STR, "address", /* optional */ true, "The address of that script, "
+                    "when it has one"},
+                {RPCResult::Type::STR_HEX, "script", /* optional */ true, "The script of the spent coin "
+                    "(type \"script\" only)"},
+            }},
+        {RPCResult::Type::STR_HEX, "data", /* optional */ true, "(verbosity 1 and 2) The data: the bytes "
+            "of every data push after OP_RETURN, joined; for a script that is not push-only, every byte "
+            "after OP_RETURN"},
+        {RPCResult::Type::STR_HEX, "script", /* optional */ true, "(verbosity 2) The whole output script"},
+    };
+}
+
 std::string ListDescription()
 {
     const std::string noun{RECORD_NOUN};
@@ -1092,10 +1173,7 @@ RPCHelpMan listopreturns()
                 "continue after it; or the hash of a block, to continue after that block (order asc) or below it (order "
                 "desc). Empty to start at from_height (order asc) or at to_height (order desc)."},
             {"count", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_COUNT), strprintf("The largest number of "
-                "outputs to return, from 1 to %d. An answer also ends before it holds more than %d bytes of scripts: "
-                "the paying script of each output, at verbosity 1 and 2 its whole output script (the data is read "
-                "from it), and at verbosity 2 its data once more. Its first output is returned whatever its size.",
-                MAX_COUNT, MAX_ANSWER_BYTES)},
+                "outputs to return, from 1 to %d. ", MAX_COUNT) + BudgetHelp()},
             {"from_height", RPCArg::Type::NUM, /* default */ "0", "The lowest block height to include."},
             {"to_height", RPCArg::Type::NUM, /* default */ strprintf("the tip of %s", noun), "The highest block height to "
                 "include, from 0 to 2147483647 and not below from_height; a height above the tip counts as the tip."},
@@ -1114,49 +1192,7 @@ RPCHelpMan listopreturns()
                     }},
                 {RPCResult::Type::ARR, "rows", "The OP_RETURN outputs, in the order asked for",
                     {
-                        {RPCResult::Type::OBJ, "", "",
-                            {
-                                {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
-                                {RPCResult::Type::NUM, "vout", "The output number"},
-                                {RPCResult::Type::NUM, "height", "The height of the block"},
-                                {RPCResult::Type::STR_HEX, "blockhash", "The hash of the block"},
-                                {RPCResult::Type::NUM_TIME, "blocktime", "The block time expressed in " + UNIX_EPOCH_TIME +
-                                    ", as the miner set it"},
-                                {RPCResult::Type::NUM, "blockindex", "The index of the transaction in the block"},
-                                {RPCResult::Type::STR_AMOUNT, "value", "The amount this output burns in " + CURRENCY_UNIT +
-                                    " (normally 0)"},
-                                {RPCResult::Type::NUM, "script_size", "The size of the output script in bytes"},
-                                {RPCResult::Type::NUM, "data_size", "The size of the data in bytes"},
-                                {RPCResult::Type::ARR, "flags", "Facts about the script, any of: \"push_only\", "
-                                    "\"parse_error\", \"empty\", \"utf8\" (the data is well-formed UTF-8), \"multi_push\", "
-                                    "\"number_push\", \"over_83\" (the script is longer than 83 bytes)",
-                                    {
-                                        {RPCResult::Type::STR, "", "A flag"},
-                                    }},
-                                {RPCResult::Type::NUM, "inputs", "The number of inputs of the transaction"},
-                                {RPCResult::Type::NUM, "outputs", "The number of outputs of the transaction"},
-                                {RPCResult::Type::NUM, "opreturns", "The number of OP_RETURN outputs of the transaction"},
-                                {RPCResult::Type::NUM, "vsize", "The virtual size of the transaction"},
-                                {RPCResult::Type::STR_AMOUNT, "fee", /* optional */ true, "The fee of the transaction in " +
-                                    CURRENCY_UNIT + ". Omitted when it is not known, and for a transaction that moves coins "
-                                    "into MWEB, whose fee is partly paid there"},
-                                {RPCResult::Type::OBJ, "paid_by", "The coin that the first input of the transaction spends. "
-                                    "It says which coins paid, not who wrote the data",
-                                    {
-                                        {RPCResult::Type::STR, "type", "\"script\", \"coinbase\" (new coins), \"hogex\" (the "
-                                            "transaction is the block's MWEB integrating transaction), \"pending\" (not looked "
-                                            "up yet; never in an answer of order \"asc\") or "
-                                            "\"unavailable\" (the block's undo data was pruned or could not be read)"},
-                                        {RPCResult::Type::STR, "address", /* optional */ true, "The address of that script, "
-                                            "when it has one"},
-                                        {RPCResult::Type::STR_HEX, "script", /* optional */ true, "The script of the spent coin "
-                                            "(type \"script\" only)"},
-                                    }},
-                                {RPCResult::Type::STR_HEX, "data", /* optional */ true, "(verbosity 1 and 2) The data: the bytes "
-                                    "of every data push after OP_RETURN, joined; for a script that is not push-only, every byte "
-                                    "after OP_RETURN"},
-                                {RPCResult::Type::STR_HEX, "script", /* optional */ true, "(verbosity 2) The whole output script"},
-                            }},
+                        {RPCResult::Type::OBJ, "", "", RowResults("not looked up yet; never in an answer of order \"asc\"")},
                     }},
                 {RPCResult::Type::ARR, "gaps", strprintf("Height ranges inside \"range\" whose OP_RETURN outputs are not in "
                     "%s; empty when nothing is missing. With order \"asc\" a range is never \"pending\": the answer stops "
@@ -1206,6 +1242,201 @@ RPCHelpMan listopreturns()
     };
 }
 
+//! The arguments of getblockopreturns, checked in the order of their positions.
+struct BlockArgs {
+    uint256 hash;
+    int verbosity{DEFAULT_VERBOSITY};
+};
+
+BlockArgs ParseBlockArgs(const UniValue& params)
+{
+    BlockArgs args;
+    args.hash = ParseHash(params[0], Failure::BLOCK_HASH);
+    args.verbosity = ParseVerbosity(params[1]);
+    return args;
+}
+
+//! Why a snapshot does not show the rows of a height that it does not show, as gaps name it. A height above its tip
+//! is not read yet.
+GapKind HiddenReason(const Visibility& v, int32_t height)
+{
+    if (height > v.live_tip) return GapKind::PENDING;
+    return FindStretch(v, height, /* desc */ false, height).gap;
+}
+
+//! A proof that a block's transactions with rows are in it, in the format of gettxoutproof: the block's header and
+//! the partial merkle tree the index keeps, as a CMerkleBlock with gettxoutproof's stream flags.
+std::string ProofHex(const CBlockHeader& header, CPartialMerkleTree tree)
+{
+    CMerkleBlock merkle_block;
+    merkle_block.header = header;
+    merkle_block.txn = std::move(tree);
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS | SERIALIZE_NO_MWEB);
+    stream << merkle_block;
+    return HexStr(stream);
+}
+
+/**
+ * The steps of getblockopreturns under the one-chain rule (AnswerFromOneChain): the block is found in the block
+ * index in the first hold of cs_main, its entry and its rows are read between the holds, and the second hold finds
+ * the block still the active chain's block at its height. The rows are read as listopreturns reads one height in
+ * order "asc", but with the rows whose paying coin is still being looked up: the call shows the block as it is now.
+ */
+class BlockSteps final : public OneChainSteps
+{
+    interfaces::OpReturnRecord& m_record;
+    const BlockArgs& m_args;
+    // What one build found. Start forgets it.
+    int32_t m_height{0};
+    CBlockHeader m_header;
+    uint32_t m_ntx{0};
+    bool m_recorded{false};
+    GapKind m_reason{GapKind::PENDING}; //!< while not recorded
+    BlockView m_block;                  //!< nrows 0 for a block without rows, which has no entry in the index
+    Page m_page;
+    int32_t m_confirmations{0};
+
+public:
+    BlockSteps(interfaces::OpReturnRecord& record, const BlockArgs& args) : m_record{record}, m_args{args} {}
+
+    bool Start(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        m_recorded = false;
+        m_block = BlockView{};
+        m_page = Page{};
+        const CBlockIndex* const index = LookupBlockIndex(m_args.hash);
+        if (!index) Throw(Failure::BLOCK_NOT_FOUND);
+        if (!chain.Contains(index)) Throw(Failure::BLOCK_NOT_ACTIVE);
+        m_height = index->nHeight;
+        m_header = index->GetBlockHeader();
+        m_ntx = index->nTx;
+        return true;
+    }
+
+    bool Read(const VisibilityRef& v) override
+    {
+        m_recorded = v->IsVisible(m_height);
+        if (!m_recorded) {
+            m_reason = HiddenReason(*v, m_height);
+            return true;
+        }
+        const ReadResult entry = m_record.readBlock(m_height, m_block, v);
+        if (entry == ReadResult::FAILED) return false;
+        // A height the snapshot shows without an entry: the block has no rows.
+        if (entry == ReadResult::NOT_FOUND) return true;
+        ListArgs args;
+        args.count = MAX_COUNT;
+        args.heights = {m_height, true, m_height};
+        args.verbosity = m_args.verbosity;
+        args.final_rows_only = false;
+        m_page = PageReader(m_record, v, args, WholeBlockDone(m_height - 1, false), m_height, m_height).Read();
+        // The entry and the rows are read with one snapshot, so they agree, unless the index is damaged.
+        return !m_page.read_failed && m_block.hash == m_args.hash && m_page.rows.size() <= m_block.nrows &&
+               (m_page.more || m_page.rows.size() == m_block.nrows);
+    }
+
+    bool LookUp(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        const CBlockIndex* const index = chain[m_height];
+        if (!index || index->GetBlockHash() != m_args.hash) return false;
+        m_confirmations = chain.Height() - m_height + 1;
+        return true;
+    }
+
+    UniValue Answer(const Visibility& v) override
+    {
+        UniValue answer(UniValue::VOBJ);
+        answer.pushKV("hash", m_args.hash.GetHex());
+        answer.pushKV("height", m_height);
+        answer.pushKV("time", m_header.GetBlockTime());
+        answer.pushKV("confirmations", m_confirmations);
+        answer.pushKV("nTx", uint64_t(m_ntx));
+        answer.pushKV("recorded", m_recorded);
+        if (m_recorded) {
+            answer.pushKV("opreturns", uint64_t(m_block.nrows));
+        } else {
+            answer.pushKV("reason", GapKindName(m_reason));
+        }
+        // Each row's script is let go of once the row is written, as listopreturns does.
+        UniValue rows(UniValue::VARR);
+        for (PageRow& row : m_page.rows) {
+            rows.push_back(RowToUniv(row.view, m_args.hash, m_args.verbosity, row.script));
+            std::vector<unsigned char>().swap(row.script);
+        }
+        answer.pushKV("rows", rows);
+        // Exact, from the entry: a block of exactly MAX_COUNT rows has no more.
+        const bool more = !m_page.rows.empty() && m_page.rows.size() < m_block.nrows;
+        answer.pushKV("more", more);
+        if (more) answer.pushKV("next", EncodeCursor(Cursor{false, m_height, m_page.rows.back().view.key.n, m_args.hash}));
+        if (m_args.verbosity >= 2 && m_block.nrows > 0) answer.pushKV("proof", ProofHex(m_header, std::move(m_block.proof)));
+        return answer;
+    }
+};
+
+//! The reasons of a block the index does not hold, as getblockopreturns explains them: the reasons of gaps, said of
+//! one block.
+std::string BlockReasonHelp()
+{
+    return strprintf("\"pruned\" (the block was deleted before %s read it; -reindex downloads it again), "
+                     "\"trimmed\" (removed to stay under %s), "
+                     "\"unreadable\" (the block could not be read from disk; tried again at the next start), "
+                     "\"skipped\" (left unread because %s tracks too many separate ranges; read after a restart) or "
+                     "\"pending\" (%s has not read the block yet)",
+                     RECORD_NOUN, OptionName(Option::MAX_SIZE), RECORD_NOUN, RECORD_NOUN);
+}
+
+RPCHelpMan getblockopreturns()
+{
+    const std::string noun{RECORD_NOUN};
+    return RPCHelpMan{"getblockopreturns",
+        EXPERIMENTAL +
+        strprintf("\nReturns the OP_RETURN outputs of one block on the active chain from %s.\n", noun) +
+        strprintf("It works for a block this node has pruned, when %s recorded it first.\n", noun) +
+        "The witness commitment of the block's coinbase is not included.\n"
+        "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n",
+        {
+            {"blockhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hash of the block"},
+            {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
+                "output script, 1 to add the data in hex, 2 to also add the whole output script in hex, and a proof"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hash", "The block hash"},
+                {RPCResult::Type::NUM, "height", "The block height"},
+                {RPCResult::Type::NUM_TIME, "time", "The block time expressed in " + UNIX_EPOCH_TIME + ", as the miner set it"},
+                {RPCResult::Type::NUM, "confirmations", "The number of confirmations"},
+                {RPCResult::Type::NUM, "nTx", "The number of transactions in the block"},
+                {RPCResult::Type::BOOL, "recorded", strprintf("Whether %s covers this block. When false, \"rows\" is empty "
+                    "and says nothing about the block", noun)},
+                {RPCResult::Type::STR, "reason", /* optional */ true, "Only when \"recorded\" is false, why: " + BlockReasonHelp()},
+                {RPCResult::Type::NUM, "opreturns", /* optional */ true, "Only when \"recorded\" is true: the number of "
+                    "OP_RETURN outputs of the block"},
+                {RPCResult::Type::ARR, "rows", strprintf("The outputs in block order, at most %d. ", MAX_COUNT) + BudgetHelp(),
+                    {
+                        {RPCResult::Type::OBJ, "", "", RowResults("not looked up yet")},
+                    }},
+                {RPCResult::Type::BOOL, "more", "true when the block has more outputs than \"rows\" holds"},
+                {RPCResult::Type::STR_HEX, "next", /* optional */ true, "Only when \"more\" is true: a cursor for "
+                    "listopreturns with order \"asc\" that continues after the last row. Pass from_height and to_height "
+                    "equal to \"height\" to stay in this block"},
+                {RPCResult::Type::STR_HEX, "proof", /* optional */ true, strprintf("(verbosity 2, and only when the block "
+                    "has outputs in %s) A proof, in the format of gettxoutproof, that the transactions of the block's "
+                    "OP_RETURN outputs, also those after \"rows\" when \"more\" is true, are in the block. verifytxoutproof "
+                    "accepts it", noun)},
+            }},
+        RPCExamples{
+            HelpExampleCli("getblockopreturns", "\"2818e597cb5da3f0f49a57a9c81a60dea3e9ee0044ec6f6180038b4d27535eca\"") +
+            HelpExampleRpc("getblockopreturns", "\"2818e597cb5da3f0f49a57a9c81a60dea3e9ee0044ec6f6180038b4d27535eca\", 2")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
+            if (!record) Throw(Failure::OFF);
+            return BlockAnswer(*record, request.params);
+        },
+    };
+}
+
 } // namespace
 
 UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps,
@@ -1234,6 +1465,15 @@ UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params, 
     return AnswerFromOneChain(record, steps, deadline);
 }
 
+UniValue BlockAnswer(interfaces::OpReturnRecord& record, const UniValue& params, std::chrono::milliseconds wait_budget)
+{
+    const auto deadline = std::chrono::steady_clock::now() + wait_budget;
+    CheckReadable(record.getStatus().state);
+    const BlockArgs args = ParseBlockArgs(params);
+    BlockSteps steps(record, args);
+    return AnswerFromOneChain(record, steps, deadline);
+}
+
 } // namespace rpc
 } // namespace opreturn
 
@@ -1245,6 +1485,7 @@ static const CRPCCommand commands[] =
   //  --------------------- ------------------------  -----------------------  ----------
     { "blockchain",         "getopreturninfo",        &opreturn::rpc::getopreturninfo, {} },
     { "blockchain",         "listopreturns",          &opreturn::rpc::listopreturns, {"order","cursor","count","from_height","to_height","verbosity"} },
+    { "blockchain",         "getblockopreturns",      &opreturn::rpc::getblockopreturns, {"blockhash","verbosity"} },
 };
 // clang-format on
     for (const auto& c : commands) {

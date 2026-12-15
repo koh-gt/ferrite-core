@@ -32,6 +32,7 @@
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <sync.h>
 #include <test/util/opreturn.h>
@@ -188,6 +189,7 @@ BOOST_AUTO_TEST_CASE(registration)
     RegisterOpReturnRPCCommands(table);
     expected.push_back("getopreturninfo");
     expected.push_back("listopreturns");
+    expected.push_back("getblockopreturns");
     std::vector<std::string> listed = table.listCommands();
     std::sort(expected.begin(), expected.end());
     std::sort(listed.begin(), listed.end());
@@ -237,6 +239,23 @@ BOOST_AUTO_TEST_CASE(registration)
     // The range of the heights, and a to_height above the tip.
     BOOST_CHECK(list_help.message.find("from 0 to 2147483647 and not below from_height; a height above the tip counts as the "
                                        "tip.") != std::string::npos);
+
+    // getblockopreturns: its help line and the line of the index's noun, and the same rules for its text.
+    request.strMethod = "getblockopreturns";
+    const Thrown block_help = Catch([&] { table.execute(request); });
+    BOOST_CHECK(block_help.message.rfind("getblockopreturns \"blockhash\" ( verbosity )\n\n"
+                                         "EXPERIMENTAL warning: this call may be removed or changed in future releases.\n\n"
+                                         "Returns the OP_RETURN outputs of one block on the active chain from the OP_RETURN index.\n", 0) == 0);
+    for (const char c : block_help.message) BOOST_CHECK(c == '\n' || (c >= 0x20 && c <= 0x7e));
+    BOOST_CHECK(block_help.message.find("-fext") == std::string::npos);
+    BOOST_CHECK(block_help.message.find("the record") == std::string::npos);
+    BOOST_CHECK(block_help.message.find("OP_RETURN record") == std::string::npos);
+    // The same budget as listopreturns, and its "pending" payers are returned.
+    BOOST_CHECK(block_help.message.find("at most 1000. An answer also ends before it holds more than 1048576 bytes of scripts") != std::string::npos);
+    BOOST_CHECK(block_help.message.find("\"pending\" (not looked up yet) or") != std::string::npos);
+    // The reason of one block, and what the proof covers.
+    BOOST_CHECK(block_help.message.find("\"pruned\" (the block was deleted before the OP_RETURN index read it;") != std::string::npos);
+    BOOST_CHECK(block_help.message.find("OP_RETURN outputs, also those after \"rows\" when \"more\" is true, are in the block") != std::string::npos);
     request.strMethod = "getopreturninfo";
 
     // A call with an argument, which it does not take, gets the help as its error, as every call of the tree.
@@ -542,12 +561,25 @@ BOOST_AUTO_TEST_CASE(errors_are_constants)
         refuses([&] { ParseHeights(NullUniValue, value); }, heights_message);
     }
 
+    // blockhash: exactly 64 hex digits, in either case; required.
+    const std::string blockhash_message{"blockhash must be 64 hex digits"};
+    const std::string hex{"00000000000000000000000000000000000000000000000000000000000000ab"};
+    BOOST_CHECK_EQUAL(ParseHash(UniValue(hex), Failure::BLOCK_HASH).GetHex(), hex);
+    BOOST_CHECK_EQUAL(ParseHash(UniValue(std::string(64, 'F')), Failure::BLOCK_HASH).GetHex(), std::string(64, 'f'));
+    refuses([] { ParseHash(NullUniValue, Failure::BLOCK_HASH); }, blockhash_message);
+    for (const std::string& text : {hex.substr(1), hex + "0", "0x" + hex.substr(2), hex.substr(1) + "g", " " + hex.substr(1)}) {
+        refuses([&] { ParseHash(UniValue(text), Failure::BLOCK_HASH); }, blockhash_message);
+    }
+    for (const UniValue& value : WrongShapes()) refuses([&] { ParseHash(value, Failure::BLOCK_HASH); }, blockhash_message);
+    for (const UniValue& value : WrongNumbers()) refuses([&] { ParseHash(value, Failure::BLOCK_HASH); }, blockhash_message);
+
     // The table: each failure has its code, and every message is printable ASCII.
     for (const Failure failure : {Failure::ORDER, Failure::COUNT, Failure::HEIGHTS, Failure::VERBOSITY, Failure::OFF,
-                                  Failure::STARTING, Failure::FAILED}) {
+                                  Failure::STARTING, Failure::FAILED, Failure::BLOCK_HASH, Failure::BLOCK_NOT_FOUND,
+                                  Failure::BLOCK_NOT_ACTIVE}) {
         const FailureText& text = Describe(failure);
         BOOST_CHECK(IsPrintableAscii(text.message));
-        BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_MISC_ERROR);
+        BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_MISC_ERROR || text.code == RPC_INVALID_ADDRESS_OR_KEY);
         const Thrown thrown = Catch([&] { Throw(failure); });
         BOOST_CHECK_EQUAL(thrown.code, text.code);
         BOOST_CHECK_EQUAL(thrown.message, text.message);
@@ -562,7 +594,8 @@ BOOST_AUTO_TEST_CASE(no_echo)
         const UniValue value{std::string(sample.bytes.begin(), sample.bytes.end())};
         for (const std::function<void()>& call : std::vector<std::function<void()>>{
                  [&] { ParseOrder(value); }, [&] { ParseCount(value); }, [&] { ParseVerbosity(value); },
-                 [&] { ParseHeights(value, NullUniValue); }, [&] { ParseHeights(NullUniValue, value); }}) {
+                 [&] { ParseHeights(value, NullUniValue); }, [&] { ParseHeights(NullUniValue, value); },
+                 [&] { ParseHash(value, Failure::BLOCK_HASH); }}) {
             const Thrown thrown = Catch(call);
             BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
             BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
@@ -2036,6 +2069,408 @@ BOOST_FIXTURE_TEST_CASE(list_errors_are_constants, ChainSetup)
         }
     }
     BOOST_CHECK(index.Requests().empty());
+}
+
+// ---- getblockopreturns ----
+
+namespace {
+
+//! The params of a call of getblockopreturns.
+UniValue BlockParams(const UniValue& hash, const UniValue& verbosity = NullUniValue)
+{
+    UniValue params(UniValue::VARR);
+    params.push_back(hash);
+    params.push_back(verbosity);
+    return params;
+}
+
+//! The call with a short budget for waiting, as ChainSetup::List.
+UniValue Block(interfaces::OpReturnRecord& index, const uint256& hash, const UniValue& verbosity = NullUniValue)
+{
+    return BlockAnswer(index, BlockParams(UniValue(hash.GetHex()), verbosity), std::chrono::milliseconds{50});
+}
+
+/**
+ * How much the heap grew at most while `call` ran and its answer was written, as far as the test can see: sampled
+ * before each read of the index, after the reads (in getRemovals, with what was read still held), after the call
+ * (its answer) and after the answer was written. What was read is held while the answer is made from it, so their
+ * sum counts too. 0 where the C library does not say. `answer` is the call's answer.
+ */
+size_t HeapGrowth(FakeRecord& index, const std::function<UniValue()>& call, UniValue& answer)
+{
+    answer.setNull();
+    const size_t before = HeapInUse();
+    const auto grew = [&](size_t now) { return now > before ? now - before : 0; };
+    size_t peak = 0;
+    size_t read = 0;
+    index.BeforeRead([&](const VisibilityRef&) { peak = std::max(peak, grew(HeapInUse())); });
+    index.BeforeGetRemovals([&] { read = std::max(read, grew(HeapInUse())); });
+    answer = call();
+    const size_t answered = grew(HeapInUse());
+    const std::string written = answer.write();
+    peak = std::max({peak, read + answered, grew(HeapInUse())});
+    index.BeforeRead(nullptr);
+    index.BeforeGetRemovals(nullptr);
+    return before > 0 ? peak : 0;
+}
+
+//! A call of the node's own rpc table, for the calls of the tree that check an answer (verifytxoutproof).
+UniValue CallNode(const std::string& method, const UniValue& params)
+{
+    const util::Ref context;
+    JSONRPCRequest request(context);
+    request.strMethod = method;
+    request.params = params;
+    return tableRPC.execute(request);
+}
+
+//! A transaction that spends the first output of a coinbase of TestChain100Setup (a coin of its key) and has
+//! `rows` OP_RETURN outputs and one output that is not one.
+CMutableTransaction Spend(const CTransactionRef& coinbase, const CKey& key, int rows)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint(coinbase->GetHash(), 0));
+    for (int i = 0; i < rows; ++i) {
+        const std::vector<unsigned char> script = TextScript(strprintf("row %d", i));
+        tx.vout.emplace_back(0, CScript(script.begin(), script.end()));
+    }
+    tx.vout.emplace_back(coinbase->vout[0].nValue - 10000, CScript() << OP_TRUE);
+    const uint256 hash = SignatureHash(coinbase->vout[0].scriptPubKey, tx, 0, SIGHASH_ALL, coinbase->vout[0].nValue, SigVersion::BASE);
+    std::vector<unsigned char> signature;
+    BOOST_REQUIRE(key.Sign(hash, signature));
+    signature.push_back(uint8_t(SIGHASH_ALL));
+    tx.vin[0].scriptSig = CScript() << signature;
+    return tx;
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(block_rows_and_fields, ChainSetup)
+{
+    // A block's rows in block order, with the facts of the block from the block index, at each verbosity; each row as
+    // listopreturns writes it; and a block that the index shows without rows.
+    Message({30, 0}, "first");
+    Message({30, 1}, "second", /* pending */ true);
+    Message({31, 0}, "next block");
+    index.Show({{0, 35}});
+    const uint256 hash = HashAt(30);
+    const CBlockIndex* const block = WITH_LOCK(cs_main, return ::ChainActive()[30]);
+    for (const int verbosity : {0, 1, 2}) {
+        const UniValue answer = Block(index, hash, UniValue(verbosity));
+        WriteChecked(answer);
+        BOOST_CHECK_EQUAL(answer["hash"].get_str(), hash.GetHex());
+        BOOST_CHECK_EQUAL(answer["height"].get_int(), 30);
+        BOOST_CHECK_EQUAL(answer["time"].get_int64(), block->GetBlockTime());
+        BOOST_CHECK_EQUAL(answer["confirmations"].get_int(), Tip()->nHeight - 30 + 1);
+        BOOST_CHECK_EQUAL(answer["nTx"].get_int64(), int64_t(block->nTx));
+        BOOST_CHECK(answer["recorded"].get_bool());
+        BOOST_CHECK(!answer.exists("reason"));
+        BOOST_CHECK_EQUAL(answer["opreturns"].get_int(), 2);
+        // Also the row whose payer is still being looked up: the block as it is now.
+        BOOST_CHECK(Keys(answer) == (std::vector<std::string>{"30:0", "30:1"}));
+        BOOST_CHECK_EQUAL(answer["rows"][1]["paid_by"]["type"].get_str(), "pending");
+        BOOST_CHECK(!answer["more"].get_bool());
+        BOOST_CHECK(!answer.exists("next"));
+        BOOST_CHECK_EQUAL(answer.exists("proof"), verbosity == 2);
+        const UniValue list = List(ListParams("desc", NullUniValue, NullUniValue, UniValue(30), UniValue(30), UniValue(verbosity)));
+        BOOST_REQUIRE_EQUAL(list["rows"].size(), 2U);
+        BOOST_CHECK_EQUAL(answer["rows"][0].write(), list["rows"][1].write());
+        BOOST_CHECK_EQUAL(answer["rows"][1].write(), list["rows"][0].write());
+        BOOST_CHECK_EQUAL(answer["rows"][0].exists("data"), verbosity >= 1);
+        BOOST_CHECK_EQUAL(answer["rows"][0].exists("script"), verbosity == 2);
+    }
+    // A height the index shows without rows: recorded, no rows and no proof. The hash may be in upper case.
+    const UniValue empty = BlockAnswer(index, BlockParams(UniValue(ToUpper(HashAt(32).GetHex())), UniValue(2)), std::chrono::milliseconds{50});
+    BOOST_CHECK(empty["recorded"].get_bool());
+    BOOST_CHECK_EQUAL(empty["opreturns"].get_int(), 0);
+    BOOST_CHECK(empty["rows"].empty());
+    BOOST_CHECK(!empty["more"].get_bool());
+    BOOST_CHECK(!empty.exists("proof"));
+    BOOST_CHECK(index.Requests().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(block_not_recorded, ChainSetup)
+{
+    // A block the index does not show: "recorded" false with the reason of its height, as getopreturninfo names the
+    // gaps, no "opreturns", and no rows although the index holds some at that height.
+    for (const int32_t height : {5, 21, 23, 24, 26, 38}) Message({height, 0}, "hidden");
+    index.SetGapReason({21, 22}, GapReason::PRUNED);
+    index.SetGapReason({23, 23}, GapReason::UNREADABLE);
+    index.SetGapReason({24, 24}, GapReason::SKIPPED);
+    index.Show({{0, 20}, {27, 35}}, /* floor */ 8);
+    for (const auto& expected : std::vector<std::pair<int32_t, std::string>>{
+             {5, "trimmed"}, {21, "pruned"}, {23, "unreadable"}, {24, "skipped"}, {26, "pending"}, {38, "pending"}}) {
+        const UniValue answer = Block(index, HashAt(expected.first), UniValue(2));
+        WriteChecked(answer);
+        BOOST_CHECK_EQUAL(answer["height"].get_int(), expected.first);
+        BOOST_CHECK(!answer["recorded"].get_bool());
+        BOOST_CHECK_EQUAL(answer["reason"].get_str(), expected.second);
+        BOOST_CHECK(!answer.exists("opreturns"));
+        BOOST_CHECK(answer["rows"].empty());
+        BOOST_CHECK(!answer["more"].get_bool());
+        BOOST_CHECK(!answer.exists("next"));
+        BOOST_CHECK(!answer.exists("proof"));
+    }
+    // An index without a tip yet: every block is pending.
+    FakeRecord empty;
+    BOOST_CHECK_EQUAL(Block(empty, HashAt(5))["reason"].get_str(), "pending");
+}
+
+BOOST_FIXTURE_TEST_CASE(block_next_stays_in_block, ChainSetup)
+{
+    // A block of more rows than an answer holds: 1000 rows, "more", and a cursor with which listopreturns returns the
+    // rest of the block and stops at its end when from_height and to_height are the block's. "more" is exact: a block
+    // of exactly 1000 rows has none. The byte budget of listopreturns ends a page too.
+    for (uint32_t n = 0; n < 1500; ++n) index.AddRow({30, n}, TextScript("b"), Brief(TxidOf({30, n})));
+    for (uint32_t n = 0; n < 3; ++n) Message({31, n}, "after");
+    for (uint32_t n = 0; n < 1000; ++n) index.AddRow({32, n}, TextScript("c"), Brief(TxidOf({32, n})));
+    for (uint32_t n = 0; n < 12; ++n) index.AddRow({33, n}, opreturn::test::MakeScript(100000, 'd'), Brief(TxidOf({33, n})));
+    index.Show({{0, 35}});
+
+    const UniValue first = Block(index, HashAt(30), UniValue(0));
+    BOOST_CHECK_EQUAL(first["rows"].size(), 1000U);
+    BOOST_CHECK_EQUAL(first["opreturns"].get_int(), 1500);
+    BOOST_CHECK(first["more"].get_bool());
+    const Cursor next = NextOf(first);
+    BOOST_CHECK(!next.desc);
+    BOOST_CHECK_EQUAL(next.height, 30);
+    BOOST_CHECK_EQUAL(next.row, 999U);
+    BOOST_CHECK(next.block_hash == HashAt(30));
+    const UniValue rest = List(ListParams("asc", first["next"], UniValue(1000), UniValue(30), UniValue(30), UniValue(0)));
+    std::vector<std::string> expected;
+    for (uint32_t n = 1000; n < 1500; ++n) expected.push_back(strprintf("30:%d", n));
+    BOOST_CHECK(Keys(rest) == expected);
+    BOOST_CHECK(!rest["more"].get_bool());
+
+    const UniValue exact = Block(index, HashAt(32), UniValue(0));
+    BOOST_CHECK_EQUAL(exact["rows"].size(), 1000U);
+    BOOST_CHECK(!exact["more"].get_bool());
+    BOOST_CHECK(!exact.exists("next"));
+
+    // At verbosity 1 each row counts its script and its payer's: ten rows fit, the eleventh does not.
+    const UniValue budget = Block(index, HashAt(33), UniValue(1));
+    BOOST_CHECK_EQUAL(budget["rows"].size(), 10U);
+    BOOST_CHECK_EQUAL(budget["opreturns"].get_int(), 12);
+    BOOST_CHECK(budget["more"].get_bool());
+    BOOST_CHECK_EQUAL(NextOf(budget).row, 9U);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_many_rows_cost, ChainSetup)
+{
+    // A block with very many rows costs one answer's worth: at most 1000 rows are read and returned, in at most
+    // 16 ranges of READ_RANGE_ROWS rows, besides the one read of the block's entry.
+    for (uint32_t n = 0; n < 50000; ++n) index.AddRow({30, n}, TextScript("m"), Brief(TxidOf({30, n})));
+    index.Show({{0, 35}});
+    size_t reads = 0;
+    index.BeforeRead([&](const VisibilityRef&) { ++reads; });
+    const UniValue answer = Block(index, HashAt(30), UniValue(2));
+    index.BeforeRead(nullptr);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), size_t(MAX_COUNT));
+    BOOST_CHECK_EQUAL(answer["opreturns"].get_int(), 50000);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK_LE(reads, 1 + (size_t(MAX_COUNT) + opreturn::rpc::READ_RANGE_ROWS - 1) / opreturn::rpc::READ_RANGE_ROWS);
+    BOOST_CHECK_LT(WriteChecked(answer).size(), 2U << 20);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_peak_memory, ChainSetup)
+{
+    // The blocks that make getblockopreturns read the most for what it returns, with its peak memory: 320 outputs of
+    // 100,000 bytes without data at verbosity 1, of which it returns 10, about 1 MB, under 8 MB as listopreturns'
+    // page of the same rows; and one output of 998,000 bytes at verbosity 2, its data and script in hex and the
+    // proof, under 17 MB (listopreturns' 16 MB for such an output, and the proof).
+    const std::vector<unsigned char> no_data = NoDataScript(100000);
+    for (uint32_t n = 0; n < 320; ++n) index.AddRow({30, n}, no_data, Brief(TxidOf({30, n})));
+    index.AddRow({31, 0}, opreturn::test::MakeScript(998000, 'b'), Brief(TxidOf({31, 0})));
+    index.Show({{0, 40}});
+    UniValue many;
+    const size_t many_grew = HeapGrowth(index, [&] { return Block(index, HashAt(30), UniValue(1)); }, many);
+    BOOST_CHECK_EQUAL(many["rows"].size(), 10U);
+    BOOST_CHECK(many["more"].get_bool());
+    UniValue large;
+    const size_t large_grew = HeapGrowth(index, [&] { return Block(index, HashAt(31), UniValue(2)); }, large);
+    BOOST_CHECK_EQUAL(large["rows"].size(), 1U);
+    BOOST_CHECK(large.exists("proof"));
+    BOOST_TEST_MESSAGE(strprintf("getblockopreturns: 320 outputs without data: heap grew by at most %u bytes; one output "
+                                 "of 998,000 bytes: %u bytes", many_grew, large_grew));
+    BOOST_CHECK_LT(many_grew, 8U << 20);
+    BOOST_CHECK_LT(large_grew, 17U << 20);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_errors, ChainSetup)
+{
+    // The errors of getblockopreturns: the argument checks in the order of the positions, a block the node does not
+    // know, a block that is not on the active chain (left it, or only a header), and an index that cannot answer.
+    Message({30, 0}, "x");
+    index.Show({{0, 35}});
+    const auto error = [&](const UniValue& params) {
+        return Catch([&] { BlockAnswer(index, params, std::chrono::milliseconds{50}); });
+    };
+    const Thrown no_hash = error(BlockParams(NullUniValue));
+    BOOST_CHECK_EQUAL(no_hash.code, RPC_INVALID_PARAMETER);
+    BOOST_CHECK_EQUAL(no_hash.message, "blockhash must be 64 hex digits");
+    BOOST_CHECK_EQUAL(error(BlockParams(UniValue("bad"), UniValue(3))).message, "blockhash must be 64 hex digits");
+    const Thrown verbosity = error(BlockParams(UniValue(HashAt(30).GetHex()), UniValue(3)));
+    BOOST_CHECK_EQUAL(verbosity.code, RPC_INVALID_PARAMETER);
+    BOOST_CHECK_EQUAL(verbosity.message, "verbosity must be 0, 1 or 2");
+
+    const Thrown unknown = error(BlockParams(UniValue(std::string(64, 'a'))));
+    BOOST_CHECK_EQUAL(unknown.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(unknown.message, "Block not found");
+    const CBlockIndex* const header = HeaderOnly();
+    const Thrown header_only = error(BlockParams(UniValue(header->GetBlockHash().GetHex())));
+    BOOST_CHECK_EQUAL(header_only.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(header_only.message, "Block is not in the active chain");
+    const uint256 left = Tip()->GetBlockHash();
+    Invalidate(Tip());
+    BOOST_CHECK_EQUAL(error(BlockParams(UniValue(left.GetHex()))).message, "Block is not in the active chain");
+
+    for (const auto& state : std::vector<std::pair<State, std::string>>{
+             {State::OFF, "The OP_RETURN index is off"}, {State::OPENING, "The OP_RETURN index is starting, try again"},
+             {State::FAILED, "The OP_RETURN index has failed, see getopreturninfo"}}) {
+        index.SetState(state.first, state.first == State::FAILED ? FailReason::READ_FAILED : FailReason::NONE);
+        const Thrown thrown = error(BlockParams(UniValue(HashAt(30).GetHex())));
+        BOOST_CHECK_EQUAL(thrown.code, RPC_MISC_ERROR);
+        BOOST_CHECK_EQUAL(thrown.message, state.second);
+    }
+    index.SetState(State::RUNNING);
+    index.Show({{0, 35}});
+    // A read that fails: error -20; the next call answers.
+    index.FailNext(FakeRecord::Read::BLOCK);
+    const Thrown unreadable = error(BlockParams(UniValue(HashAt(30).GetHex())));
+    BOOST_CHECK_EQUAL(unreadable.code, RPC_DATABASE_ERROR);
+    BOOST_CHECK_EQUAL(unreadable.message, "The OP_RETURN index could not be read");
+    BOOST_CHECK_EQUAL(Block(index, HashAt(30))["rows"].size(), 1U);
+
+    // No echo: a marker in either argument is in no error.
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) {
+        const UniValue value{std::string(sample.bytes.begin(), sample.bytes.end())};
+        for (const UniValue& params : {BlockParams(value), BlockParams(UniValue(HashAt(30).GetHex()), value)}) {
+            const Thrown thrown = error(params);
+            BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
+            BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        }
+    }
+    BOOST_CHECK(index.Requests().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(block_no_cs_main_while_reading, ChainSetup)
+{
+    // getblockopreturns never holds cs_main while it reads the index: from inside every read, another thread can
+    // take it.
+    for (uint32_t n = 0; n < 70; ++n) Message({30, n}, "read");
+    index.Show({{0, 40}});
+    size_t reads = 0;
+    bool held = false;
+    index.BeforeRead([&](const VisibilityRef&) {
+        ++reads;
+        std::thread other([&] {
+            TRY_LOCK(cs_main, locked);
+            if (!locked) held = true;
+        });
+        other.join();
+    });
+    Block(index, HashAt(30), UniValue(2));
+    index.BeforeRead(nullptr);
+    BOOST_CHECK_GE(reads, 3U);
+    BOOST_CHECK(!held);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_checks_against_chain, ChainSetup)
+{
+    // What getblockopreturns answers is of the block asked for. A block above the index's tip that leaves the active
+    // chain after the read, between the call's two holds of cs_main, gets no answer from that build; the next one
+    // finds it off the chain: -5. An entry of the index that names another block at that height means a damaged
+    // index: -20.
+    index.Show({{0, 38}});
+    const CBlockIndex* const block = Tip();
+    BOOST_REQUIRE_EQUAL(block->nHeight, 40);
+    const uint256 hash = block->GetBlockHash();
+    size_t hooked = 0;
+    index.BeforeGetRemovals([&] {
+        if (hooked++ > 0) return;
+        Invalidate(block);
+        CreateAndProcessBlock({}, CScript() << OP_TRUE << OP_TRUE);
+    });
+    const Thrown left = Catch([&] { Block(index, hash); });
+    index.BeforeGetRemovals(nullptr);
+    BOOST_CHECK_EQUAL(hooked, 1U);
+    BOOST_CHECK_EQUAL(left.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(left.message, "Block is not in the active chain");
+
+    Align();
+    Message({30, 0}, "in block 30");
+    index.Show({{0, 40}});
+    BOOST_CHECK_EQUAL(Block(index, HashAt(30))["rows"].size(), 1U);
+    index.SetBlock(30, uint256S("0bad"), 0);
+    const Thrown damaged = Catch([&] { Block(index, HashAt(30)); });
+    BOOST_CHECK_EQUAL(damaged.code, RPC_DATABASE_ERROR);
+    BOOST_CHECK_EQUAL(damaged.message, "The OP_RETURN index could not be read");
+}
+
+BOOST_FIXTURE_TEST_CASE(proof_accepted_by_verifytxoutproof, ChainSetup)
+{
+    // With the real index: for every block with rows, verifytxoutproof accepts the proof and returns exactly the
+    // txids of the rows' transactions, and the proof is the one gettxoutproof makes for them; a block without rows
+    // has none. The blocks hold transactions with one, none and several OP_RETURN outputs.
+    Options options;
+    options.record = true;
+    options.explicit_options = EXPLICIT_RECORD;
+    const auto record = std::make_shared<Record>(GetDataDir() / "rpc_tests_proof", options);
+    record->load();
+    record->start();
+    size_t coin = 0;
+    for (const std::vector<int>& counts : std::vector<std::vector<int>>{{1, 0, 2}, {0, 0}, {0, 3, 1}, {1}}) {
+        std::vector<CMutableTransaction> txs;
+        for (const int rows : counts) txs.push_back(Spend(m_coinbase_txns[coin++], coinbaseKey, rows));
+        CreateAndProcessBlock(txs, m_coinbase_script);
+    }
+    BOOST_REQUIRE(WaitFor([&] { return record->getVisibility()->live_tip_hash == Tip()->GetBlockHash(); }));
+    size_t proofs = 0;
+    for (int32_t height = Tip()->nHeight - 3; height <= Tip()->nHeight; ++height) {
+        const UniValue answer = BlockAnswer(*record, BlockParams(UniValue(HashAt(height).GetHex()), UniValue(2)));
+        BOOST_CHECK(answer["recorded"].get_bool());
+        std::set<std::string> txids;
+        for (size_t i = 0; i < answer["rows"].size(); ++i) txids.insert(answer["rows"][i]["txid"].get_str());
+        BOOST_CHECK_EQUAL(size_t(answer["opreturns"].get_int()), answer["rows"].size());
+        if (txids.empty()) {
+            BOOST_CHECK(!answer.exists("proof"));
+            continue;
+        }
+        UniValue proof(UniValue::VARR);
+        proof.push_back(answer["proof"]);
+        const UniValue verified = CallNode("verifytxoutproof", proof);
+        std::set<std::string> proved;
+        for (size_t i = 0; i < verified.size(); ++i) proved.insert(verified[i].get_str());
+        BOOST_CHECK(proved == txids);
+        UniValue wanted(UniValue::VARR);
+        for (const std::string& txid : txids) wanted.push_back(txid);
+        UniValue params(UniValue::VARR);
+        params.push_back(wanted);
+        params.push_back(HashAt(height).GetHex());
+        BOOST_CHECK_EQUAL(CallNode("gettxoutproof", params).get_str(), answer["proof"].get_str());
+        ++proofs;
+    }
+    BOOST_CHECK_EQUAL(proofs, 3U);
+
+    // A block whose data the node no longer has, as after pruning: gettxoutproof cannot prove its transaction, the
+    // index still gives the same proof, and verifytxoutproof accepts it.
+    const int32_t height = Tip()->nHeight;
+    const UniValue kept = BlockAnswer(*record, BlockParams(UniValue(HashAt(height).GetHex()), UniValue(2)));
+    BOOST_REQUIRE_EQUAL(kept["rows"].size(), 1U);
+    WITH_LOCK(cs_main, ::ChainActive()[height]->nStatus &= ~BLOCK_HAVE_DATA);
+    UniValue txid(UniValue::VARR);
+    txid.push_back(kept["rows"][0]["txid"]);
+    UniValue params(UniValue::VARR);
+    params.push_back(txid);
+    params.push_back(HashAt(height).GetHex());
+    BOOST_CHECK_THROW(CallNode("gettxoutproof", params), UniValue);
+    const UniValue gone = BlockAnswer(*record, BlockParams(UniValue(HashAt(height).GetHex()), UniValue(2)));
+    BOOST_CHECK_EQUAL(gone["proof"].get_str(), kept["proof"].get_str());
+    UniValue proof(UniValue::VARR);
+    proof.push_back(gone["proof"]);
+    BOOST_CHECK_EQUAL(CallNode("verifytxoutproof", proof).write(), txid.write());
+    WITH_LOCK(cs_main, ::ChainActive()[height]->nStatus |= BLOCK_HAVE_DATA);
+    record->stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
