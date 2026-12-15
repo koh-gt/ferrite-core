@@ -289,7 +289,10 @@ details. The report ends with `RESULT:` lines.
 `mweb_history_check.py` now also connects only to the host and port of `--rpcurl`, with no proxy and no redirect.
 It refuses an `--rpcurl` without a port, with a path, a query, a fragment or user information, and `https://` (the
 node serves no TLS); a redirect is reported instead of followed, and a connection that keeps failing ends with one
-line instead of a traceback. Its checks, options and output are unchanged.
+line instead of a traceback. It now reads the RPC cookie, which is the password of the node on the computer it
+runs on, only when `--rpcurl` names that computer (`localhost`, `127.0.0.1` or `::1`); for a node on another
+computer it stops and asks for that node's `--rpcuser` and `--rpcpassword` instead of sending the cookie there.
+Its checks and output are unchanged.
 
 #### RPC and command-line changes of the soft forks
 No RPC is added or removed, and no RPC gains or loses an argument.

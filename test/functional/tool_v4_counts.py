@@ -1407,6 +1407,43 @@ class CountScriptsTest(BitcoinTestFramework):
         assert_equal((code, out, err), ("cannot reach 127.0.0.1:%d." % closed, "", ""))
         code, out, err = call_main(module, args[:2] + ["--rpcuser", "u", "--rpcpassword", "p", "--rpcurl", self.node_url()])
         assert_equal(code, "RPC authentication failed (HTTP 401): check --datadir or --rpcuser/--rpcpassword.")
+        self.log.info("mweb_history_check.py: the cookie is read and sent only for a node on this computer")
+        for host in ("192.0.2.1", "example.com", "::ffff:192.0.2.1", "127.example.com", "::", "0.0.0.0", "localhost."):
+            assert not module.is_loopback(host)
+        for host in ("127.0.0.1", "127.1.2.3", "::1", "localhost", "::ffff:127.0.0.1"):
+            assert module.is_loopback(host)
+        other_computer = ("--rpcurl names another computer, so this computer's .cookie is not used; "
+                          "pass that node's --rpcuser and --rpcpassword.")
+        # The script must end before it connects: 192.0.2.1 is an address reserved for documentation.
+        for url in ("http://192.0.2.1:%d/" % closed, "http://example.com:%d/" % closed, "http://[2001:db8::1]:%d/" % closed):
+            code, out, err = call_main(module, args[:2] + ["--rpcurl", url])
+            assert_equal((code, out, err), (other_computer, "", ""))
+            # One of the two options alone does not replace the cookie either.
+            code, out, err = call_main(module, args[:2] + ["--rpcurl", url, "--rpcuser", RPC_USER])
+            assert_equal((code, out, err), (other_computer, "", ""))
+        address = non_loopback_address()
+        if address is None:
+            self.log.info("  (no address other than loopback; the end-to-end case is skipped)")
+        else:
+            with open(os.path.join(node.datadir, "regtest", ".cookie"), encoding="ascii") as f:
+                cookie_auth = "Basic " + base64.b64encode(f.read().strip().encode()).decode()
+            password_auth = "Basic " + base64.b64encode(("%s:%s" % (RPC_USER, RPC_PASSWORD)).encode()).decode()
+            proxy = RpcProxy(self.rpc_port, host=address)
+            out, err = self.run_script(name, args[:2] + ["--rpcurl", proxy.url()], rc=1)
+            assert_equal((out, err), ("", other_computer + "\n"))
+            assert_equal(proxy.requests, [])
+            out, err = self.run_script(name, args[:2] + ["--rpcurl", proxy.url(), "--rpcuser", RPC_USER, "--rpcpassword", RPC_PASSWORD], rc=1)
+            proxy.close()
+            assert_equal((out, err), (first, not_active))
+            assert_equal(set(proxy.auth), {password_auth})
+            assert cookie_auth not in proxy.auth
+        self.log.info("mweb_history_check.py: the cookie is still used for localhost")
+        proxy = RpcProxy(self.rpc_port)
+        out, err = self.run_script(name, args[:2] + ["--rpcurl", "http://localhost:%d/" % proxy.port], rc=1)
+        proxy.close()
+        assert_equal((out, err), (first, not_active))
+        with open(os.path.join(node.datadir, "regtest", ".cookie"), encoding="ascii") as f:
+            assert_equal(set(proxy.auth), {"Basic " + base64.b64encode(f.read().strip().encode()).decode()})
 
     def test_headers_ahead(self):
         self.log.info("A node with a header whose block it does not have")

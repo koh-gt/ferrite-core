@@ -158,7 +158,9 @@ every MWEB input must match the output it spends, and kernel lock heights above 
 exceed the block height. Kernels that would break the two MWEB rules of the `mwebkernel` soft fork,
 which miners signal for from block 1,250,000, are reported for information. The script only calls `getblockchaininfo`,
 `getblockhash` and `getblock`; it needs Python 3.8+ and no extra packages. It connects only to the host and port
-of `--rpcurl`: no proxy is used and no redirect is followed.
+of `--rpcurl`: no proxy is used and no redirect is followed. The RPC cookie is the password of this computer's
+node, so the script reads and sends it only when `--rpcurl` names this computer (`localhost`, `127.0.0.1` or
+`::1`); for a node on another computer, pass that node's `--rpcuser` and `--rpcpassword`.
 
 Example usage (reads the RPC cookie from the default data directory):
 

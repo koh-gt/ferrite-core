@@ -19,6 +19,9 @@ from block 1,250,000 on mainnet); past violations are reported for information.
 
 The script only calls getblockchaininfo, getblockhash and getblock. It changes nothing.
 It connects only to the host and port of --rpcurl: no proxy is used and no redirect is followed.
+The .cookie file is the password of this computer's node, so it is read and sent only when
+--rpcurl names this computer (localhost, 127.0.0.1 or ::1). For a node on another computer,
+give that node's --rpcuser and --rpcpassword.
 
 Usage (Python 3.8+, standard library only), on the machine running ferrited / ferrite-qt (server=1):
   python3 mweb_history_check.py                          # reads the .cookie from the default datadir
@@ -49,6 +52,18 @@ def is_host_name(host):
     return len(host) <= 253 and all(re.match(r"[a-z0-9-]{1,63}\Z", label) for label in labels)
 
 
+def is_loopback(host):
+    """Whether --rpcurl names this computer, the only place the node's own cookie may be sent to. The name
+    "localhost" counts, as do the loopback addresses, also written as an IPv4 address mapped into IPv6."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
 def default_datadir():
     if sys.platform == "win32":
         return os.path.join(os.environ.get("APPDATA", ""), "Ferrite")
@@ -57,28 +72,33 @@ def default_datadir():
     return os.path.expanduser("~/.ferrite")
 
 
-class Rpc:
-    def __init__(self, url, user, password):
-        # Only http://HOST:PORT/ is accepted, and the URL is never printed: it may hold a password.
-        bad_url = "--rpcurl must have the form http://HOST:PORT/"
+def parse_rpcurl(url):
+    """Return (host, port) of --rpcurl. Only http://HOST:PORT/ is accepted, and the URL is never printed: it may
+    hold a password."""
+    bad_url = "--rpcurl must have the form http://HOST:PORT/"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        sys.exit(bad_url)
+    if parts.scheme == "https":
+        sys.exit("ferrited serves no TLS; use http:// (through an SSH tunnel for a remote node)")
+    if (parts.scheme != "http" or not parts.hostname or port is None or not 1 <= port <= 65535
+            or "@" in parts.netloc or parts.path not in ("", "/") or "?" in url or "#" in url):
+        sys.exit(bad_url)
+    host = parts.hostname
+    if parts.netloc.startswith("["):
         try:
-            parts = urllib.parse.urlsplit(url)
-            port = parts.port
+            host = str(ipaddress.IPv6Address(host))
         except ValueError:
             sys.exit(bad_url)
-        if parts.scheme == "https":
-            sys.exit("ferrited serves no TLS; use http:// (through an SSH tunnel for a remote node)")
-        if (parts.scheme != "http" or not parts.hostname or port is None or not 1 <= port <= 65535
-                or "@" in parts.netloc or parts.path not in ("", "/") or "?" in url or "#" in url):
-            sys.exit(bad_url)
-        host = parts.hostname
-        if parts.netloc.startswith("["):
-            try:
-                host = str(ipaddress.IPv6Address(host))
-            except ValueError:
-                sys.exit(bad_url)
-        elif not is_host_name(host):
-            sys.exit(bad_url)
+    elif not is_host_name(host):
+        sys.exit(bad_url)
+    return host, port
+
+
+class Rpc:
+    def __init__(self, host, port, user, password):
         self.host, self.port = host, port
         token = base64.b64encode(f"{user}:{password}".encode()).decode()
         self.headers = {"Authorization": "Basic " + token, "Content-Type": "application/json"}
@@ -131,8 +151,13 @@ def main():
     ap.add_argument("--batch", type=int, default=250)
     args = ap.parse_args()
 
+    host, port = parse_rpcurl(args.rpcurl)
     if args.rpcuser and args.rpcpassword:
         user, password = args.rpcuser, args.rpcpassword
+    elif not is_loopback(host):
+        # The cookie lets its holder control this computer's node. It must not be sent to another computer.
+        sys.exit("--rpcurl names another computer, so this computer's .cookie is not used; "
+                 "pass that node's --rpcuser and --rpcpassword.")
     else:
         cookie = os.path.join(args.datadir, ".cookie")
         try:
@@ -140,7 +165,7 @@ def main():
                 user, password = f.read().strip().split(":", 1)
         except OSError:
             sys.exit(f"Cannot read {cookie}; pass --datadir or --rpcuser/--rpcpassword.")
-    rpc = Rpc(args.rpcurl, user, password)
+    rpc = Rpc(host, port, user, password)
 
     info = rpc.call("getblockchaininfo")
     mweb = info.get("softforks", {}).get("mweb", {})
