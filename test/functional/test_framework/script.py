@@ -857,7 +857,8 @@ def p2mr_construct(scripts):
 
     scripts: a list of items as for taproot_construct; a list that holds a single
              (name, CScript) or (name, CScript, leaf version) tuple gives a tree
-             whose only leaf is its root (depth zero)
+             whose only leaf is its root (depth zero, a control block of one byte),
+             which a spend runs like a leaf at any other depth
 
     Returns: scriptPubKey, Merkle root, {name:(script, leaf version, control block), ...}
              The control block is the leaf version with its lowest bit set, then the Merkle path.

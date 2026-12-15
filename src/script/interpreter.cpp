@@ -1991,18 +1991,17 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
         }
         execdata.m_tapleaf_hash_init = true;
-        const bool is_tapscript = (control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT;
-        // Other leaf versions are reserved for upgrades: valid by consensus, discouraged by policy at every depth.
-        if (!is_tapscript && (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION)) {
-            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
-        }
-        // A leaf at depth zero is not executed once its hash matches the program (BIP 360).
-        if (control.size() == P2MR_CONTROL_BASE_SIZE) return set_success(serror);
-        if (is_tapscript) {
-            // Tapscript (leaf version 0xc0), executed exactly as in a Taproot script path spend
+        if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
+            // Tapscript (leaf version 0xc0), executed exactly as in a Taproot script path spend. This holds at every
+            // depth: the leaf of a tree whose only leaf is its root (depth zero, a control block of one byte) is
+            // executed too, as BIP 360 requires from version 0.13.0 (versions 0.12.x skipped it).
             execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack, PROTOCOL_VERSION) + VALIDATION_WEIGHT_OFFSET;
             execdata.m_validation_weight_left_init = true;
             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
+        }
+        // Other leaf versions are reserved for upgrades: valid by consensus, discouraged by policy, at every depth.
+        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
         }
         return set_success(serror);
     } else {

@@ -23,6 +23,12 @@ block below the activation height. After a reorganisation to a chain on which th
 apply to the next block, the mempool keeps a P2MR spend and a payment to a P2MR address that it
 already had, drops a P2MR spend from the disconnected blocks, and gives valid blocks.
 
+Trees whose only leaf is their root (depth zero) are spent among the others. Their leaf is run
+as at any depth (BIP 360 from version 0.13.0): with the leaf <key> OP_CHECKSIG, a spend with the
+signature is valid before and after activation, and spends without the signature or with a
+wrong one are valid only below the activation height. A leaf of another version is valid in
+blocks before and after activation, and is not relayed.
+
 The P2MR outputs and every spend of them are built here. Node 0 checks scripts without the
 script check threads, so that it names the script error of a refused block; node 1 checks them
 with a thread and gives the general reason.
@@ -115,13 +121,15 @@ class P2MRActivationTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
-    def key_leaf_witness(self, tx, spent):
-        leaf = self.tree.leaves["key"]
+    def key_leaf_witness(self, tx, spent, tree=None):
+        """The signature of LEAF_KEY, the leaf <key> OP_CHECKSIG and its control block: the leaf "key" of self.tree, or
+        the only leaf of the given tree, which is its root."""
+        leaf = tree.leaves["only"] if tree else self.tree.leaves["key"]
         sighash = TaprootSignatureHash(tx, [spent], SIGHASH_DEFAULT, 0, scriptpath=True, script=leaf.script)
         return [sign_schnorr(LEAF_KEY, sighash), leaf.script, leaf.control_block]
 
-    def wrong_signature_witness(self, tx, spent):
-        witness = self.key_leaf_witness(tx, spent)
+    def wrong_signature_witness(self, tx, spent, tree=None):
+        witness = self.key_leaf_witness(tx, spent, tree)
         witness[0] = witness[0][:-1] + bytes([witness[0][-1] ^ 1])
         return witness
 
@@ -147,18 +155,25 @@ class P2MRActivationTest(BitcoinTestFramework):
              lambda tx, spent: [key_leaf.script, true_leaf.control_block]),
             ("Witness program hash mismatch", self.single_leaf_utxos,
              lambda tx, spent: [CScript([OP_TRUE]), root_leaf.control_block]),
+            # The leaf of a tree whose only leaf is its root, <key> OP_CHECKSIG, is run: without the signature and
+            # with a wrong one.
+            ("Operation not valid with the current stack size", self.single_leaf_utxos,
+             lambda tx, spent: [root_leaf.script, root_leaf.control_block]),
+            ("Invalid Schnorr signature", self.single_leaf_utxos,
+             lambda tx, spent: self.wrong_signature_witness(tx, spent, self.single_leaf_tree)),
         ]
         return [(error, self.spend(utxos.pop(), make_witness)) for error, utxos, make_witness in cases]
 
     def spends_by_the_rules(self):
-        """Return spends that follow the P2MR rules: a leaf without a signature, a leaf with one, and a tree whose
-        only leaf is its root."""
+        """Return spends that follow the P2MR rules: a leaf without a signature, a leaf with one, a tree whose only leaf
+        is its root with the signature of that leaf, and a tree whose only leaf has another leaf version."""
         true_leaf = self.tree.leaves["true"]
-        root_leaf = self.single_leaf_tree.leaves["only"]
+        other_version_leaf = self.other_version_tree.leaves["only"]
         return [
             self.spend(self.tree_utxos.pop(), lambda tx, spent: [true_leaf.script, true_leaf.control_block]),
             self.spend(self.tree_utxos.pop(), self.key_leaf_witness),
-            self.spend(self.single_leaf_utxos.pop(), lambda tx, spent: [root_leaf.script, root_leaf.control_block]),
+            self.spend(self.single_leaf_utxos.pop(), lambda tx, spent: self.key_leaf_witness(tx, spent, self.single_leaf_tree)),
+            self.spend(self.other_version_utxos.pop(), lambda tx, spent: [other_version_leaf.script, other_version_leaf.control_block]),
         ]
 
     def block(self, txs, time_offset=0):
@@ -178,17 +193,20 @@ class P2MRActivationTest(BitcoinTestFramework):
         # reorganisation disconnects.
         self.payout_script = bytes(CScript([OP_0, sha256(b"feature_p2mr_activation.py payout")]))
         key_script = CScript([compute_xonly_pubkey(LEAF_KEY)[0], OP_CHECKSIG])
-        # A tree with two leaves at depth 1, and a tree whose only leaf is its root. The script of that leaf
-        # would fail if it were run.
+        # A tree with two leaves at depth 1; a tree whose only leaf is its root, <key> OP_CHECKSIG, which is run like
+        # any other leaf; and a tree whose only leaf has leaf version 0xc2 and OP_RETURN, which would fail if it
+        # were run.
         self.tree = p2mr_construct([("true", CScript([OP_TRUE])), ("key", key_script)])
-        self.single_leaf_tree = p2mr_construct([("only", CScript([OP_RETURN]))])
+        self.single_leaf_tree = p2mr_construct([("only", key_script)])
+        self.other_version_tree = p2mr_construct([("only", CScript([OP_RETURN]), 0xc2)])
         p2mr_address = program_to_witness(2, self.tree.merkle_root)
         true_leaf = self.tree.leaves["true"]
 
         self.log.info("Pay to P2MR outputs, then stop two blocks before signalling starts")
         node.generate(20)
         self.tree_utxos = self.fund_outputs([self.tree.scriptPubKey] * 24)
-        self.single_leaf_utxos = self.fund_outputs([self.single_leaf_tree.scriptPubKey] * 4)
+        self.single_leaf_utxos = self.fund_outputs([self.single_leaf_tree.scriptPubKey] * 8)
+        self.other_version_utxos = self.fund_outputs([self.other_version_tree.scriptPubKey] * 2)
         node.generate(START_HEIGHT - 2 - node.getblockcount())
         self.sync_blocks()
         assert_equal(node.getrawmempool(), [])
@@ -269,10 +287,13 @@ class P2MRActivationTest(BitcoinTestFramework):
         self.sync_blocks()
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 2)
         assert early_spend.hash in other_pool.getblock(block_hash)['tx']
-        # The mempool and the wallet look at the next block, which is still below the activation height.
+        # The mempool and the wallet look at the next block, which is still below the activation height. Spends of
+        # P2MR outputs are not standard inputs yet, also a valid spend of a tree whose only leaf is its root.
         valid_spend = self.spend(self.tree_utxos.pop(), lambda tx, spent: [true_leaf.script, true_leaf.control_block])
+        valid_root_spend = self.spend(self.single_leaf_utxos.pop(), lambda tx, spent: self.key_leaf_witness(tx, spent, self.single_leaf_tree))
         for n in self.nodes:
-            assert_equal(n.testmempoolaccept([ToHex(valid_spend)])[0]['reject-reason'], 'bad-txns-nonstandard-inputs')
+            for tx in [valid_spend, valid_root_spend]:
+                assert_equal(n.testmempoolaccept([ToHex(tx)])[0]['reject-reason'], 'bad-txns-nonstandard-inputs')
         assert_raises_rpc_error(-4, WALLET_REFUSES, node.fundrawtransaction, node.createrawtransaction([], {p2mr_address: 1}))
         # The last block below the activation height: each spend as a block proposal on both nodes, then all of
         # them in one block.
@@ -306,6 +327,8 @@ class P2MRActivationTest(BitcoinTestFramework):
         assert_equal(tmpl['version'] & (1 << DEPLOYMENT_BIT), 0)
         for n in self.nodes:
             assert_equal(n.testmempoolaccept([ToHex(valid_spend)])[0]['allowed'], True)
+            # Spends at depth zero are valid but not relayed.
+            assert_equal(n.testmempoolaccept([ToHex(valid_root_spend)])[0]['reject-reason'], 'bad-witness-nonstandard')
         node.fundrawtransaction(node.createrawtransaction([], {p2mr_address: 1}))
 
         self.log.info("A block at the activation height that spends a P2MR output against the rules is refused")

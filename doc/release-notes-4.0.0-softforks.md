@@ -80,9 +80,9 @@ points before block 1,250,000:
   (`"active": true` under `softforks`, `p2mr` of `getblockchaininfo`): anyone can spend such outputs until then. The
   wallet of v4.0.0 refuses to pay to them; wallets of earlier versions and other software pay to them without a
   warning.
-* Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend. Use script trees of depth 1 or
-  more: a tree with a single leaf (depth zero) can be spent by anyone who knows its leaf. Use a new P2MR address for
-  every payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
+* Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it
+  reveals, also when the tree has a single leaf: such a tree is as safe as its leaf. Use a new P2MR address for every
+  payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
   `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
@@ -158,11 +158,13 @@ What the warning does not do:
 
 #### P2MR outputs (BIP 360)
 `p2mr` implements
-[BIP 360](https://github.com/bitcoin/bips/blob/19f5a224ee7c11fbbb10d34e2ebc624b3368f402/bip-0360.mediawiki),
-version 0.12.1. A P2MR output is a native SegWit output of witness version 2 whose 32-byte program is the Merkle root
+[BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki),
+version 0.13.0. A P2MR output is a native SegWit output of witness version 2 whose 32-byte program is the Merkle root
 of a tree of scripts, built as in Taproot but with no key path: every spend reveals one leaf script and its Merkle
-path. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses start with `fec1z` (testnet
-`tfec1z`, regtest `rfec1z`), and RPC results show such outputs with the new type `witness_v2_p2mr`.
+path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses
+start with `fec1z` (testnet `tfec1z`, regtest `rfec1z`), and RPC results show such outputs with the new type
+`witness_v2_p2mr`. Versions 0.12.0 and 0.12.1 of the BIP let a spend of a tree whose only leaf is its root (depth
+zero) succeed without running that leaf; version 0.13.0, and this release, run it like any other.
 
 BIP 360 was called P2QRH in its earlier versions, and the v3.3 release notes announced it as "post-quantum (P2QRH)
 outputs". What v4.0.0 brings is the first step that BIP 360 describes: P2MR outputs, which resist long-exposure attacks

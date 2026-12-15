@@ -179,6 +179,7 @@ JSON_TEST_FILES = \
   test/data/p2mr_construction.json \
   test/data/p2mr_pqc_construction.json \
   test/data/p2mr_spend.json \
+  test/data/p2mr_spending.json \
   test/data/script_tests.json \
   test/data/sighash.json \
   test/data/tx_invalid.json \

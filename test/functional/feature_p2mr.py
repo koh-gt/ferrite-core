@@ -14,12 +14,14 @@ The test checks:
 - the output type witness_v2_p2mr in the RPC results and REST replies that describe an output
   OP_2 <32 bytes>, and witness_unknown for other witness version 2 programs;
 - spends that follow the rules: a leaf with a key and OP_CHECKSIG (also as the only witness
-  spend of a block), a hash lock, a tree whose only leaf is its root, other leaf versions at
-  depth one and at depth zero, and a spend with an annex; each one in a block on node 0 and in
-  the mempool of each node, with the result the policy of that node gives (a spend at depth
-  zero is valid in blocks and not relayed, like the other forms kept for later upgrades);
+  spend of a block), a hash lock, trees whose only leaf is their root (depth zero), whose leaf
+  is run like any other: a key and OP_CHECKSIG with its signature, also with an annex and after
+  OP_CODESEPARATOR; other leaf versions at depth one and at depth zero, and spends with an
+  annex; each one in a block on node 0 and in the mempool of each node, with the result the
+  policy of that node gives (node 0 does not relay spends at depth zero);
 - every way a spend can break the rules, refused in block proposals and through submitblock on
-  node 0, and refused in the mempool of every node with its own reason;
+  node 0, and refused in the mempool of every node with its own reason; among them spends at
+  depth zero whose leaf fails: without the signature, with a wrong one, and OP_RETURN;
 - 120 random witnesses, chosen with a fixed seed, whose block proposals on node 0 give what an
   implementation of the rules written here predicts;
 - a block with MWEB data that spends a P2MR output, refused when the spend breaks the rules.
@@ -52,6 +54,7 @@ from test_framework.script import (
     OP_0,
     OP_2,
     OP_CHECKSIG,
+    OP_CODESEPARATOR,
     OP_EQUAL,
     OP_FALSE,
     OP_RETURN,
@@ -92,6 +95,7 @@ OP_RETURN_ERROR = "OP_RETURN was encountered"
 CLEANSTACK = "Stack size must be exactly one after execution"
 EVAL_FALSE = "Script evaluated without error but finished with a false/empty top stack element"
 SCHNORR_SIG = "Invalid Schnorr signature"
+STACK_OPERATION = "Operation not valid with the current stack size"
 
 # The leaf scripts of the random witnesses, and what each one does when it is run as a tapscript.
 LEAF_SCRIPTS = {
@@ -158,9 +162,10 @@ def expected_result(program, witness, script_kinds):
         node = branch_hash(node, control[i:i + 32])
     if node != program:
         return MISMATCH
-    if len(control) == 1 or version != LEAF_TAPSCRIPT:
-        # Not run: a leaf at depth zero, or a leaf version without rules yet.
+    if version != LEAF_TAPSCRIPT:
+        # Not run: a leaf version without rules yet, at every depth.
         return None
+    # Run at every depth, also at depth zero (a control block of one byte), as BIP 360 requires from version 0.13.0.
     return tapscript_result(script_kinds[bytes(script)], stack)
 
 
@@ -229,6 +234,15 @@ class P2MRTest(BitcoinTestFramework):
         sighash = TaprootSignatureHash(tx, [spent], SIGHASH_DEFAULT, 0, scriptpath=True, script=leaf.script)
         return [sign_schnorr(LEAF_KEY, sighash), leaf.script, leaf.control_block]
 
+    def root_witness(self, tree, tx, spent, annex=None, sign_annex=True, codeseparator_pos=-1):
+        """A spend of a tree whose only leaf is <key> OP_CHECKSIG, possibly after OP_CODESEPARATOR, with the
+        signature the leaf asks for: the leaf is run as at any depth. The signature covers the annex of the witness
+        unless sign_annex is False, and the given position of the last executed OP_CODESEPARATOR (-1: none)."""
+        leaf = tree.leaves["only"]
+        sighash = TaprootSignatureHash(tx, [spent], SIGHASH_DEFAULT, 0, scriptpath=True, script=leaf.script,
+                                       codeseparator_pos=codeseparator_pos, annex=annex if sign_annex else None)
+        return [sign_schnorr(LEAF_KEY, sighash), leaf.script, leaf.control_block] + ([annex] if annex is not None else [])
+
     def block(self, txs):
         """A block on the tip of node 0 with these transactions."""
         tmpl = self.nodes[0].getblocktemplate({'rules': ['segwit']})
@@ -274,11 +288,15 @@ class P2MRTest(BitcoinTestFramework):
         hash_script = CScript([OP_SHA256, sha256(PREIMAGE), OP_EQUAL])
         large_hash_script = CScript([OP_SHA256, sha256(LARGE_PREIMAGE), OP_EQUAL])
         # A tree with leaves at depth 2 and 3: a key and OP_CHECKSIG, two hash locks, OP_TRUE and OP_FALSE. A tree with
-        # two leaves at depth 1: OP_TRUE with leaf version 0xc2, and OP_TRUE. Trees whose only leaf is the root:
-        # OP_RETURN (not run) and OP_TRUE with leaf version 0xc2.
+        # two leaves at depth 1: OP_TRUE with leaf version 0xc2, and OP_TRUE. Trees whose only leaf is the root (depth
+        # zero), whose leaf is run as at any depth: a key and OP_CHECKSIG, the same after OP_CODESEPARATOR, the hash
+        # lock with the large preimage, OP_RETURN, and OP_TRUE with leaf version 0xc2 (not run).
         self.tree = p2mr_construct([("key", key_script), ("hash", hash_script), ("large hash", large_hash_script),
                                     ("true", CScript([OP_TRUE])), ("false", CScript([OP_FALSE]))])
         self.other_tree = p2mr_construct([("other", CScript([OP_TRUE]), 0xc2), ("true", CScript([OP_TRUE]))])
+        self.key_root_tree = p2mr_construct([("only", key_script)])
+        self.codesep_root_tree = p2mr_construct([("only", CScript([OP_CODESEPARATOR, compute_xonly_pubkey(LEAF_KEY)[0], OP_CHECKSIG]))])
+        self.large_root_tree = p2mr_construct([("only", large_hash_script)])
         self.root_tree = p2mr_construct([("only", CScript([OP_RETURN]))])
         self.root_tree_other = p2mr_construct([("only", CScript([OP_TRUE]), 0xc2)])
         # (A program of zero bytes would be false as a stack element, and its spends invalid for that reason.)
@@ -287,14 +305,17 @@ class P2MRTest(BitcoinTestFramework):
         self.log.info("Fund P2MR outputs and other witness version 2 outputs")
         node.generate(30)
         self.sync_blocks()
-        funding = self.fund([self.tree.scriptPubKey] * 28 + [self.root_tree.scriptPubKey] * 4 + [self.root_tree_other.scriptPubKey] * 2 +
-                            [self.other_tree.scriptPubKey] * 2 + [self.v2_31] * 2, mine=False)
-        self.tree_utxos = funding[:28]
-        self.root_utxos = funding[28:32]
-        self.root_other_utxos = funding[32:34]
-        self.other_utxos = funding[34:36]
-        self.v2_31_utxos = funding[36:38]
-        self.test_output_type(funding[0][0].hash, funding[36][0])
+        # (name, scriptPubKey, number of outputs), the P2MR outputs first
+        outputs = [("tree", self.tree.scriptPubKey, 28), ("key_root", self.key_root_tree.scriptPubKey, 5),
+                   ("codesep_root", self.codesep_root_tree.scriptPubKey, 2), ("large_root", self.large_root_tree.scriptPubKey, 1),
+                   ("root", self.root_tree.scriptPubKey, 3), ("root_other", self.root_tree_other.scriptPubKey, 2),
+                   ("other", self.other_tree.scriptPubKey, 2), ("v2_31", self.v2_31, 2)]
+        funding = self.fund([script for _, script, count in outputs for _ in range(count)], mine=False)
+        start = 0
+        for name, _, count in outputs:
+            setattr(self, name + "_utxos", funding[start:start + count])
+            start += count
+        self.test_output_type(funding[0][0].hash, self.v2_31_utxos[0][0])
 
         self.test_spends_by_the_rules()
         self.test_spends_against_the_rules()
@@ -358,14 +379,16 @@ class P2MRTest(BitcoinTestFramework):
         txid = '{:064x}'.format(funding_txid)
         raw = node.getrawtransaction(txid)
         types = [out['scriptPubKey']['type'] for out in node.decoderawtransaction(raw)['vout']]
-        assert_equal(types[:38], ['witness_v2_p2mr'] * 36 + ['witness_unknown'] * 2)
+        # The P2MR outputs come first, then the two outputs with a program of 31 bytes.
+        p2mr_outputs = v2_31_outpoint.n
+        assert_equal(types[:p2mr_outputs + 2], ['witness_v2_p2mr'] * p2mr_outputs + ['witness_unknown'] * 2)
         assert_equal(self.rest('/rest/tx/{}.json'.format(txid))['vout'][0]['scriptPubKey']['type'], 'witness_v2_p2mr')
         block_hash = node.generate(1)[0]
         self.sync_blocks()
         assert_equal(node.getrawtransaction(txid, True, block_hash)['vout'][0]['scriptPubKey']['type'], 'witness_v2_p2mr')
         block_tx = next(tx for tx in node.getblock(block_hash, 2)['tx'] if tx['txid'] == txid)
         assert_equal(block_tx['vout'][0]['scriptPubKey']['type'], 'witness_v2_p2mr')
-        assert_equal(block_tx['vout'][36]['scriptPubKey']['type'], 'witness_unknown')
+        assert_equal(block_tx['vout'][p2mr_outputs]['scriptPubKey']['type'], 'witness_unknown')
         rest_tx = next(tx for tx in self.rest('/rest/block/{}.json'.format(block_hash))['tx'] if tx['txid'] == txid)
         assert_equal(rest_tx['vout'][0]['scriptPubKey']['type'], 'witness_v2_p2mr')
         assert_equal(node.gettxout(txid, 0)['scriptPubKey']['type'], 'witness_v2_p2mr')
@@ -382,24 +405,27 @@ class P2MRTest(BitcoinTestFramework):
         node, nonstandard, default = self.nodes
         not_standard = "bad-txns-nonstandard-inputs"
         tree = self.tree.leaves
-        root = self.root_tree.leaves["only"]
         root_other = self.root_tree_other.leaves["only"]
         other_leaf = self.other_tree.leaves["other"]
 
-        self.log.info("Spends of a leaf with a key and a signature, of a hash lock and of a tree whose only leaf is its root")
+        self.log.info("Spends of a leaf with a key and a signature, of a hash lock and of trees whose only leaf is their root")
         spends = [
             self.spend(self.tree_utxos.pop(), self.key_leaf_witness),
             self.spend(self.tree_utxos.pop(), [PREIMAGE, tree["hash"].script, tree["hash"].control_block]),
-            self.spend(self.root_utxos.pop(), [root.script, root.control_block]),
         ]
-        for tx in spends[:2]:
+        for tx in spends:
             # Relayed where the rules apply and where standardness is not required; not standard elsewhere.
             assert_equal(self.mempool_results(tx), [None, None, not_standard])
-        # A spend at depth zero (a control block of one byte, leaf version 0xc0) is valid, but BIP 360 keeps such
-        # spends for a later soft fork: it is not standard where the rules apply. The node that skips standardness
-        # accepts it.
-        assert_equal(len(root.control_block), 1)
-        assert_equal(self.mempool_results(spends[2]), ["bad-witness-nonstandard", None, not_standard])
+        # At depth zero (a control block of one byte) the leaf is run as at any depth, so these spends carry the
+        # signature that their leaf checks, also when it follows OP_CODESEPARATOR. Node 0 does not relay spends at
+        # depth zero; the node that skips standardness accepts them.
+        depth_zero = [
+            self.spend(self.key_root_utxos.pop(), lambda tx, spent: self.root_witness(self.key_root_tree, tx, spent)),
+            self.spend(self.codesep_root_utxos.pop(), lambda tx, spent: self.root_witness(self.codesep_root_tree, tx, spent, codeseparator_pos=0)),
+        ]
+        assert_equal(len(self.key_root_tree.leaves["only"].control_block), 1)
+        for tx in depth_zero:
+            assert_equal(self.mempool_results(tx), ["bad-witness-nonstandard", None, not_standard])
         # A block whose only spend with a witness is a P2MR spend that checks a signature.
         block = self.mine([spends[0]])
         assert_equal(len(block.vtx), 2)
@@ -407,7 +433,7 @@ class P2MRTest(BitcoinTestFramework):
         nonstandard.sendrawtransaction(ToHex(spends[1]))
         self.wait_until(lambda: spends[1].hash in node.getrawmempool())
         assert spends[1].hash not in default.getrawmempool()
-        self.mine([spends[1], spends[2]])
+        self.mine([spends[1]] + depth_zero)
         for n in self.nodes:
             assert_equal(n.getrawmempool(), [])
 
@@ -422,10 +448,11 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(self.mempool_results(other[1]), ["bad-witness-nonstandard", reason(LEAF_VERSION_DISCOURAGED), not_standard])
         self.mine(other)
 
-        self.log.info("An annex is valid in blocks and not standard")
+        self.log.info("An annex is valid in blocks and not standard; the signature covers it, also at depth zero")
         annexed = [
             self.spend(self.tree_utxos.pop(), [tree["true"].script, tree["true"].control_block, b"\x50"]),
             self.spend(self.tree_utxos.pop(), [tree["true"].script, tree["true"].control_block, b"\x50annex"]),
+            self.spend(self.key_root_utxos.pop(), lambda tx, spent: self.root_witness(self.key_root_tree, tx, spent, annex=b"\x50annex")),
         ]
         for tx in annexed:
             assert_equal(self.mempool_results(tx), ["bad-witness-nonstandard", None, not_standard])
@@ -434,10 +461,10 @@ class P2MRTest(BitcoinTestFramework):
         self.log.info("Initial stack elements of more than 80 bytes are valid in blocks and not standard, also at depth zero")
         assert_equal(len(LARGE_PREIMAGE), 81)
         leaf = tree["large hash"]
+        root_leaf = self.large_root_tree.leaves["only"]
         large = [
             self.spend(self.tree_utxos.pop(), [LARGE_PREIMAGE, leaf.script, leaf.control_block]),
-            # At depth zero (not standard in any case) the leaf is not run.
-            self.spend(self.root_utxos.pop(), [bytes(81), root.script, root.control_block]),
+            self.spend(self.large_root_utxos.pop(), [LARGE_PREIMAGE, root_leaf.script, root_leaf.control_block]),
         ]
         for tx in large:
             assert_equal(self.mempool_results(tx), ["bad-witness-nonstandard", None, not_standard])
@@ -460,10 +487,24 @@ class P2MRTest(BitcoinTestFramework):
             witness[0] = witness[0][:-1] + bytes([witness[0][-1] ^ 1])
             return witness
 
+        def wrong_root_signature(tx, spent):
+            witness = self.root_witness(self.key_root_tree, tx, spent)
+            witness[0] = witness[0][:-1] + bytes([witness[0][-1] ^ 1])
+            return witness
+
+        key_root = self.key_root_tree.leaves["only"]
         cleared = bytes([true_leaf.control_block[0] & 0xfe]) + true_leaf.control_block[1:]
         deep = bytes([LEAF_TAPSCRIPT | 1]) + bytes(32 * 129)
         # (script error, reason in the mempool of node 0 where its witness checks come first, utxos, witness)
         cases = [
+            # At depth zero the leaf is run: without the signature it checks, with a wrong one, with one that does
+            # not cover the annex or that was made for another position of OP_CODESEPARATOR, and a leaf that fails.
+            (STACK_OPERATION, "bad-witness-nonstandard", self.key_root_utxos, [key_root.script, key_root.control_block]),
+            (SCHNORR_SIG, "bad-witness-nonstandard", self.key_root_utxos, wrong_root_signature),
+            (SCHNORR_SIG, "bad-witness-nonstandard", self.key_root_utxos,
+             lambda tx, spent: self.root_witness(self.key_root_tree, tx, spent, annex=b"\x50annex", sign_annex=False)),
+            (SCHNORR_SIG, "bad-witness-nonstandard", self.codesep_root_utxos, lambda tx, spent: self.root_witness(self.codesep_root_tree, tx, spent)),
+            (OP_RETURN_ERROR, "bad-witness-nonstandard", self.root_utxos, [root.script, root.control_block]),
             (EMPTY_WITNESS, None, self.tree_utxos, []),
             (WITNESS_SIZE, "bad-witness-nonstandard", self.tree_utxos, [true_leaf.script]),
             (WITNESS_SIZE, "bad-witness-nonstandard", self.tree_utxos, [true_leaf.script, b"\x50"]),

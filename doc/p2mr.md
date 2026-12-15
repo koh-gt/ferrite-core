@@ -1,8 +1,8 @@
 # P2MR outputs (BIP 360): a guide for developers
 
 Ferrite Core v4.0.0 implements Pay to Merkle Root (P2MR) outputs, as specified by
-[BIP 360](https://github.com/bitcoin/bips/blob/19f5a224ee7c11fbbb10d34e2ebc624b3368f402/bip-0360.mediawiki)
-version 0.12.1, through the soft fork `p2mr`. This guide is for developers who know how Bitcoin transactions,
+[BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki)
+version 0.13.0, through the soft fork `p2mr`. This guide is for developers who know how Bitcoin transactions,
 SegWit and Taproot script paths work and who have not read BIP 360. It explains what a P2MR output is, what it
 protects and what it does not, from when it is safe to use, which rules a spend must follow, and how to build and
 spend P2MR outputs with the RPCs and programs of this release. A worked example on regtest shows every step with
@@ -24,8 +24,8 @@ What the soft fork means for miners, pools, exchanges and node operators is in t
 - Use each P2MR address for one payment only.
 - On mainnet the rules apply from block 1,320,200 at the earliest. Until they apply, anyone can spend a P2MR
   output. Do not pay to a P2MR address before `getblockchaininfo` shows `p2mr` as active.
-- Use trees of two or more leaves. A tree with a single leaf can be spent by anyone who knows that leaf, without a
-  signature.
+- Every spend runs the leaf it reveals, also in a tree with a single leaf: such a tree is as safe as its leaf. (BIP 360
+  versions 0.12.0 and 0.12.1 let anyone spend a tree with a single leaf; version 0.13.0 and this release do not.)
 - The wallet of this release does not create P2MR addresses and cannot sign P2MR inputs. Build them as the worked
   example below does.
 
@@ -128,8 +128,8 @@ Taproot output shows a public key.
 - *Coins in other outputs.* The soft fork changes nothing for outputs of other types. Coins stay where they are until
   their owners move them, and the wallet of this release cannot sign for a P2MR output, so it cannot hold coins in
   one.
-- *Outputs before activation, and trees with a single leaf.* Both can be spent by others; see
-  [Activation](#activation-and-why-outputs-are-unsafe-before-it) and [Depth zero](#depth-zero).
+- *Outputs before activation.* Anyone can spend them until the rules apply; see
+  [Activation](#activation-and-why-outputs-are-unsafe-before-it).
 - *Privacy.* The Merkle root is a hash, not encryption. Amounts and addresses are public as for any output, and a
   spend publishes its leaf, the hashes on its Merkle path and with them the depth of the leaf.
 
@@ -215,10 +215,10 @@ Once the rules apply, a spend of a P2MR output is valid only if, in the order of
 5. The lowest bit of its first byte is 1. The leaf version is the first byte with that bit cleared.
 6. The leaf hash of the script and leaf version, joined with each hash of the Merkle path in turn, gives the
    witness program.
-7. At depth zero (`m` is 0) the spend succeeds here, without running the script. See [Depth zero](#depth-zero).
-8. With leaf version 0xc0 the script runs as tapscript on the initial stack, with the signature message of BIP 341
-   and BIP 342, exactly as in a Taproot script path spend; its result is the result of the spend.
-9. With any other leaf version the spend succeeds without running the script.
+7. With leaf version 0xc0 the script runs as tapscript on the initial stack, with the signature message of BIP 341
+   and BIP 342, exactly as in a Taproot script path spend; its result is the result of the spend. This holds at
+   every depth, also at depth zero (see [Depth zero](#depth-zero)).
+8. With any other leaf version the spend succeeds without running the script.
 
 The script errors for the steps that fail:
 
@@ -247,28 +247,27 @@ with another sighash type its byte follows.
 
 ### Depth zero
 
-A tree whose only leaf is the root has depth zero, and its control block is the single control byte. BIP 360 (from
-version 0.12.0) lets such a spend succeed as soon as the leaf hash equals the witness program, without running the
-leaf. In the words of the BIP, this "discourages the use of depth-zero script trees today while still allowing them
-to be repurposed in a future soft-fork".
+A tree whose only leaf is the root has depth zero: the leaf hash is the witness program, and the control block is
+the single control byte. Its leaf is run like a leaf at any other depth, with the same signature message (whose leaf
+hash is here the witness program), the same limits and the same treatment of an annex. **A tree with a single leaf is
+as safe as that leaf**: a leaf `<public key> OP_CHECKSIG` can be spent only with a signature of that key, as tree 2
+of the [worked example](#worked-example-on-regtest) shows.
 
-The consequence: **anyone who knows the leaf can spend the output.** The conditions written in the leaf, such as a
-signature check, are never checked. A depth-zero spend publishes its leaf, so anyone who sees one before it is
-confirmed can make a different spend of the same coins. So can anyone who learns the leaf in another way, for example
-anyone who knows the public key in a leaf `<public key> OP_CHECKSIG`. Ferrite Core v4.0.0 does not relay spends at
-depth zero, whatever the leaf version (`bad-witness-nonstandard`), but they are valid in blocks. The
-[worked example](#worked-example-on-regtest) shows both.
+Versions 0.12.0 and 0.12.1 of BIP 360 let a spend at depth zero succeed without running its leaf, so that anyone who
+knew the leaf could spend such an output. Version 0.13.0 removed that exception. Ferrite Core follows version 0.13.0,
+and no release of Ferrite Core has the earlier rule.
 
-Always build trees of two or more leaves. If you need only one spending condition, add a second leaf that you
-control, such as a backup key. BIP 360 encourages trees of depth 1 or more, so that every P2MR address has at least
-two spending paths.
+A spend through the only leaf of a tree shows that the tree has no other leaf, while a tree of two or more leaves
+keeps the leaves that are not used hidden. For this reason BIP 360 allows wallet and relay policy to discourage trees
+with a single leaf, without changing what is valid. Ferrite Core v4.0.0 does not relay spends at depth zero
+(`bad-witness-nonstandard`); they are valid in blocks.
 
 ### Leaf versions other than 0xc0, and OP_SUCCESSx
 
-A leaf at depth 1 or more whose leaf version is not 0xc0 is not run: its spend succeeds once the Merkle path
-matches. A 0xc0 leaf that contains one of the `OP_SUCCESSx` opcodes succeeds when it runs (BIP 342). Both are kept
-for later soft forks, are valid in blocks today, and are not relayed. Anyone who knows such a leaf can spend the
-output through it, so do not put such leaves in a tree.
+A leaf whose leaf version is not 0xc0 is not run, at any depth: its spend succeeds once the Merkle path matches. A
+0xc0 leaf that contains one of the `OP_SUCCESSx` opcodes succeeds when it runs (BIP 342). Both are kept for later
+soft forks, are valid in blocks today, and are not relayed. Anyone who knows such a leaf can spend the output through
+it, so do not put such leaves in a tree.
 
 ## Relay policy
 
@@ -298,8 +297,9 @@ the first block:
 
 - tree 1 has two leaves at depth 1, each a key and `OP_CHECKSIG` (keys A and B); it is spent through leaf A with a
   signature;
-- tree 2 has a single leaf, a key and `OP_CHECKSIG` (key C), which is its root; it is spent at depth zero without any
-  signature, to show why such trees must not be used.
+- tree 2 has a single leaf, a key and `OP_CHECKSIG` (key C), which is its root; it is spent at depth zero, where its
+  leaf runs as at any depth: a spend without a signature is refused, and a spend with the signature of key C is
+  valid.
 
 The keys come from fixed strings, and the framework signs with 32 zero bytes as the auxiliary data of BIP 340, so
 every value below is the same in every run except block hashes, which depend on the time. Never derive real keys
@@ -369,7 +369,7 @@ assert branch_hash(hash_b, hash_a) == root1  # the order of the two children doe
 spk1 = CScript([OP_2, root1])
 control_a = bytes([0xc0 | 1]) + hash_b  # leaf version with its lowest bit set, then the Merkle path
 
-# Tree 2: a single leaf, which is the root (depth zero). Never do this with real coins.
+# Tree 2: a single leaf, which is the root (depth zero).
 leaf_c = leaf(key_c)
 root2 = leaf_hash(leaf_c)
 spk2 = CScript([OP_2, root2])
@@ -451,7 +451,7 @@ $ ferrite-cli -regtest scantxoutset start '["addr(rfec1zushptphcvfuge47v04assyry
   "success": true,
   "txouts": 12,
   "height": 12,
-  "bestblock": "5ba11b12aef8890462e8657ee0c2323a3f04ee18df992805f5794c15836c2196",
+  "bestblock": "698f4fc81780c9edda8268c31b00867ba100552d505f7f05fb9d3c8808c0a8d7",
   "unspents": [
     {
       "txid": "4b438779089e2208d5b44e0abf5ffec72b2e8a08d55f8a08b2c5ab371bbee1bd",
@@ -469,7 +469,7 @@ $ ferrite-cli -regtest scantxoutset start '["addr(rfec1z6wgwspzrn4rpmf78yaujr2u2
   "success": true,
   "txouts": 12,
   "height": 12,
-  "bestblock": "5ba11b12aef8890462e8657ee0c2323a3f04ee18df992805f5794c15836c2196",
+  "bestblock": "698f4fc81780c9edda8268c31b00867ba100552d505f7f05fb9d3c8808c0a8d7",
   "unspents": [
     {
       "txid": "4639888db045b37ba895b2a23f10e713ea8c3cced0111dda2a8b5bfd9b2aecb8",
@@ -641,34 +641,68 @@ $ ferrite-cli -regtest generatetoaddress 1 rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaql
 
 What the chain now shows: key A, the leaf that holds it and `hash_b`. Leaf B and key B stay unpublished.
 
-### 6. Spend tree 2 at depth zero, without a signature
+### 6. Spend tree 2 at depth zero, with a signature
 
 ```
 $ ferrite-cli -regtest createrawtransaction '[{"txid":"4639888db045b37ba895b2a23f10e713ea8c3cced0111dda2a8b5bfd9b2aecb8","vout":0}]' '[{"rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqx86gzg":99.999}]'
 0200000001b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326000000000
 ```
 
-The witness is only the leaf and the one-byte control block. Key C never signs anything:
+The leaf of tree 2 runs as a leaf at any depth does, so it needs a signature of key C. First a witness without one,
+only the leaf and the one-byte control block:
 
 ```python
 unsigned = "0200000001b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326000000000"
 tx = FromHex(CTransaction(), unsigned)
 tx.wit.vtxinwit = [CTxInWitness()]
 tx.wit.vtxinwit[0].scriptWitness.stack = [bytes(leaf_c), control_c]  # no signature
-print("depth zero", ToHex(tx))
+print("no signature", ToHex(tx))
 ```
 
 It prints:
 
 ```
-depth zero 02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc332600222206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
+no signature 02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc332600222206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
 ```
 
-The relay policy refuses it:
+No block may contain it: `OP_CHECKSIG` finds the key of the leaf on the stack, but no signature. `generateblock` mines
+a block with the given transactions, checked by the consensus rules only, and refuses this one:
 
 ```
-$ DEPTH_ZERO=02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc332600222206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
-$ ferrite-cli -regtest testmempoolaccept "[\"$DEPTH_ZERO\"]"
+$ NO_SIGNATURE=02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc332600222206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
+$ ferrite-cli -regtest generateblock rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqx86gzg "[\"$NO_SIGNATURE\"]"
+error code: -25
+error message:
+TestBlockValidity failed: non-mandatory-script-verify-flag (Operation not valid with the current stack size)
+```
+
+Sign as for tree 1, with key C and the coin of tree 2. The signature message holds the leaf hash of leaf C, which
+here is also the root of tree 2:
+
+```python
+spent = [CTxOut(100 * COIN, bytes(spk2))]
+msg_c = TaprootSignatureHash(tx, spent, SIGHASH_DEFAULT, 0, scriptpath=True, script=leaf_c)
+sig_c = sign_schnorr(key_c, msg_c)
+tx.wit.vtxinwit[0].scriptWitness.stack = [sig_c, bytes(leaf_c), control_c]
+print("message hash", msg_c.hex())
+print("signature", sig_c.hex())
+print("signed", ToHex(tx))
+```
+
+It prints:
+
+```
+message hash 6c0ffa60fa12cfb636272a251e68ba776a08fe6d02fd1ed158b8172d60a04711
+signature 1d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49461558788c0931f6495456012e4a4e09556ce0494b620c214f1ba68588
+signed 02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326003401d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49461558788c0931f6495456012e4a4e09556ce0494b620c214f1ba6858822206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
+```
+
+The witness takes 103 bytes, 32 fewer than that of tree 1, because the control block has no Merkle path. This
+release does not relay spends at depth zero (see [Depth zero](#depth-zero)), but a block may contain this one:
+
+```
+$ SIGNED_C=02000000000101b8ec2a9bfd5b8b2ada1d11d0ce3c8cea13e7103fa2b295a87bb345b08d8839460000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326003401d95f1e9da6e0e59c6501b6bf2114bba93c13b3bd60cfcd55a5d4d2c57829289dffd49461558788c0931f6495456012e4a4e09556ce0494b620c214f1ba6858822206a1c2d75bc7653399068897d0dd95e9b4aebdd42069eb6e395979edc3ada1e1eac01c100000000
+$ ferrite-cli -regtest testmempoolaccept "[\"$SIGNED_C\"]"
 [
   {
     "txid": "ab99d47f98f569b3e8818ee7b179c9d40d990df5379f866e334936d237dd908b",
@@ -676,23 +710,13 @@ $ ferrite-cli -regtest testmempoolaccept "[\"$DEPTH_ZERO\"]"
     "reject-reason": "bad-witness-nonstandard"
   }
 ]
-$ ferrite-cli -regtest sendrawtransaction $DEPTH_ZERO
-error code: -26
-error message:
-bad-witness-nonstandard
-```
-
-but a block may contain it. `generateblock` mines a block with the given transactions, checked only by the
-consensus rules; the coins of tree 2 move without any signature:
-
-```
-$ ferrite-cli -regtest generateblock rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqx86gzg "[\"$DEPTH_ZERO\"]"
+$ ferrite-cli -regtest generateblock rfec1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqx86gzg "[\"$SIGNED_C\"]"
 {
-  "hash": "28babc4796a1aa488428c8771a4965c459bf6a0fd8758038ecd82d8b14197294"
+  "hash": "76dc957879863bc2475202dd86c41c2c51868971d8ff15998b82a64652a8dfaf"
 }
 $ ferrite-cli -regtest gettxout ab99d47f98f569b3e8818ee7b179c9d40d990df5379f866e334936d237dd908b 0
 {
-  "bestblock": "28babc4796a1aa488428c8771a4965c459bf6a0fd8758038ecd82d8b14197294",
+  "bestblock": "76dc957879863bc2475202dd86c41c2c51868971d8ff15998b82a64652a8dfaf",
   "confirmations": 1,
   "value": 99.99900000,
   "scriptPubKey": {
@@ -770,22 +794,23 @@ other transaction IDs, and so the transactions, the message hash and the signatu
   follow the chain of the upgraded nodes, but they cannot tell a valid P2MR spend from an invalid one. Check P2MR
   payments with a node of v4.0.0 or later.
 - **Earlier wallets pay to `fec1z` addresses** without any warning, also before activation.
-- **Pay only to trees of two or more leaves**, with leaf version 0xc0 and without `OP_SUCCESSx` opcodes.
+- **Pay only to trees whose leaves all have leaf version 0xc0** and no `OP_SUCCESSx` opcodes: anyone who knows another
+  leaf can spend the output through it. A tree with a single leaf is as safe as that leaf.
 - **Use each key once.** A key that appears in any other output or signature is not protected by P2MR.
 - **Witness version 2 outputs that already exist.** Once the rules apply, every output `OP_2 <32 bytes>` can be
   spent only through a valid P2MR spend, also if it was created before activation for another purpose. Such an
   output whose program is not the root of a tree that its owner knows can no longer be spent.
   `contrib/devtools/p2mr_census.py` lists the unspent ones on a node's chain.
 - **Sizes.** The witness of a spend through a key leaf at depth `m` has 103 + 32 * `m` bytes (two more from depth 8
-  on, where the length of the control block takes three bytes): 135 at depth 1, as in the example. A Taproot key path
-  spend needs 66.
+  on, where the length of the control block takes three bytes): 103 at depth zero and 135 at depth 1, as in the
+  example. A Taproot key path spend needs 66.
 - **Testnet** does not enforce the rules in this release; test on regtest.
   <!-- Release candidate: change if testnet gets start heights. -->
 
 ## References
 
-- [BIP 360](https://github.com/bitcoin/bips/blob/19f5a224ee7c11fbbb10d34e2ebc624b3368f402/bip-0360.mediawiki),
-  version 0.12.1, the specification implemented here; its "Motivation" and "Security" sections explain what P2MR
+- [BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki),
+  version 0.13.0, the specification implemented here; its "Motivation" and "Security" sections explain what P2MR
   protects.
 - [BIP 340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) (Schnorr signatures),
   [BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki) (Taproot: script trees and the

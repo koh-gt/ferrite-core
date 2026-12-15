@@ -5,6 +5,7 @@
 #include <test/data/p2mr_construction.json.h>
 #include <test/data/p2mr_pqc_construction.json.h>
 #include <test/data/p2mr_spend.json.h>
+#include <test/data/p2mr_spending.json.h>
 
 #include <amount.h>
 #include <bech32.h>
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -341,10 +343,21 @@ SpendVector LoadSpendVector()
     return vector;
 }
 
-/** The bytes that are hashed with the tag TapSighash for a signature in a leaf script (BIP 341 "Common signature
- *  message" with ext_flag 1 and the extension of BIP 342), for input 0 and the default hash type, which covers
- *  every input and output. */
-valtype TapscriptSigMsg(const CMutableTransaction& tx, const std::vector<CTxOut>& spent_outputs, const valtype* annex, const uint256& tapleaf_hash)
+/** The single SHA256 hashes of the transaction data that BIP 341 signature messages hold (sha_prevouts, sha_amounts,
+ *  sha_scriptpubkeys, sha_sequences, sha_outputs). */
+struct TxDataHashes {
+    uint256 prevouts, amounts, script_pubkeys, sequences, outputs;
+};
+
+valtype SerializedOutput(const CTxOut& txout)
+{
+    valtype out;
+    AppendLE(out, txout.nValue, 8);
+    AppendWithSize(out, ScriptBytes(txout.scriptPubKey));
+    return out;
+}
+
+TxDataHashes ComputeTxDataHashes(const CMutableTransaction& tx, const std::vector<CTxOut>& spent_outputs)
 {
     valtype prevouts, amounts, script_pubkeys, sequences, outputs;
     for (const CTxIn& txin : tx.vin) {
@@ -356,33 +369,78 @@ valtype TapscriptSigMsg(const CMutableTransaction& tx, const std::vector<CTxOut>
         AppendLE(amounts, txout.nValue, 8);
         AppendWithSize(script_pubkeys, ScriptBytes(txout.scriptPubKey));
     }
-    for (const CTxOut& txout : tx.vout) {
-        AppendLE(outputs, txout.nValue, 8);
-        AppendWithSize(outputs, ScriptBytes(txout.scriptPubKey));
-    }
+    for (const CTxOut& txout : tx.vout) AppendBytes(outputs, SerializedOutput(txout));
+    return {Sha256(prevouts), Sha256(amounts), Sha256(script_pubkeys), Sha256(sequences), Sha256(outputs)};
+}
+
+/** The position of the last executed OP_CODESEPARATOR in a signature message when there is none. */
+const uint32_t NO_CODESEPARATOR = 0xffffffff;
+
+/** The bytes that are hashed with the tag TapSighash for a signature in a leaf script: the epoch 0, then the BIP 341
+ *  "Common signature message" with ext_flag 1, then the extension of BIP 342 (the leaf hash, the key version 0 and the
+ *  position of the last executed OP_CODESEPARATOR). hash_type is one of the hash types BIP 341 defines. */
+valtype TapscriptSigMsg(const CMutableTransaction& tx, const std::vector<CTxOut>& spent_outputs, uint32_t in_pos, uint8_t hash_type, const valtype* annex, const uint256& tapleaf_hash, uint32_t codesep_pos = NO_CODESEPARATOR)
+{
+    BOOST_REQUIRE(hash_type <= 0x03 || (hash_type >= 0x81 && hash_type <= 0x83));
+    BOOST_REQUIRE(in_pos < tx.vin.size() && spent_outputs.size() == tx.vin.size());
+    const bool anyone_can_pay = (hash_type & 0x80) != 0;
+    const uint8_t output_type = hash_type & 0x03; // 0 (SIGHASH_DEFAULT) and 1 cover every output, 2 none, 3 one
+    const TxDataHashes hashes = ComputeTxDataHashes(tx, spent_outputs);
 
     valtype msg;
     msg.push_back(0x00); // epoch
-    msg.push_back(0x00); // hash_type: SIGHASH_DEFAULT
+    msg.push_back(hash_type);
     AppendLE(msg, static_cast<uint32_t>(tx.nVersion), 4);
     AppendLE(msg, tx.nLockTime, 4);
-    AppendBytes(msg, Sha256(prevouts));
-    AppendBytes(msg, Sha256(amounts));
-    AppendBytes(msg, Sha256(script_pubkeys));
-    AppendBytes(msg, Sha256(sequences));
-    AppendBytes(msg, Sha256(outputs));
+    if (!anyone_can_pay) {
+        AppendBytes(msg, hashes.prevouts);
+        AppendBytes(msg, hashes.amounts);
+        AppendBytes(msg, hashes.script_pubkeys);
+        AppendBytes(msg, hashes.sequences);
+    }
+    if (output_type != 2 && output_type != 3) AppendBytes(msg, hashes.outputs);
     msg.push_back(2 + (annex ? 1 : 0)); // spend_type: ext_flag 1, and whether there is an annex
-    AppendLE(msg, 0, 4);                // input index
+    if (anyone_can_pay) {
+        // This input alone: its outpoint, the amount and scriptPubKey it spends, and its sequence.
+        const CTxIn& txin = tx.vin[in_pos];
+        AppendBytes(msg, txin.prevout.hash);
+        AppendLE(msg, txin.prevout.n, 4);
+        AppendBytes(msg, SerializedOutput(spent_outputs[in_pos]));
+        AppendLE(msg, txin.nSequence, 4);
+    } else {
+        AppendLE(msg, in_pos, 4);
+    }
     if (annex) {
         valtype annex_with_size;
         AppendWithSize(annex_with_size, *annex);
         AppendBytes(msg, Sha256(annex_with_size));
     }
+    if (output_type == 3) {
+        // SIGHASH_SINGLE: the output with the index of this input.
+        BOOST_REQUIRE(in_pos < tx.vout.size());
+        AppendBytes(msg, Sha256(SerializedOutput(tx.vout[in_pos])));
+    }
     AppendBytes(msg, tapleaf_hash);
-    msg.push_back(0x00);          // key_version
-    AppendLE(msg, 0xffffffff, 4); // position of the last executed OP_CODESEPARATOR: none
+    msg.push_back(0x00); // key_version
+    AppendLE(msg, codesep_pos, 4);
     return msg;
 }
+
+/** A signature checker that accepts every Schnorr signature and keeps the hash it was checked against, so that a
+ *  test can compare the signature message of the interpreter with the one computed here without making signatures. */
+class SighashRecorder : public MutableTransactionSignatureChecker
+{
+public:
+    using MutableTransactionSignatureChecker::MutableTransactionSignatureChecker;
+    mutable std::vector<uint256> m_sighashes;
+
+protected:
+    bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const override
+    {
+        m_sighashes.push_back(sighash);
+        return true;
+    }
+};
 
 /** A transaction whose input 0 spends a Taproot output (an internal key without a script tree) by its key path and
  *  whose input 1 spends a P2MR output through the leaf <x-only key> OP_CHECKSIG of a tree with two leaves at depth 1,
@@ -414,30 +472,36 @@ std::string ErrorsString(const std::map<int, std::string>& errors)
     return ret;
 }
 
-/** One leaf of a tree in a BIP 360 construction vector. */
+/** One leaf of a tree in a BIP 360 vector, with its Merkle path: the hash of every sibling on the way up to the root,
+ *  the one next to the leaf first. The length of the path is the depth of the leaf. */
 struct VectorLeaf {
     int id;
     uint8_t version;
     valtype script;
-    size_t depth;
+    std::vector<uint256> path;
 };
 
 /** Collect the leaves of a script tree of a BIP 360 vector (a leaf, or a list of two trees) and return its root. */
-uint256 ReadScriptTree(const UniValue& tree, size_t depth, std::vector<VectorLeaf>& leaves)
+uint256 ReadScriptTree(const UniValue& tree, std::vector<VectorLeaf>& leaves)
 {
     if (tree.isObject()) {
-        VectorLeaf leaf{tree["id"].get_int(), static_cast<uint8_t>(tree["leafVersion"].get_int()), ParseHex(tree["script"].get_str()), depth};
-        leaves.push_back(leaf);
-        return LeafHash(leaf.version, leaf.script);
+        leaves.push_back({tree["id"].get_int(), static_cast<uint8_t>(tree["leafVersion"].get_int()), ParseHex(tree["script"].get_str()), {}});
+        return LeafHash(leaves.back().version, leaves.back().script);
     }
     BOOST_REQUIRE(tree.isArray());
     BOOST_REQUIRE_EQUAL(tree.size(), 2U);
-    const uint256 left = ReadScriptTree(tree[size_t{0}], depth + 1, leaves);
-    const uint256 right = ReadScriptTree(tree[size_t{1}], depth + 1, leaves);
+    const size_t first_left = leaves.size();
+    const uint256 left = ReadScriptTree(tree[size_t{0}], leaves);
+    const size_t first_right = leaves.size();
+    const uint256 right = ReadScriptTree(tree[size_t{1}], leaves);
+    // Each side is the sibling of every leaf on the other side, one level above what that leaf has so far.
+    for (size_t i = first_left; i < first_right; ++i) leaves[i].path.push_back(right);
+    for (size_t i = first_right; i < leaves.size(); ++i) leaves[i].path.push_back(left);
     return BranchHash(left, right);
 }
 
-/** What the leaf and control block pairs of one vector file are, counted to see that every kind is checked. */
+/** What the leaf and control block pairs of one vector file are, counted to see that every kind is checked. A leaf
+ *  at depth zero is counted under depth_zero and under what it is run as. */
 struct VectorCounts {
     size_t error_vectors = 0;
     size_t error_vectors_with_script = 0;
@@ -497,7 +561,7 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
 
         // The tree: leaf hashes and root.
         std::vector<VectorLeaf> leaves;
-        const uint256 root = ReadScriptTree(tree, 0, leaves);
+        const uint256 root = ReadScriptTree(tree, leaves);
         BOOST_CHECK_MESSAGE(valtype(root.begin(), root.end()) == program, name + ": root computed from the tree differs");
         const UniValue& leaf_hashes = vector["intermediary"]["leafHashes"];
         const UniValue& control_blocks = expected["scriptPathControlBlocks"];
@@ -509,8 +573,8 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
             BOOST_REQUIRE(leaf.id >= 0 && (size_t)leaf.id < leaves.size());
             BOOST_CHECK_MESSAGE(HexStr(LeafHash(leaf.version, leaf.script)) == leaf_hashes[static_cast<size_t>(leaf.id)].get_str(), leaf_name + ": leaf hash");
             const valtype control = ParseHex(control_blocks[static_cast<size_t>(leaf.id)].get_str());
-            BOOST_REQUIRE_MESSAGE(control.size() == 1 + 32 * leaf.depth, leaf_name + ": control block size");
-            BOOST_CHECK_MESSAGE(control[0] == (leaf.version | 1), leaf_name + ": control byte");
+            BOOST_REQUIRE_MESSAGE(control.size() == 1 + 32 * leaf.path.size(), leaf_name + ": control block size");
+            BOOST_CHECK_MESSAGE(control == ControlBlock(leaf.version, leaf.path), leaf_name + ": control block");
             ++counts.spends;
 
             // Spend the leaf with an empty initial stack. The control block commits to the program, so no result
@@ -520,14 +584,10 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
             const ScriptError policy = VerifySpend(script_pubkey, witness, POLICY_FLAGS);
             BOOST_CHECK_MESSAGE(!IsCommitmentError(consensus), strprintf("%s: \"%s\" with block flags", leaf_name, ScriptErrorString(consensus)));
             BOOST_CHECK_MESSAGE(!IsCommitmentError(policy), strprintf("%s: \"%s\" with relay flags", leaf_name, ScriptErrorString(policy)));
-            if (leaf.depth == 0) {
-                // A leaf at depth zero is not run. The vectors have such leaves with leaf version 0xc0 only. The spend
-                // is valid under the relay flags too: relay refuses it in IsWitnessStandard, not in the interpreter.
-                BOOST_CHECK_MESSAGE(leaf.version == LEAF_TAPSCRIPT, leaf_name + ": depth-zero leaf with another leaf version");
-                CheckError(consensus, SCRIPT_ERR_OK, leaf_name + " at depth zero (block flags)");
-                CheckError(policy, SCRIPT_ERR_OK, leaf_name + " at depth zero (relay flags)");
-                ++counts.depth_zero;
-            } else if (leaf.version != LEAF_TAPSCRIPT) {
+            // A leaf at depth zero (a tree whose only leaf is its root) is treated as at any other depth: the
+            // branches below do not look at the depth.
+            if (leaf.path.empty()) ++counts.depth_zero;
+            if (leaf.version != LEAF_TAPSCRIPT) {
                 // Another leaf version: valid in a block, not relayed.
                 CheckError(consensus, SCRIPT_ERR_OK, leaf_name + " with another leaf version (block flags)");
                 CheckError(policy, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION, leaf_name + " with another leaf version (relay flags)");
@@ -538,7 +598,7 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
                 CheckError(policy, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS, leaf_name + " with OP_SUCCESSx (relay flags)");
                 ++counts.op_success;
             } else {
-                // Any other tapscript is run, and the result is the script's own.
+                // Any other tapscript is run, at every depth, and the result is the script's own.
                 BOOST_CHECK_MESSAGE(consensus != SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION && consensus != SCRIPT_ERR_DISCOURAGE_OP_SUCCESS, leaf_name + ": discouraged with block flags");
                 BOOST_CHECK_MESSAGE(policy != SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION && policy != SCRIPT_ERR_DISCOURAGE_OP_SUCCESS, leaf_name + ": discouraged with relay flags");
                 if (leaf.script.size() == 34 && leaf.script[0] == 0x20 && leaf.script[33] == OP_CHECKSIG) {
@@ -555,7 +615,7 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
             CheckSpendBoth(script_pubkey, {leaf.script, control_parity}, SCRIPT_ERR_P2MR_CONTROL_PARITY, leaf_name + " with the lowest bit of the control byte cleared");
 
             // A change to the path, or at depth zero to the script, breaks the commitment.
-            if (leaf.depth > 0) {
+            if (!leaf.path.empty()) {
                 valtype control_changed = control;
                 control_changed[1] ^= 0x01;
                 CheckSpendBoth(script_pubkey, {leaf.script, control_changed}, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, leaf_name + " with a changed path");
@@ -567,6 +627,136 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
         }
     }
     return counts;
+}
+
+/** The script error that each error name of the invalid spends of p2mr_spending.json corresponds to. */
+const std::map<std::string, ScriptError> SPENDING_VECTOR_ERRORS{
+    {"empty witness", SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY},
+    {"fewer than two witness elements", SCRIPT_ERR_P2MR_WITNESS_SIZE},
+    {"annex with fewer than two remaining witness elements", SCRIPT_ERR_P2MR_WITNESS_SIZE},
+    {"invalid control block size", SCRIPT_ERR_P2MR_WRONG_CONTROL_SIZE},
+    {"invalid control byte", SCRIPT_ERR_P2MR_CONTROL_PARITY},
+    {"witness program mismatch", SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH},
+    {"invalid signature", SCRIPT_ERR_SCHNORR_SIG},
+    {"invalid hash type", SCRIPT_ERR_SCHNORR_SIG_HASHTYPE},
+    // The leaf <key> OP_CHECKSIG is run on an empty initial stack: OP_CHECKSIG finds the key and no signature.
+    {"missing signature", SCRIPT_ERR_INVALID_STACK_OPERATION},
+};
+
+std::vector<CTxOut> ReadSpentOutputs(const UniValue& utxos)
+{
+    std::vector<CTxOut> spent_outputs;
+    for (size_t i = 0; i < utxos.size(); ++i) {
+        spent_outputs.emplace_back(utxos[i]["amountSats"].get_int64(), ScriptFromHex(utxos[i]["scriptPubKey"].get_str()));
+    }
+    return spent_outputs;
+}
+
+/** What the inputs of the groups of "scriptPathSpending" in p2mr_spending.json are, counted to see that each is checked. */
+struct SpendingCounts {
+    size_t inputs = 0;
+    size_t signed_inputs = 0;
+    size_t depth_zero = 0;
+    size_t other_leaf_version = 0;
+};
+
+/** Check one group of "scriptPathSpending" of p2mr_spending.json: a transaction, the outputs it spends and, for each
+ *  input, the leaf it spends and what the file says about the spend. */
+void CheckSpendingGroup(const UniValue& group, const std::string& name, SpendingCounts& counts)
+{
+    CMutableTransaction unsigned_tx, signed_tx;
+    BOOST_REQUIRE(DecodeHexTx(unsigned_tx, group["given"]["rawUnsignedTx"].get_str(), /* try_no_witness */ true, /* try_witness */ false));
+    BOOST_REQUIRE(DecodeHexTx(signed_tx, group["auxiliary"]["fullySignedTx"].get_str(), /* try_no_witness */ false, /* try_witness */ true));
+    BOOST_CHECK_MESSAGE(CTransaction(signed_tx).GetHash() == CTransaction(unsigned_tx).GetHash(), name + ": the signed transaction is another transaction");
+    const std::vector<CTxOut> spent_outputs = ReadSpentOutputs(group["given"]["utxosSpent"]);
+    BOOST_REQUIRE_EQUAL(spent_outputs.size(), signed_tx.vin.size());
+
+    // The hashes of the transaction data in the signature messages.
+    const TxDataHashes hashes = ComputeTxDataHashes(unsigned_tx, spent_outputs);
+    const UniValue& tx_intermediary = group["intermediary"];
+    BOOST_CHECK_EQUAL(HexStr(hashes.prevouts), tx_intermediary["hashPrevouts"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(hashes.amounts), tx_intermediary["hashAmounts"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(hashes.script_pubkeys), tx_intermediary["hashScriptPubkeys"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(hashes.sequences), tx_intermediary["hashSequences"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(hashes.outputs), tx_intermediary["hashOutputs"].get_str());
+
+    // Every input of the transaction has exactly one entry.
+    const UniValue& entries = group["inputSpending"];
+    BOOST_REQUIRE_EQUAL(entries.size(), signed_tx.vin.size());
+    std::vector<bool> seen(signed_tx.vin.size(), false);
+    for (size_t n = 0; n < entries.size(); ++n) {
+        const UniValue& given = entries[n]["given"];
+        const UniValue& intermediary = entries[n]["intermediary"];
+        const int in_pos = given["txinIndex"].get_int();
+        const std::string input_name = strprintf("%s input %d", name, in_pos);
+        BOOST_REQUIRE(in_pos >= 0 && (size_t)in_pos < seen.size() && !seen[in_pos]);
+        seen[in_pos] = true;
+        ++counts.inputs;
+
+        // The leaf, its hash, the root of its tree, which is the program of the spent output, and its control block.
+        std::vector<VectorLeaf> leaves;
+        const uint256 root = ReadScriptTree(given["scriptTree"], leaves);
+        const int leaf_id = given["leafId"].get_int();
+        const auto leaf = std::find_if(leaves.begin(), leaves.end(), [&](const VectorLeaf& l) { return l.id == leaf_id; });
+        BOOST_REQUIRE_MESSAGE(leaf != leaves.end(), input_name + ": no leaf with the leafId");
+        const uint256 leaf_hash = LeafHash(leaf->version, leaf->script);
+        const valtype control = ControlBlock(leaf->version, leaf->path);
+        BOOST_CHECK_EQUAL(HexStr(leaf_hash), intermediary["leafHash"].get_str());
+        BOOST_CHECK_EQUAL(HexStr(root), intermediary["merkleRoot"].get_str());
+        BOOST_CHECK_EQUAL(HexStr(control), intermediary["controlBlock"].get_str());
+        BOOST_CHECK_MESSAGE(spent_outputs[in_pos].scriptPubKey == P2MRScript(root), input_name + ": the spent output is not OP_2 <root>");
+        if (leaf->path.empty()) {
+            // A tree whose only leaf is its root: the leaf hash is the witness program.
+            BOOST_CHECK(leaf_hash == root);
+            ++counts.depth_zero;
+        }
+        if (leaf->version != LEAF_TAPSCRIPT) ++counts.other_leaf_version;
+
+        // The witness: the signature, if the leaf checks one, the leaf, the control block and the annex, if any.
+        const valtype annex = given["annex"].isNull() ? valtype{} : ParseHex(given["annex"].get_str());
+        const UniValue& expected_witness = entries[n]["expected"]["witness"];
+        BOOST_REQUIRE(expected_witness.isArray() && expected_witness.size() > 0);
+        std::vector<valtype> witness;
+        if (given["privkey"].isNull()) {
+            BOOST_CHECK(given["hashType"].isNull() && intermediary["sigMsg"].isNull() && intermediary["sigHash"].isNull());
+        } else {
+            // The leaf is <x-only key> OP_CHECKSIG with the key of the private key.
+            BOOST_REQUIRE_MESSAGE(leaf->script.size() == 34 && leaf->script[0] == 0x20 && leaf->script[33] == OP_CHECKSIG, input_name + ": not a key and OP_CHECKSIG");
+            const valtype privkey = ParseHex(given["privkey"].get_str());
+            CKey key;
+            key.Set(privkey.begin(), privkey.end(), /* fCompressedIn */ true);
+            BOOST_REQUIRE(key.IsValid());
+            const CPubKey pubkey = key.GetPubKey();
+            BOOST_CHECK_MESSAGE(std::equal(leaf->script.begin() + 1, leaf->script.begin() + 33, pubkey.begin() + 1), input_name + ": key of the leaf");
+            // The signature message, computed here, and its hash.
+            const uint8_t hash_type = given["hashType"].get_int();
+            const valtype msg = TapscriptSigMsg(unsigned_tx, spent_outputs, in_pos, hash_type, given["annex"].isNull() ? nullptr : &annex, leaf_hash);
+            BOOST_CHECK_EQUAL(HexStr(msg), intermediary["sigMsg"].get_str());
+            const uint256 sighash = TaggedSha256("TapSighash", msg);
+            BOOST_CHECK_EQUAL(HexStr(sighash), intermediary["sigHash"].get_str());
+            // A BIP 340 signature of that hash, followed by the hash type unless it is SIGHASH_DEFAULT.
+            const valtype signature = ParseHex(expected_witness[size_t{0}].get_str());
+            BOOST_REQUIRE_EQUAL(signature.size(), hash_type == SIGHASH_DEFAULT ? 64U : 65U);
+            if (hash_type != SIGHASH_DEFAULT) BOOST_CHECK_EQUAL(signature.back(), hash_type);
+            const XOnlyPubKey xonly{Span<const unsigned char>(leaf->script.data() + 1, 32)};
+            BOOST_CHECK_MESSAGE(xonly.VerifySchnorr(sighash, Span<const unsigned char>(signature.data(), 64)), input_name + ": signature");
+            witness.push_back(signature);
+            ++counts.signed_inputs;
+        }
+        witness.push_back(leaf->script);
+        witness.push_back(control);
+        if (!given["annex"].isNull()) witness.push_back(annex);
+        std::vector<valtype> file_witness;
+        for (size_t i = 0; i < expected_witness.size(); ++i) file_witness.push_back(ParseHex(expected_witness[i].get_str()));
+        BOOST_CHECK_MESSAGE(witness == file_witness, input_name + ": witness");
+        BOOST_CHECK_MESSAGE(signed_tx.vin[in_pos].scriptWitness.stack == file_witness, input_name + ": witness of the signed transaction");
+
+        // The input is valid in a block. It is valid with the script flags of relay too, except through a leaf of
+        // another version, which those flags refuse. Before the P2MR rules apply it is valid as well.
+        CheckError(VerifyInput(signed_tx, spent_outputs, in_pos, CONSENSUS_FLAGS), SCRIPT_ERR_OK, input_name + " (block flags)");
+        CheckError(VerifyInput(signed_tx, spent_outputs, in_pos, POLICY_FLAGS), leaf->version == LEAF_TAPSCRIPT ? SCRIPT_ERR_OK : SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION, input_name + " (relay flags)");
+        CheckError(VerifyInput(signed_tx, spent_outputs, in_pos, CONSENSUS_FLAGS & ~SCRIPT_VERIFY_P2MR), SCRIPT_ERR_OK, input_name + " (block flags without P2MR)");
+    }
 }
 
 } // namespace
@@ -826,20 +1016,23 @@ BOOST_AUTO_TEST_CASE(verification_steps)
         }
     }
 
-    // A leaf at depth zero is not run once it commits to the program; at depth 1 or more a leaf with leaf version
-    // 0xc0 is run as a tapscript.
+    // A leaf with leaf version 0xc0 is run as a tapscript at every depth, also at depth zero, where the tree has that
+    // leaf alone and the control block is the control byte alone (BIP 360 from version 0.13.0; depth_zero_runs_leaf
+    // has more).
     {
         const CScript depth0_return = P2MRScript(LeafHash(LEAF_TAPSCRIPT, op_return));
         const CScript depth1_return = P2MRScript(RootFromPath(LeafHash(LEAF_TAPSCRIPT, op_return), one_sibling));
-        CheckSpendBoth(depth0_return, {op_return, valtype{0xc1}}, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0");
-        CheckSpendBoth(depth0_return, {valtype{0x01}, valtype(600, 0x02), op_return, valtype{0xc1}}, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0 with an initial stack");
-        CheckSpendBoth(depth0_return, {op_return, valtype{0xc1}, valtype{0x50}}, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0 with an annex");
+        CheckSpendBoth(depth0_return, {op_return, valtype{0xc1}}, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 0");
+        CheckSpendBoth(depth0_return, {valtype{0x01}, valtype(600, 0x02), op_return, valtype{0xc1}}, SCRIPT_ERR_PUSH_SIZE, "OP_RETURN leaf at depth 0 with an initial stack element of 600 bytes");
+        CheckSpendBoth(depth0_return, {op_return, valtype{0xc1}, valtype{0x50}}, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 0 with an annex");
         CheckSpendBoth(depth1_return, {op_return, control_true}, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 1");
         const CScript depth1_false = P2MRScript(RootFromPath(LeafHash(LEAF_TAPSCRIPT, op_false), one_sibling));
         CheckSpendBoth(depth1_false, {op_false, control_true}, SCRIPT_ERR_EVAL_FALSE, "OP_FALSE leaf at depth 1");
-        CheckSpendBoth(P2MRScript(LeafHash(LEAF_TAPSCRIPT, op_false)), {op_false, valtype{0xc1}}, SCRIPT_ERR_OK, "OP_FALSE leaf at depth 0");
+        CheckSpendBoth(P2MRScript(LeafHash(LEAF_TAPSCRIPT, op_false)), {op_false, valtype{0xc1}}, SCRIPT_ERR_EVAL_FALSE, "OP_FALSE leaf at depth 0");
+        CheckSpendBoth(P2MRScript(true_hash), {op_true, valtype{0xc1}}, SCRIPT_ERR_OK, "OP_TRUE leaf at depth 0");
         // The limits of tapscript apply to the initial stack of a leaf that is run.
         CheckSpendBoth(tree_true, {valtype(521, 0x02), op_true, control_true}, SCRIPT_ERR_PUSH_SIZE, "initial stack element of 521 bytes at depth 1");
+        CheckSpendBoth(P2MRScript(true_hash), {valtype(521, 0x02), op_true, valtype{0xc1}}, SCRIPT_ERR_PUSH_SIZE, "initial stack element of 521 bytes at depth 0");
     }
 
     // Other leaf versions are not run. They are valid in a block, and not relayed, at every depth. The commitment
@@ -868,18 +1061,17 @@ BOOST_AUTO_TEST_CASE(verification_steps)
         }
     }
 
-    // OP_SUCCESSx opcodes: at depth 1 or more they make a tapscript succeed in a block and are not relayed. At
-    // depth zero the script is not looked at.
+    // OP_SUCCESSx opcodes make a tapscript succeed in a block and are not relayed, at every depth.
     {
         const valtype success = ScriptBytes(CScript() << OP_RETURN << OP_SUBSTR);
         const uint256 leaf_hash = LeafHash(LEAF_TAPSCRIPT, success);
         CheckSpendBoth(P2MRScript(RootFromPath(leaf_hash, one_sibling)), {success, control_true}, SCRIPT_ERR_OK, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS, "OP_SUCCESSx at depth 1");
-        CheckSpendBoth(P2MRScript(leaf_hash), {success, valtype{0xc1}}, SCRIPT_ERR_OK, "OP_SUCCESSx at depth 0");
+        CheckSpendBoth(P2MRScript(leaf_hash), {success, valtype{0xc1}}, SCRIPT_ERR_OK, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS, "OP_SUCCESSx at depth 0");
         // A script that ends inside a push.
         const valtype truncated{0x4c};
         const uint256 truncated_hash = LeafHash(LEAF_TAPSCRIPT, truncated);
         CheckSpendBoth(P2MRScript(RootFromPath(truncated_hash, one_sibling)), {truncated, control_true}, SCRIPT_ERR_BAD_OPCODE, "script ending inside a push at depth 1");
-        CheckSpendBoth(P2MRScript(truncated_hash), {truncated, valtype{0xc1}}, SCRIPT_ERR_OK, "script ending inside a push at depth 0");
+        CheckSpendBoth(P2MRScript(truncated_hash), {truncated, valtype{0xc1}}, SCRIPT_ERR_BAD_OPCODE, "script ending inside a push at depth 0");
     }
 
     // The validation weight of a tapscript is the serialized size of the whole witness plus 50, and every
@@ -902,20 +1094,31 @@ BOOST_AUTO_TEST_CASE(verification_steps)
         CheckSpend(tree, {valtype{}, two_checks, control_true}, CONSENSUS_FLAGS, SCRIPT_ERR_CHECKSIGVERIFY, "empty signature");
         // Keys of an unknown type are not relayed.
         CheckSpend(tree, {valtype(4, 0x01), two_checks, control_true}, POLICY_FLAGS, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE, "key of an unknown type with relay flags");
+        // At depth zero the budget comes from the witness in the same way. The control block has 1 byte, so the
+        // witness without the signature has 14: count (1), signature (1 + size), script (1 + 9), control block (1 + 1).
+        const CScript tree0 = P2MRScript(LeafHash(LEAF_TAPSCRIPT, two_checks));
+        CheckSpend(tree0, {valtype(36, 0x01), two_checks, valtype{0xc1}}, CONSENSUS_FLAGS, SCRIPT_ERR_OK, "validation weight 100 at depth 0");
+        CheckSpend(tree0, {valtype(35, 0x01), two_checks, valtype{0xc1}}, CONSENSUS_FLAGS, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, "validation weight 99 at depth 0");
+        CheckSpend(tree0, {valtype(34, 0x01), two_checks, valtype{0xc1}, valtype{0x50}}, CONSENSUS_FLAGS, SCRIPT_ERR_OK, "validation weight 100 at depth 0 with an annex");
+        CheckSpend(tree0, {valtype(33, 0x01), two_checks, valtype{0xc1}, valtype{0x50}}, CONSENSUS_FLAGS, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, "validation weight 99 at depth 0 with an annex");
+        CheckSpend(tree0, {valtype{}, two_checks, valtype{0xc1}}, CONSENSUS_FLAGS, SCRIPT_ERR_CHECKSIGVERIFY, "empty signature at depth 0");
+        CheckSpend(tree0, {valtype(36, 0x01), two_checks, valtype{0xc1}}, POLICY_FLAGS, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE, "key of an unknown type with relay flags at depth 0");
     }
 }
 
 BOOST_AUTO_TEST_CASE(depth_zero_needs_root)
 {
-    // A spend with a control block of one byte succeeds without running the script only if the hash of the
-    // revealed script, with the leaf version of the control byte, is the witness program.
+    // A spend with a control block of one byte (depth zero) reveals the only leaf of a tree: it is valid only if the
+    // hash of the revealed script, with the leaf version of the control byte, is the witness program, and the leaf,
+    // which is then run, succeeds.
     const valtype op_true = ScriptBytes(CScript() << OP_TRUE);
     const valtype op_false = ScriptBytes(CScript() << OP_FALSE);
     const CScript commits_to_true = P2MRScript(LeafHash(LEAF_TAPSCRIPT, op_true));
     CheckSpendBoth(commits_to_true, {op_true, valtype{0xc1}}, SCRIPT_ERR_OK, "the committed script");
     CheckSpendBoth(commits_to_true, {op_false, valtype{0xc1}}, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "another script");
     CheckSpendBoth(commits_to_true, {valtype{}, valtype{0xc1}}, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "an empty script");
-    CheckSpendBoth(commits_to_true, {op_true, op_true, valtype{0xc1}}, SCRIPT_ERR_OK, "the committed script with an initial stack");
+    // OP_TRUE run on an initial stack of one element leaves two elements.
+    CheckSpendBoth(commits_to_true, {op_true, op_true, valtype{0xc1}}, SCRIPT_ERR_CLEANSTACK, "the committed script with an initial stack");
     CheckSpendBoth(commits_to_true, {op_true, op_false, valtype{0xc1}}, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "another script with the committed script below it");
     // The leaf version is part of the commitment.
     CheckSpendBoth(commits_to_true, {op_true, valtype{0xc3}}, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "the committed script with another leaf version");
@@ -932,6 +1135,117 @@ BOOST_AUTO_TEST_CASE(depth_zero_needs_root)
     // that is false as a stack element, it fails before the witness is looked at.
     CheckSpendBoth(P2MRScript(uint256()), {op_true, valtype{0xc1}}, SCRIPT_ERR_EVAL_FALSE, "program of zero bytes");
     CheckSpend(P2MRScript(uint256()), {op_true, valtype{0xc1}}, CONSENSUS_FLAGS & ~SCRIPT_VERIFY_P2MR, SCRIPT_ERR_EVAL_FALSE, "program of zero bytes, block flags without P2MR");
+}
+
+BOOST_AUTO_TEST_CASE(depth_zero_runs_leaf)
+{
+    // BIP 360 from version 0.13.0: the leaf of a tree whose only leaf is its root (depth zero, a control block of one
+    // byte) is run like a leaf at any other depth. Versions 0.12.x let such a spend succeed without running it.
+
+    // The same leaf and initial stack give the same result at depth 0, 1 and 2, with the flags of a block and with
+    // the flags of relay, including the rules that tapscript has and witness version 0 scripts do not.
+    const valtype key(32, 0x02); // never checked against a valid signature here
+    const valtype op_true = ScriptBytes(CScript() << OP_TRUE);
+    const valtype checksig = ScriptBytes(CScript() << key << OP_CHECKSIG);
+    const valtype hash_lock = ScriptBytes(CScript() << OP_SHA256 << ToByteVector(Sha256(valtype{0x07})) << OP_EQUAL);
+    struct Case {
+        std::string name;
+        valtype script;
+        std::vector<valtype> initial_stack;
+        bool annex;
+        ScriptError consensus;
+        ScriptError policy;
+    };
+    const std::vector<Case> cases{
+        {"OP_TRUE", op_true, {}, false, SCRIPT_ERR_OK, SCRIPT_ERR_OK},
+        {"OP_TRUE with an annex", op_true, {}, true, SCRIPT_ERR_OK, SCRIPT_ERR_OK},
+        {"OP_TRUE on an initial stack of one element", op_true, {valtype{0x01}}, false, SCRIPT_ERR_CLEANSTACK, SCRIPT_ERR_CLEANSTACK},
+        {"OP_FALSE", ScriptBytes(CScript() << OP_FALSE), {}, false, SCRIPT_ERR_EVAL_FALSE, SCRIPT_ERR_EVAL_FALSE},
+        {"OP_RETURN", ScriptBytes(CScript() << OP_RETURN), {}, false, SCRIPT_ERR_OP_RETURN, SCRIPT_ERR_OP_RETURN},
+        {"hash lock with its preimage", hash_lock, {valtype{0x07}}, false, SCRIPT_ERR_OK, SCRIPT_ERR_OK},
+        {"hash lock with another preimage", hash_lock, {valtype{0x08}}, false, SCRIPT_ERR_EVAL_FALSE, SCRIPT_ERR_EVAL_FALSE},
+        {"key and OP_CHECKSIG without a signature", checksig, {}, false, SCRIPT_ERR_INVALID_STACK_OPERATION, SCRIPT_ERR_INVALID_STACK_OPERATION},
+        {"key and OP_CHECKSIG with an empty signature", checksig, {valtype{}}, false, SCRIPT_ERR_EVAL_FALSE, SCRIPT_ERR_EVAL_FALSE},
+        {"key and OP_CHECKSIG with a wrong signature", checksig, {valtype(64, 0x01)}, false, SCRIPT_ERR_SCHNORR_SIG, SCRIPT_ERR_SCHNORR_SIG},
+        {"key and OP_CHECKSIG with a wrong signature and an annex", checksig, {valtype(64, 0x01)}, true, SCRIPT_ERR_SCHNORR_SIG, SCRIPT_ERR_SCHNORR_SIG},
+        {"key and OP_CHECKSIG with a signature of 63 bytes", checksig, {valtype(63, 0x01)}, false, SCRIPT_ERR_SCHNORR_SIG_SIZE, SCRIPT_ERR_SCHNORR_SIG_SIZE},
+        {"key of an unknown type", ScriptBytes(CScript() << valtype{0x02, 0x03} << OP_CHECKSIG), {valtype{0x01}}, false, SCRIPT_ERR_OK, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
+        {"OP_CHECKMULTISIG", ScriptBytes(CScript() << OP_0 << OP_0 << OP_0 << OP_CHECKMULTISIG), {}, false, SCRIPT_ERR_TAPSCRIPT_CHECKMULTISIG, SCRIPT_ERR_TAPSCRIPT_CHECKMULTISIG},
+        {"OP_IF with an argument of 2", ScriptBytes(CScript() << OP_IF << OP_TRUE << OP_ELSE << OP_TRUE << OP_ENDIF), {valtype{0x02}}, false, SCRIPT_ERR_TAPSCRIPT_MINIMALIF, SCRIPT_ERR_TAPSCRIPT_MINIMALIF},
+        {"OP_SUCCESSx", ScriptBytes(CScript() << OP_RETURN << OP_SUBSTR), {}, false, SCRIPT_ERR_OK, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS},
+        {"an initial stack element of 521 bytes", op_true, {valtype(521, 0x01)}, false, SCRIPT_ERR_PUSH_SIZE, SCRIPT_ERR_PUSH_SIZE},
+        {"an initial stack of 1001 elements", op_true, std::vector<valtype>(1001, valtype{0x01}), false, SCRIPT_ERR_STACK_SIZE, SCRIPT_ERR_STACK_SIZE},
+        {"a script that ends inside a push", valtype{0x4c}, {}, false, SCRIPT_ERR_BAD_OPCODE, SCRIPT_ERR_BAD_OPCODE},
+    };
+    for (const Case& c : cases) {
+        for (const size_t depth : {0, 1, 2}) {
+            const std::vector<uint256> path = Siblings(depth);
+            std::vector<valtype> witness = c.initial_stack;
+            witness.push_back(c.script);
+            witness.push_back(ControlBlock(LEAF_TAPSCRIPT, path));
+            if (c.annex) witness.push_back(valtype{0x50, 0x01});
+            const CScript script_pubkey = P2MRScript(RootFromPath(LeafHash(LEAF_TAPSCRIPT, c.script), path));
+            CheckSpendBoth(script_pubkey, witness, c.consensus, c.policy, strprintf("%s at depth %u", c.name, depth));
+        }
+    }
+
+    // The signature message of a leaf at depth zero is that of BIP 341 and BIP 342, as at any depth: it holds the
+    // leaf hash, which here is the witness program, the key version 0, the position of the last executed
+    // OP_CODESEPARATOR and the annex. A checker that accepts every Schnorr signature keeps the hash the interpreter
+    // computed for each one, which must be the hash of the message computed here. The P2MR output is spent by input 1
+    // of two, so that the input index and the hash types that leave out other inputs and outputs make a difference.
+    struct SigCase {
+        std::string name;
+        CScript script;
+        uint32_t codesep_pos;
+        uint8_t hash_type;
+        bool annex;
+    };
+    const CScript checksig_script = CScript() << key << OP_CHECKSIG;
+    const std::vector<SigCase> sig_cases{
+        {"SIGHASH_DEFAULT", checksig_script, NO_CODESEPARATOR, SIGHASH_DEFAULT, false},
+        {"SIGHASH_DEFAULT with an annex", checksig_script, NO_CODESEPARATOR, SIGHASH_DEFAULT, true},
+        {"SIGHASH_ALL", checksig_script, NO_CODESEPARATOR, SIGHASH_ALL, false},
+        {"SIGHASH_NONE with an annex", checksig_script, NO_CODESEPARATOR, SIGHASH_NONE, true},
+        {"SIGHASH_SINGLE", checksig_script, NO_CODESEPARATOR, SIGHASH_SINGLE, false},
+        {"SIGHASH_ALL|SIGHASH_ANYONECANPAY", checksig_script, NO_CODESEPARATOR, SIGHASH_ALL | SIGHASH_ANYONECANPAY, false},
+        {"SIGHASH_SINGLE|SIGHASH_ANYONECANPAY with an annex", checksig_script, NO_CODESEPARATOR, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY, true},
+        {"after OP_CODESEPARATOR at position 0", CScript() << OP_CODESEPARATOR << key << OP_CHECKSIG, 0, SIGHASH_DEFAULT, false},
+        {"after OP_CODESEPARATOR at position 2", CScript() << OP_TRUE << OP_DROP << OP_CODESEPARATOR << key << OP_CHECKSIG, 2, SIGHASH_DEFAULT, false},
+        {"OP_CODESEPARATOR in a branch that does not run", CScript() << OP_0 << OP_IF << OP_CODESEPARATOR << OP_ENDIF << key << OP_CHECKSIG, NO_CODESEPARATOR, SIGHASH_DEFAULT, false},
+    };
+    const valtype annex{0x50, 0xaa, 0xbb};
+    for (const SigCase& c : sig_cases) {
+        for (const size_t depth : {0, 1}) {
+            const std::string name = strprintf("%s at depth %u", c.name, depth);
+            const std::vector<uint256> path = Siblings(depth);
+            const uint256 leaf_hash = LeafHash(LEAF_TAPSCRIPT, ScriptBytes(c.script));
+            const CScript script_pubkey = P2MRScript(RootFromPath(leaf_hash, path));
+            if (depth == 0) BOOST_CHECK(script_pubkey == P2MRScript(leaf_hash));
+            CMutableTransaction tx;
+            tx.nVersion = 2;
+            tx.nLockTime = 7;
+            tx.vin.emplace_back(COutPoint(uint256S("55"), 3), CScript(), 0xfffffffd);
+            tx.vin.emplace_back(COutPoint(uint256S("66"), 1), CScript(), 0xfffffffe);
+            tx.vout.emplace_back(7000, ProgramScript(OP_0, 20, 0x77));
+            tx.vout.emplace_back(8000, ProgramScript(OP_0, 32, 0x88));
+            valtype signature(64, 0x01);
+            if (c.hash_type != SIGHASH_DEFAULT) signature.push_back(c.hash_type);
+            tx.vin[1].scriptWitness.stack = {signature, ScriptBytes(c.script), ControlBlock(LEAF_TAPSCRIPT, path)};
+            if (c.annex) tx.vin[1].scriptWitness.stack.push_back(annex);
+            const std::vector<CTxOut> spent_outputs{CTxOut(30000, ProgramScript(OP_0, 20, 0x99)), CTxOut(40000, script_pubkey)};
+            for (const unsigned int flags : {CONSENSUS_FLAGS, POLICY_FLAGS}) {
+                PrecomputedTransactionData txdata;
+                txdata.Init(tx, std::vector<CTxOut>(spent_outputs));
+                const SighashRecorder checker(&tx, 1, spent_outputs[1].nValue, txdata, MissingDataBehavior::ASSERT_FAIL);
+                ScriptError error;
+                BOOST_CHECK_MESSAGE(VerifyScript(CScript(), script_pubkey, &tx.vin[1].scriptWitness, flags, checker, &error), name + ": " + ScriptErrorString(error));
+                BOOST_REQUIRE_EQUAL(checker.m_sighashes.size(), 1U);
+                const valtype msg = TapscriptSigMsg(tx, spent_outputs, 1, c.hash_type, c.annex ? &annex : nullptr, leaf_hash, c.codesep_pos);
+                BOOST_CHECK_MESSAGE(checker.m_sighashes[0] == TaggedSha256("TapSighash", msg), name + ": signature message");
+            }
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(flags_and_forms)
@@ -981,6 +1295,16 @@ BOOST_AUTO_TEST_CASE(flags_and_forms)
         // The flag acts on witness programs, which are verified only with the witness flag.
         CheckSpend(p2mr, invalid_witnesses[i], SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_P2MR, SCRIPT_ERR_OK, name + ", P2MR flag without the witness flag");
     }
+    // The leaf of a tree whose only leaf is its root is run with the flag, and does not matter without it.
+    const valtype op_return = ScriptBytes(CScript() << OP_RETURN);
+    const CScript p2mr_depth0 = P2MRScript(LeafHash(LEAF_TAPSCRIPT, op_return));
+    const std::vector<valtype> depth0_witness{op_return, ControlBlock(LEAF_TAPSCRIPT, {})};
+    CheckSpend(p2mr_depth0, depth0_witness, CONSENSUS_FLAGS, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 0, block flags");
+    CheckSpend(p2mr_depth0, depth0_witness, POLICY_FLAGS, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 0, relay flags");
+    CheckSpend(p2mr_depth0, depth0_witness, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR, SCRIPT_ERR_OP_RETURN, "OP_RETURN leaf at depth 0, witness and P2MR flags");
+    CheckSpend(p2mr_depth0, depth0_witness, consensus_without, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0, block flags without P2MR");
+    CheckSpend(p2mr_depth0, depth0_witness, policy_without, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0, relay flags without P2MR");
+    CheckSpend(p2mr_depth0, depth0_witness, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT, SCRIPT_ERR_OK, "OP_RETURN leaf at depth 0, witness and Taproot flags");
     // The rules do not depend on the Taproot flag: a tapscript leaf is run without it.
     CheckSpend(p2mr, valid_witness, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR, SCRIPT_ERR_OK, "valid witness, witness and P2MR flags");
     {
@@ -1000,6 +1324,8 @@ BOOST_AUTO_TEST_CASE(flags_and_forms)
     other_programs.push_back(CScript() << OP_16 << ToByteVector(root));
     std::vector<std::vector<valtype>> witnesses = invalid_witnesses;
     witnesses.push_back(valid_witness);
+    witnesses.push_back(depth0_witness);
+    other_programs.push_back(CScript() << OP_3 << ToByteVector(LeafHash(LEAF_TAPSCRIPT, op_return)));
     for (const CScript& program : other_programs) {
         for (size_t i = 0; i < witnesses.size(); ++i) {
             const std::string name = strprintf("program %s, witness %u", HexStr(program), i);
@@ -1033,6 +1359,10 @@ BOOST_AUTO_TEST_CASE(flags_and_forms)
         const CScript taproot = CScript() << OP_1 << ToByteVector(root);
         CheckSpend(taproot, invalid_witnesses[2], SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2MR, SCRIPT_ERR_OK, "Taproot output with the P2MR flag and without the Taproot flag");
         CheckSpend(taproot, valid_witness, CONSENSUS_FLAGS, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "Taproot output with a P2MR witness");
+        // A one-byte control block is too short for Taproot, which needs 33 bytes and more.
+        const CScript taproot_depth0 = CScript() << OP_1 << ToByteVector(LeafHash(LEAF_TAPSCRIPT, op_return));
+        CheckSpend(taproot_depth0, depth0_witness, CONSENSUS_FLAGS, SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE, "Taproot output with a P2MR witness at depth 0");
+        CheckSpend(taproot_depth0, depth0_witness, consensus_without, SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE, "Taproot output with a P2MR witness at depth 0, block flags without P2MR");
     }
 }
 
@@ -1065,7 +1395,7 @@ BOOST_AUTO_TEST_CASE(spend_vector)
     for (const SpendVector::Spending& spending : vector.spendings) {
         const std::string name = spending.has_annex ? "with annex" : "without annex";
         // The signature message and its hash.
-        const valtype msg = TapscriptSigMsg(vector.unsigned_tx, vector.spent_outputs, spending.has_annex ? &spending.annex : nullptr, leaf0);
+        const valtype msg = TapscriptSigMsg(vector.unsigned_tx, vector.spent_outputs, 0, SIGHASH_DEFAULT, spending.has_annex ? &spending.annex : nullptr, leaf0);
         BOOST_CHECK_MESSAGE(HexStr(msg) == spending.sig_msg, name + ": signature message");
         const uint256 sighash = TaggedSha256("TapSighash", msg);
         BOOST_CHECK_MESSAGE(HexStr(sighash) == spending.sig_hash, name + ": signature hash");
@@ -1139,7 +1469,7 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
     BOOST_CHECK_EQUAL(construction.depth_zero, 1U);
     BOOST_CHECK_EQUAL(construction.other_leaf_version, 1U);
     BOOST_CHECK_EQUAL(construction.op_success, 0U);
-    BOOST_CHECK_EQUAL(construction.executed, 14U);
+    BOOST_CHECK_EQUAL(construction.executed, 15U);
 
     const VectorCounts pqc = CheckConstructionVectors(json_tests::p2mr_pqc_construction, sizeof(json_tests::p2mr_pqc_construction), "p2mr_pqc_construction.json");
     BOOST_CHECK_EQUAL(pqc.error_vectors, 1U);
@@ -1147,8 +1477,54 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
     BOOST_CHECK_EQUAL(pqc.spends, 13U);
     BOOST_CHECK_EQUAL(pqc.depth_zero, 1U);
     BOOST_CHECK_EQUAL(pqc.other_leaf_version, 1U);
-    BOOST_CHECK_EQUAL(pqc.op_success, 9U);
-    BOOST_CHECK_EQUAL(pqc.executed, 2U);
+    BOOST_CHECK_EQUAL(pqc.op_success, 11U);
+    BOOST_CHECK_EQUAL(pqc.executed, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(bip360_spending_vectors)
+{
+    // The spending vectors of BIP 360 (p2mr_spending.json), all of them. For every input of each fully signed
+    // transaction: the leaf hash, root, control block, signature message, signature hash and witness computed here
+    // equal those of the file, and the input is valid with the flags of a block and of relay. Every invalid spend
+    // fails with the script error of its error name, and every spend of the file is valid in a block without the
+    // P2MR rules.
+    const UniValue json = ReadJsonObject(json_tests::p2mr_spending, sizeof(json_tests::p2mr_spending));
+    BOOST_CHECK_EQUAL(json["version"].get_int(), 1);
+    const UniValue& groups = json["scriptPathSpending"];
+    BOOST_REQUIRE(groups.isArray());
+    SpendingCounts counts;
+    for (size_t n = 0; n < groups.size(); ++n) {
+        CheckSpendingGroup(groups[n], strprintf("scriptPathSpending %u", n), counts);
+    }
+    BOOST_CHECK_EQUAL(groups.size(), 3U);
+    BOOST_CHECK_EQUAL(counts.inputs, 12U);
+    BOOST_CHECK_EQUAL(counts.signed_inputs, 10U);
+    // A signed spend of a tree whose only leaf is its root, <key> OP_CHECKSIG.
+    BOOST_CHECK_EQUAL(counts.depth_zero, 1U);
+    BOOST_CHECK_EQUAL(counts.other_leaf_version, 2U);
+
+    const UniValue& invalid = json["invalidSpending"];
+    BOOST_REQUIRE(invalid.isArray());
+    std::set<std::string> error_names;
+    for (size_t n = 0; n < invalid.size(); ++n) {
+        const UniValue& entry = invalid[n];
+        const std::string name = entry["id"].get_str();
+        const std::string error_name = entry["expected"]["error"].get_str();
+        const auto error = SPENDING_VECTOR_ERRORS.find(error_name);
+        BOOST_REQUIRE_MESSAGE(error != SPENDING_VECTOR_ERRORS.end(), name + ": no script error for \"" + error_name + "\"");
+        error_names.insert(error_name);
+        CMutableTransaction tx;
+        BOOST_REQUIRE(DecodeHexTx(tx, entry["given"]["rawTx"].get_str(), /* try_no_witness */ true, /* try_witness */ true));
+        BOOST_REQUIRE_EQUAL(tx.vin.size(), 1U);
+        const UniValue& utxo = entry["given"]["utxoSpent"];
+        const std::vector<CTxOut> spent_outputs{CTxOut(utxo["amountSats"].get_int64(), ScriptFromHex(utxo["scriptPubKey"].get_str()))};
+        CheckError(VerifyInput(tx, spent_outputs, 0, CONSENSUS_FLAGS), error->second, name + " (block flags)");
+        CheckError(VerifyInput(tx, spent_outputs, 0, POLICY_FLAGS), error->second, name + " (relay flags)");
+        CheckError(VerifyInput(tx, spent_outputs, 0, CONSENSUS_FLAGS & ~SCRIPT_VERIFY_P2MR), SCRIPT_ERR_OK, name + " (block flags without P2MR)");
+    }
+    BOOST_CHECK_EQUAL(invalid.size(), 11U);
+    // Every error name of the table is used.
+    BOOST_CHECK_EQUAL(error_names.size(), SPENDING_VECTOR_ERRORS.size());
 }
 
 BOOST_AUTO_TEST_CASE(type_and_policy)
