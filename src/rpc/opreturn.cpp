@@ -30,6 +30,7 @@
 #include <txmempool.h>
 #include <univalue.h>
 #include <util/strencodings.h>
+#include <util/time.h>
 #include <validation.h>
 #include <version.h>
 
@@ -345,6 +346,14 @@ const FailureText& Describe(Failure failure)
             "unexpected and indicates that %s is damaged.", RECORD_NOUN)};
         return text;
     }
+    case Failure::SINCE: {
+        static const FailureText text{RPC_INVALID_PARAMETER, strprintf("since must be a whole number from 0 to %d", MAX_SINCE)};
+        return text;
+    }
+    case Failure::MEMPOOL_OFF: {
+        static const FailureText text{RPC_MISC_ERROR, "The list of unconfirmed OP_RETURN outputs is off"};
+        return text;
+    }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -376,6 +385,14 @@ int ParseVerbosity(const UniValue& value)
     int64_t verbosity;
     if (!ReadWholeNumber(value, 0, MAX_VERBOSITY, verbosity)) Throw(Failure::VERBOSITY);
     return int(verbosity);
+}
+
+uint64_t ParseSince(const UniValue& value)
+{
+    if (value.isNull()) return 0;
+    int64_t since;
+    if (!ReadWholeNumber(value, 0, MAX_SINCE, since)) Throw(Failure::SINCE);
+    return uint64_t(since);
 }
 
 HeightBounds ParseHeights(const UniValue& from, const UniValue& to)
@@ -597,6 +614,41 @@ UniValue RowToUniv(const RowView& row, const uint256& block_hash, int verbosity,
     if (verbosity >= 1) entry.pushKV("data", HexStr(ParseOpReturn(script).data));
     if (verbosity >= 2) entry.pushKV("script", HexStr(script));
     return entry;
+}
+
+UniValue MempoolRowToUniv(const MempoolEntry& entry, const MempoolOutput& output, int verbosity)
+{
+    const TxBrief& tx = entry.tx;
+    UniValue row(UniValue::VOBJ);
+    row.pushKV("txid", tx.txid.GetHex());
+    row.pushKV("vout", uint64_t(output.vout));
+    row.pushKV("sequence", entry.sequence);
+    row.pushKV("time", entry.first_seen);
+    row.pushKV("state", entry.confirming ? "confirming" : "unconfirmed");
+    if (entry.confirming) {
+        row.pushKV("height", entry.confirming_height);
+        row.pushKV("blockhash", entry.confirming_hash.GetHex());
+    }
+    const bool pegin = tx.tx_flags & TX_HAS_PEGIN;
+    row.pushKV("pegin", pegin);
+    // The list keeps the head of a longer script only; its facts (sizes, flags) are of the whole script.
+    row.pushKV("truncated", output.script_size > output.script_prefix.size());
+    row.pushKV("value", ValueFromAmount(output.value));
+    row.pushKV("script_size", uint64_t(output.script_size));
+    row.pushKV("data_size", uint64_t(output.data_size));
+    row.pushKV("flags", FlagsToUniv(output.flags));
+    row.pushKV("inputs", uint64_t(tx.n_in));
+    row.pushKV("outputs", uint64_t(tx.n_out));
+    row.pushKV("opreturns", uint64_t(tx.n_rows));
+    row.pushKV("vsize", uint64_t(tx.vsize));
+    // As in RowToUniv: a peg-in pays part of its fee in MWEB.
+    if (tx.fee >= 0 && !pegin) row.pushKV("fee", ValueFromAmount(tx.fee));
+    row.pushKV("paid_by", PaidByToUniv(tx));
+    // The data of the head, read with the flags of the whole script: the whole script's data when the head is the
+    // whole script, its beginning otherwise (a push the head cuts gives the bytes the head holds).
+    if (verbosity >= 1) row.pushKV("data", HexStr(ParseOpReturnPrefix(output.script_prefix, output.flags).data));
+    if (verbosity >= 2) row.pushKV("script", HexStr(output.script_prefix));
+    return row;
 }
 
 namespace {
@@ -1913,6 +1965,304 @@ RPCHelpMan gettxopreturns()
     };
 }
 
+//! The arguments of getmempoolopreturns, checked in the order of their positions.
+struct MempoolArgs {
+    uint64_t since{0};
+    int count{DEFAULT_COUNT};
+    int verbosity{DEFAULT_VERBOSITY};
+};
+
+MempoolArgs ParseMempoolArgs(const UniValue& params)
+{
+    MempoolArgs args;
+    args.since = ParseSince(params[0]);
+    args.count = ParseCount(params[1]);
+    args.verbosity = ParseVerbosity(params[2]);
+    return args;
+}
+
+//! The name of a removal's reason in answers and help texts.
+const char* RemovalReasonName(MempoolRemovalReason reason)
+{
+    switch (reason) {
+    case MempoolRemovalReason::CONFIRMED: return "confirmed";
+    case MempoolRemovalReason::MINED: return "mined";
+    case MempoolRemovalReason::REPLACED: return "replaced";
+    case MempoolRemovalReason::CONFLICT: return "conflict";
+    case MempoolRemovalReason::EXPIRED: return "expired";
+    case MempoolRemovalReason::SIZE_LIMIT: return "sizelimit";
+    case MempoolRemovalReason::REORG: return "reorg";
+    case MempoolRemovalReason::FULL: return "full";
+    case MempoolRemovalReason::GONE: return "gone";
+    }
+    // The list publishes no other value. Should one come, the reason that claims least: it left, and no more is known.
+    return "gone";
+}
+
+//! A removal as getmempoolopreturns writes it.
+UniValue RemovalToUniv(const MempoolRemoval& removal)
+{
+    UniValue entry(UniValue::VOBJ);
+    entry.pushKV("txid", removal.txid.GetHex());
+    entry.pushKV("sequence", removal.sequence);
+    entry.pushKV("reason", RemovalReasonName(removal.reason));
+    if (removal.reason == MempoolRemovalReason::CONFIRMED || removal.reason == MempoolRemovalReason::MINED) {
+        entry.pushKV("blockhash", removal.block_hash.GetHex());
+    }
+    return entry;
+}
+
+//! The bytes of scripts an output adds to an answer of getmempoolopreturns, counted before hex as listopreturns counts
+//! them, from what the list keeps: the paying script, which every row repeats; from verbosity 1 on the kept script,
+//! from which the data is taken; at verbosity 2 the data once more, counted as the whole script's data but at most the
+//! kept bytes (the data of a head is never longer than the head).
+size_t MempoolOutputBytes(const MempoolEntry& entry, const MempoolOutput& output, int verbosity)
+{
+    const size_t kept = output.script_prefix.size();
+    return (entry.tx.paid_by_kind == PaidByKind::SCRIPT ? entry.tx.paid_by.size() : 0) + (verbosity >= 1 ? kept : 0) +
+           (verbosity >= 2 ? std::min<size_t>(output.data_size, kept) : 0);
+}
+
+//! The changes one answer of getmempoolopreturns takes from a snapshot of the list, which they point into.
+struct MempoolChanges {
+    std::vector<const MempoolEntry*> entries;    //!< in sequence order
+    std::vector<const MempoolRemoval*> removals; //!< in sequence order
+    uint64_t next{0}; //!< every change up to it is taken: the last one taken, or the snapshot's last change
+    bool more{false}; //!< changes after `next` are left for the next call
+};
+
+/**
+ * Takes the changes of `snapshot` after `args.since`, which the snapshot can bring up to date (no `resync`): its entries
+ * and its removals with a higher sequence number, in sequence order; no removal for `since` 0, as a client that holds
+ * nothing has nothing to remove. An entry is taken with all its outputs.
+ *
+ * For `since` 0 every entry is taken, whatever `args.count` and MAX_ANSWER_BYTES say: the answer is the whole list,
+ * which the list's caps bound, and the client stands at the list's last change after it. A cut answer would leave the
+ * client at the sequence number of the entry it ended with, and that number can lie below the removals the list still
+ * remembers: the next call would answer `resync`, and the client would read from 0 again, for ever.
+ *
+ * After a `since` above 0 the changes end before an entry that would take the answer above `args.count` outputs or
+ * MAX_ANSWER_BYTES of scripts, unless no entry is taken yet (so that every answer goes on), and before a removal past
+ * MAX_ANSWER_REMOVALS.
+ */
+MempoolChanges TakeChanges(const MempoolSnapshot& snapshot, const MempoolArgs& args)
+{
+    const bool whole_list = args.since == 0;
+    // The snapshot keeps its entries in the order the list first saw them; a changed entry is made anew in its place.
+    std::vector<const MempoolEntry*> changed;
+    for (const std::shared_ptr<const MempoolEntry>& entry : snapshot.entries) {
+        if (entry->sequence > args.since) changed.push_back(entry.get());
+    }
+    std::sort(changed.begin(), changed.end(), [](const MempoolEntry* a, const MempoolEntry* b) { return a->sequence < b->sequence; });
+    // The removals are kept oldest first.
+    const std::vector<MempoolRemoval>& removals = *snapshot.removals;
+    auto removal = whole_list ? removals.end() :
+        std::upper_bound(removals.begin(), removals.end(), args.since,
+                         [](uint64_t since, const MempoolRemoval& r) { return since < r.sequence; });
+
+    MempoolChanges taken;
+    taken.next = args.since;
+    size_t outputs{0};
+    size_t bytes{0};
+    auto entry = changed.begin();
+    while (entry != changed.end() || removal != removals.end()) {
+        if (removal == removals.end() || (entry != changed.end() && (*entry)->sequence < removal->sequence)) {
+            const MempoolEntry& e = **entry;
+            size_t entry_bytes{0};
+            for (const MempoolOutput& output : e.outputs) entry_bytes += MempoolOutputBytes(e, output, args.verbosity);
+            if (!whole_list && !taken.entries.empty() &&
+                (outputs + e.outputs.size() > size_t(args.count) || bytes + entry_bytes > MAX_ANSWER_BYTES)) {
+                break;
+            }
+            outputs += e.outputs.size();
+            bytes += entry_bytes;
+            taken.entries.push_back(&e);
+            taken.next = e.sequence;
+            ++entry;
+        } else {
+            if (taken.removals.size() >= MAX_ANSWER_REMOVALS) break;
+            taken.removals.push_back(&*removal);
+            taken.next = removal->sequence;
+            ++removal;
+        }
+    }
+    taken.more = entry != changed.end() || removal != removals.end();
+    // Every change is taken: the answer is complete up to the snapshot's last change, also when that is a change the
+    // answer does not show (an entry changed again, a removal left out for since 0).
+    if (!taken.more) taken.next = snapshot.sequence;
+    return taken;
+}
+
+//! The answer of getmempoolopreturns from one snapshot of the list.
+UniValue MempoolSnapshotToUniv(const MempoolSnapshot& snapshot, const MempoolArgs& args)
+{
+    // A since that this snapshot cannot bring up to date: removals after it may be forgotten, or it is above every
+    // change of this epoch (a number of another epoch, or one the node never gave). The client starts again from 0.
+    const bool resync = args.since > 0 && (args.since < snapshot.forgotten_up_to || args.since > snapshot.sequence);
+    MempoolChanges taken;
+    if (resync) {
+        taken.more = snapshot.sequence > 0;
+    } else {
+        taken = TakeChanges(snapshot, args);
+    }
+    UniValue answer(UniValue::VOBJ);
+    answer.pushKV("epoch", strprintf("%016x", snapshot.epoch));
+    answer.pushKV("resync", resync);
+    answer.pushKV("transactions", uint64_t(snapshot.entries.size()));
+    answer.pushKV("dropped", snapshot.dropped);
+    UniValue rows(UniValue::VARR);
+    for (const MempoolEntry* entry : taken.entries) {
+        for (const MempoolOutput& output : entry->outputs) rows.push_back(MempoolRowToUniv(*entry, output, args.verbosity));
+    }
+    answer.pushKV("rows", rows);
+    UniValue removed(UniValue::VARR);
+    for (const MempoolRemoval* removal : taken.removals) removed.push_back(RemovalToUniv(*removal));
+    answer.pushKV("removed", removed);
+    answer.pushKV("more", taken.more);
+    answer.pushKV("next", taken.next);
+    return answer;
+}
+
+std::string MempoolDescription()
+{
+    const std::string noun{RECORD_NOUN};
+    return EXPERIMENTAL +
+        strprintf("\nReturns the unconfirmed OP_RETURN outputs that this node keeps in memory (%s), as a list of changes:\n",
+                  OptionName(Option::MEMPOOL)) +
+        "every transaction added or changed after the sequence number \"since\", oldest change first, and every transaction\n"
+        "that left the list after it. With since 0 it returns the whole list in one answer, without removals.\n"
+        "A transaction is returned again, with a new sequence number, when its paying coin or fee becomes known, when a\n"
+        "block holds it (\"confirming\"), and when that block leaves the chain again (\"unconfirmed\"): keep one entry per\n"
+        "txid and vout.\n"
+        "To follow the list, call with since 0 (the whole list), then with the \"next\" of the answer before: at once while\n"
+        "\"more\" is true, otherwise after a second. A notification of -zmqpubsequence may bring the next call forward, but\n" +
+        strprintf("does not replace the timer: the list shows a change up to %d ms after it, and a fee or payer that becomes known,\n",
+                  count_milliseconds(MEMPOOL_INTERVAL)) +
+        "\"full\", \"confirmed\", \"mined\" and \"gone\" come without one. Apply an answer's removals before its rows: a\n"
+        "transaction that left and came back has a row with a higher sequence number than its removal. An answer to\n"
+        "since 0 is always complete and starts your copy of the list, whatever its \"epoch\". Forget what you hold and call\n"
+        "with since 0 only when an answer to a since above 0 has \"resync\" true or another \"epoch\" than the answer before.\n" +
+        strprintf("A transaction that a block holds leaves the list as \"confirmed\" once %s has recorded the block:\n", noun) +
+        "listopreturns then has its outputs, with the same txid and vout, under \"blockhash\".\n" +
+        strprintf("The list keeps up to %d transactions, %d OP_RETURN outputs and %d MiB of scripts, and up to %d transactions,\n",
+                  MEMPOOL_MAX_TXS, MEMPOOL_MAX_OUTPUTS, MEMPOOL_MAX_BYTES >> 20, MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN) +
+        strprintf("%d outputs and %d MiB more while new ones wait for their coins to be looked up. When it is full, the\n",
+                  MEMPOOL_MAX_NEW_OUTPUTS, MEMPOOL_MAX_NEW_BYTES >> 20) +
+        "transactions that pay the lowest fee rates leave it (\"full\") or are not taken, and \"dropped\" counts them;\n"
+        "listopreturns has their outputs once they are mined.\n" +
+        strprintf("It keeps the first %d bytes of each script; gettxopreturns returns the whole transaction.\n", SCRIPT_HEAD_SIZE) +
+        strprintf("It answers whatever the state of %s, also while that has failed.\n", noun) +
+        "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
+}
+
+RPCHelpMan getmempoolopreturns()
+{
+    const std::string noun{RECORD_NOUN};
+    std::vector<RPCResult> row{
+        {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+        {RPCResult::Type::NUM, "vout", "The output number"},
+        {RPCResult::Type::NUM, "sequence", "The sequence number of the transaction's last change"},
+        {RPCResult::Type::NUM_TIME, "time", "When this node's mempool took the transaction, expressed in " + UNIX_EPOCH_TIME +
+            "; a mempool saved at shutdown keeps it. Until the coins of the transaction are looked up it can be a little "
+            "later: when the list first saw the transaction"},
+        {RPCResult::Type::STR, "state", strprintf("\"unconfirmed\", or \"confirming\" while a block of the active chain holds "
+            "the transaction: until it leaves the list as \"confirmed\" or \"mined\" (about %d seconds after the block came "
+            "at the latest) or the block leaves the chain. Its outputs can be in listopreturns already while it is confirming",
+            count_seconds(MEMPOOL_CONFIRM_WAIT))},
+        {RPCResult::Type::NUM, "height", /* optional */ true, "The height of that block (confirming only)"},
+        {RPCResult::Type::STR_HEX, "blockhash", /* optional */ true, "The hash of that block (confirming only)"},
+        {RPCResult::Type::BOOL, "pegin", "Whether an output of the transaction moves coins into MWEB (a peg-in)"},
+        {RPCResult::Type::BOOL, "truncated", strprintf("true when the script is longer than %d bytes; \"data\" and \"script\" "
+            "then hold only what its first %d bytes give. gettxopreturns returns all of it", SCRIPT_HEAD_SIZE, SCRIPT_HEAD_SIZE)},
+    };
+    Append(row, OutputResults());
+    Append(row, TxResults("not looked up yet; the row comes again when it is", "the node does not have the coin"));
+    Append(row, {
+        {RPCResult::Type::STR_HEX, "data", /* optional */ true, strprintf("(verbosity 1 and 2) The data: the bytes of every "
+            "data push after OP_RETURN, joined; for a script that is not push-only, every byte after OP_RETURN. Only what "
+            "the first %d script bytes give when \"truncated\" is true", SCRIPT_HEAD_SIZE)},
+        {RPCResult::Type::STR_HEX, "script", /* optional */ true, strprintf("(verbosity 2) The output script, or its first "
+            "%d bytes when \"truncated\" is true", SCRIPT_HEAD_SIZE)},
+    });
+    return RPCHelpMan{"getmempoolopreturns",
+        MempoolDescription(),
+        {
+            {"since", RPCArg::Type::NUM, /* default */ "0", strprintf("Return the changes with a sequence number above this "
+                "one: the \"next\" of an earlier call in the same epoch, or 0 for the whole list. From 0 to %d.", MAX_SINCE)},
+            {"count", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_COUNT), strprintf("The largest number of "
+                "outputs to return, from 1 to %d. The outputs of one transaction are never split: an answer ends before a "
+                "transaction that would take it above count or above %d bytes of scripts (the paying script of each "
+                "output, at verbosity 1 and 2 its kept script, from which the data is taken, and at verbosity 2 its data "
+                "once more), and holds its first transaction whatever its number of outputs and size. An answer also ends "
+                "at %d removals. These limits do not apply to since 0: that answer holds the whole list, up to %d "
+                "outputs and %d MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2 twice. Each row "
+                "also holds its transaction's paying script, which can have up to %d bytes and which the list's limit on "
+                "scripts counts once for a transaction. Where transactions are standard, as on the main network, call "
+                "with since 0 at verbosity 0 for a small first answer, and use gettxopreturns for the data of a "
+                "transaction.", MAX_COUNT, MAX_ANSWER_BYTES, MAX_ANSWER_REMOVALS,
+                MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS, (MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES) >> 20,
+                MAX_SCRIPT_SIZE)},
+            {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), strprintf("0 for neither data "
+                "nor output script, 1 to add the data in hex, 2 to also add the output script in hex; both are taken from "
+                "the first %d bytes of the script", SCRIPT_HEAD_SIZE)},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "epoch", "16 hex digits, chosen anew whenever the list starts again (at node "
+                    "start, or when it is switched off and on). Sequence numbers of different epochs cannot be compared: "
+                    "forget what you hold and call with since 0"},
+                {RPCResult::Type::BOOL, "resync", strprintf("true when \"since\" is older than the removals the list "
+                    "remembers (the last %d) or newer than its last change: transactions may have left that this answer "
+                    "cannot name. It then holds no change, \"next\" is 0, and \"more\" is true when the list has changed "
+                    "since it started, so whenever it holds anything: forget what you hold and call with since 0",
+                    MEMPOOL_REMOVALS_KEPT)},
+                {RPCResult::Type::NUM, "transactions", "The number of transactions in the list"},
+                {RPCResult::Type::NUM, "dropped", "The number of transactions that left the list because it was full, or "
+                    "that it did not take because it was full, since the list started"},
+                {RPCResult::Type::ARR, "rows", "The outputs of the transactions added or changed after \"since\", oldest "
+                    "change first, each transaction's outputs in output order",
+                    {
+                        {RPCResult::Type::OBJ, "", "", row},
+                    }},
+                {RPCResult::Type::ARR, "removed", "The transactions that left the list after \"since\", oldest first. Always "
+                    "empty when since is 0",
+                    {
+                        {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+                                {RPCResult::Type::NUM, "sequence", "The sequence number of the removal"},
+                                {RPCResult::Type::STR, "reason", strprintf("\"confirmed\" (%s has recorded the block "
+                                    "\"blockhash\"; listopreturns has the outputs), \"mined\" (the block \"blockhash\" holds "
+                                    "it, but %s had not recorded that block %d seconds later: it is off, failed, paused or "
+                                    "behind), \"replaced\" (a transaction that spends the same coins replaced it), "
+                                    "\"conflict\" (a confirmed transaction spends the same coins), \"expired\" (it was in the "
+                                    "mempool for too long), \"sizelimit\" (the mempool was full), \"reorg\" (no longer valid "
+                                    "after a reorganisation), \"full\" (this list was full) or \"gone\" (no longer in the "
+                                    "mempool, and no event said why)", noun, noun, count_seconds(MEMPOOL_CONFIRM_WAIT))},
+                                {RPCResult::Type::STR_HEX, "blockhash", /* optional */ true, "The hash of the block that "
+                                    "holds it (reasons \"confirmed\" and \"mined\" only)"},
+                            }},
+                    }},
+                {RPCResult::Type::BOOL, "more", "true when changes after \"next\" remain; call again at once. Always false "
+                    "when since is 0"},
+                {RPCResult::Type::NUM, "next", "The sequence number to pass as \"since\" in the next call. Every change up to "
+                    "it is in this answer"},
+            }},
+        RPCExamples{
+            HelpExampleCli("getmempoolopreturns", "") +
+            HelpExampleCli("getmempoolopreturns", "1203 500 0") +
+            HelpExampleRpc("getmempoolopreturns", "1203, 500, 0")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
+            // Without the index there is no list either (a test, or a node shutting down).
+            if (!record) Throw(Failure::MEMPOOL_OFF);
+            return MempoolAnswer(*record, request.params);
+        },
+    };
+}
+
 } // namespace
 
 UniValue AnswerFromOneChain(interfaces::OpReturnRecord& record, OneChainSteps& steps,
@@ -1980,6 +2330,16 @@ int SlowCallsRunning()
     return g_slow_calls.load();
 }
 
+UniValue MempoolAnswer(interfaces::OpReturnRecord& record, const UniValue& params)
+{
+    // The list does not depend on the index's state: it answers while the index is off, paused or failed. One
+    // snapshot for the whole answer; it is let go of when the answer is made.
+    const MempoolSnapshotRef snapshot = record.getMempoolSnapshot();
+    if (!snapshot) Throw(Failure::MEMPOOL_OFF);
+    const MempoolArgs args = ParseMempoolArgs(params);
+    return MempoolSnapshotToUniv(*snapshot, args);
+}
+
 } // namespace rpc
 } // namespace opreturn
 
@@ -1993,6 +2353,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         "listopreturns",          &opreturn::rpc::listopreturns, {"order","cursor","count","from_height","to_height","verbosity"} },
     { "blockchain",         "getblockopreturns",      &opreturn::rpc::getblockopreturns, {"blockhash","verbosity"} },
     { "blockchain",         "gettxopreturns",         &opreturn::rpc::gettxopreturns, {"txid","verbosity"} },
+    { "blockchain",         "getmempoolopreturns",    &opreturn::rpc::getmempoolopreturns, {"since","count","verbosity"} },
 };
 // clang-format on
     for (const auto& c : commands) {

@@ -15,7 +15,7 @@ has no wallet; it follows node 0's chain.
   begins with the EXPERIMENTAL line;
 - named: calls with named parameters, through ferrite-cli -named;
 - whitelist: a user whose -rpcwhitelist names a call may call it, and one
-  whose list does not name it is refused (HTTP 403): the two calls that
+  whose list does not name it is refused (HTTP 403): the three calls that
   neither list names are refused to both users;
 - paging: listopreturns in both orders, through ferrite-cli with every
   numeric argument, gives exactly the OP_RETURN outputs that getblock shows;
@@ -46,7 +46,19 @@ has no wallet; it follows node 0's chain.
   no row is ever stored with its payer "pending";
 - states: the index reading older blocks and paused for lack of disk space,
   as getopreturninfo and listopreturns show them (the two options for
-  regtest only that hold the index there).
+  regtest only that hold the index there);
+- unconfirmed (after failed): a poller that works as the help of
+  getmempoolopreturns says, through ferrite-cli, follows a message seen
+  unconfirmed and with its fee, replaced by one that pays more ("replaced"),
+  mined ("confirmed", and in listopreturns with the same txid and vout under
+  that block), put back by invalidateblock and confirmed again after
+  reconsiderblock; with the index paused, a message whose block leaves goes
+  back to "unconfirmed", and one mined in both branches of a reorganisation
+  goes from one block to the other without leaving; a restart gives a new
+  epoch; a fresh poller with count 1 holds the whole list after one call, a
+  read from 0 at count 1 is the whole list, and after it that poller gets
+  one output an answer. The list off and the index failed:
+  getmempoolopreturns refuses only the first.
 """
 
 from decimal import Decimal
@@ -194,6 +206,77 @@ class Follower:
         assert_equal(set(self.rows), expected)
 
 
+class Poller:
+    """A client of getmempoolopreturns as the help of the call says one works, the loop of a messenger's relay
+    server: it keeps the epoch, "since" and one row per (txid, vout); it applies an answer's removals before its rows
+    and calls again at once while "more" is true. An answer to since 0 starts its copy, whatever its epoch; only an
+    answer to a since above 0 with "resync" or another epoch than the answer before makes it forget its copy and call
+    with since 0. It calls through ferrite-cli with every numeric argument, `count` outputs at a time, and keeps every
+    row and removal it was given, in order, the epochs it saw, the number of calls it made, and the number of rows and
+    "more" of every answer it applied."""
+
+    def __init__(self, node, count=1000):
+        self.node = node
+        self.count = count
+        self.epoch = None
+        self.since = 0
+        self.copy = {}
+        self.epochs = []
+        self.calls = 0
+        self.rows = []
+        self.removed = []
+        self.answers = []
+
+    def poll(self):
+        """Calls until an answer says that no change remains."""
+        while True:
+            answer = self.node.cli.getmempoolopreturns(self.since, self.count, 1)
+            self.calls += 1
+            if self.since > 0 and (answer['resync'] or answer['epoch'] != self.epoch):
+                self.since, self.copy = 0, {}
+                continue
+            # The answer to since 0 is the whole list, whatever count says: it starts the copy, whatever its epoch.
+            assert self.since > 0 or not (answer['resync'] or answer['more'])
+            if self.since == 0:
+                self.copy = {}
+            if answer['epoch'] != self.epoch:
+                self.epochs.append(answer['epoch'])
+            self.epoch = answer['epoch']
+            self.answers.append((len(answer['rows']), answer['more']))
+            for removal in answer['removed']:
+                self.removed.append(removal)
+                self.copy = {key: row for key, row in self.copy.items() if key[0] != removal['txid']}
+            for row in answer['rows']:
+                self.rows.append(row)
+                self.copy[(row['txid'], row['vout'])] = row
+            assert answer['next'] >= self.since
+            self.since = answer['next']
+            if not answer['more']:
+                return
+
+    def holds(self, txid, state, blockhash=None):
+        """Polls, then says whether the copy holds the transaction, every output of it in this state (and block)."""
+        self.poll()
+        rows = [row for key, row in self.copy.items() if key[0] == txid]
+        return bool(rows) and all(row['state'] == state and row.get('blockhash') == blockhash for row in rows)
+
+    def left(self, txid, reason, blockhash=None, times=1):
+        """Polls, then says whether the transaction left the list this often for this reason (from this block)."""
+        self.poll()
+        found = [r for r in self.removed if r['txid'] == txid and r['reason'] == reason and r.get('blockhash') == blockhash]
+        return len(found) >= times and not any(key[0] == txid for key in self.copy)
+
+    def is_list(self):
+        """Polls, then says whether the copy is the list as one call from 0 gives it, when that call reads the same
+        state of the list (the same epoch and last change)."""
+        self.poll()
+        whole = self.node.getmempoolopreturns(0, 1000, 1)
+        if (whole['epoch'], whole['next'], whole['more']) != (self.epoch, self.since, False):
+            return False
+        assert_equal(whole['removed'], [])
+        return {(row['txid'], row['vout']): row for row in whole['rows']} == self.copy
+
+
 class OpReturnRpcTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
@@ -226,6 +309,28 @@ class OpReturnRpcTest(BitcoinTestFramework):
         signed = node.signrawtransactionwithwallet(funded['hex'])
         return node.sendrawtransaction(signed['hex'])
 
+    def send_replaceable(self, data):
+        """A message as send_message makes one, but replaceable (BIP 125); its txid and its signed hex."""
+        node = self.nodes[0]
+        raw = node.createrawtransaction([], [{'data': data.hex()}])
+        funded = node.fundrawtransaction(raw, {'replaceable': True})
+        signed = node.signrawtransactionwithwallet(funded['hex'])['hex']
+        return node.sendrawtransaction(signed), signed
+
+    def replace(self, signed, data):
+        """A transaction that spends the same coins as the signed message, with `data` instead and a fee higher by
+        0.001, sent to node 0's mempool, where it replaces the message; its txid."""
+        node = self.nodes[0]
+        tx = node.decoderawtransaction(signed)
+        outputs = []
+        for out in tx['vout']:
+            if out['scriptPubKey']['type'] == 'nulldata':
+                outputs.append({'data': data.hex()})
+            else:
+                outputs.append({out['scriptPubKey']['addresses'][0]: out['value'] - Decimal('0.001')})
+        raw = node.createrawtransaction([{'txid': i['txid'], 'vout': i['vout']} for i in tx['vin']], outputs, 0, True)
+        return node.sendrawtransaction(node.signrawtransactionwithwallet(raw)['hex'])
+
     def mine(self, count=1):
         """Mines on node 0, waits for node 1, and for both indexes to have the new tip."""
         self.nodes[0].generate(count)
@@ -252,6 +357,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.test_follow_after_block_unseen()
         self.test_states()
         self.test_failed()
+        self.test_unconfirmed()
         # Last: its wallet transactions would otherwise be undone by the reorganisations of the tests above.
         self.test_tx()
         self.test_mweb()
@@ -313,6 +419,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert 'listopreturns "order" ( "cursor" count from_height to_height verbosity )' in blockchain
         assert 'getblockopreturns "blockhash" ( verbosity )' in blockchain
         assert 'gettxopreturns "txid" ( verbosity )' in blockchain
+        assert 'getmempoolopreturns ( since count verbosity )' in blockchain
         assert '== Opreturn ==' not in listing
         text = node.help('getopreturninfo')
         assert text.startswith('getopreturninfo\n\n{}\n\nReturns the state of the OP_RETURN index (-opreturnindex).\n'.format(EXPERIMENTAL))
@@ -322,7 +429,9 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert text.startswith('getblockopreturns "blockhash" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
         text = node.help('gettxopreturns')
         assert text.startswith('gettxopreturns "txid" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
-        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns', 'gettxopreturns']:
+        text = node.help('getmempoolopreturns')
+        assert text.startswith('getmempoolopreturns ( since count verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
+        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns', 'gettxopreturns', 'getmempoolopreturns']:
             assert all(c == '\n' or ' ' <= c <= '~' for c in node.help(call))
 
     def test_named(self):
@@ -336,6 +445,8 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_equal(node.cli('-named').getblockopreturns(blockhash=blockhash, verbosity=2), node.getblockopreturns(blockhash, 2))
         txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
         assert_equal(node.cli('-named').gettxopreturns(txid=txid, verbosity=2), node.gettxopreturns(txid, 2))
+        assert_equal(node.cli('-named').getmempoolopreturns(since=0, count=10, verbosity=2), node.getmempoolopreturns(0, 10, 2))
+        assert_equal(node.getmempoolopreturns(verbosity=0), node.getmempoolopreturns(0, 100, 0))
 
     def test_whitelist(self):
         self.log.info("-rpcwhitelist: a user may call the index's calls only when the list names them")
@@ -346,12 +457,13 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_equal(rpc_status(node, REFUSED_USER, 'getopreturninfo'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'listopreturns', '["desc"]'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'getblockcount'), 200)
-        # The two calls that the lists do not name are refused to both users: a list allows only what it names.
+        # The three calls that the lists do not name are refused to both users: a list allows only what it names.
         blockhash = node.getbestblockhash()
         txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
         for user in [ALLOWED_USER, REFUSED_USER]:
             assert_equal(rpc_status(node, user, 'getblockopreturns', '["{}"]'.format(blockhash)), 403)
             assert_equal(rpc_status(node, user, 'gettxopreturns', '["{}"]'.format(txid)), 403)
+            assert_equal(rpc_status(node, user, 'getmempoolopreturns'), 403)
 
     def test_paging(self):
         self.log.info("listopreturns pages in both orders give exactly the OP_RETURN outputs getblock shows")
@@ -733,6 +845,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.log.info("Without the list of unconfirmed outputs, no row reaches a follower with its payer pending")
         node = self.nodes[0]
         self.restart_node(0, [INDEX_ON, MEMPOOL_OFF])
+        assert_raises_rpc_error(-1, 'The list of unconfirmed OP_RETURN outputs is off', node.getmempoolopreturns)
         self.connect_nodes(0, 1)
         follower = Follower(node)
         follower.run(self)
@@ -816,10 +929,142 @@ class OpReturnRpcTest(BitcoinTestFramework):
         info = node.getopreturninfo()
         assert_equal((info['error'], info['synced']), ('open_failed', False))
         assert_raises_rpc_error(-1, 'The OP_RETURN index has failed, see getopreturninfo', node.listopreturns, 'asc')
+        # The list of unconfirmed outputs does not need the index: it still answers.
+        assert_equal(len(node.getmempoolopreturns()['epoch']), 16)
         self.stop_node(0)
         os.remove(index_dir)
         self.start_node(0, [INDEX_ON])
         self.wait_for_index(node, node.getblockcount())
+
+
+    def test_unconfirmed(self):
+        self.log.info("getmempoolopreturns: a poller follows a message from the mempool into a block")
+        node = self.nodes[0]
+        assert_raises_rpc_error(-8, 'since must be a whole number from 0 to 9007199254740991', node.getmempoolopreturns, -1)
+        assert_raises_rpc_error(-8, 'count must be a whole number from 1 to 1000', node.getmempoolopreturns, 0, 0)
+        assert_raises_rpc_error(-8, 'verbosity must be 0, 1 or 2', node.getmempoolopreturns, 0, 1, 3)
+        # The node replaces a transaction by one that pays more only with -mempoolreplacement=1. Node 1 would take the
+        # blocks this test invalidates and give node 0 its own: a restart leaves the two unconnected.
+        self.restart_node(0, [INDEX_ON, '-mempoolreplacement=1'])
+        assert_equal(node.getpeerinfo(), [])
+        poller = Poller(node)
+        self.wait_until(poller.is_list)
+
+        txid, signed = self.send_replaceable(b'chat 1')
+        vouts = [o['n'] for o in node.decoderawtransaction(signed)['vout'] if o['scriptPubKey']['type'] == 'nulldata']
+        self.wait_until(lambda: poller.holds(txid, 'unconfirmed') and 'fee' in poller.copy[(txid, vouts[0])])
+        # The list publishes a transaction before its coins are looked up, and again with its fee; a poll that came
+        # after the look-up sees it once, with its fee.
+        seen = [row for row in poller.rows if row['txid'] == txid]
+        assert_equal([row['sequence'] for row in seen], sorted({row['sequence'] for row in seen}))
+        assert_equal(seen[-1]['data'], b'chat 1'.hex())
+        assert_equal(seen[-1]['paid_by']['type'], 'script')
+        assert_equal(node.getmempoolentry(txid)['fees']['base'], seen[-1]['fee'])
+        if 'fee' not in seen[0]:
+            assert_equal(seen[0]['paid_by'], {'type': 'pending'})
+        self.log.info("... seen {} time(s), first {}".format(len(seen), 'without its fee' if 'fee' not in seen[0] else 'with its fee'))
+        assert poller.is_list()
+
+        self.log.info("... replaced by a transaction that pays more: it leaves as replaced, and the new one comes")
+        replacement = self.replace(signed, b'chat 1, edited')
+        self.wait_until(lambda: poller.left(txid, 'replaced') and poller.holds(replacement, 'unconfirmed'))
+        assert_equal(poller.copy[(replacement, vouts[0])]['data'], b'chat 1, edited'.hex())
+        removal = [r for r in poller.removed if r['txid'] == txid][-1]
+        assert 'blockhash' not in removal
+
+        self.log.info("... mined: it leaves as confirmed with its block, and listopreturns has it there")
+        node.generate(1)
+        height, blockhash = node.getblockcount(), node.getbestblockhash()
+        self.wait_until(lambda: poller.left(replacement, 'confirmed', blockhash))
+        listed = node.listopreturns('desc', '', 1000, height, height)['rows']
+        assert_equal({(r['txid'], r['vout'], r['blockhash']) for r in listed if r['txid'] == replacement},
+                     {(replacement, vout, blockhash) for vout in vouts})
+        for row in poller.rows:
+            if row['txid'] == replacement and row['state'] == 'confirming':
+                assert_equal((row['height'], row['blockhash']), (height, blockhash))
+        self.wait_until(poller.is_list)
+
+        self.log.info("Confirmed, then its block left: back in the mempool it is added again; mined again, it confirms again")
+        node.invalidateblock(blockhash)
+        self.wait_until(lambda: poller.holds(replacement, 'unconfirmed'))
+        node.reconsiderblock(blockhash)
+        assert_equal(node.getbestblockhash(), blockhash)
+        self.wait_until(lambda: poller.left(replacement, 'confirmed', blockhash, times=2))
+        self.wait_until(poller.is_list)
+
+        self.log.info("The index paused: a message stays confirming; a restart gave the list a new epoch")
+        epochs = len(poller.epochs)
+        self.restart_node(0, [INDEX_ON, '{}=0'.format(TEST_FREE_SPACE_OPTION)])
+        self.wait_until(lambda: node.getopreturninfo()['state'] == 'paused_low_disk')
+        self.wait_until(poller.is_list)
+        assert_equal(len(poller.epochs), epochs + 1)
+        txid = self.send_message(b'chat 2')
+        self.wait_until(lambda: poller.holds(txid, 'unconfirmed'))
+        base = node.getblockcount()
+        node.generate(3)
+        x = node.getblockhash(base + 1)
+        assert txid in node.getblock(x)['tx']
+        self.wait_until(lambda: poller.holds(txid, 'confirming', x))
+        assert_equal({row['height'] for key, row in poller.copy.items() if key[0] == txid}, {base + 1})
+
+        self.log.info("... its block leaves before the index wrote it: unconfirmed again, and a block without it changes nothing")
+        node.invalidateblock(x)
+        self.wait_until(lambda: poller.holds(txid, 'unconfirmed'))
+        assert txid in node.getrawmempool()
+        node.generateblock(node.getnewaddress(), [])
+        node.generate(1)
+        y = node.getbestblockhash()
+        assert txid in node.getblock(y)['tx']
+        self.wait_until(lambda: poller.holds(txid, 'confirming', y))
+
+        self.log.info("... mined in both branches: it goes from the one block to the other without leaving the list")
+        node.reconsiderblock(x)
+        assert_equal(node.getblockhash(base + 1), x)
+        assert_equal(node.getblockcount(), base + 3)
+        self.wait_until(lambda: poller.holds(txid, 'confirming', x))
+        assert not any(r['txid'] == txid for r in poller.removed)
+
+        self.log.info("... the index back: it records the block, where listopreturns finds the message")
+        self.restart_node(0, [INDEX_ON])
+        self.wait_for_index(node, base + 3)
+        self.wait_until(lambda: node.getopreturninfo()['synced'])
+        listed = node.listopreturns('desc', '', 1000, base + 1, base + 1)['rows']
+        assert txid in {r['txid'] for r in listed if r['blockhash'] == x}
+        self.wait_until(poller.is_list)
+        assert_equal(len(poller.epochs), epochs + 2)
+        assert not any(key[0] == txid for key in poller.copy)
+
+        self.log.info("A read from 0 is the whole list in one answer, whatever count says; after it, count cuts the answers")
+        # A first message, so that the poller with count 1 stands at a change above 0 once it holds the list.
+        sent = [self.send_message(b'page 0')]
+        self.wait_until(lambda: poller.holds(sent[0], 'unconfirmed') and
+                        all('fee' in row for key, row in poller.copy.items() if key[0] == sent[0]))
+        paged = Poller(node, count=1)
+        # A fresh poller holds the whole list after one call: the answer to since 0 starts its copy, whatever count and
+        # its epoch.
+        paged.poll()
+        assert_equal(paged.calls, 1)
+        self.wait_until(paged.is_list)
+        assert paged.since > 0
+        sent += [self.send_message('page {}'.format(i).encode()) for i in range(1, 4)]
+        self.wait_until(lambda: all(poller.holds(sent_txid, 'unconfirmed') for sent_txid in sent) and
+                        all('fee' in row for key, row in poller.copy.items() if key[0] in sent))
+        whole = node.getmempoolopreturns(0, 1)
+        assert_equal((whole['more'], whole['next'], whole['removed']), (False, poller.since, []))
+        assert_equal({(row['txid'], row['vout']) for row in whole['rows']}, set(poller.copy))
+        assert len(whole['rows']) >= len(sent)
+        # After a since above 0, count 1 cuts: one output an answer for the three later messages.
+        first = len(paged.answers)
+        assert paged.is_list()
+        cut = paged.answers[first:]
+        assert len(cut) >= len(sent) - 1, cut
+        assert all(rows == 1 for rows, _ in cut), cut
+        assert all(more for _, more in cut[:-1]) and not cut[-1][1], cut
+        node.generate(1)
+        blockhash = node.getbestblockhash()
+        self.wait_until(lambda: all(poller.left(sent_txid, 'confirmed', blockhash) for sent_txid in sent))
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
 
 
 if __name__ == '__main__':

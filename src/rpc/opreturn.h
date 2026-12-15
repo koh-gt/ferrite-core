@@ -28,6 +28,8 @@ class OpReturnRecord;
 
 namespace opreturn {
 enum class State : uint8_t;
+struct MempoolEntry;
+struct MempoolOutput;
 struct RowView;
 struct TxBrief;
 struct Visibility;
@@ -57,7 +59,8 @@ void RegisterOpReturnRPCCommands(CRPCTable& table);
 namespace opreturn {
 namespace rpc {
 
-//! The most rows an answer holds (the largest `count`), and the default `count`.
+//! The most rows an answer holds (the largest `count`), and the default `count`. The exception is the answer of
+//! getmempoolopreturns to `since` 0, which holds the whole list (MempoolAnswer).
 static constexpr int MAX_COUNT{1000};
 static constexpr int DEFAULT_COUNT{100};
 //! The most gap ranges an answer lists. getopreturninfo lists the newest ones and says when there are more.
@@ -70,7 +73,7 @@ static constexpr int MAX_VERBOSITY{2};
 //! The most bytes of scripts an answer holds, counted before hex: each row's paying script (`paid_by.script`), from
 //! verbosity 1 on its whole output script, which is read and held to find the data, and at verbosity 2 its data once
 //! more (`data` and `script` are both written). An answer always holds at least one row, so its first row can be
-//! larger.
+//! larger. The exception is the answer of getmempoolopreturns to `since` 0, which holds the whole list (MempoolAnswer).
 static constexpr size_t MAX_ANSWER_BYTES{1048576};
 //! The longest a call waits for the index in all: for the index to reach the node's best block before it reads, and
 //! once more when the chain changed while it read. A client sees in `tip` and `waiting` how far an answer goes.
@@ -87,6 +90,13 @@ static constexpr size_t MAX_PREVOUTS{1000};
 static constexpr int MAX_SLOW_CALLS{2};
 //! The longest gettxopreturns waits for the mempool's answer, after its waits for the index.
 static constexpr std::chrono::milliseconds MEMPOOL_WAIT{2000};
+//! The most removals an answer of getmempoolopreturns holds; it ends there, with `more` true. The list remembers
+//! MEMPOOL_REMOVALS_KEPT of them, so a client that is far behind needs a few calls, each of a bounded size.
+static constexpr size_t MAX_ANSWER_REMOVALS{1000};
+//! The highest `since` getmempoolopreturns takes: 2^53 - 1, the largest whole number a JSON number keeps exactly in
+//! every client (many parse numbers as IEEE 754 doubles), so that any client can pass back the `next` it was given.
+//! The list's sequence numbers stay far below it: it counts at most a few changes per transaction the mempool takes.
+static constexpr int64_t MAX_SINCE{9007199254740991};
 
 /**
  * Every error the calls make besides the server's own (a wrong number of arguments, the warm-up, an unknown
@@ -119,6 +129,8 @@ enum class Failure : uint8_t {
     MEMPOOL_TIMEOUT,  //!< -1: the mempool did not answer within MEMPOOL_WAIT
     TX_DAMAGED,       //!< -32603: a transaction rebuilt from the index does not hash to its txid (RPC_INTERNAL_ERROR,
                       //!< as getblockfilter uses for a damaged index)
+    SINCE,            //!< -8: `since` is not a whole number from 0 to MAX_SINCE
+    MEMPOOL_OFF,      //!< -1: the list of unconfirmed outputs is not kept (switched off, not started yet, or stopped)
 };
 
 //! The code and the message of a failure: constants, which never hold anything a caller sent.
@@ -143,6 +155,8 @@ bool ParseOrder(const UniValue& value);
 int ParseCount(const UniValue& value);
 //! `verbosity`: 0, 1 or 2; DEFAULT_VERBOSITY when null.
 int ParseVerbosity(const UniValue& value);
+//! `since`: 0 to MAX_SINCE; 0 when null.
+uint64_t ParseSince(const UniValue& value);
 
 //! The heights a call is asked to deal with: `from_height` and, when given, `to_height`.
 struct HeightBounds {
@@ -204,6 +218,13 @@ CursorArg ParseCursor(const UniValue& value, bool desc);
 UniValue FlagsToUniv(uint16_t flags);
 UniValue PaidByToUniv(const TxBrief& tx);
 UniValue RowToUniv(const RowView& row, const uint256& block_hash, int verbosity, const std::vector<unsigned char>& script);
+/**
+ * An output of an unconfirmed transaction as getmempoolopreturns writes it: the facts of the output and of its
+ * transaction as the list of unconfirmed outputs keeps them, and, at verbosity 1 and 2, the data taken from the kept
+ * script head (the whole script when it is no longer), at verbosity 2 that head too. Writes a script or data only
+ * as hex, and nothing else of the list's bytes.
+ */
+UniValue MempoolRowToUniv(const MempoolEntry& entry, const MempoolOutput& output, int verbosity);
 
 /**
  * What a call does in one build of its answer under the one-chain rule (AnswerFromOneChain). A build calls Start,
@@ -308,6 +329,30 @@ int SlowCallsRunning();
  * for nothing (a few tries for a status and a snapshot of the same generation). Its own answer stays under 100 KB.
  */
 UniValue InfoAnswer(interfaces::OpReturnRecord& record);
+
+/**
+ * The answer of getmempoolopreturns with `params` (the call's arguments, in order) for `record`: the changes of its
+ * list of unconfirmed outputs after `since`, from one snapshot of the list (getMempoolSnapshot). For `since` 0 it is
+ * the whole list, every entry in sequence order and no removal, whatever `count` says: a read from 0 is never cut, so
+ * that a client that starts again after `resync` is up to date after one answer. After a `since` above 0 the entries
+ * and the removals with a higher sequence number are taken in sequence order, an entry with all its outputs, until
+ * the next entry would take the answer above `count` outputs or MAX_ANSWER_BYTES of scripts, or MAX_ANSWER_REMOVALS
+ * removals are taken; the first entry is taken whatever its size. A `since` older than the removals the snapshot
+ * remembers, or newer than its last change, cannot be brought up to date: the answer then says `resync` and holds no
+ * change. Throws the call's errors (Failure): Failure::MEMPOOL_OFF while the list is not kept, whatever the state of
+ * the index.
+ *
+ * Cost, whatever the list holds: the cheap members only (no node lock, no file, no wait; the snapshot is a shared
+ * copy); the entries changed after `since` sorted by sequence, at most MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW +
+ * MEMPOOL_MAX_OWN pointers; one search among at most MEMPOOL_REMOVALS_KEPT removals. The answer to `since` 0 holds the
+ * whole list: at most MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS outputs and MEMPOOL_MAX_BYTES +
+ * MEMPOOL_MAX_NEW_BYTES of kept scripts. Each row also holds its transaction's paying script, which can have up to
+ * MAX_SCRIPT_SIZE bytes and which the list's limit on scripts counts once for a transaction. The help's advice for a
+ * small first answer (since 0 at verbosity 0, then gettxopreturns) holds where transactions are standard, as on the
+ * main network. Any other answer holds at most `count` outputs, or the outputs of its first entry when they are more,
+ * at most MAX_ANSWER_BYTES of scripts or the first entry's, and at most MAX_ANSWER_REMOVALS removals.
+ */
+UniValue MempoolAnswer(interfaces::OpReturnRecord& record, const UniValue& params);
 
 } // namespace rpc
 } // namespace opreturn

@@ -6,8 +6,8 @@ explorers, the relay server of a messenger and indexers of layer-2 tokens read i
 ferrite-qt-fext shows it.
 
 This document describes the index's options, its states, and its RPC calls `getopreturninfo`, `listopreturns`,
-`getblockopreturns` and `gettxopreturns`. The calls are marked EXPERIMENTAL in this release: their shapes may change
-once their first users have tried them.
+`getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`. The calls are marked EXPERIMENTAL in this release:
+their shapes may change once their first users have tried them.
 
 ## Switching it on
 
@@ -291,18 +291,122 @@ transaction, at most 2 seconds for the mempool, in one of two slots for such cal
 seconds run out. It takes the node's main lock only for short lookups in the block index, never while it reads the
 index.
 
+## getmempoolopreturns
+
+`getmempoolopreturns ( since count verbosity )` returns the unconfirmed OP_RETURN outputs that the node keeps in
+memory (`-opreturnmempool`) as a list of changes, so that a client, such as a messenger's relay server, can keep an
+exact copy and show messages before a block holds them. It reads one snapshot of the list, which the node publishes
+at most every 250 milliseconds: it reads no file, takes none of the node's locks and never waits. It answers whatever
+the index's state is, also while the index has failed, and in ferrite-qt-fext, whose tab switches the two apart,
+while the index is off.
+
+| # | Argument | Default | Accepted |
+|---|---|---|---|
+| 1 | `since` | 0 | 0 to 9007199254740991: the changes with a sequence number above this are returned. Pass the `next` of the answer before, of the same epoch; 0 returns the whole list in one answer and no removals |
+| 2 | `count` | 100 | 1 to 1000 outputs; the outputs of one transaction are never split. Not applied to `since` 0 |
+| 3 | `verbosity` | 1 | 0: neither data nor output script; 1: `data`; 2: `data` and `script`; both from the first 4096 bytes of the script |
+
+Every change of the list has a sequence number: a transaction joins it, changes, or leaves it. A transaction changes
+when its paying coin and fee become known (they are looked up soon after it arrives; until then `paid_by` is
+"pending" and `fee` is absent), when a block of the active chain holds it (`state` "confirming", with that block's
+`height` and `blockhash`), and when that block leaves the chain again (`state` "unconfirmed"). After each change all
+its outputs are returned again with the new `sequence`: keep one entry per txid and vout.
+
+| Field | Meaning |
+|---|---|
+| `epoch` | 16 hex digits, chosen anew whenever the list starts again (at node start, or when it is switched off and on). Sequence numbers of different epochs cannot be compared |
+| `resync` | true when `since` is older than the removals the list remembers (the last 4096) or above its last change; the answer then holds no change, `next` is 0, and `more` is true when the list has changed since it started, so whenever it holds anything |
+| `transactions` | the number of transactions in the list |
+| `dropped` | the transactions that left the list (reason "full") or that it did not take because it was full, since it started |
+| `rows` | the outputs of the transactions added or changed after `since`, oldest change first. Each has `txid`, `vout`, `sequence`, `time` (when the node's mempool took the transaction), `state`, `height` and `blockhash` (while confirming), `pegin`, `truncated` (the script is longer than 4096 bytes: `data` and `script` hold what its first 4096 bytes give, and `gettxopreturns` returns all of it), and the fields of a row of `listopreturns` that do not name a block: `value`, `script_size`, `data_size`, `flags`, `inputs`, `outputs`, `opreturns`, `vsize`, `fee`, `paid_by` ("unavailable" when the node does not have the coin), `data` and `script` |
+| `removed` | the transactions that left the list after `since`, oldest first, each with `txid`, `sequence`, `reason` and, for "confirmed" and "mined", the `blockhash` of the block that holds it. Always empty for `since` 0 |
+| `more` | true when changes after `next` remain: call again at once. Always false for `since` 0 |
+| `next` | the `since` of the next call; every change up to it is in this answer |
+
+The reasons of a removal: "confirmed" (the index has recorded the block `blockhash`, and `listopreturns` has the
+outputs, with the same txid and vout, under that block), "mined" (the block `blockhash` holds the transaction, but
+the index had not recorded that block 30 seconds later: it is off, failed, paused or behind; the outputs reach
+`listopreturns` if and when it records the block), "replaced" (a transaction that spends the same coins and pays
+more replaced it, on a node that allows that with `-mempoolreplacement=1`), "conflict" (a confirmed transaction
+spends the same coins), "expired" (it was in the mempool for too long), "sizelimit" (the mempool was full), "reorg"
+(no longer valid after a reorganisation), "full" (this list was full) and "gone" (no longer in the mempool, and no
+event said why: two checks a minute apart did not find it).
+
+A client keeps the epoch, `since` and its copy, and loops:
+
+```
+a = getmempoolopreturns(since, 1000)
+if since > 0 and (a.resync or a.epoch differs from the epoch kept):  forget the copy;  since = 0;  call again
+keep a.epoch
+for each r in a.removed:  delete every entry of r.txid
+for each row in a.rows:   put it in the copy under (txid, vout), replacing what was there
+since = a.next
+if a.more:  call again at once;  otherwise call again after a second
+```
+
+An answer to `since` 0 is always complete and starts the copy, whatever its `epoch`. Only an answer to a `since`
+above 0 that has `resync` true or another `epoch` than the answer before makes the client forget its copy and call
+with 0.
+
+A notification of `-zmqpubsequence` may bring the next call forward, but does not replace the timer: the list
+shows a change up to 250 ms after it, and a fee or payer that becomes known, "full", "confirmed", "mined" and "gone"
+come without one.
+
+The removals go first: a transaction that left and came back has a row with a higher sequence number than its
+removal. After an answer with `more` false the copy is the list as the node published it last. What a client sees:
+
+- **A message confirms.** Its row comes again as "confirming", usually for a moment only, and the transaction leaves
+  as "confirmed" with the `blockhash` under which `listopreturns` has it. While it is confirming its outputs can
+  already be in `listopreturns`: a chat that shows both feeds shows a transaction once, by its txid.
+- **Its block leaves the chain before the index recorded it.** The row comes again as "unconfirmed". If the mempool
+  does not take the transaction back, because it conflicts with the new chain, it leaves as "gone" one to two
+  minutes later.
+- **It confirmed, then its block left the chain.** The mempool takes it back, and it joins the list again as a new
+  entry, "unconfirmed"; mined again, it leaves again as "confirmed", with its new block. A follower of
+  `listopreturns` meanwhile gets error -5 for a cursor in the old block and recovers as that call says.
+- **Mined in both branches of a reorganisation.** The row goes from "confirming" in the one block to "confirming" in
+  the other, without leaving the list.
+- **The node restarts, or the list is switched off and on.** A new `epoch`, and sequence numbers start again: read
+  from 0. Messages that confirmed meanwhile are in `listopreturns`.
+- **The list is full.** It keeps up to 1000 transactions, 4000 OP_RETURN outputs and 8 MiB of scripts, and up to 356
+  transactions, 1024 outputs and 4 MiB more while new ones wait for their coins to be looked up. The transactions
+  that pay the lowest fee rates leave ("full") or are not taken, and `dropped` counts them; their outputs reach
+  `listopreturns` once they are mined. A client that falls more than 4096 removals behind gets `resync`.
+
+| Code | Message |
+|---|---|
+| -8 | since must be a whole number from 0 to 9007199254740991 |
+| -1 | The list of unconfirmed OP_RETURN outputs is off |
+
+and those of `listopreturns` for `count` and `verbosity`. The list's state is checked first, then the arguments in
+their order. The list is off with `-opreturnmempool=0`, until it has started, and in ferrite-qt-fext while its tab
+has switched it off.
+
+Limits and costs: after a `since` above 0, an answer holds at most `count` outputs and 1000 removals, and ends
+before a transaction whose outputs would take it above 1048576 bytes of scripts, counted before hex: the paying
+script of each output, at verbosity 1 and 2 its kept script (the data is taken from it), and at verbosity 2 its data
+once more. Its first transaction is returned whole, whatever its number of outputs and its size. The answer to
+`since` 0 is never cut, so that a client that starts again after `resync` is up to date after one call: it holds the
+whole list, up to 5024 outputs and 12 MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2
+twice. Each row also holds its transaction's paying script, which can have up to 10000 bytes and which the list's
+limit on scripts counts once for a transaction. Where transactions are standard, as on the main network, read from 0
+at verbosity 0 for a small first answer, and use `gettxopreturns` for the data of a transaction. Besides the answer,
+the call sorts the list's changed entries (at most 1356) by sequence number and searches the removals it remembers
+once.
+
 ## Rules for clients
 
 - **Later releases may add fields and values.** Ignore result fields you do not know, and read a value you do not
   know as the cautious case: an unknown `waiting` reason as "ask again later", an unknown gap reason as "these outputs
   are not in the index", an unknown `paid_by` type as "no script known", an unknown flag as absent, an unknown state
-  as one in which the index does not answer.
+  as one in which the index does not answer, an unknown reason of a removal from the list of unconfirmed outputs as
+  "gone" (the transaction left the list, and nothing more is known).
 - **Error messages are constants.** The calls check their own arguments, and no answer or error of theirs repeats
   what the caller sent. Match on the code and the exact message.
 - **A service account.** A user restricted with `-rpcwhitelist` may call only the methods its list names; new calls
   are on nobody's list until an operator adds them. Give each service that reads the index a user of its own
   (`-rpcauth`) whose list names the calls it needs, for example
-  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,gettxopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+  `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,gettxopreturns,getmempoolopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
 - **Bytes written by others.** Data and scripts are returned in hex only, because anyone can write them and they need
   not be text. Decode `data` as text only when its flags include `utf8`, with a strict UTF-8 decoder, and treat the
   result as untrusted text: never as HTML, a link, a command or a payment request; replace control, direction and

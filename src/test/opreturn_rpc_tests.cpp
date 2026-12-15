@@ -28,6 +28,7 @@
 #include <opreturn/names.h>
 #include <opreturn/options.h>
 #include <opreturn/record.h>
+#include <opreturn/registry.h>
 #include <opreturn/script.h>
 #include <pow.h>
 #include <rpc/protocol.h>
@@ -192,6 +193,7 @@ BOOST_AUTO_TEST_CASE(registration)
     expected.push_back("listopreturns");
     expected.push_back("getblockopreturns");
     expected.push_back("gettxopreturns");
+    expected.push_back("getmempoolopreturns");
     std::vector<std::string> listed = table.listCommands();
     std::sort(expected.begin(), expected.end());
     std::sort(listed.begin(), listed.end());
@@ -283,6 +285,56 @@ BOOST_AUTO_TEST_CASE(registration)
     // What the byte budget of the rows counts: the paying script once, and only the rows are bounded so.
     BOOST_CHECK(tx_help.message.find("The rows also end before the bytes they count would pass 1048576: the paying script, "
                                      "once; at verbosity 1 and 2 the whole output script of each output") != std::string::npos);
+
+    // getmempoolopreturns: the same rules, the option of the list by its name, and the promises a poller builds on.
+    request.strMethod = "getmempoolopreturns";
+    const Thrown mempool_help = Catch([&] { table.execute(request); });
+    BOOST_CHECK(mempool_help.message.rfind("getmempoolopreturns ( since count verbosity )\n\n"
+                                           "EXPERIMENTAL warning: this call may be removed or changed in future releases.\n\n"
+                                           "Returns the unconfirmed OP_RETURN outputs that this node keeps in memory (-opreturnmempool), "
+                                           "as a list of changes:\n", 0) == 0);
+    for (const char c : mempool_help.message) BOOST_CHECK(c == '\n' || (c >= 0x20 && c <= 0x7e));
+    BOOST_CHECK(mempool_help.message.find("-fext") == std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("the record") == std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("OP_RETURN record") == std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("With since 0 it returns the whole list in one answer, without removals.") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("To follow the list, call with since 0 (the whole list), then with the \"next\"") != std::string::npos);
+    // A notification may bring a call forward, but some changes come without one: the timer stays.
+    BOOST_CHECK(mempool_help.message.find("otherwise after a second. A notification of -zmqpubsequence may bring the next call "
+                                          "forward, but\ndoes not replace the timer: the list shows a change up to 250 ms after "
+                                          "it, and a fee or payer that becomes known,\n\"full\", \"confirmed\", \"mined\" and "
+                                          "\"gone\" come without one.") != std::string::npos);
+    // The answer to since 0 is never cut: what it can hold, the paying script that every row of a transaction holds,
+    // and where a client keeps it small.
+    BOOST_CHECK(mempool_help.message.find("An answer also ends at 1000 removals. These limits do not apply to since 0: that "
+                                          "answer holds the whole list, up to 5024 outputs and 12 MiB of kept scripts, which "
+                                          "verbosity 1 writes once in hex and verbosity 2 twice. Each row also holds its "
+                                          "transaction's paying script, which can have up to 10000 bytes and which the list's "
+                                          "limit on scripts counts once for a transaction. Where transactions are standard, as "
+                                          "on the main network, call with since 0 at verbosity 0 for a small first answer, and "
+                                          "use gettxopreturns for the data of a transaction.") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("call again at once. Always false when since is 0") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("Apply an answer's removals before its rows") != std::string::npos);
+    // The client's rule: the answer to since 0 starts the copy whatever its epoch, so that a client reads the whole list
+    // once at its start; only after a since above 0 do "resync" and another epoch send it back to 0.
+    BOOST_CHECK(mempool_help.message.find("An answer to\nsince 0 is always complete and starts your copy of the list, whatever "
+                                          "its \"epoch\". Forget what you hold and call\nwith since 0 only when an answer to a "
+                                          "since above 0 has \"resync\" true or another \"epoch\" than the answer before.\n") !=
+                std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("The list keeps up to 1000 transactions, 4000 OP_RETURN outputs and 8 MiB of scripts, "
+                                          "and up to 356 transactions,\n1024 outputs and 4 MiB more") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("From 0 to 9007199254740991.") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("an answer ends before a transaction that would take it above count or above 1048576 "
+                                          "bytes of scripts") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("and holds its first transaction whatever its number of outputs and size. An answer also "
+                                          "ends at 1000 removals.") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("(the last 4096)") != std::string::npos);
+    // What "more" is in an answer that says resync.
+    BOOST_CHECK(mempool_help.message.find("It then holds no change, \"next\" is 0, and \"more\" is true when the list has "
+                                          "changed since it started, so whenever it holds anything: forget what you hold "
+                                          "and call with since 0") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("(about 30 seconds after the block came at the latest)") != std::string::npos);
+    BOOST_CHECK(mempool_help.message.find("\"unavailable\" (the node does not have the coin)") != std::string::npos);
     request.strMethod = "getopreturninfo";
 
     // A call with an argument, which it does not take, gets the help as its error, as every call of the tree.
@@ -561,6 +613,15 @@ BOOST_AUTO_TEST_CASE(errors_are_constants)
     for (const UniValue& value : WrongShapes()) refuses([&] { ParseVerbosity(value); }, verbosity_message);
     for (const UniValue& value : WrongNumbers()) refuses([&] { ParseVerbosity(value); }, verbosity_message);
 
+    // since: 0 to 9007199254740991, 0 when not given.
+    const std::string since_message{"since must be a whole number from 0 to 9007199254740991"};
+    BOOST_CHECK_EQUAL(ParseSince(NullUniValue), 0U);
+    BOOST_CHECK_EQUAL(ParseSince(Number("0")), 0U);
+    BOOST_CHECK_EQUAL(ParseSince(Number("9007199254740991")), uint64_t{9007199254740991});
+    for (const char* number : {"-1", "-0.0", "9007199254740992", "18446744073709551615"}) refuses([&] { ParseSince(Number(number)); }, since_message);
+    for (const UniValue& value : WrongShapes()) refuses([&] { ParseSince(value); }, since_message);
+    for (const UniValue& value : WrongNumbers()) refuses([&] { ParseSince(value); }, since_message);
+
     // from_height and to_height: 0 to 2147483647 each, from not above to; to not given when null.
     const HeightBounds none = ParseHeights(NullUniValue, NullUniValue);
     BOOST_CHECK_EQUAL(none.from, 0);
@@ -607,7 +668,8 @@ BOOST_AUTO_TEST_CASE(errors_are_constants)
     for (const Failure failure : {Failure::ORDER, Failure::COUNT, Failure::HEIGHTS, Failure::VERBOSITY, Failure::OFF,
                                   Failure::STARTING, Failure::FAILED, Failure::BLOCK_HASH, Failure::BLOCK_NOT_FOUND,
                                   Failure::BLOCK_NOT_ACTIVE, Failure::TXID, Failure::TX_NOT_FOUND, Failure::TX_NOT_FOUND_YET,
-                                  Failure::SLOW_CALLS, Failure::MEMPOOL_TIMEOUT, Failure::TX_DAMAGED}) {
+                                  Failure::SLOW_CALLS, Failure::MEMPOOL_TIMEOUT, Failure::TX_DAMAGED, Failure::SINCE,
+                                  Failure::MEMPOOL_OFF}) {
         const FailureText& text = Describe(failure);
         BOOST_CHECK(IsPrintableAscii(text.message));
         BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_MISC_ERROR || text.code == RPC_INVALID_ADDRESS_OR_KEY ||
@@ -627,7 +689,8 @@ BOOST_AUTO_TEST_CASE(no_echo)
         for (const std::function<void()>& call : std::vector<std::function<void()>>{
                  [&] { ParseOrder(value); }, [&] { ParseCount(value); }, [&] { ParseVerbosity(value); },
                  [&] { ParseHeights(value, NullUniValue); }, [&] { ParseHeights(NullUniValue, value); },
-                 [&] { ParseHash(value, Failure::BLOCK_HASH); }, [&] { ParseHash(value, Failure::TXID); }}) {
+                 [&] { ParseHash(value, Failure::BLOCK_HASH); }, [&] { ParseHash(value, Failure::TXID); },
+                 [&] { ParseSince(value); }}) {
             const Thrown thrown = Catch(call);
             BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
             BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
@@ -3152,6 +3215,865 @@ BOOST_FIXTURE_TEST_CASE(tx_errors, TxSetup)
     BOOST_CHECK_EQUAL(reads, 2U);
     BOOST_CHECK(!held);
     BOOST_CHECK(index.Requests().empty());
+}
+
+// ---- getmempoolopreturns ----
+//
+// The cases below run the call against the fake index's list of unconfirmed outputs. The call reads only the list's
+// snapshot, so no chain is needed: a case puts entries into the list, takes them out with a reason, and publishes
+// snapshots, as the list does.
+
+namespace {
+
+//! The arguments of getmempoolopreturns, in order.
+UniValue MempoolParams(const UniValue& since, const UniValue& count = NullUniValue, const UniValue& verbosity = NullUniValue)
+{
+    UniValue params(UniValue::VARR);
+    params.push_back(since);
+    params.push_back(count);
+    params.push_back(verbosity);
+    return params;
+}
+
+//! The answer for numeric arguments.
+UniValue Mempool(FakeRecord& record, uint64_t since, int count = DEFAULT_COUNT, int verbosity = DEFAULT_VERBOSITY)
+{
+    return MempoolAnswer(record, MempoolParams(UniValue(since), UniValue(count), UniValue(verbosity)));
+}
+
+//! An entry as the list makes one for a transaction with `outputs` OP_RETURN outputs whose scripts have `size` bytes
+//! each (the list keeps the first SCRIPT_HEAD_SIZE), with its fee and paying script looked up unless `pending`.
+MempoolEntry Unconfirmed(const uint256& txid, size_t outputs = 1, size_t size = 20, bool pending = false)
+{
+    MempoolEntry entry;
+    entry.tx = Brief(txid, pending);
+    entry.tx.n_rows = outputs;
+    entry.tx.n_out = outputs + 1;
+    for (size_t vout = 0; vout < outputs; ++vout) {
+        const std::vector<unsigned char> script = opreturn::test::MakeScript(size, 'a' + int(vout % 26));
+        const ParsedScript parsed = ParseOpReturn(script, PARSE_FACTS);
+        MempoolOutput output;
+        output.vout = uint32_t(vout);
+        output.flags = parsed.flags;
+        output.script_size = uint32_t(script.size());
+        output.data_size = uint32_t(parsed.data_size);
+        output.script_prefix.assign(script.begin(), script.begin() + std::min<size_t>(script.size(), SCRIPT_HEAD_SIZE));
+        entry.outputs.push_back(std::move(output));
+    }
+    return entry;
+}
+
+//! The same entry, held by the block `hash` at `height`.
+MempoolEntry Confirming(MempoolEntry entry, int32_t height, const uint256& hash)
+{
+    entry.confirming = true;
+    entry.confirming_height = height;
+    entry.confirming_hash = hash;
+    return entry;
+}
+
+//! A txid for the i-th transaction of a case.
+uint256 MempoolTxid(size_t i)
+{
+    return uint256S(strprintf("%x", 0x1000 + i));
+}
+
+//! The txids of an answer's rows (one per output) or removals, in their order.
+std::vector<std::string> Txids(const UniValue& list)
+{
+    std::vector<std::string> txids;
+    for (size_t i = 0; i < list.size(); ++i) txids.push_back(list[i]["txid"].get_str());
+    return txids;
+}
+
+//! The sequence numbers of an answer's rows or removals, in their order.
+std::vector<int64_t> Sequences(const UniValue& list)
+{
+    std::vector<int64_t> sequences;
+    for (size_t i = 0; i < list.size(); ++i) sequences.push_back(list[i]["sequence"].get_int64());
+    return sequences;
+}
+
+//! A copy of the list as a client keeps it: one row per txid and vout, as written.
+using MempoolCopy = std::map<std::pair<std::string, int64_t>, std::string>;
+
+//! What a client must hold after an answer that says no more: every output of every entry of the snapshot.
+MempoolCopy CopyOf(const MempoolSnapshot& snapshot, int verbosity = DEFAULT_VERBOSITY)
+{
+    MempoolCopy copy;
+    for (const std::shared_ptr<const MempoolEntry>& entry : snapshot.entries) {
+        for (const MempoolOutput& output : entry->outputs) {
+            copy[{entry->tx.txid.GetHex(), int64_t(output.vout)}] = MempoolRowToUniv(*entry, output, verbosity).write();
+        }
+    }
+    return copy;
+}
+
+/**
+ * A client as the call's help says one works, the loop of a messenger's relay server: it keeps the epoch, `since`
+ * and one row per txid and vout; it applies an answer's removals before its rows and calls again with `next` while
+ * `more` is true. An answer to since 0 starts its copy, whatever its epoch; only an answer to a since above 0 that
+ * says `resync` or names another epoch than the answer before makes it forget its copy and start again from 0. It
+ * counts the resyncs, and requires what the help promises: the answer to since 0 is the whole list, and every answer
+ * goes on.
+ */
+class MempoolClient
+{
+public:
+    explicit MempoolClient(FakeRecord& record, int count = MAX_COUNT) : m_record(record), m_count(count) {}
+
+    //! Calls until an answer says no more; returns the number of calls made.
+    size_t Follow()
+    {
+        for (size_t calls = 1; calls <= 100000; ++calls) {
+            const UniValue answer = Mempool(m_record, m_since, m_count);
+            WriteChecked(answer);
+            const bool resync = answer["resync"].get_bool();
+            if (resync) ++resyncs;
+            if (m_since > 0 && (resync || answer["epoch"].get_str() != m_epoch)) {
+                copy.clear();
+                m_since = 0;
+                continue;
+            }
+            // The answer to since 0 is the whole list, whatever count says: it starts the copy, whatever its epoch.
+            BOOST_REQUIRE(m_since > 0 || (!resync && !answer["more"].get_bool()));
+            if (m_since == 0) copy.clear();
+            m_epoch = answer["epoch"].get_str();
+            const UniValue& removed = answer["removed"];
+            for (size_t i = 0; i < removed.size(); ++i) {
+                for (auto it = copy.begin(); it != copy.end();) {
+                    it = it->first.first == removed[i]["txid"].get_str() ? copy.erase(it) : std::next(it);
+                }
+            }
+            const UniValue& rows = answer["rows"];
+            for (size_t i = 0; i < rows.size(); ++i) copy[{rows[i]["txid"].get_str(), rows[i]["vout"].get_int64()}] = rows[i].write();
+            // An answer always goes on: it takes a change, or it is the last.
+            const uint64_t next = uint64_t(answer["next"].get_int64());
+            BOOST_REQUIRE(next > m_since || !answer["more"].get_bool());
+            m_since = next;
+            if (!answer["more"].get_bool()) return calls;
+        }
+        BOOST_FAIL("the client never came to the end of the list");
+        return 0;
+    }
+
+    MempoolCopy copy;
+    //! The answers that said resync.
+    size_t resyncs{0};
+
+private:
+    FakeRecord& m_record;
+    const int m_count;
+    std::string m_epoch;
+    uint64_t m_since{0};
+};
+
+//! Puts `count` transactions into the list and takes each out again (EXPIRED) at once: two changes each.
+void PutAndExpire(FakeRecord& record, size_t first, size_t count)
+{
+    for (size_t i = first; i < first + count; ++i) {
+        record.PutUnconfirmed(Unconfirmed(MempoolTxid(i)));
+        record.RemoveUnconfirmed(MempoolTxid(i), MempoolRemovalReason::EXPIRED);
+    }
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(mempool_since_and_next)
+{
+    // The changes after `since` in sequence order, although the snapshot keeps its entries in the order the list first
+    // saw them; the removals among them; `next` is the last change taken, or the snapshot's last change when every
+    // change was taken, also one the answer does not show.
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint256 a = MempoolTxid(0), b = MempoolTxid(1), c = MempoolTxid(2);
+    record.PutUnconfirmed(Unconfirmed(a));                          // 1
+    record.PutUnconfirmed(Unconfirmed(b));                          // 2
+    record.PutUnconfirmed(Unconfirmed(c));                          // 3
+    record.PutUnconfirmed(Unconfirmed(a));                          // 4: a changed, first in the snapshot's order
+    record.RemoveUnconfirmed(b, MempoolRemovalReason::EXPIRED);     // 5
+    record.PublishMempool();
+    BOOST_REQUIRE_EQUAL(record.getMempoolSnapshot()->entries.front()->tx.txid, a);
+
+    UniValue answer = Mempool(record, 0);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({c.GetHex(), a.GetHex()}));
+    BOOST_CHECK(Sequences(answer["rows"]) == std::vector<int64_t>({3, 4}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK_EQUAL(answer["transactions"].get_int64(), 2);
+
+    answer = Mempool(record, 3);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({a.GetHex()}));
+    BOOST_CHECK(Txids(answer["removed"]) == std::vector<std::string>({b.GetHex()}));
+    BOOST_CHECK(Sequences(answer["removed"]) == std::vector<int64_t>({5}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+
+    answer = Mempool(record, 4);
+    BOOST_CHECK(answer["rows"].empty());
+    BOOST_CHECK(Txids(answer["removed"]) == std::vector<std::string>({b.GetHex()}));
+
+    // Nothing after the last change: an empty answer at the same place.
+    answer = Mempool(record, 5);
+    BOOST_CHECK(answer["rows"].empty() && answer["removed"].empty());
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(!answer["resync"].get_bool());
+
+    // One output at a time after a since above 0: the answer ends before the next transaction and says where it ended.
+    // The answer to since 0 is the whole list whatever count says.
+    answer = Mempool(record, 0, 1);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({c.GetHex(), a.GetHex()}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+    answer = Mempool(record, 2, 1);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({c.GetHex()}));
+    BOOST_CHECK(answer["removed"].empty());
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 3);
+    BOOST_CHECK(answer["more"].get_bool());
+    answer = Mempool(record, 3, 1);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({a.GetHex()}));
+    BOOST_CHECK(Txids(answer["removed"]) == std::vector<std::string>({b.GetHex()}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+
+    // A client that follows the list one output at a time holds exactly the list, after every change. A fresh one
+    // holds it after one call: the answer to since 0 starts its copy, whatever count and its epoch.
+    MempoolClient client(record, 1);
+    BOOST_CHECK_EQUAL(client.Follow(), 1U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+    record.PutUnconfirmed(Unconfirmed(b, 2));                       // 6: b comes back, with two outputs
+    record.RemoveUnconfirmed(c, MempoolRemovalReason::REPLACED);    // 7
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));             // 8
+    record.PublishMempool();
+    // b's two outputs need one answer, whose count they pass; then the removal, then the third transaction.
+    BOOST_CHECK_EQUAL(client.Follow(), 2U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+    BOOST_CHECK_EQUAL(client.copy.size(), 4U);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_merge_at_page_end)
+{
+    // An answer that count cuts after a since above 0 holds every change up to its "next", also a removal that comes
+    // before its first row: the entries and the removals are merged by sequence number. Were the rows taken first,
+    // the answer would end after the row with a "next" above the removal, which no later answer could give again,
+    // and a client would keep a transaction that left.
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint256 a = MempoolTxid(0), b = MempoolTxid(1), c = MempoolTxid(2), d = MempoolTxid(3);
+    record.PutUnconfirmed(Unconfirmed(a));                          // 1
+    record.PutUnconfirmed(Unconfirmed(b));                          // 2
+    record.PublishMempool();
+    MempoolClient client(record, 1);
+    BOOST_CHECK_EQUAL(client.Follow(), 1U);
+    BOOST_REQUIRE_EQUAL(client.copy.size(), 2U);
+    record.RemoveUnconfirmed(a, MempoolRemovalReason::REPLACED);    // 3
+    record.PutUnconfirmed(Unconfirmed(c));                          // 4
+    record.PutUnconfirmed(Unconfirmed(d));                          // 5
+    record.PublishMempool();
+    const UniValue answer = Mempool(record, 2, 1);
+    BOOST_CHECK(Txids(answer["removed"]) == std::vector<std::string>({a.GetHex()}));
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({c.GetHex()}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 4);
+    BOOST_CHECK(answer["more"].get_bool());
+    // The client that held a and b holds exactly the list after two answers.
+    BOOST_CHECK_EQUAL(client.Follow(), 2U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+}
+
+BOOST_AUTO_TEST_CASE(no_removals_from_zero)
+{
+    // A client that holds nothing has nothing to remove: since 0 gives the whole list and no removal, also of a
+    // transaction that left and came back, and `next` is the last change of the list. The removals after a later
+    // `since` are given.
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint256 a = MempoolTxid(0), b = MempoolTxid(1);
+    record.PutUnconfirmed(Unconfirmed(a));                          // 1
+    record.PutUnconfirmed(Unconfirmed(b));                          // 2
+    record.RemoveUnconfirmed(a, MempoolRemovalReason::REPLACED);    // 3
+    record.RemoveUnconfirmed(b, MempoolRemovalReason::EXPIRED);     // 4
+    record.PutUnconfirmed(Unconfirmed(b));                          // 5: b came back
+    record.PublishMempool();
+    UniValue answer = Mempool(record, 0);
+    BOOST_CHECK(answer["removed"].empty());
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({b.GetHex()}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 5);
+    BOOST_CHECK(!answer["more"].get_bool());
+    // With only removals after the last entry, since 0 still ends at the list's last change.
+    record.RemoveUnconfirmed(b, MempoolRemovalReason::CONFLICT);    // 6
+    record.PublishMempool();
+    answer = Mempool(record, 0);
+    BOOST_CHECK(answer["rows"].empty() && answer["removed"].empty());
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 6);
+    BOOST_CHECK(!answer["more"].get_bool());
+    // From 1 on, every removal after it, b's first one before its return.
+    answer = Mempool(record, 1);
+    BOOST_CHECK(Sequences(answer["removed"]) == std::vector<int64_t>({3, 4, 6}));
+    BOOST_CHECK(answer["rows"].empty());
+}
+
+BOOST_AUTO_TEST_CASE(mempool_entry_returned_again)
+{
+    // An entry is returned again, with a new sequence number, when its fee and paying coin become known, when a block
+    // holds it ("confirming", with the block's height and hash), and when that block is disconnected ("unconfirmed"
+    // again); its time stays the time the list first learned.
+    FakeRecord record;
+    record.SetMempool(true);
+    const uint256 txid = MempoolTxid(0);
+    record.PutUnconfirmed(Unconfirmed(txid, 1, 20, /*pending=*/true));
+    record.PublishMempool();
+    UniValue row = Mempool(record, 0)["rows"][0];
+    BOOST_CHECK_EQUAL(row["sequence"].get_int64(), 1);
+    BOOST_CHECK_EQUAL(row["state"].get_str(), "unconfirmed");
+    BOOST_CHECK_EQUAL(row["paid_by"].write(), "{\"type\":\"pending\"}");
+    BOOST_CHECK(!row.exists("fee") && !row.exists("height") && !row.exists("blockhash"));
+    const int64_t time = row["time"].get_int64();
+    BOOST_CHECK(time > 0);
+
+    record.PutUnconfirmed(Unconfirmed(txid));
+    record.PublishMempool();
+    UniValue answer = Mempool(record, 1);
+    BOOST_REQUIRE_EQUAL(answer["rows"].size(), 1U);
+    row = answer["rows"][0];
+    BOOST_CHECK_EQUAL(row["sequence"].get_int64(), 2);
+    BOOST_CHECK_EQUAL(row["fee"].getValStr(), "0.00001500");
+    BOOST_CHECK_EQUAL(row["paid_by"]["type"].get_str(), "script");
+    BOOST_CHECK_EQUAL(row["time"].get_int64(), time);
+
+    const uint256 block = uint256S("b200");
+    record.PutUnconfirmed(Confirming(Unconfirmed(txid), 200, block));
+    record.PublishMempool();
+    answer = Mempool(record, 2);
+    BOOST_REQUIRE_EQUAL(answer["rows"].size(), 1U);
+    row = answer["rows"][0];
+    BOOST_CHECK_EQUAL(row["sequence"].get_int64(), 3);
+    BOOST_CHECK_EQUAL(row["state"].get_str(), "confirming");
+    BOOST_CHECK_EQUAL(row["height"].get_int64(), 200);
+    BOOST_CHECK_EQUAL(row["blockhash"].get_str(), block.GetHex());
+
+    record.PutUnconfirmed(Unconfirmed(txid));
+    record.PublishMempool();
+    answer = Mempool(record, 3);
+    BOOST_REQUIRE_EQUAL(answer["rows"].size(), 1U);
+    row = answer["rows"][0];
+    BOOST_CHECK_EQUAL(row["sequence"].get_int64(), 4);
+    BOOST_CHECK_EQUAL(row["state"].get_str(), "unconfirmed");
+    BOOST_CHECK(!row.exists("height") && !row.exists("blockhash"));
+    BOOST_CHECK(answer["removed"].empty());
+    BOOST_CHECK_EQUAL(row["time"].get_int64(), time);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_removal_reasons)
+{
+    // Each reason by its name, with the block for "confirmed" (the index shows the transaction's rows in that block)
+    // and "mined" (it does not) only; a reason this program does not know reads as "gone", which claims least.
+    FakeRecord record;
+    record.SetMempool(true);
+    const std::vector<std::pair<MempoolRemovalReason, std::string>> reasons{
+        {MempoolRemovalReason::REPLACED, "replaced"}, {MempoolRemovalReason::CONFLICT, "conflict"},
+        {MempoolRemovalReason::EXPIRED, "expired"}, {MempoolRemovalReason::SIZE_LIMIT, "sizelimit"},
+        {MempoolRemovalReason::REORG, "reorg"}, {MempoolRemovalReason::FULL, "full"},
+        {MempoolRemovalReason::GONE, "gone"}, {MempoolRemovalReason(99), "gone"},
+        {MempoolRemovalReason::MINED, "mined"}, {MempoolRemovalReason::CONFIRMED, "confirmed"}};
+    for (size_t i = 0; i < reasons.size(); ++i) record.PutUnconfirmed(Unconfirmed(MempoolTxid(i)));
+    const uint64_t since = reasons.size();
+    const uint256 mined_in = uint256S("b0b0");
+    const uint256 confirmed_in = FakeRecord::BlockHash(7);
+    record.AddRow({7, 0}, TextScript("confirmed"), Brief(MempoolTxid(reasons.size() - 1)));
+    record.Show({{0, 7}});
+    for (size_t i = 0; i < reasons.size(); ++i) {
+        const MempoolRemovalReason reason = reasons[i].first;
+        const uint256 block = reason == MempoolRemovalReason::MINED ? mined_in :
+                              reason == MempoolRemovalReason::CONFIRMED ? confirmed_in : uint256();
+        record.RemoveUnconfirmed(MempoolTxid(i), reason, block);
+    }
+    record.PublishMempool();
+    const UniValue answer = Mempool(record, since);
+    const UniValue& removed = answer["removed"];
+    BOOST_REQUIRE_EQUAL(removed.size(), reasons.size());
+    for (size_t i = 0; i < reasons.size(); ++i) {
+        BOOST_CHECK_EQUAL(removed[i]["txid"].get_str(), MempoolTxid(i).GetHex());
+        BOOST_CHECK_EQUAL(removed[i]["sequence"].get_int64(), int64_t(since + i + 1));
+        BOOST_CHECK_EQUAL(removed[i]["reason"].get_str(), reasons[i].second);
+        const MempoolRemovalReason reason = reasons[i].first;
+        if (reason == MempoolRemovalReason::MINED || reason == MempoolRemovalReason::CONFIRMED) {
+            BOOST_CHECK_EQUAL(removed[i]["blockhash"].get_str(), (reason == MempoolRemovalReason::MINED ? mined_in : confirmed_in).GetHex());
+            BOOST_CHECK_EQUAL(removed[i].size(), 4U);
+        } else {
+            BOOST_CHECK(removed[i].getKeys() == std::vector<std::string>({"txid", "sequence", "reason"}));
+        }
+    }
+    BOOST_CHECK(answer["rows"].empty());
+    BOOST_CHECK_EQUAL(answer["transactions"].get_int64(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_resync)
+{
+    // A `since` the list cannot bring up to date: removals after it are forgotten (more than MEMPOOL_REMOVALS_KEPT
+    // removals since), or it is above the list's last change. The answer says resync, holds no change and gives next
+    // 0; a client then holds exactly the list again. A `since` at the forgotten edge, or 0, needs no resync.
+    FakeRecord record;
+    record.SetMempool(true);
+    PutAndExpire(record, 0, MEMPOOL_REMOVALS_KEPT + 1);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(MEMPOOL_REMOVALS_KEPT + 1)));
+    // The oldest removal, at sequence 2, is forgotten.
+    record.ForgetRemovals(2);
+    record.PublishMempool();
+    const uint64_t last = record.getMempoolSnapshot()->sequence;
+    BOOST_REQUIRE_EQUAL(last, 2 * (MEMPOOL_REMOVALS_KEPT + 1) + 1);
+    for (const uint64_t since : {uint64_t{1}, last + 1, uint64_t(MAX_SINCE)}) {
+        const UniValue answer = Mempool(record, since);
+        BOOST_CHECK(answer["resync"].get_bool());
+        BOOST_CHECK(answer["rows"].empty() && answer["removed"].empty());
+        BOOST_CHECK_EQUAL(answer["next"].get_int64(), 0);
+        BOOST_CHECK(answer["more"].get_bool());
+        BOOST_CHECK_EQUAL(answer["transactions"].get_int64(), 1);
+    }
+    for (const uint64_t since : {uint64_t{0}, uint64_t{2}, last}) BOOST_CHECK(!Mempool(record, since)["resync"].get_bool());
+    BOOST_CHECK_EQUAL(Mempool(record, 2)["removed"][0]["sequence"].get_int64(), 4);
+
+    MempoolClient client(record);
+    BOOST_CHECK_EQUAL(client.Follow(), 1U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+
+    // "more" of a resync answer is true when the list has changed since it started, also once it holds nothing (a
+    // list that has not changed in its epoch: mempool_new_epoch).
+    record.RemoveUnconfirmed(MempoolTxid(MEMPOOL_REMOVALS_KEPT + 1), MempoolRemovalReason::EXPIRED);
+    record.ForgetRemovals(4);
+    record.PublishMempool();
+    const UniValue emptied = Mempool(record, 1);
+    BOOST_CHECK(emptied["resync"].get_bool());
+    BOOST_CHECK_EQUAL(emptied["transactions"].get_int64(), 0);
+    BOOST_CHECK(emptied["more"].get_bool());
+}
+
+BOOST_AUTO_TEST_CASE(mempool_follower_ends)
+{
+    // A client that follows the help's loop one output at a time comes to the end of the list, also when the entries
+    // it reads from 0 last changed before the removals the list still remembers: the answer to since 0 is the whole
+    // list. Were it cut, its "next" would lie below the forgotten removals, the next call would ask for a resync, and
+    // the client would read from 0 again, for ever. A client in step that falls more than MEMPOOL_REMOVALS_KEPT
+    // removals behind gets one resync, and is up to date after the answer to since 0 that follows it.
+    FakeRecord record;
+    record.SetMempool(true);
+    for (size_t i = 0; i < 3; ++i) record.PutUnconfirmed(Unconfirmed(MempoolTxid(i))); // 1 to 3
+    PutAndExpire(record, 3, MEMPOOL_REMOVALS_KEPT + 1);
+    // The oldest removal, at sequence 5, is forgotten.
+    record.ForgetRemovals(5);
+    record.PublishMempool();
+    MempoolClient client(record, 1);
+    BOOST_CHECK_EQUAL(client.Follow(), 1U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+    BOOST_CHECK_EQUAL(client.copy.size(), 3U);
+    BOOST_CHECK_EQUAL(client.resyncs, 0U);
+
+    const uint64_t since = record.getMempoolSnapshot()->sequence;
+    PutAndExpire(record, 4 + MEMPOOL_REMOVALS_KEPT, MEMPOOL_REMOVALS_KEPT + 1);
+    // Only the newest MEMPOOL_REMOVALS_KEPT removals are kept: the first one after the client's place is forgotten.
+    record.ForgetRemovals(since + 2);
+    record.PublishMempool();
+    // The resync, then the whole list.
+    BOOST_CHECK_EQUAL(client.Follow(), 2U);
+    BOOST_CHECK_EQUAL(client.resyncs, 1U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+}
+
+BOOST_AUTO_TEST_CASE(mempool_whole_list_from_zero)
+{
+    // The answer to since 0 is the whole list whatever count and the byte budget say, and holds no removal: every
+    // output, in sequence order, "more" false and "next" the list's last change. Here at count 1 and MAX_COUNT, at
+    // every verbosity, with three transactions of 100 outputs whose scripts pass MAX_ANSWER_BYTES from verbosity 1 on,
+    // after more removals than an answer holds. After a since above 0 the same transactions come in pieces.
+    FakeRecord record;
+    record.SetMempool(true);
+    PutAndExpire(record, 3, MAX_ANSWER_REMOVALS + 1);
+    const uint64_t removed_up_to = 2 * (MAX_ANSWER_REMOVALS + 1); // the last change of PutAndExpire
+    for (size_t i = 0; i < 3; ++i) record.PutUnconfirmed(Unconfirmed(MempoolTxid(i), 100, SCRIPT_HEAD_SIZE));
+    record.PublishMempool();
+    const MempoolSnapshotRef snapshot = record.getMempoolSnapshot();
+    for (int verbosity = 0; verbosity <= MAX_VERBOSITY; ++verbosity) {
+        for (const int count : {1, MAX_COUNT}) {
+            const UniValue answer = Mempool(record, 0, count, verbosity);
+            const UniValue& rows = answer["rows"];
+            BOOST_REQUIRE_EQUAL(rows.size(), 300U);
+            MempoolCopy copy;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                copy[{rows[i]["txid"].get_str(), rows[i]["vout"].get_int64()}] = rows[i].write();
+            }
+            BOOST_CHECK(copy == CopyOf(*snapshot, verbosity));
+            const std::vector<int64_t> sequences = Sequences(rows);
+            BOOST_CHECK(std::is_sorted(sequences.begin(), sequences.end()));
+            BOOST_CHECK(answer["removed"].empty());
+            BOOST_CHECK(!answer["more"].get_bool());
+            BOOST_CHECK_EQUAL(answer["next"].get_int64(), int64_t(snapshot->sequence));
+        }
+    }
+    // After a since above 0: one transaction at count 1, and two at verbosity 1, where the third would pass the budget.
+    BOOST_CHECK_EQUAL(Mempool(record, removed_up_to, 1)["rows"].size(), 100U);
+    BOOST_CHECK_EQUAL(Mempool(record, removed_up_to, MAX_COUNT, 1)["rows"].size(), 200U);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_whole_list_at_caps)
+{
+    // The answer to since 0 with the list as full as it may be: MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN
+    // transactions with MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS outputs between them, and scripts as large as
+    // MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES lets them be (the list counts each output's kept script and each
+    // transaction's paying script once). At count 1 and every verbosity the answer holds every output once, in sequence
+    // order, no removal, "more" false and "next" the list's last change. Its size stays within what the help lets a
+    // client compute: each row's fields (taken as ROW_FIELDS bytes) and its paying script in hex, and the kept scripts
+    // once in hex at verbosity 1 and twice at verbosity 2.
+    constexpr size_t ROW_FIELDS{500};
+    FakeRecord record;
+    record.SetMempool(true);
+    const size_t txs{MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN};
+    const size_t outputs{MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS};
+    const size_t paying = Unconfirmed(MempoolTxid(0)).tx.paid_by.size();
+    const size_t script_size = (MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES - txs * paying) / outputs;
+    BOOST_REQUIRE(script_size <= SCRIPT_HEAD_SIZE); // kept whole
+    std::set<std::pair<std::string, int64_t>> all;
+    for (size_t i = 0; i < txs; ++i) {
+        // The outputs as even as they go: the first outputs % txs transactions have one more.
+        const MempoolEntry entry = Unconfirmed(MempoolTxid(i), outputs / txs + (i < outputs % txs ? 1 : 0), script_size);
+        for (const MempoolOutput& output : entry.outputs) all.emplace(entry.tx.txid.GetHex(), int64_t(output.vout));
+        record.PutUnconfirmed(entry);
+    }
+    record.PublishMempool();
+    const MempoolSnapshotRef snapshot = record.getMempoolSnapshot();
+    BOOST_REQUIRE_EQUAL(snapshot->outputs, outputs);
+    const size_t kept = outputs * script_size;
+    BOOST_REQUIRE_LE(kept + txs * paying, MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES);
+    for (int verbosity = 0; verbosity <= MAX_VERBOSITY; ++verbosity) {
+        const UniValue answer = Mempool(record, 0, 1, verbosity);
+        const UniValue& rows = answer["rows"];
+        BOOST_REQUIRE_EQUAL(rows.size(), outputs);
+        std::set<std::pair<std::string, int64_t>> held;
+        for (size_t i = 0; i < rows.size(); ++i) held.emplace(rows[i]["txid"].get_str(), rows[i]["vout"].get_int64());
+        BOOST_CHECK(held == all);
+        const std::vector<int64_t> sequences = Sequences(rows);
+        BOOST_CHECK(std::is_sorted(sequences.begin(), sequences.end()));
+        BOOST_CHECK(answer["removed"].empty());
+        BOOST_CHECK(!answer["more"].get_bool());
+        BOOST_CHECK_EQUAL(answer["next"].get_int64(), int64_t(snapshot->sequence));
+        BOOST_CHECK_LE(answer.write().size(), outputs * (ROW_FIELDS + 2 * paying) + 2 * size_t(verbosity) * kept);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mempool_removals_cut_at_1000)
+{
+    // An answer holds at most MAX_ANSWER_REMOVALS removals and says there are more; the next answers go on from there.
+    FakeRecord record;
+    record.SetMempool(true);
+    PutAndExpire(record, 0, MEMPOOL_REMOVALS_KEPT);
+    record.PublishMempool();
+    UniValue answer = Mempool(record, 1);
+    BOOST_CHECK_EQUAL(answer["removed"].size(), MAX_ANSWER_REMOVALS);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), int64_t(2 * MAX_ANSWER_REMOVALS));
+    answer = Mempool(record, uint64_t(answer["next"].get_int64()));
+    BOOST_CHECK_EQUAL(answer["removed"][0]["sequence"].get_int64(), int64_t(2 * MAX_ANSWER_REMOVALS + 2));
+    size_t removals = 0;
+    uint64_t since = 1;
+    for (int calls = 0; calls < 5; ++calls) {
+        answer = Mempool(record, since);
+        removals += answer["removed"].size();
+        since = uint64_t(answer["next"].get_int64());
+        if (!answer["more"].get_bool()) break;
+    }
+    BOOST_CHECK_EQUAL(removals, MEMPOOL_REMOVALS_KEPT);
+    BOOST_CHECK(!answer["more"].get_bool());
+}
+
+BOOST_AUTO_TEST_CASE(mempool_new_epoch)
+{
+    // The list switched off and on: a new epoch, and sequence numbers that start again. A `since` of the old epoch
+    // above the new list's last change asks for a resync; a client that kept the old epoch starts again from 0.
+    FakeRecord record;
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(0)));
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(1)));
+    record.PublishMempool();
+    MempoolClient client(record);
+    BOOST_CHECK_EQUAL(client.Follow(), 1U);
+    const UniValue before = Mempool(record, 0);
+    BOOST_CHECK_EQUAL(before["epoch"].get_str().size(), 16U);
+    BOOST_CHECK(IsHex(before["epoch"].get_str()));
+    record.SetMempool(false);
+    record.SetMempool(true);
+    const UniValue after = Mempool(record, 2);
+    BOOST_CHECK(after["epoch"].get_str() != before["epoch"].get_str());
+    BOOST_CHECK(after["resync"].get_bool());
+    BOOST_CHECK(!after["more"].get_bool());
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(2)));
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));
+    record.PublishMempool();
+    BOOST_CHECK_EQUAL(Mempool(record, 0)["rows"][0]["sequence"].get_int64(), 1);
+    // A `since` of the old epoch that is not above the new list's last change gets no resync: the epoch tells. The
+    // client stands at 2, the old list's last change and the new one's: another epoch than the answer before sends it
+    // to 0.
+    BOOST_CHECK(!Mempool(record, 1)["resync"].get_bool());
+    BOOST_CHECK_EQUAL(client.Follow(), 2U);
+    BOOST_CHECK_EQUAL(client.resyncs, 0U);
+    BOOST_CHECK(client.copy == CopyOf(*record.getMempoolSnapshot()));
+    BOOST_CHECK_EQUAL(client.copy.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_row_fields)
+{
+    // Every field of an answer and of a row, in the order of the help, at each verbosity; "dropped" and
+    // "transactions" from the snapshot; a peg-in has no fee; the value an output burns.
+    FakeRecord record;
+    record.SetMempool(true);
+    MempoolEntry entry = Unconfirmed(MempoolTxid(0), 2);
+    entry.outputs[1].value = 100000;
+    record.PutUnconfirmed(entry);
+    MempoolEntry pegin = Unconfirmed(MempoolTxid(1));
+    pegin.tx.tx_flags |= TX_HAS_PEGIN;
+    record.PutUnconfirmed(pegin);
+    record.SetDropped(7);
+    record.PublishMempool();
+    const std::vector<std::string> keys{"epoch", "resync", "transactions", "dropped", "rows", "removed", "more", "next"};
+    std::vector<std::string> row_keys{"txid", "vout", "sequence", "time", "state", "pegin", "truncated", "value", "script_size",
+                                      "data_size", "flags", "inputs", "outputs", "opreturns", "vsize", "fee", "paid_by"};
+    for (int verbosity = 0; verbosity <= MAX_VERBOSITY; ++verbosity) {
+        const UniValue answer = Mempool(record, 0, MAX_COUNT, verbosity);
+        WriteChecked(answer);
+        BOOST_CHECK(answer.getKeys() == keys);
+        BOOST_CHECK_EQUAL(answer["epoch"].get_str(), strprintf("%016x", record.getMempoolSnapshot()->epoch));
+        BOOST_CHECK_EQUAL(answer["transactions"].get_int64(), 2);
+        BOOST_CHECK_EQUAL(answer["dropped"].get_int64(), 7);
+        BOOST_REQUIRE_EQUAL(answer["rows"].size(), 3U);
+        const UniValue& row = answer["rows"][1];
+        if (verbosity >= 1) row_keys.push_back(verbosity == 1 ? "data" : "script");
+        BOOST_CHECK(row.getKeys() == row_keys);
+        BOOST_CHECK_EQUAL(row["vout"].get_int64(), 1);
+        BOOST_CHECK_EQUAL(row["value"].getValStr(), "0.00100000");
+        BOOST_CHECK_EQUAL(row["script_size"].get_int64(), 20);
+        BOOST_CHECK_EQUAL(row["data_size"].get_int64(), 18);
+        BOOST_CHECK_EQUAL(row["flags"].write(), "[\"push_only\",\"utf8\"]");
+        BOOST_CHECK_EQUAL(row["inputs"].get_int64(), 1);
+        BOOST_CHECK_EQUAL(row["outputs"].get_int64(), 3);
+        BOOST_CHECK_EQUAL(row["opreturns"].get_int64(), 2);
+        BOOST_CHECK_EQUAL(row["vsize"].get_int64(), 150);
+        BOOST_CHECK(!row["pegin"].get_bool() && !row["truncated"].get_bool());
+        BOOST_CHECK_EQUAL(row["paid_by"].write(), PaidByToUniv(entry.tx).write());
+        if (verbosity >= 1) BOOST_CHECK_EQUAL(row["data"].get_str(), HexStr(std::string(18, 'b')));
+        if (verbosity >= 2) BOOST_CHECK_EQUAL(row["script"].get_str(), HexStr(entry.outputs[1].script_prefix));
+        const UniValue& pegin_row = answer["rows"][2];
+        BOOST_CHECK(pegin_row["pegin"].get_bool());
+        BOOST_CHECK(!pegin_row.exists("fee"));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mempool_truncated)
+{
+    // The list keeps the first SCRIPT_HEAD_SIZE bytes of a script: a longer one is "truncated", its data and script
+    // are what that head gives, and its sizes and flags are those of the whole script. A script of exactly that size
+    // is whole.
+    FakeRecord record;
+    record.SetMempool(true);
+    const MempoolEntry longer = Unconfirmed(MempoolTxid(0), 1, SCRIPT_HEAD_SIZE + 1000);
+    const MempoolEntry whole = Unconfirmed(MempoolTxid(1), 1, SCRIPT_HEAD_SIZE);
+    record.PutUnconfirmed(longer);
+    record.PutUnconfirmed(whole);
+    record.PublishMempool();
+    const UniValue rows = Mempool(record, 0, MAX_COUNT, 2)["rows"];
+    BOOST_REQUIRE_EQUAL(rows.size(), 2U);
+    BOOST_CHECK(rows[0]["truncated"].get_bool());
+    BOOST_CHECK_EQUAL(rows[0]["script_size"].get_int64(), int64_t(SCRIPT_HEAD_SIZE + 1000));
+    // OP_RETURN and OP_PUSHDATA2 with its two bytes of size come before the data.
+    BOOST_CHECK_EQUAL(rows[0]["data_size"].get_int64(), int64_t(SCRIPT_HEAD_SIZE + 1000 - 4));
+    BOOST_CHECK_EQUAL(rows[0]["script"].get_str(), HexStr(longer.outputs[0].script_prefix));
+    BOOST_CHECK_EQUAL(rows[0]["script"].get_str().size(), 2 * size_t(SCRIPT_HEAD_SIZE));
+    BOOST_CHECK_EQUAL(rows[0]["data"].get_str(), HexStr(std::string(SCRIPT_HEAD_SIZE - 4, 'a')));
+    BOOST_CHECK_EQUAL(rows[0]["flags"].write(), FlagsToUniv(longer.outputs[0].flags).write());
+    BOOST_CHECK(!rows[1]["truncated"].get_bool());
+    BOOST_CHECK_EQUAL(rows[1]["data"].get_str(), HexStr(std::string(SCRIPT_HEAD_SIZE - 4, 'a')));
+    BOOST_CHECK_EQUAL(rows[1]["script_size"].get_int64(), int64_t(SCRIPT_HEAD_SIZE));
+}
+
+BOOST_AUTO_TEST_CASE(mempool_transactions_not_split)
+{
+    // The outputs of a transaction are never split: an answer after a since above 0 ends before a transaction that
+    // would take it above count, and holds its first transaction whatever its number of outputs. (The answer to
+    // since 0 is the whole list: mempool_whole_list_from_zero.)
+    FakeRecord record;
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));        // 1: the client holds it
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(0), 3));     // 2
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(1), 1));     // 3
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(2), 2));     // 4
+    record.PublishMempool();
+    UniValue answer = Mempool(record, 1, 2);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>(3, MempoolTxid(0).GetHex()));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 2);
+    BOOST_CHECK(answer["more"].get_bool());
+    answer = Mempool(record, 2, 2);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>({MempoolTxid(1).GetHex()}));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 3);
+    BOOST_CHECK(answer["more"].get_bool());
+    answer = Mempool(record, 3, 2);
+    BOOST_CHECK(Txids(answer["rows"]) == std::vector<std::string>(2, MempoolTxid(2).GetHex()));
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 4);
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK_EQUAL(Mempool(record, 1, 4)["rows"].size(), 4U);
+    BOOST_CHECK_EQUAL(Mempool(record, 1, 6)["rows"].size(), 6U);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_byte_budget)
+{
+    // From verbosity 1 on, an answer after a since above 0 ends before a transaction whose outputs would take it above
+    // MAX_ANSWER_BYTES of scripts (each output's paying script and kept script, at verbosity 2 its data once more); its
+    // first transaction is returned whole whatever its size. At verbosity 0 only the paying scripts count. (The answer
+    // to since 0 is the whole list: mempool_whole_list_from_zero.)
+    FakeRecord record;
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));        // 1: the client holds it
+    // Three transactions of 100 outputs with full script heads: 100 * (25 + 4096) bytes each at verbosity 1, so two fit.
+    for (size_t i = 0; i < 3; ++i) record.PutUnconfirmed(Unconfirmed(MempoolTxid(i), 100, SCRIPT_HEAD_SIZE));
+    record.PublishMempool();
+    BOOST_CHECK_EQUAL(Mempool(record, 1, MAX_COUNT, 0)["rows"].size(), 300U);
+    UniValue answer = Mempool(record, 1, MAX_COUNT, 1);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 200U);
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 3);
+    BOOST_CHECK(answer["more"].get_bool());
+    // At verbosity 2 the data counts once more: 100 * (25 + 4096 + 4092) bytes each, so one fits.
+    answer = Mempool(record, 1, MAX_COUNT, 2);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 100U);
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 2);
+
+    // A first transaction above the budget is returned whole, and the answer ends after it.
+    record.SetMempool(false);
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));        // 1
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(0), 300, SCRIPT_HEAD_SIZE));
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(1), 1));
+    record.PublishMempool();
+    answer = Mempool(record, 1, MAX_COUNT, 2);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 300U);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK_GT(WriteChecked(answer).size(), 2 * MAX_ANSWER_BYTES);
+
+    // The edge of the budget: two transactions whose outputs come to exactly MAX_ANSWER_BYTES at verbosity 1 are taken
+    // together, and the answer ends before a third. Each output counts its paying script and its whole script, here
+    // MAX_ANSWER_BYTES / 256 bytes.
+    record.SetMempool(false);
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(3)));        // 1
+    const size_t outputs{128};
+    const size_t script_size = MAX_ANSWER_BYTES / (2 * outputs) - Unconfirmed(MempoolTxid(0)).tx.paid_by.size();
+    BOOST_REQUIRE(script_size <= SCRIPT_HEAD_SIZE); // kept whole
+    for (size_t i = 0; i < 3; ++i) record.PutUnconfirmed(Unconfirmed(MempoolTxid(i), outputs, script_size));
+    record.PublishMempool();
+    answer = Mempool(record, 1, MAX_COUNT, 1);
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 2 * outputs);
+    BOOST_CHECK_EQUAL(answer["next"].get_int64(), 3);
+    BOOST_CHECK(answer["more"].get_bool());
+}
+
+BOOST_AUTO_TEST_CASE(mempool_off)
+{
+    // While the list is not kept, error -1 with its constant message, before any argument is looked at; also when the
+    // node keeps no index at all, through the call's handler.
+    const std::string off{"The list of unconfirmed OP_RETURN outputs is off"};
+    FakeRecord record;
+    Thrown thrown = Catch([&] { Mempool(record, 0); });
+    BOOST_CHECK_EQUAL(thrown.code, RPC_MISC_ERROR);
+    BOOST_CHECK_EQUAL(thrown.message, off);
+    BOOST_CHECK_EQUAL(Catch([&] { MempoolAnswer(record, MempoolParams(UniValue("x"))); }).message, off);
+    record.SetMempool(true);
+    BOOST_CHECK_EQUAL(Catch([&] { Mempool(record, 0); }).code, 0);
+    record.SetMempool(false);
+    BOOST_CHECK_EQUAL(Catch([&] { Mempool(record, 0); }).message, off);
+
+    CRPCTable table;
+    RegisterOpReturnRPCCommands(table);
+    const util::Ref context;
+    JSONRPCRequest request(context);
+    request.strMethod = "getmempoolopreturns";
+    request.params = UniValue(UniValue::VARR);
+    BOOST_REQUIRE(!GetRecord());
+    thrown = Catch([&] { table.execute(request); });
+    BOOST_CHECK_EQUAL(thrown.code, RPC_MISC_ERROR);
+    BOOST_CHECK_EQUAL(thrown.message, off);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_whatever_the_index_state)
+{
+    // The list does not depend on the index: the call answers in every state of the index, also failed or off (the
+    // tab of ferrite-qt-fext can switch the index off and keep the list), and asks the index for nothing.
+    FakeRecord record;
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(MempoolTxid(0)));
+    record.PublishMempool();
+    const std::string expected = Mempool(record, 0).write();
+    for (const State state : {State::FAILED, State::OFF, State::OPENING, State::PAUSED_LOW_DISK, State::BACKFILLING,
+                              State::STOPPING, State::RUNNING}) {
+        record.SetState(state, state == State::FAILED ? FailReason::WRITE_FAILED : FailReason::NONE);
+        BOOST_CHECK_EQUAL(Mempool(record, 0).write(), expected);
+    }
+    BOOST_CHECK(record.Requests().empty());
+    BOOST_CHECK(record.ReadSnapshots().empty());
+}
+
+BOOST_AUTO_TEST_CASE(mempool_errors)
+{
+    // The arguments are checked in the order of their positions, each with its constant message, after the list's
+    // state; nothing a caller sent is repeated.
+    FakeRecord record;
+    record.SetMempool(true);
+    const auto error = [&](const UniValue& params) { return Catch([&] { MempoolAnswer(record, params); }); };
+    const std::string since_message{"since must be a whole number from 0 to 9007199254740991"};
+    Thrown thrown = error(MempoolParams(Number("-1"), Number("0"), Number("3")));
+    BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
+    BOOST_CHECK_EQUAL(thrown.message, since_message);
+    BOOST_CHECK_EQUAL(error(MempoolParams(Number("9007199254740992"))).message, since_message);
+    BOOST_CHECK_EQUAL(error(MempoolParams(Number("0"), Number("0"), Number("3"))).message, "count must be a whole number from 1 to 1000");
+    BOOST_CHECK_EQUAL(error(MempoolParams(Number("0"), Number("1"), Number("3"))).message, "verbosity must be 0, 1 or 2");
+    BOOST_CHECK_EQUAL(error(MempoolParams(Number("9007199254740991"), Number("1000"), Number("0"))).code, 0);
+    // Arguments not given take their defaults: no argument at all, and named arguments passed as null.
+    BOOST_CHECK_EQUAL(error(UniValue(UniValue::VARR)).code, 0);
+    BOOST_CHECK_EQUAL(error(MempoolParams(NullUniValue, NullUniValue, NullUniValue)).code, 0);
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) {
+        const UniValue value{std::string(sample.bytes.begin(), sample.bytes.end())};
+        for (const UniValue& params : {MempoolParams(value), MempoolParams(NullUniValue, value), MempoolParams(NullUniValue, NullUniValue, value)}) {
+            thrown = error(params);
+            BOOST_CHECK_EQUAL(thrown.code, RPC_INVALID_PARAMETER);
+            BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mempool_answers_are_ascii)
+{
+    // Whatever bytes a stranger writes into an output, the answer is printable ASCII at every verbosity, and the data
+    // and script come back as the hex of those bytes; also for a script that is not push-only and one a push cuts.
+    FakeRecord record;
+    record.SetMempool(true);
+    std::vector<std::vector<unsigned char>> scripts;
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) scripts.push_back(opreturn::test::OneDataPush(sample.bytes));
+    scripts.push_back({OP_RETURN, OP_DUP, 0xff, 0x00, 0x1b});
+    scripts.push_back({OP_RETURN, 0x4c, 0x10, 0xe2, 0x80, 0xae});
+    for (size_t i = 0; i < scripts.size(); ++i) {
+        MempoolEntry entry = Unconfirmed(MempoolTxid(i));
+        const ParsedScript parsed = ParseOpReturn(scripts[i], PARSE_FACTS);
+        entry.outputs[0].flags = parsed.flags;
+        entry.outputs[0].script_size = uint32_t(scripts[i].size());
+        entry.outputs[0].data_size = uint32_t(parsed.data_size);
+        entry.outputs[0].script_prefix = scripts[i];
+        record.PutUnconfirmed(entry);
+    }
+    record.PublishMempool();
+    for (int verbosity = 0; verbosity <= MAX_VERBOSITY; ++verbosity) {
+        const UniValue answer = Mempool(record, 0, MAX_COUNT, verbosity);
+        const std::string text = WriteChecked(answer);
+        BOOST_CHECK(text.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+        BOOST_REQUIRE_EQUAL(answer["rows"].size(), scripts.size());
+        for (size_t i = 0; verbosity >= 1 && i < scripts.size(); ++i) {
+            BOOST_CHECK_EQUAL(answer["rows"][i]["data"].get_str(), HexStr(ParseOpReturn(scripts[i]).data));
+            if (verbosity == 2) BOOST_CHECK_EQUAL(answer["rows"][i]["script"].get_str(), HexStr(scripts[i]));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
