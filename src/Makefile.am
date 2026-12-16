@@ -232,6 +232,7 @@ BITCOIN_CORE_H = \
   node/utxo_snapshot.h \
   noui.h \
   opreturn/coverage.h \
+  opreturn/filter.h \
   opreturn/cursor.h \
   opreturn/format.h \
   opreturn/log.h \
@@ -389,6 +390,7 @@ libbitcoin_server_a_SOURCES = \
   node/ui_interface.cpp \
   noui.cpp \
   opreturn/coverage.cpp \
+  opreturn/filter.cpp \
   opreturn/cursor.cpp \
   opreturn/format.cpp \
   opreturn/log.cpp \

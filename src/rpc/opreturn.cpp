@@ -12,8 +12,10 @@
 #include <interfaces/opreturn.h>
 #include <key_io.h>
 #include <merkleblock.h>
+#include <node/context.h>
 #include <opreturn/coverage.h>
 #include <opreturn/cursor.h>
+#include <opreturn/filter.h>
 #include <opreturn/format.h>
 #include <opreturn/names.h>
 #include <opreturn/registry.h>
@@ -29,6 +31,7 @@
 #include <tinyformat.h>
 #include <txmempool.h>
 #include <univalue.h>
+#include <util/ref.h>
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <validation.h>
@@ -38,6 +41,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <limits>
@@ -101,6 +105,21 @@ const char* FailReasonName(FailReason reason)
     case FailReason::INTERNAL: return "internal";
     }
     return "internal";
+}
+
+//! The names of the row flags in answers, filters and texts, in the order of their bits. A bit this program does not
+//! know has no name.
+const std::array<std::pair<uint16_t, const char*>, 7> FLAG_NAMES{{
+    {ROW_PUSH_ONLY, "push_only"}, {ROW_PARSE_ERROR, "parse_error"}, {ROW_EMPTY, "empty"}, {ROW_UTF8, "utf8"},
+    {ROW_MULTI_PUSH, "multi_push"}, {ROW_NUMBER_PUSH, "number_push"}, {ROW_OVER_83, "over_83"},
+}};
+
+//! The flag names, as a list for a text: "push_only, parse_error, ...".
+std::string FlagNamesList()
+{
+    std::string list;
+    for (const auto& flag : FLAG_NAMES) list += (list.empty() ? "" : ", ") + std::string{flag.second};
+    return list;
 }
 
 /**
@@ -354,6 +373,43 @@ const FailureText& Describe(Failure failure)
         static const FailureText text{RPC_MISC_ERROR, "The list of unconfirmed OP_RETURN outputs is off"};
         return text;
     }
+    case Failure::MAXSCAN: {
+        static const FailureText text{RPC_INVALID_PARAMETER,
+                                      strprintf("maxscan must be a whole number from 1 to %d", MAX_MAXSCAN)};
+        return text;
+    }
+    case Failure::FILTER: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "filter must be an object with at least one key"};
+        return text;
+    }
+    case Failure::FILTER_KEY: {
+        static const FailureText text{RPC_INVALID_PARAMETER, "filter has an unknown or repeated key"};
+        return text;
+    }
+    case Failure::FILTER_BYTES: {
+        static const FailureText text{RPC_INVALID_PARAMETER, strprintf("contains and prefix must be hex strings of 1 to "
+            "%d bytes, and text a string of 1 to %d bytes", MAX_NEEDLE_SIZE, MAX_NEEDLE_SIZE)};
+        return text;
+    }
+    case Failure::FILTER_SIZES: {
+        static const FailureText text{RPC_INVALID_PARAMETER, strprintf("min_data_size and max_data_size must be whole "
+            "numbers from 0 to %d, and min_data_size must not be above max_data_size", MAX_DATA_SIZE_ARG)};
+        return text;
+    }
+    case Failure::FILTER_FLAGS: {
+        static const FailureText text{RPC_INVALID_PARAMETER,
+                                      "flags and not_flags must be non-empty arrays holding only: " + FlagNamesList()};
+        return text;
+    }
+    case Failure::PAID_BY: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY, "paid_by is not a valid address or hex script"};
+        return text;
+    }
+    case Failure::PAID_BY_MWEB: {
+        static const FailureText text{RPC_INVALID_ADDRESS_OR_KEY,
+                                      "paid_by is an MWEB address, which no transparent input spends"};
+        return text;
+    }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -393,6 +449,91 @@ uint64_t ParseSince(const UniValue& value)
     int64_t since;
     if (!ReadWholeNumber(value, 0, MAX_SINCE, since)) Throw(Failure::SINCE);
     return uint64_t(since);
+}
+
+int ParseMaxScan(const UniValue& value)
+{
+    if (value.isNull()) return DEFAULT_MAXSCAN;
+    int64_t maxscan;
+    if (!ReadWholeNumber(value, 1, MAX_MAXSCAN, maxscan)) Throw(Failure::MAXSCAN);
+    return int(maxscan);
+}
+
+namespace {
+
+//! The keys of a filter, in the order of the help, in which their values are checked.
+const std::array<const char*, 8> FILTER_KEYS{{"contains", "prefix", "text", "paid_by", "min_data_size", "max_data_size",
+                                              "flags", "not_flags"}};
+
+//! `contains` and `prefix` (`hex`): 1 to MAX_NEEDLE_SIZE bytes in hex; `text`: a string of 1 to MAX_NEEDLE_SIZE bytes,
+//! searched for as its UTF-8 bytes.
+std::vector<unsigned char> ParseNeedle(const UniValue& value, bool hex)
+{
+    if (!value.isStr()) Throw(Failure::FILTER_BYTES);
+    const std::string& text = value.get_str();
+    if (hex) {
+        if (!IsHex(text) || text.size() > 2 * MAX_NEEDLE_SIZE) Throw(Failure::FILTER_BYTES);
+        return ParseHex(text);
+    }
+    if (text.empty() || text.size() > MAX_NEEDLE_SIZE) Throw(Failure::FILTER_BYTES);
+    return {text.begin(), text.end()};
+}
+
+//! `min_data_size` or `max_data_size`: 0 to MAX_DATA_SIZE_ARG.
+uint32_t ParseDataSize(const UniValue& value)
+{
+    int64_t size;
+    if (!ReadWholeNumber(value, 0, MAX_DATA_SIZE_ARG, size)) Throw(Failure::FILTER_SIZES);
+    return uint32_t(size);
+}
+
+//! `flags` or `not_flags`: an array of one or more flag names, each any number of times. An empty array is refused:
+//! it tests nothing, and alone it would make the search a listopreturns that holds a slot of the slow calls.
+uint16_t ParseFlagNames(const UniValue& value)
+{
+    if (!value.isArray() || value.empty()) Throw(Failure::FILTER_FLAGS);
+    uint16_t flags{0};
+    for (const UniValue& name : value.getValues()) {
+        const auto flag = std::find_if(FLAG_NAMES.begin(), FLAG_NAMES.end(), [&](const std::pair<uint16_t, const char*>& known) {
+            return name.isStr() && name.get_str() == known.second;
+        });
+        if (flag == FLAG_NAMES.end()) Throw(Failure::FILTER_FLAGS);
+        flags |= flag->first;
+    }
+    return flags;
+}
+
+} // namespace
+
+OutputFilter ParseFilter(const UniValue& value)
+{
+    if (!value.isObject() || value.empty()) Throw(Failure::FILTER);
+    // The keys first, whatever their values. A key given twice is refused: a client could not know which value counts.
+    uint32_t given{0};
+    for (const std::string& key : value.getKeys()) {
+        const auto known = std::find(FILTER_KEYS.begin(), FILTER_KEYS.end(), key);
+        const uint32_t bit = uint32_t{1} << (known - FILTER_KEYS.begin());
+        if (known == FILTER_KEYS.end() || (given & bit)) Throw(Failure::FILTER_KEY);
+        given |= bit;
+    }
+    OutputFilter filter;
+    if (value.exists("contains")) filter.contains.emplace_back(ParseNeedle(value["contains"], /* hex */ true));
+    if (value.exists("prefix")) filter.prefix = ParseNeedle(value["prefix"], /* hex */ true);
+    if (value.exists("text")) filter.contains.emplace_back(ParseNeedle(value["text"], /* hex */ false));
+    if (value.exists("paid_by")) {
+        const UniValue& payer = value["paid_by"];
+        CScript script;
+        const PayerText read = payer.isStr() ? ParsePayer(payer.get_str(), script) : PayerText::INVALID;
+        if (read == PayerText::MWEB) Throw(Failure::PAID_BY_MWEB);
+        if (read != PayerText::SCRIPT) Throw(Failure::PAID_BY);
+        filter.paid_by = std::move(script);
+    }
+    if (value.exists("min_data_size")) filter.min_data_size = ParseDataSize(value["min_data_size"]);
+    if (value.exists("max_data_size")) filter.max_data_size = ParseDataSize(value["max_data_size"]);
+    if (filter.min_data_size > filter.max_data_size) Throw(Failure::FILTER_SIZES);
+    if (value.exists("flags")) filter.flags = ParseFlagNames(value["flags"]);
+    if (value.exists("not_flags")) filter.not_flags = ParseFlagNames(value["not_flags"]);
+    return filter;
 }
 
 HeightBounds ParseHeights(const UniValue& from, const UniValue& to)
@@ -548,13 +689,8 @@ CursorArg ParseCursor(const UniValue& value, bool desc)
 
 UniValue FlagsToUniv(uint16_t flags)
 {
-    // In the order of the bits; a bit this program does not know is not named.
-    static const std::array<std::pair<uint16_t, const char*>, 7> NAMES{{
-        {ROW_PUSH_ONLY, "push_only"}, {ROW_PARSE_ERROR, "parse_error"}, {ROW_EMPTY, "empty"}, {ROW_UTF8, "utf8"},
-        {ROW_MULTI_PUSH, "multi_push"}, {ROW_NUMBER_PUSH, "number_push"}, {ROW_OVER_83, "over_83"},
-    }};
     UniValue names(UniValue::VARR);
-    for (const auto& name : NAMES) {
+    for (const auto& name : FLAG_NAMES) {
         if (flags & name.first) names.push_back(name.second);
     }
     return names;
@@ -811,17 +947,34 @@ struct Page {
     bool more{false};         //!< it ended at `count`, at the byte budget or at MAX_ANSWER_GAPS gaps
     Optional<int32_t> waiting; //!< asc: it ended before this height, which is not read yet or has a coin to look up
     bool read_failed{false};  //!< a read of the index failed, or found nothing where the snapshot shows a row
+    size_t scanned{0};        //!< a search: the outputs it is done with, matching or not (all up to `position`)
+    size_t partial{0};        //!< a search: those of them that it could not test whole (Match::UNKNOWN)
+};
+
+/**
+ * What a search (searchopreturns) adds to a page: its filter and its limits. A page then ends also after `maxscan`
+ * outputs examined, or once it has searched for `time_left`, which it lowers by the time it took: what the builds of
+ * an answer may still spend together.
+ */
+struct Search {
+    const OutputFilter& filter;
+    const size_t maxscan;
+    std::chrono::steady_clock::duration time_left;
+    const SearchClock& now;
+    const std::function<void()>& interruption_point;
 };
 
 /**
  * Reads one page: walks the heights from its start towards its bound through the snapshot, passes gaps, and reads
  * the covered stretches in ranges of at most READ_RANGE_ROWS rows. Takes no lock; every read uses the one snapshot.
+ * With a search, it examines each row with the search's filter and keeps only the rows that match.
  */
 class PageReader
 {
 public:
-    PageReader(interfaces::OpReturnRecord& record, VisibilityRef snapshot, const ListArgs& args, RowKey start, int32_t lo, int32_t hi)
-        : m_record(record), m_snapshot(std::move(snapshot)), m_args(args), m_lo(lo), m_hi(hi)
+    PageReader(interfaces::OpReturnRecord& record, VisibilityRef snapshot, const ListArgs& args, RowKey start, int32_t lo,
+               int32_t hi, Search* search = nullptr)
+        : m_record(record), m_snapshot(std::move(snapshot)), m_args(args), m_lo(lo), m_hi(hi), m_search(search)
     {
         m_page.position = start;
         m_page.first = FirstHeight(start, args.desc);
@@ -829,6 +982,7 @@ public:
 
     Page Read()
     {
+        if (m_search) m_search_start = m_search->now();
         int64_t height = m_page.first;
         while (InBounds(height)) {
             const StretchAt stretch = FindStretch(*m_snapshot, int32_t(height), m_args.desc, m_args.desc ? m_lo : m_hi);
@@ -837,6 +991,8 @@ public:
             if (!go_on) break;
             height = m_args.desc ? int64_t{stretch.end} - 1 : int64_t{stretch.end} + 1;
         }
+        // The time this build searched is gone for a build after it too.
+        if (m_search) m_search->time_left -= std::min(m_search->time_left, m_search->now() - m_search_start);
         return std::move(m_page);
     }
 
@@ -879,9 +1035,11 @@ private:
             request.from = m_page.position;
             request.older = m_args.desc;
             request.heights = {std::min(from, to), std::max(from, to)};
-            request.max_rows = std::min<size_t>(READ_RANGE_ROWS, size_t(m_args.count) - m_page.rows.size());
-            // At verbosity 0 the page shows no script of an output: none is read.
-            request.max_script = m_args.verbosity == 0 ? 0 : SCRIPT_HEAD_SIZE;
+            request.max_rows = m_search ? std::min(READ_RANGE_ROWS, m_search->maxscan - m_page.scanned) :
+                                          std::min<size_t>(READ_RANGE_ROWS, size_t(m_args.count) - m_page.rows.size());
+            // At verbosity 0 the page shows no script of an output: none is read. A search reads the heads only to
+            // test the data; the scripts of the rows it returns are read whole when it takes them.
+            request.max_script = (m_search ? m_search->filter.SearchesData() : m_args.verbosity > 0) ? SCRIPT_HEAD_SIZE : 0;
             request.max_bytes = std::numeric_limits<size_t>::max();
             request.visibility = m_snapshot;
             RowBatch batch = m_record.readRows(request);
@@ -914,6 +1072,15 @@ private:
             }
             return false;
         }
+        if (m_search) {
+            const Match match = Examine(m_search->filter, row, [&](std::vector<unsigned char>& piece) { return ReadPiece(row, piece); });
+            if (match == Match::FAILED) return Fail();
+            if (match != Match::YES) {
+                if (match == Match::UNKNOWN) ++m_page.partial;
+                Done(row.key);
+                return SearchGoesOn();
+            }
+        }
         // The bytes the row adds are known from the row itself, before its script is read. From verbosity 1 on the
         // whole script counts, not only its data: it is read and held to find the data, and a script of pushes of no
         // bytes holds no data at all. Verbosity 2 adds the data once more, as it writes both.
@@ -927,14 +1094,41 @@ private:
         if (m_args.verbosity >= 1 && !ReadWholeScript(row, taken.script)) return Fail();
         taken.view = std::move(row);
         m_bytes += bytes;
-        Deal(taken.view.key.height);
-        m_page.position = taken.view.key;
+        Done(taken.view.key);
         m_page.rows.push_back(std::move(taken));
         if (m_page.rows.size() >= size_t(m_args.count)) {
             m_page.more = true;
             return false;
         }
+        return !m_search || SearchGoesOn();
+    }
+
+    //! Notes that the page is done with the row at `key`: it returns the row, or a search examined it and does not.
+    void Done(const RowKey& key)
+    {
+        Deal(key.height);
+        m_page.position = key;
+        if (m_search) ++m_page.scanned;
+    }
+
+    //! Whether a search goes on after an output it examined: not once it has examined `maxscan` outputs or spent its
+    //! time. Every INTERRUPTION_INTERVAL outputs it calls the node's interruption point, which throws at a shutdown.
+    bool SearchGoesOn()
+    {
+        if (m_page.scanned % INTERRUPTION_INTERVAL == 0) m_search->interruption_point();
+        if (m_page.scanned >= m_search->maxscan || m_search->now() - m_search_start >= m_search->time_left) {
+            m_page.more = true;
+            return false;
+        }
         return true;
+    }
+
+    //! The first piece of a row's script, which a search examines: its first SEARCHED_SCRIPT_BYTES bytes, or the whole
+    //! of a shorter script.
+    bool ReadPiece(const RowView& row, std::vector<unsigned char>& piece)
+    {
+        const size_t size = std::min<size_t>(row.script_size, SEARCHED_SCRIPT_BYTES);
+        return m_record.readScript(row.key, 0, size, piece, m_snapshot) == ReadResult::FOUND && piece.size() == size;
     }
 
     //! A row's whole script: its head, or for a longer script its pieces.
@@ -960,6 +1154,8 @@ private:
     const ListArgs& m_args;
     const int32_t m_lo; //!< the lowest height of the page's bounds
     const int32_t m_hi; //!< the highest; below m_lo when the bounds are empty
+    Search* const m_search; //!< null for a page that is no search
+    std::chrono::steady_clock::time_point m_search_start; //!< when the search of this page began
     Page m_page;
     size_t m_bytes{0};
 };
@@ -988,8 +1184,15 @@ PagePlan PlanPage(const ListArgs& args, const Visibility& v, const CursorCheck& 
     return plan;
 }
 
+//! Adds the counts of a search to its answer: `scanned` and `partial`.
+void PushSearchCounts(UniValue& answer, const Page& page)
+{
+    answer.pushKV("scanned", uint64_t{page.scanned});
+    answer.pushKV("partial", uint64_t{page.partial});
+}
+
 //! The answer for a cursor whose block the node has not connected yet: an empty page that says so, and the cursor.
-UniValue BehindAnswer(const Visibility& v, const CursorCheck& check)
+UniValue BehindAnswer(const Visibility& v, const CursorCheck& check, bool search)
 {
     UniValue answer(UniValue::VOBJ);
     if (v.live_tip >= 0) answer.pushKV("tip", BlockToUniv(v.live_tip, v.live_tip_hash));
@@ -999,6 +1202,7 @@ UniValue BehindAnswer(const Visibility& v, const CursorCheck& check)
     waiting.pushKV("reason", "node_behind");
     waiting.pushKV("height", int64_t{check.node_height} + 1);
     answer.pushKV("waiting", waiting);
+    if (search) PushSearchCounts(answer, Page{});
     answer.pushKV("more", false);
     if (check.passed) answer.pushKV("next", EncodeCursor(*check.passed));
     return answer;
@@ -1053,7 +1257,7 @@ Optional<int32_t> WaitingHeight(const ListArgs& args, const Page& page, const Vi
 //! The answer of a page. Each row's script is let go of once the row is written, so that the bytes and their hex
 //! are not all held twice.
 UniValue PageToUniv(const Visibility& v, const ListArgs& args, Page& page, const std::vector<uint256>& block_hashes,
-                    const Optional<Cursor>& next, const Optional<int32_t>& waiting)
+                    const Optional<Cursor>& next, const Optional<int32_t>& waiting, bool search)
 {
     UniValue answer(UniValue::VOBJ);
     if (v.live_tip >= 0) answer.pushKV("tip", BlockToUniv(v.live_tip, v.live_tip_hash));
@@ -1076,20 +1280,22 @@ UniValue PageToUniv(const Visibility& v, const ListArgs& args, Page& page, const
         entry.pushKV("height", *waiting);
         answer.pushKV("waiting", entry);
     }
+    if (search) PushSearchCounts(answer, page);
     answer.pushKV("more", page.more);
     if (next) answer.pushKV("next", EncodeCursor(*next));
     return answer;
 }
 
 /**
- * The steps of listopreturns under the one-chain rule (AnswerFromOneChain): the cursor is checked against the active
- * chain in the first hold of cs_main, the page is read between the holds, and the hashes of the rows' blocks and of
- * `next` are taken in the second hold.
+ * The steps of listopreturns, and with a search those of searchopreturns, under the one-chain rule
+ * (AnswerFromOneChain): the cursor is checked against the active chain in the first hold of cs_main, the page is read
+ * between the holds, and the hashes of the rows' blocks and of `next` are taken in the second hold.
  */
 class ListSteps final : public OneChainSteps
 {
     interfaces::OpReturnRecord& m_record;
     const ListArgs& m_args;
+    Search* const m_search;
     // What one build found. Start forgets it.
     CursorCheck m_check;
     Page m_page;
@@ -1098,7 +1304,8 @@ class ListSteps final : public OneChainSteps
     Optional<int32_t> m_waiting;
 
 public:
-    ListSteps(interfaces::OpReturnRecord& record, const ListArgs& args) : m_record{record}, m_args{args} {}
+    ListSteps(interfaces::OpReturnRecord& record, const ListArgs& args, Search* search = nullptr)
+        : m_record{record}, m_args{args}, m_search{search} {}
 
     bool Start(const CChain& chain, const Visibility& v) override EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
@@ -1114,7 +1321,7 @@ public:
     bool Read(const VisibilityRef& v) override
     {
         const PagePlan plan = PlanPage(m_args, *v, m_check);
-        m_page = PageReader(m_record, v, m_args, plan.start, plan.lo, plan.hi).Read();
+        m_page = PageReader(m_record, v, m_args, plan.start, plan.lo, plan.hi, m_search).Read();
         return !m_page.read_failed;
     }
 
@@ -1139,8 +1346,8 @@ public:
 
     UniValue Answer(const Visibility& v) override
     {
-        if (m_check.behind) return BehindAnswer(v, m_check);
-        return PageToUniv(v, m_args, m_page, m_block_hashes, m_next, m_waiting);
+        if (m_check.behind) return BehindAnswer(v, m_check, m_search != nullptr);
+        return PageToUniv(v, m_args, m_page, m_block_hashes, m_next, m_waiting, m_search != nullptr);
     }
 };
 
@@ -1266,6 +1473,64 @@ std::vector<RPCResult> RowResults(const std::string& pending)
     return results;
 }
 
+//! The text of `next` in the help of the calls that page through rows.
+const std::string NEXT_HELP{"The cursor for the next call. Order \"asc\": given whenever a position can be named, also when "
+    "\"more\" is false, so that a later call returns what came after; when it is omitted, repeat the call unchanged. "
+    "Order \"desc\": given when \"more\" is true, and together with \"waiting\""};
+
+/**
+ * The answer of a page in the help of listopreturns and searchopreturns: `rows` described as `rows`, `counts` (the
+ * search's) after "waiting", `more` described as `more`, and `next` as NEXT_HELP followed by `next_more`.
+ */
+RPCResult PageResult(const std::string& rows, const std::vector<RPCResult>& counts, const std::string& more,
+                     const std::string& next_more)
+{
+    const std::string noun{RECORD_NOUN};
+    const std::vector<RPCResult> block{
+        {RPCResult::Type::NUM, "height", "The block height"},
+        {RPCResult::Type::STR_HEX, "hash", "The block hash"},
+    };
+    std::vector<RPCResult> fields{
+        {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Outputs "
+            "of later blocks are not in this answer. Omitted while it holds no block", noun), block},
+        {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer covers; omitted when "
+            "it covers none",
+            {
+                {RPCResult::Type::NUM, "from", "The lowest height"},
+                {RPCResult::Type::NUM, "to", "The highest height"},
+            }},
+        {RPCResult::Type::ARR, "rows", rows,
+            {
+                {RPCResult::Type::OBJ, "", "", RowResults("not looked up yet; never in an answer of order \"asc\"")},
+            }},
+        {RPCResult::Type::ARR, "gaps", strprintf("Height ranges inside \"range\" whose OP_RETURN outputs are not in "
+            "%s; empty when nothing is missing. With order \"asc\" a range is never \"pending\": the answer stops "
+            "before it (see \"waiting\"). A range reported here is passed for good, although %s may cover it later "
+            "(see \"reason\")", noun, noun),
+            {
+                {RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::NUM, "from", "The first height of the range"},
+                        {RPCResult::Type::NUM, "to", "The last height of the range"},
+                        {RPCResult::Type::STR, "reason", GapReasonsHelp()},
+                    }},
+            }},
+        {RPCResult::Type::OBJ, "waiting", /* optional */ true, "The answer stops here although the height range is "
+            "not finished; \"more\" is false. Call again later with \"next\", or unchanged when there is no \"next\"",
+            {
+                {RPCResult::Type::STR, "reason", strprintf("\"pending\" (order \"asc\" only): %s has not read the block "
+                    "at \"height\" yet, either an older block or one the node has just connected, or has not yet looked "
+                    "up the coins its transactions spend. \"node_behind\": this node has not connected the cursor's "
+                    "block yet (it is starting, syncing or reindexing); its best block is at \"height\" minus 1", noun)},
+                {RPCResult::Type::NUM, "height", "The first height that is not available yet"},
+            }},
+    };
+    Append(fields, counts);
+    fields.push_back({RPCResult::Type::BOOL, "more", more});
+    fields.push_back({RPCResult::Type::STR_HEX, "next", /* optional */ true, NEXT_HELP + next_more});
+    return RPCResult{RPCResult::Type::OBJ, "", "", fields};
+}
+
 std::string ListDescription()
 {
     const std::string noun{RECORD_NOUN};
@@ -1288,10 +1553,6 @@ std::string ListDescription()
 RPCHelpMan listopreturns()
 {
     const std::string noun{RECORD_NOUN};
-    const std::vector<RPCResult> block{
-        {RPCResult::Type::NUM, "height", "The block height"},
-        {RPCResult::Type::STR_HEX, "hash", "The block hash"},
-    };
     return RPCHelpMan{"listopreturns",
         ListDescription(),
         {
@@ -1308,48 +1569,8 @@ RPCHelpMan listopreturns()
             {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
                 "output script, 1 to add the data in hex, 2 to also add the whole output script in hex"},
         },
-        RPCResult{RPCResult::Type::OBJ, "", "",
-            {
-                {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Outputs "
-                    "of later blocks are not in this answer. Omitted while it holds no block", noun), block},
-                {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer covers; omitted when "
-                    "it covers none",
-                    {
-                        {RPCResult::Type::NUM, "from", "The lowest height"},
-                        {RPCResult::Type::NUM, "to", "The highest height"},
-                    }},
-                {RPCResult::Type::ARR, "rows", "The OP_RETURN outputs, in the order asked for",
-                    {
-                        {RPCResult::Type::OBJ, "", "", RowResults("not looked up yet; never in an answer of order \"asc\"")},
-                    }},
-                {RPCResult::Type::ARR, "gaps", strprintf("Height ranges inside \"range\" whose OP_RETURN outputs are not in "
-                    "%s; empty when nothing is missing. With order \"asc\" a range is never \"pending\": the answer stops "
-                    "before it (see \"waiting\"). A range reported here is passed for good, although %s may cover it later "
-                    "(see \"reason\")", noun, noun),
-                    {
-                        {RPCResult::Type::OBJ, "", "",
-                            {
-                                {RPCResult::Type::NUM, "from", "The first height of the range"},
-                                {RPCResult::Type::NUM, "to", "The last height of the range"},
-                                {RPCResult::Type::STR, "reason", GapReasonsHelp()},
-                            }},
-                    }},
-                {RPCResult::Type::OBJ, "waiting", /* optional */ true, "The answer stops here although the height range is "
-                    "not finished; \"more\" is false. Call again later with \"next\", or unchanged when there is no \"next\"",
-                    {
-                        {RPCResult::Type::STR, "reason", strprintf("\"pending\" (order \"asc\" only): %s has not read the block "
-                            "at \"height\" yet, either an older block or one the node has just connected, or has not yet looked "
-                            "up the coins its transactions spend. \"node_behind\": this node has not connected the cursor's "
-                            "block yet (it is starting, syncing or reindexing); its best block is at \"height\" minus 1", noun)},
-                        {RPCResult::Type::NUM, "height", "The first height that is not available yet"},
-                    }},
-                {RPCResult::Type::BOOL, "more", strprintf("true when the call stopped at count, at the answer size or at %d "
-                    "gaps; call again at once with \"next\"", MAX_ANSWER_GAPS)},
-                {RPCResult::Type::STR_HEX, "next", /* optional */ true, "The cursor for the next call. Order \"asc\": given "
-                    "whenever a position can be named, also when \"more\" is false, so that a later call returns what came "
-                    "after; when it is omitted, repeat the call unchanged. Order \"desc\": given when \"more\" is true, and "
-                    "together with \"waiting\""},
-            }},
+        PageResult("The OP_RETURN outputs, in the order asked for", {}, strprintf("true when the call stopped at count, at "
+            "the answer size or at %d gaps; call again at once with \"next\"", MAX_ANSWER_GAPS), ""),
         RPCExamples{
             "\nThe 20 newest outputs\n" +
             HelpExampleCli("listopreturns", "desc \"\" 20") +
@@ -1366,6 +1587,126 @@ RPCHelpMan listopreturns()
             const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
             if (!record) Throw(Failure::OFF);
             return ListAnswer(*record, request.params);
+        },
+    };
+}
+
+//! The arguments of searchopreturns: a filter, those of listopreturns, and `maxscan`.
+struct SearchArgs {
+    OutputFilter filter;
+    ListArgs list;
+    int maxscan{DEFAULT_MAXSCAN};
+};
+
+//! Checks the arguments in the order of their positions, so that a request with several wrong ones gets the error
+//! of the first.
+SearchArgs ParseSearchArgs(const UniValue& params)
+{
+    SearchArgs args;
+    args.filter = ParseFilter(params[0]);
+    args.list.desc = ParseOrder(params[1]);
+    args.list.cursor = ParseCursor(params[2], args.list.desc);
+    args.list.count = ParseCount(params[3]);
+    args.list.heights = ParseHeights(params[4], params[5]);
+    args.list.verbosity = ParseVerbosity(params[6]);
+    args.maxscan = ParseMaxScan(params[7]);
+    return args;
+}
+
+std::string SearchDescription()
+{
+    const std::string noun{RECORD_NOUN};
+    const int64_t search_seconds{count_seconds(std::chrono::duration_cast<std::chrono::seconds>(SEARCH_BUDGET))};
+    const int64_t wait_seconds{count_seconds(std::chrono::duration_cast<std::chrono::seconds>(WAIT_BUDGET))};
+    return EXPERIMENTAL +
+        strprintf("\nSearches %s for outputs that match a filter, a page at a time.\n", noun) +
+        "The search compares bytes exactly: it does not fold case and knows nothing about characters.\n" +
+        strprintf("A call examines at most maxscan outputs and searches for at most %d seconds, after waiting at most %d "
+                  "seconds for\n%s; \"more\" and \"next\" say how to go on.\n", search_seconds, wait_seconds, noun) +
+        strprintf("At most %d slow calls run at a time: searches, and gettxopreturns calls that wait for the mempool.\n",
+                  MAX_SLOW_CALLS) +
+        "Order, cursor, heights, \"waiting\" and error -5 work as in listopreturns: with order \"asc\", the same filter and\n"
+        "the \"next\" of the answer before, a follower gets every matching output once, and none of them changes later.\n"
+        "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
+}
+
+RPCHelpMan searchopreturns()
+{
+    const std::string noun{RECORD_NOUN};
+    const std::vector<RPCArg> flag{
+        {"flag", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "A flag name as listopreturns returns it"},
+    };
+    return RPCHelpMan{"searchopreturns",
+        SearchDescription(),
+        {
+            {"filter", RPCArg::Type::OBJ, RPCArg::Optional::NO, "What to look for. At least one key is needed; an output "
+                "must match all keys given.",
+                {
+                    {"contains", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, strprintf("The data contains these bytes "
+                        "(1 to %d bytes)", MAX_NEEDLE_SIZE)},
+                    {"prefix", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, strprintf("The data starts with these bytes "
+                        "(1 to %d bytes)", MAX_NEEDLE_SIZE)},
+                    {"text", RPCArg::Type::STR, RPCArg::Optional::OMITTED, strprintf("The data contains the UTF-8 bytes of "
+                        "this text (1 to %d bytes), compared exactly", MAX_NEEDLE_SIZE)},
+                    {"paid_by", RPCArg::Type::STR, RPCArg::Optional::OMITTED, strprintf("The first input of the transaction "
+                        "spends a coin of this address, or of this script in hex (1 to %d bytes). Not an MWEB address. "
+                        "An output whose payer is \"pending\", \"unavailable\", \"coinbase\" or \"hogex\" never matches",
+                        MAX_SCRIPT_SIZE)},
+                    {"min_data_size", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, strprintf("The data has at least this "
+                        "many bytes (0 to %d)", MAX_DATA_SIZE_ARG)},
+                    {"max_data_size", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, strprintf("The data has at most this "
+                        "many bytes (0 to %d)", MAX_DATA_SIZE_ARG)},
+                    {"flags", RPCArg::Type::ARR, RPCArg::Optional::OMITTED,
+                        "The output has all of these flags (one or more)", flag},
+                    {"not_flags", RPCArg::Type::ARR, RPCArg::Optional::OMITTED,
+                        "The output has none of these flags (one or more)", flag},
+                },
+                "filter"},
+            {"order", RPCArg::Type::STR, RPCArg::Optional::NO, "\"asc\" for oldest first, \"desc\" for newest first."},
+            {"cursor", RPCArg::Type::STR, /* default */ "\"\"", "The \"next\" of an earlier call with the same order and "
+                "filter, to continue after it; or the hash of a block, as in listopreturns."},
+            {"count", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_COUNT), strprintf("The largest number of "
+                "matching outputs to return, from 1 to %d. ", MAX_COUNT) + BudgetHelp()},
+            {"from_height", RPCArg::Type::NUM, /* default */ "0", "The lowest block height to search, from 0 to 2147483647."},
+            {"to_height", RPCArg::Type::NUM, /* default */ strprintf("the tip of %s", noun), "The highest block height to "
+                "search, from 0 to 2147483647 and not below from_height; a height above the tip counts as the tip."},
+            {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), "0 for neither data nor "
+                "output script, 1 to add the data in hex, 2 to also add the whole output script in hex"},
+            {"maxscan", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_MAXSCAN), strprintf("The largest number "
+                "of outputs to examine in this call, from 1 to %d.", MAX_MAXSCAN)},
+        },
+        PageResult("The matching OP_RETURN outputs, in the order asked for",
+            {
+                {RPCResult::Type::NUM, "scanned", "The number of outputs this call examined"},
+                {RPCResult::Type::NUM, "partial", strprintf("The number of examined outputs that are not returned although "
+                    "they might match: only the data in the first %d bytes of a script is searched, and their data goes "
+                    "on after them", SEARCHED_SCRIPT_BYTES)},
+            },
+            strprintf("true when the call stopped at count, at maxscan, at the answer size, at %d gaps or at its time "
+                "limit; call again at once with \"next\"", MAX_ANSWER_GAPS),
+            ". It names the last output examined, matching or not, so a call that found no match moves it on too: "
+            "whenever \"more\" is true, \"next\" is past the cursor given. An answer that does not move past its cursor "
+            "has \"more\" false: the search has reached the end of its heights, or \"waiting\" says what it waits for"),
+        RPCExamples{
+            "\nThe newest outputs whose data contains the text \"hello\"\n" +
+            HelpExampleCli("searchopreturns", "'{\"text\":\"hello\"}' desc") +
+            "\nOutputs paid by an address, oldest first\n" +
+            HelpExampleCli("searchopreturns", "'{\"paid_by\":\"" + EXAMPLE_ADDRESS[0] + "\"}' asc") +
+            "\nThe newest output whose data starts with {\"p\": (7b2270223a in hex), as a token inscription does\n" +
+            HelpExampleCli("searchopreturns", "'{\"prefix\":\"7b2270223a\"}' desc \"\" 1") +
+            "\nAs a JSON-RPC call\n" +
+            HelpExampleRpc("searchopreturns", "{\"prefix\":\"7b2270223a\"}, \"desc\"")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            const std::shared_ptr<interfaces::OpReturnRecord> record = GetRecord();
+            if (!record) Throw(Failure::OFF);
+            // The node's interruption point, which throws once the rpc server stops; none without the node's context
+            // (a call of a unit test).
+            static const std::function<void()> NONE{[] {}};
+            const std::function<void()>& interruption_point =
+                request.context.Has<NodeContext>() ? request.context.Get<NodeContext>().rpc_interruption_point : NONE;
+            return SearchAnswer(*record, request.params, interruption_point);
         },
     };
 }
@@ -2291,6 +2632,21 @@ UniValue ListAnswer(interfaces::OpReturnRecord& record, const UniValue& params, 
     return AnswerFromOneChain(record, steps, deadline);
 }
 
+UniValue SearchAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
+                      const std::function<void()>& interruption_point, std::chrono::milliseconds wait_budget,
+                      std::chrono::milliseconds search_budget, const SearchClock& now)
+{
+    const auto deadline = std::chrono::steady_clock::now() + wait_budget;
+    CheckReadable(record.getStatus().state);
+    const SearchArgs args = ParseSearchArgs(params);
+    // From here to its answer the search holds a slot of the slow calls, its waits for the index included. A request
+    // that is not valid takes none, and gets its own error whatever else runs.
+    const SlowSlot slot;
+    Search search{args.filter, size_t(args.maxscan), search_budget, now, interruption_point};
+    ListSteps steps(record, args.list, &search);
+    return AnswerFromOneChain(record, steps, deadline);
+}
+
 UniValue BlockAnswer(interfaces::OpReturnRecord& record, const UniValue& params, std::chrono::milliseconds wait_budget)
 {
     const auto deadline = std::chrono::steady_clock::now() + wait_budget;
@@ -2351,6 +2707,7 @@ static const CRPCCommand commands[] =
   //  --------------------- ------------------------  -----------------------  ----------
     { "blockchain",         "getopreturninfo",        &opreturn::rpc::getopreturninfo, {} },
     { "blockchain",         "listopreturns",          &opreturn::rpc::listopreturns, {"order","cursor","count","from_height","to_height","verbosity"} },
+    { "blockchain",         "searchopreturns",        &opreturn::rpc::searchopreturns, {"filter","order","cursor","count","from_height","to_height","verbosity","maxscan"} },
     { "blockchain",         "getblockopreturns",      &opreturn::rpc::getblockopreturns, {"blockhash","verbosity"} },
     { "blockchain",         "gettxopreturns",         &opreturn::rpc::gettxopreturns, {"txid","verbosity"} },
     { "blockchain",         "getmempoolopreturns",    &opreturn::rpc::getmempoolopreturns, {"since","count","verbosity"} },

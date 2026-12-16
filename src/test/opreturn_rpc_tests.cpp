@@ -21,9 +21,11 @@
 #include <crypto/common.h>
 #include <fs.h>
 #include <interfaces/opreturn.h>
+#include <key_io.h>
 #include <miner.h>
 #include <opreturn/coverage.h>
 #include <opreturn/cursor.h>
+#include <opreturn/filter.h>
 #include <opreturn/format.h>
 #include <opreturn/names.h>
 #include <opreturn/options.h>
@@ -36,6 +38,7 @@
 #include <rpc/server.h>
 #include <script/interpreter.h>
 #include <script/script.h>
+#include <script/standard.h>
 #include <sync.h>
 #include <test/util/opreturn.h>
 #include <test/util/setup_common.h>
@@ -191,6 +194,7 @@ BOOST_AUTO_TEST_CASE(registration)
     RegisterOpReturnRPCCommands(table);
     expected.push_back("getopreturninfo");
     expected.push_back("listopreturns");
+    expected.push_back("searchopreturns");
     expected.push_back("getblockopreturns");
     expected.push_back("gettxopreturns");
     expected.push_back("getmempoolopreturns");
@@ -4074,6 +4078,461 @@ BOOST_AUTO_TEST_CASE(mempool_answers_are_ascii)
             if (verbosity == 2) BOOST_CHECK_EQUAL(answer["rows"][i]["script"].get_str(), HexStr(scripts[i]));
         }
     }
+}
+
+// ---- searchopreturns ----
+//
+// A search is a page of listopreturns that keeps the rows its filter matches (the filter is tested in
+// opreturn_filter_tests). The cases below check what the call adds: its arguments, its budgets, its counts and its
+// slot, on the fake index as the cases of listopreturns do.
+
+namespace {
+
+//! The params of a call of searchopreturns, with the filter as JSON text.
+UniValue SearchParams(const std::string& filter, const std::string& order, const UniValue& cursor = NullUniValue,
+                      const UniValue& count = NullUniValue, const UniValue& maxscan = NullUniValue,
+                      const UniValue& verbosity = NullUniValue, const UniValue& from = NullUniValue)
+{
+    UniValue parsed;
+    BOOST_REQUIRE_MESSAGE(parsed.read(filter), filter);
+    UniValue params(UniValue::VARR);
+    for (const UniValue& value : {parsed, UniValue(order), cursor, count, from, NullUniValue, verbosity, maxscan}) {
+        params.push_back(value);
+    }
+    return params;
+}
+
+//! A clock that stands still: a search under it never runs out of time, however slow the machine is.
+std::chrono::steady_clock::time_point Frozen() { return std::chrono::steady_clock::time_point{}; }
+
+//! A clock that moves on by one millisecond each time it is read.
+struct StepClock {
+    std::chrono::steady_clock::time_point now{};
+    SearchClock Clock()
+    {
+        return [this] { return now += std::chrono::milliseconds{1}; };
+    }
+};
+
+const std::string NEEDLE{"{\"text\":\"needle\"}"};
+
+struct SearchSetup : public ChainSetup {
+    //! The call with a short wait for the index, a clock that stands still unless one is given, and an interruption
+    //! point that does nothing unless one is given.
+    UniValue Search(const UniValue& params, const SearchClock& now = Frozen, std::chrono::milliseconds budget = SEARCH_BUDGET,
+                    const std::function<void()>& interruption_point = [] {})
+    {
+        return SearchAnswer(index, params, interruption_point, std::chrono::milliseconds{50}, budget, now);
+    }
+    Thrown SearchError(const UniValue& params)
+    {
+        return Catch([&] { Search(params); });
+    }
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(search_help)
+{
+    // The help line, the rules of every call's help, and the texts a client relies on.
+    CRPCTable table;
+    RegisterOpReturnRPCCommands(table);
+    const util::Ref context;
+    JSONRPCRequest request(context);
+    request.strMethod = "searchopreturns";
+    request.fHelp = true;
+    const Thrown help = Catch([&] { table.execute(request); });
+    BOOST_CHECK_EQUAL(help.code, RPC_MISC_ERROR);
+    BOOST_CHECK(help.message.rfind("searchopreturns filter \"order\" ( \"cursor\" count from_height to_height verbosity maxscan )\n\n"
+                                   "EXPERIMENTAL warning: this call may be removed or changed in future releases.\n\n"
+                                   "Searches the OP_RETURN index for outputs that match a filter, a page at a time.\n", 0) == 0);
+    for (const char c : help.message) BOOST_CHECK(c == '\n' || (c >= 0x20 && c <= 0x7e));
+    BOOST_CHECK(help.message.find("-fext") == std::string::npos);
+    BOOST_CHECK(help.message.find("the record") == std::string::npos);
+    BOOST_CHECK(help.message.find("it does not fold case and knows nothing about characters") != std::string::npos);
+    BOOST_CHECK(help.message.find("searches for at most 2 seconds, after waiting at most 2 seconds for") != std::string::npos);
+    BOOST_CHECK(help.message.find("At most 2 slow calls run at a time") != std::string::npos);
+    BOOST_CHECK(help.message.find("\"contains\": \"hex\",") != std::string::npos);
+    BOOST_CHECK(help.message.find("(1 to 10000 bytes). Not an MWEB address.") != std::string::npos);
+    BOOST_CHECK(help.message.find("The output has all of these flags (one or more)") != std::string::npos);
+    BOOST_CHECK(help.message.find("The output has none of these flags (one or more)") != std::string::npos);
+    BOOST_CHECK(help.message.find("\"scanned\" : n,") != std::string::npos);
+    BOOST_CHECK(help.message.find("only the data in the first 65536 bytes of a script is searched") != std::string::npos);
+    BOOST_CHECK(help.message.find("at count, at maxscan, at the answer size, at 100 gaps or at its time limit") != std::string::npos);
+    BOOST_CHECK(help.message.find("It names the last output examined, matching or not") != std::string::npos);
+    BOOST_CHECK(help.message.find("whenever \"more\" is true, \"next\" is past the cursor given. An answer that does not "
+                                  "move past its cursor has \"more\" false") != std::string::npos);
+    BOOST_CHECK(help.message.find("An answer also ends before it holds more than 1048576 bytes of scripts") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(search_errors_are_constants)
+{
+    // Every check of the filter and of maxscan accepts exactly its range and refuses every other value with its one
+    // message; the keys are checked before the values, and the values in the order of the help.
+    const auto refuses = [](const std::function<void()>& call, int code, const std::string& message) {
+        const Thrown thrown = Catch(call);
+        BOOST_CHECK_EQUAL(thrown.code, code);
+        BOOST_CHECK_EQUAL(thrown.message, message);
+    };
+    const auto filter = [](const std::string& json) {
+        UniValue value;
+        BOOST_REQUIRE_MESSAGE(value.read(json), json);
+        return ParseFilter(value);
+    };
+    const std::string filter_message{"filter must be an object with at least one key"};
+    const std::string key_message{"filter has an unknown or repeated key"};
+    const std::string bytes_message{"contains and prefix must be hex strings of 1 to 256 bytes, and text a string of 1 to 256 bytes"};
+    const std::string sizes_message{"min_data_size and max_data_size must be whole numbers from 0 to 1000000, and min_data_size must not be above max_data_size"};
+    const std::string flags_message{"flags and not_flags must be non-empty arrays holding only: push_only, parse_error, empty, utf8, multi_push, number_push, over_83"};
+
+    // maxscan: 1 to 1000000, 100000 when not given.
+    const std::string maxscan_message{"maxscan must be a whole number from 1 to 1000000"};
+    BOOST_CHECK_EQUAL(ParseMaxScan(NullUniValue), 100000);
+    BOOST_CHECK_EQUAL(ParseMaxScan(Number("1")), 1);
+    BOOST_CHECK_EQUAL(ParseMaxScan(Number("1000000")), 1000000);
+    for (const char* number : {"0", "-1", "1000001"}) refuses([&] { ParseMaxScan(Number(number)); }, RPC_INVALID_PARAMETER, maxscan_message);
+    for (const UniValue& value : WrongShapes()) refuses([&] { ParseMaxScan(value); }, RPC_INVALID_PARAMETER, maxscan_message);
+    for (const UniValue& value : WrongNumbers()) refuses([&] { ParseMaxScan(value); }, RPC_INVALID_PARAMETER, maxscan_message);
+
+    // filter: an object with at least one key; required.
+    refuses([] { ParseFilter(NullUniValue); }, RPC_INVALID_PARAMETER, filter_message);
+    for (const UniValue& value : WrongShapes()) refuses([&] { ParseFilter(value); }, RPC_INVALID_PARAMETER, filter_message);
+    // Its keys: known, each once, checked before any value.
+    for (const char* json : {"{\"Text\":\"a\"}", "{\"pattern\":\"a\"}", "{\"text\":\"a\",\"text\":\"b\"}", "{\"contains\":1,\"x\":1}"}) {
+        refuses([&] { filter(json); }, RPC_INVALID_PARAMETER, key_message);
+    }
+    // contains and prefix: 1 to 256 bytes in hex, in either case; text: a string of 1 to 256 bytes.
+    BOOST_CHECK(filter("{\"contains\":\"0aFF\"}").contains.front().Needle() == (std::vector<unsigned char>{0x0a, 0xff}));
+    BOOST_CHECK(filter("{\"prefix\":\"7b2270223a\"}").prefix == ParseHex("7b2270223a"));
+    BOOST_CHECK_EQUAL(filter("{\"contains\":\"" + std::string(512, 'a') + "\"}").contains.front().Needle().size(), 256U);
+    BOOST_CHECK_EQUAL(filter("{\"text\":\"" + std::string(256, 'a') + "\"}").contains.front().Needle().size(), 256U);
+    // A character of two bytes counts as two.
+    BOOST_CHECK_EQUAL(filter("{\"text\":\"\\u00e9\"}").contains.front().Needle().size(), 2U);
+    for (const std::string& json : std::vector<std::string>{"{\"contains\":\"\"}", "{\"contains\":\"abc\"}", "{\"contains\":\"zz\"}",
+                                    "{\"contains\":\"" + std::string(514, 'a') + "\"}", std::string{"{\"prefix\":\"0x00\"}"},
+                                    std::string{"{\"prefix\":12}"}, std::string{"{\"text\":\"\"}"}, std::string{"{\"text\":null}"},
+                                    "{\"text\":\"" + std::string(257, 'a') + "\"}", std::string{"{\"text\":[\"a\"]}"},
+                                    "{\"text\":\"" + std::string(255, 'a') + "\\u00e9\"}"}) {
+        refuses([&] { filter(json); }, RPC_INVALID_PARAMETER, bytes_message);
+    }
+    // min_data_size and max_data_size: 0 to 1000000, the first not above the second.
+    const OutputFilter sizes = filter("{\"min_data_size\":0,\"max_data_size\":1000000}");
+    BOOST_CHECK_EQUAL(sizes.min_data_size, 0U);
+    BOOST_CHECK_EQUAL(sizes.max_data_size, 1000000U);
+    BOOST_CHECK_EQUAL(filter("{\"min_data_size\":7,\"max_data_size\":7}").max_data_size, 7U);
+    for (const char* json : {"{\"min_data_size\":-1}", "{\"max_data_size\":1000001}", "{\"min_data_size\":1.5}",
+                             "{\"min_data_size\":\"1\"}", "{\"min_data_size\":8,\"max_data_size\":7}", "{\"max_data_size\":null}"}) {
+        refuses([&] { filter(json); }, RPC_INVALID_PARAMETER, sizes_message);
+    }
+    // flags and not_flags: arrays of one or more flag names, each any number of times. An empty array tests nothing:
+    // refused, also beside another key.
+    BOOST_CHECK_EQUAL(filter("{\"flags\":[\"utf8\",\"over_83\",\"utf8\"]}").flags, ROW_UTF8 | ROW_OVER_83);
+    BOOST_CHECK_EQUAL(filter("{\"not_flags\":[\"push_only\",\"parse_error\",\"empty\",\"utf8\",\"multi_push\",\"number_push\",\"over_83\"]}").not_flags,
+                      ROW_FLAGS_ALL);
+    BOOST_CHECK_EQUAL(filter("{\"not_flags\":[\"empty\"]}").not_flags, ROW_EMPTY);
+    for (const char* json : {"{\"flags\":\"utf8\"}", "{\"flags\":[\"UTF8\"]}", "{\"not_flags\":[1]}", "{\"flags\":[\"utf8\",null]}",
+                             "{\"flags\":[]}", "{\"not_flags\":[]}", "{\"text\":\"a\",\"flags\":[]}"}) {
+        refuses([&] { filter(json); }, RPC_INVALID_PARAMETER, flags_message);
+    }
+    // paid_by: an address of this chain or a script in hex; not an MWEB address (-5 for both).
+    BOOST_CHECK(*filter("{\"paid_by\":\"51\"}").paid_by == (CScript() << OP_TRUE));
+    for (const char* json : {"{\"paid_by\":\"\"}", "{\"paid_by\":\"not an address\"}", "{\"paid_by\":5}"}) {
+        refuses([&] { filter(json); }, RPC_INVALID_ADDRESS_OR_KEY, "paid_by is not a valid address or hex script");
+    }
+    refuses([&] { filter("{\"paid_by\":\"" + EncodeDestination(StealthAddress::Random()) + "\"}"); }, RPC_INVALID_ADDRESS_OR_KEY,
+            "paid_by is an MWEB address, which no transparent input spends");
+    // The values in the order of the help, whatever the order of the keys.
+    refuses([&] { filter("{\"not_flags\":1,\"paid_by\":1,\"text\":1}"); }, RPC_INVALID_PARAMETER, bytes_message);
+    refuses([&] { filter("{\"flags\":1,\"paid_by\":1}"); }, RPC_INVALID_ADDRESS_OR_KEY, "paid_by is not a valid address or hex script");
+
+    // The table.
+    for (const Failure failure : {Failure::MAXSCAN, Failure::FILTER, Failure::FILTER_KEY, Failure::FILTER_BYTES,
+                                  Failure::FILTER_SIZES, Failure::FILTER_FLAGS, Failure::PAID_BY, Failure::PAID_BY_MWEB}) {
+        const FailureText& text = Describe(failure);
+        BOOST_CHECK(IsPrintableAscii(text.message));
+        BOOST_CHECK(text.code == RPC_INVALID_PARAMETER || text.code == RPC_INVALID_ADDRESS_OR_KEY);
+    }
+
+    // No message holds what the caller sent, as a key, a value or a flag. (Any text of 1 to 256 bytes is a valid
+    // `text`.)
+    for (const opreturn::test::HostileSample& sample : opreturn::test::HostileCorpus()) {
+        const std::string text(sample.bytes.begin(), sample.bytes.end());
+        std::vector<UniValue> values;
+        for (const char* key : {"contains", "prefix", "paid_by", "min_data_size", "flags", "not_flags"}) {
+            UniValue object(UniValue::VOBJ);
+            object.pushKV(key, text);
+            values.push_back(object);
+        }
+        UniValue named(UniValue::VOBJ);
+        named.pushKV(text, 1);
+        values.push_back(named);
+        UniValue listed(UniValue::VOBJ);
+        UniValue names(UniValue::VARR);
+        names.push_back(text);
+        listed.pushKV("flags", names);
+        values.push_back(listed);
+        for (const UniValue& value : values) {
+            const Thrown thrown = Catch([&] { ParseFilter(value); });
+            BOOST_CHECK(thrown.code == RPC_INVALID_PARAMETER || thrown.code == RPC_INVALID_ADDRESS_OR_KEY);
+            BOOST_CHECK(thrown.message.find(opreturn::test::HOSTILE_MARKER) == std::string::npos);
+            BOOST_CHECK(IsPrintableAscii(thrown.message));
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(search_order_of_checks, SearchSetup)
+{
+    // The index's state first, then the arguments in their order: filter, order, cursor, count, heights, verbosity,
+    // maxscan. A request that is not valid takes no slot of the slow calls.
+    index.Show({{0, 40}});
+    const auto error = [&](const UniValue& params) { return SearchError(params).message; };
+    BOOST_CHECK_EQUAL(error(SearchParams("{}", "up")), "filter must be an object with at least one key");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "up", UniValue("x"))), "order must be \"asc\" or \"desc\"");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "asc", UniValue("x"), UniValue(0))), "cursor is not valid");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "asc", NullUniValue, UniValue(0), UniValue(0))), "count must be a whole number from 1 to 1000");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(0), UniValue(3), UniValue(-1))),
+                      "from_height and to_height must be whole numbers from 0 to 2147483647, and from_height must not be above to_height");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(0), UniValue(3))), "verbosity must be 0, 1 or 2");
+    BOOST_CHECK_EQUAL(error(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(0))), "maxscan must be a whole number from 1 to 1000000");
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+    index.SetState(State::OFF);
+    BOOST_CHECK_EQUAL(error(SearchParams("{}", "up")), "The OP_RETURN index is off");
+}
+
+BOOST_FIXTURE_TEST_CASE(search_next_until_end, SearchSetup)
+{
+    // Continued with "next" until "more" is false, a search returns exactly the rows that one search of everything
+    // returns, each once, in either order, whichever limit ends each call (count, maxscan); and its calls examine
+    // every output of the bounds once in all. A call that ends with "more" hands back a cursor past the one it was
+    // given, also when it ended at maxscan without a match, so a client's loop always gets further.
+    std::vector<std::string> needles;
+    int64_t outputs = 0;
+    for (int32_t height = 1; height < 40; ++height) {
+        for (uint32_t n = 0; n < uint32_t(1 + height % 3); ++n) {
+            const bool needle = (height + n) % 3 == 0;
+            Message({height, n}, strprintf("%s %d %d", needle ? "a needle" : "hay", height, n));
+            if (needle) needles.push_back(strprintf("%d:%d", height, n));
+            ++outputs;
+        }
+    }
+    index.Show({{0, 40}});
+    const UniValue whole = Search(SearchParams(NEEDLE, "asc", NullUniValue, UniValue(1000)));
+    BOOST_CHECK(Keys(whole) == needles);
+    BOOST_CHECK_EQUAL(whole["scanned"].get_int64(), outputs);
+    BOOST_CHECK_EQUAL(whole["partial"].get_int64(), 0);
+    BOOST_CHECK(!whole["more"].get_bool());
+    for (const std::string& order : {std::string{"asc"}, std::string{"desc"}}) {
+        for (const std::pair<int, int>& limits : std::vector<std::pair<int, int>>{{1, 1000}, {3, 7}, {1000, 5}, {2, 1}}) {
+            std::vector<std::string> seen;
+            int64_t scanned = 0;
+            UniValue cursor;
+            for (int call = 0; call < 1000; ++call) {
+                const UniValue answer = Search(SearchParams(NEEDLE, order, cursor, UniValue(limits.first), UniValue(limits.second)));
+                WriteChecked(answer);
+                BOOST_CHECK_LE(answer["rows"].size(), size_t(limits.first));
+                BOOST_CHECK_LE(answer["scanned"].get_int64(), limits.second);
+                for (const std::string& key : Keys(answer)) seen.push_back(key);
+                scanned += answer["scanned"].get_int64();
+                if (!answer["more"].get_bool()) break;
+                BOOST_CHECK_GE(answer["scanned"].get_int64(), 1);
+                BOOST_CHECK(answer["next"].isStr() && answer["next"].write() != cursor.write());
+                cursor = answer["next"];
+            }
+            std::vector<std::string> expected = needles;
+            if (order == "desc") std::reverse(expected.begin(), expected.end());
+            BOOST_CHECK_MESSAGE(seen == expected, order << " with count " << limits.first << " and maxscan " << limits.second);
+            BOOST_CHECK_EQUAL(scanned, outputs);
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(search_scan_budget, SearchSetup)
+{
+    // A call examines at most maxscan outputs, matching or not, and ends there with "more"; "next" names the last
+    // output examined, and "range" the heights it examined. count ends a call the same way.
+    for (uint32_t n = 0; n < 10; ++n) Message({10, n}, n == 9 ? "needle" : "hay");
+    Message({20, 0}, "needle");
+    index.Show({{0, 40}});
+    UniValue answer = Search(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(4)));
+    BOOST_CHECK(Keys(answer).empty());
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 4);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 10, 3, HashAt(10)}));
+    BOOST_CHECK_EQUAL(answer["range"]["from"].get_int(), 0);
+    BOOST_CHECK_EQUAL(answer["range"]["to"].get_int(), 10);
+    answer = Search(SearchParams(NEEDLE, "asc", answer["next"], NullUniValue, UniValue(6)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"10:9"});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 6);
+    BOOST_CHECK(answer["more"].get_bool());
+    answer = Search(SearchParams(NEEDLE, "asc", answer["next"]));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"20:0"});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 1);
+    BOOST_CHECK(!answer["more"].get_bool());
+
+    answer = Search(SearchParams(NEEDLE, "desc", NullUniValue, UniValue(1)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"20:0"});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 1);
+    BOOST_CHECK(NextOf(answer) == (Cursor{true, 20, 0, HashAt(20)}));
+    answer = Search(SearchParams(NEEDLE, "desc", answer["next"], NullUniValue, UniValue(3)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"10:9"});
+    BOOST_CHECK(NextOf(answer) == (Cursor{true, 10, 7, HashAt(10)}));
+
+    // The byte budget of listopreturns: the call ends before a match that would take it past 1048576 bytes, which
+    // the next call examines again.
+    for (uint32_t n = 0; n < 2; ++n) index.AddRow({30, n}, opreturn::test::MakeScript(600000, 'n'), Brief(TxidOf({30, n})));
+    index.Show({{0, 40}});
+    answer = Search(SearchParams("{\"prefix\":\"6e6e\"}", "asc", NullUniValue, NullUniValue, NullUniValue, NullUniValue, UniValue(30)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"30:0"});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 1);
+    BOOST_CHECK(answer["more"].get_bool());
+    answer = Search(SearchParams("{\"prefix\":\"6e6e\"}", "asc", answer["next"], NullUniValue, NullUniValue, NullUniValue, UniValue(30)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"30:1"});
+}
+
+BOOST_FIXTURE_TEST_CASE(search_time_limit, SearchSetup)
+{
+    // A call searches for at most its time, here with a clock that moves on one millisecond each time it is read:
+    // the search reads it as it begins and after each output, so with 10 ms it examines 10 outputs.
+    for (int32_t height = 1; height <= 30; ++height) Message({height, 0}, "hay");
+    index.Show({{0, 40}});
+    StepClock clock;
+    UniValue answer = Search(SearchParams(NEEDLE, "asc"), clock.Clock(), std::chrono::milliseconds{10});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 10);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 10, 0, HashAt(10)}));
+    // The next call goes on from there.
+    answer = Search(SearchParams(NEEDLE, "asc", answer["next"]), clock.Clock(), std::chrono::milliseconds{10});
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 20, 0, HashAt(20)}));
+
+    // The two builds of an answer share the time: when the chain changed while the first read, the second searches
+    // for what is left, and at least one output.
+    bool raised = false;
+    index.BeforeRead([&](const VisibilityRef&) {
+        if (raised) return;
+        raised = true;
+        index.RaiseRemovals();
+        index.Show({{0, 40}});
+    });
+    answer = Search(SearchParams(NEEDLE, "asc"), clock.Clock(), std::chrono::milliseconds{10});
+    BOOST_CHECK(raised);
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 1);
+    BOOST_CHECK(answer["more"].get_bool());
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 1, 0, HashAt(1)}));
+    index.BeforeRead(nullptr);
+}
+
+BOOST_FIXTURE_TEST_CASE(search_asc_waits_for_every_coin, SearchSetup)
+{
+    // Order "asc" returns only rows that will not change: it ends before a row whose transaction still has a coin to
+    // look up, whether that row matches or not, says so in "waiting", and hands back the position before it. Order
+    // "desc" examines such a row as any other, but no paid_by matches a payer that is not known yet.
+    Message({10, 0}, "needle one");
+    Message({10, 1}, "hay");
+    Message({12, 0}, "hay", /* pending */ true);
+    Message({12, 1}, "needle two", /* pending */ true);
+    index.Show({{0, 40}});
+    UniValue answer = Search(SearchParams(NEEDLE, "asc"));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"10:0"});
+    BOOST_CHECK_EQUAL(answer["waiting"]["reason"].get_str(), "pending");
+    BOOST_CHECK_EQUAL(answer["waiting"]["height"].get_int(), 12);
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 2);
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 11, CURSOR_ROW_ASC_DONE, HashAt(11)}));
+    // Called again with that cursor before the coin is looked up, it cannot move past it, and says why: nothing
+    // examined, the same cursor back, "more" false and "waiting" with the height.
+    const UniValue again = Search(SearchParams(NEEDLE, "asc", answer["next"]));
+    BOOST_CHECK(Keys(again).empty());
+    BOOST_CHECK_EQUAL(again["scanned"].get_int(), 0);
+    BOOST_CHECK(!again["more"].get_bool());
+    BOOST_CHECK_EQUAL(again["waiting"]["reason"].get_str(), "pending");
+    BOOST_CHECK_EQUAL(again["waiting"]["height"].get_int(), 12);
+    BOOST_CHECK_EQUAL(again["next"].get_str(), answer["next"].get_str());
+
+    answer = Search(SearchParams(NEEDLE, "desc"));
+    BOOST_CHECK((Keys(answer) == std::vector<std::string>{"12:1", "10:0"}));
+    BOOST_CHECK_EQUAL(answer["rows"][0]["paid_by"]["type"].get_str(), "pending");
+    answer = Search(SearchParams("{\"paid_by\":\"" + HexStr(Brief(uint256()).paid_by) + "\"}", "desc"));
+    BOOST_CHECK((Keys(answer) == std::vector<std::string>{"10:1", "10:0"}));
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 4);
+}
+
+BOOST_FIXTURE_TEST_CASE(search_partial, SearchSetup)
+{
+    // The data within the first 65536 bytes of a script is searched: an output whose data goes on after them and
+    // does not hold the bytes there is counted in "partial" and not returned; one that holds them there is returned.
+    std::vector<unsigned char> late(70000, 'x');
+    std::copy_n("needle", 6, late.end() - 100);
+    std::vector<unsigned char> early(70000, 'x');
+    std::copy_n("needle", 6, early.begin() + 100);
+    index.AddRow({10, 0}, opreturn::test::OneDataPush(late), Brief(TxidOf({10, 0})));
+    index.AddRow({11, 0}, opreturn::test::OneDataPush(early), Brief(TxidOf({11, 0})));
+    Message({12, 0}, "hay");
+    index.Show({{0, 40}});
+    const UniValue answer = Search(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, NullUniValue, UniValue(0)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"11:0"});
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 3);
+    BOOST_CHECK_EQUAL(answer["partial"].get_int(), 1);
+    // A read of the piece that fails is error -20.
+    index.FailNext(FakeRecord::Read::SCRIPT);
+    BOOST_CHECK_EQUAL(SearchError(SearchParams(NEEDLE, "asc")).code, RPC_DATABASE_ERROR);
+}
+
+BOOST_FIXTURE_TEST_CASE(search_interruption_point, SearchSetup)
+{
+    // A search calls the node's interruption point every 5000 outputs it examines. The tree's own one throws
+    // "Shutting down" (-9) once the rpc server stops, as it is in a unit test: that ends the call and frees its slot.
+    for (uint32_t n = 0; n < 12000; ++n) index.AddRow({20, n}, TextScript("hay"), Brief(TxidOf({20, n})));
+    index.Show({{0, 40}});
+    int calls = 0;
+    const UniValue answer = Search(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(1000000)), Frozen, SEARCH_BUDGET,
+                                   [&] { ++calls; });
+    BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 12000);
+    BOOST_CHECK_EQUAL(calls, 2);
+    BOOST_REQUIRE(!IsRPCRunning());
+    const Thrown stopped = Catch([&] { Search(SearchParams(NEEDLE, "asc"), Frozen, SEARCH_BUDGET, RpcInterruptionPoint); });
+    BOOST_CHECK_EQUAL(stopped.code, RPC_CLIENT_NOT_CONNECTED);
+    BOOST_CHECK_EQUAL(stopped.message, "Shutting down");
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(search_slots, SearchSetup)
+{
+    // A search holds one of the two slots of the slow calls, which it shares with gettxopreturns while that waits for
+    // the mempool: with a search and such a call running, a third slow call of either kind gets -1 at once, and a
+    // request that is not valid its own error. Here the search waits in its first read until the test lets it go on.
+    Message({10, 0}, "hay");
+    index.Show({{0, 40}});
+    index.SetMempool(true);
+    std::atomic<int> reads{0};
+    std::atomic<bool> go_on{false};
+    index.BeforeRead([&](const VisibilityRef&) {
+        if (reads++ > 0) return;
+        while (!go_on) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    Thrown searched;
+    std::thread search([&] { searched = Catch([&] { Search(SearchParams(NEEDLE, "asc")); }); });
+    BOOST_CHECK(WaitFor([&] { return reads.load() == 1; }));
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 1);
+    Thrown waited;
+    std::thread tx([&] {
+        waited = Catch([&] { TxAnswer(index, TxParams(uint256S("1")), std::chrono::milliseconds{50}, std::chrono::minutes{2}); });
+    });
+    BOOST_CHECK(WaitFor([&] { return SlowCallsRunning() == 2; }));
+    const Thrown third = SearchError(SearchParams(NEEDLE, "asc"));
+    BOOST_CHECK_EQUAL(third.code, RPC_MISC_ERROR);
+    BOOST_CHECK_EQUAL(third.message, "Too many slow OP_RETURN calls are running, try again");
+    const Thrown fourth = Catch([&] { TxAnswer(index, TxParams(uint256S("2")), std::chrono::milliseconds{50}, std::chrono::milliseconds{1}); });
+    BOOST_CHECK_EQUAL(fourth.message, "Too many slow OP_RETURN calls are running, try again");
+    BOOST_CHECK_EQUAL(SearchError(SearchParams(NEEDLE, "asc", NullUniValue, UniValue(0))).message, "count must be a whole number from 1 to 1000");
+    size_t answered = 0;
+    BOOST_CHECK(WaitFor([&] { return (answered += index.AnswerRequests()) == 1; }));
+    tx.join();
+    BOOST_CHECK_EQUAL(waited.code, RPC_INVALID_ADDRESS_OR_KEY);
+    go_on = true;
+    search.join();
+    BOOST_CHECK_EQUAL(searched.code, 0);
+    BOOST_CHECK_EQUAL(SlowCallsRunning(), 0);
+    index.BeforeRead(nullptr);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

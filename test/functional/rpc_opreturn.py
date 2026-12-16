@@ -15,10 +15,14 @@ has no wallet; it follows node 0's chain.
   begins with the EXPERIMENTAL line;
 - named: calls with named parameters, through ferrite-cli -named;
 - whitelist: a user whose -rpcwhitelist names a call may call it, and one
-  whose list does not name it is refused (HTTP 403): the three calls that
+  whose list does not name it is refused (HTTP 403): the four calls that
   neither list names are refused to both users;
 - paging: listopreturns in both orders, through ferrite-cli with every
   numeric argument, gives exactly the OP_RETURN outputs that getblock shows;
+- search: searchopreturns in both orders, through ferrite-cli with every
+  numeric argument and small budgets, gives exactly the OP_RETURN outputs
+  that getblock shows and the filter matches, each examined once; a payer
+  given as an address; its errors, an MWEB address among them;
 - block: getblockopreturns, through ferrite-cli, gives each block's
   OP_RETURN outputs and the proof that gettxoutproof makes for their
   transactions, which verifytxoutproof accepts; and its errors;
@@ -35,6 +39,10 @@ has no wallet; it follows node 0's chain.
   holds exactly the outputs of the active chain after new blocks, a page
   boundary inside a block, a reorganisation below its cursor (and a second
   one), a start above the tip and restarts of the node;
+- search_follow: a follower of searchopreturns with one filter, which works
+  as one of listopreturns, holds exactly the matching outputs of the active
+  chain after new blocks, page ends inside blocks and a reorganisation below
+  its cursor;
 - reorg: a cursor at, inside and below a fork, and invalidateblock while a
   client pages;
 - node_behind: a node that lost its newest blocks answers a stored cursor
@@ -119,18 +127,47 @@ def rpc_error(call, *args):
     raise AssertionError('no error')
 
 
-def chain_rows(node, first, last):
-    """The OP_RETURN outputs of the active chain's blocks from `first` to `last`, as getblock shows them: every output
-    whose script begins with OP_RETURN, but the coinbase's witness commitment (its last output that begins as one)."""
-    rows = set()
+def chain_outputs(node, first, last):
+    """The OP_RETURN outputs of the active chain's blocks from `first` to `last`, as getblock shows them, each under
+    (block hash, txid, vout) with its script in hex: every output whose script begins with OP_RETURN, but the
+    coinbase's witness commitment (its last output that begins as one)."""
+    outputs = {}
     for height in range(first, last + 1):
         block = node.getblock(node.getblockhash(height), 2)
         for position, tx in enumerate(block['tx']):
             commitments = [o['n'] for o in tx['vout'] if position == 0 and o['scriptPubKey']['hex'].startswith(COMMITMENT_START)]
             for output in tx['vout']:
                 if output['scriptPubKey']['hex'].startswith('6a') and output['n'] not in commitments[-1:]:
-                    rows.add((block['hash'], tx['txid'], output['n']))
-    return rows
+                    outputs[(block['hash'], tx['txid'], output['n'])] = output['scriptPubKey']['hex']
+    return outputs
+
+
+def chain_rows(node, first, last):
+    """The keys of chain_outputs."""
+    return set(chain_outputs(node, first, last))
+
+
+def opreturn_data(script_hex):
+    """The data of an OP_RETURN script as the index defines it: the bytes of its data pushes joined (OP_0, OP_1NEGATE,
+    OP_RESERVED and OP_1 to OP_16 add none), or every byte after OP_RETURN when an opcode above OP_16 appears or a push
+    runs past the end."""
+    script = bytes.fromhex(script_hex)
+    data, i = b'', 1
+    while i < len(script):
+        op = script[i]
+        if op > 0x60:
+            return script[1:]
+        if op > 0x4e:
+            i += 1
+            continue
+        header = {0x4c: 1, 0x4d: 2, 0x4e: 4}.get(op, 0)
+        start = i + 1 + header
+        size = int.from_bytes(script[i + 1:start], 'little') if header else op
+        if start + size > len(script):
+            return script[1:]
+        data += script[start:start + size]
+        i = start + size
+    return data
 
 
 class Follower:
@@ -203,6 +240,29 @@ class Follower:
         last = cursor_height(self.cursor)
         expected = {row for row in chain_rows(self.node, self.from_height, last)
                     if not any(gap['from'] <= self.node.getblock(row[0])['height'] <= gap['to'] for gap in self.gaps)}
+        assert_equal(set(self.rows), expected)
+
+
+class SearchFollower(Follower):
+    """A follower of searchopreturns with one filter, which works as a follower of listopreturns: the same calls in
+    order "asc", with the filter and small budgets, so that pages end inside blocks."""
+
+    def __init__(self, node, search_filter, matches, from_height=0, count=1, maxscan=3):
+        super().__init__(node, from_height, count)
+        self.filter = search_filter
+        self.matches = matches
+        self.maxscan = maxscan
+
+    def call(self, cursor):
+        return self.node.searchopreturns(self.filter, 'asc', cursor, self.count, self.from_height, None, 1, self.maxscan)
+
+    def check(self):
+        """The follower holds exactly the OP_RETURN outputs of the active chain from from_height up to its cursor's
+        block whose data `matches`, but those at heights it was told were gaps."""
+        last = cursor_height(self.cursor)
+        expected = {key for key, script in chain_outputs(self.node, self.from_height, last).items()
+                    if self.matches(opreturn_data(script)) and
+                    not any(gap['from'] <= self.node.getblock(key[0])['height'] <= gap['to'] for gap in self.gaps)}
         assert_equal(set(self.rows), expected)
 
 
@@ -349,8 +409,10 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.test_named()
         self.test_whitelist()
         self.test_paging()
+        self.test_search()
         self.test_block()
         self.test_follow_cases()
+        self.test_search_follow()
         self.test_reorg()
         self.test_node_behind()
         self.test_follow_after_block()
@@ -417,6 +479,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         blockchain = blockchain[:blockchain.index('\n\n')].splitlines()
         assert 'getopreturninfo' in blockchain
         assert 'listopreturns "order" ( "cursor" count from_height to_height verbosity )' in blockchain
+        assert 'searchopreturns filter "order" ( "cursor" count from_height to_height verbosity maxscan )' in blockchain
         assert 'getblockopreturns "blockhash" ( verbosity )' in blockchain
         assert 'gettxopreturns "txid" ( verbosity )' in blockchain
         assert 'getmempoolopreturns ( since count verbosity )' in blockchain
@@ -425,13 +488,15 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert text.startswith('getopreturninfo\n\n{}\n\nReturns the state of the OP_RETURN index (-opreturnindex).\n'.format(EXPERIMENTAL))
         text = node.help('listopreturns')
         assert text.startswith('listopreturns "order" ( "cursor" count from_height to_height verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
+        text = node.help('searchopreturns')
+        assert text.startswith('searchopreturns filter "order" ( "cursor" count from_height to_height verbosity maxscan )\n\n{}\n\n'.format(EXPERIMENTAL))
         text = node.help('getblockopreturns')
         assert text.startswith('getblockopreturns "blockhash" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
         text = node.help('gettxopreturns')
         assert text.startswith('gettxopreturns "txid" ( verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
         text = node.help('getmempoolopreturns')
         assert text.startswith('getmempoolopreturns ( since count verbosity )\n\n{}\n\n'.format(EXPERIMENTAL))
-        for call in ['getopreturninfo', 'listopreturns', 'getblockopreturns', 'gettxopreturns', 'getmempoolopreturns']:
+        for call in ['getopreturninfo', 'listopreturns', 'searchopreturns', 'getblockopreturns', 'gettxopreturns', 'getmempoolopreturns']:
             assert all(c == '\n' or ' ' <= c <= '~' for c in node.help(call))
 
     def test_named(self):
@@ -441,6 +506,10 @@ class OpReturnRpcTest(BitcoinTestFramework):
         named = node.cli.listopreturns(order='desc', count=1, verbosity=2)
         assert_equal(named, node.listopreturns('desc', '', 1, 0, None, 2))
         assert_equal(node.listopreturns(order='asc', from_height=111), node.listopreturns('asc', '', 100, 111))
+        everything = {'min_data_size': 0}
+        named = node.cli('-named').searchopreturns(filter=everything, order='desc', count=2, from_height=100, verbosity=2, maxscan=3)
+        assert_equal(named, node.searchopreturns(everything, 'desc', '', 2, 100, None, 2, 3))
+        assert_equal(node.searchopreturns(filter=everything, order='asc', maxscan=1)['scanned'], 1)
         blockhash = node.getblockhash(111)
         assert_equal(node.cli('-named').getblockopreturns(blockhash=blockhash, verbosity=2), node.getblockopreturns(blockhash, 2))
         txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
@@ -457,13 +526,14 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_equal(rpc_status(node, REFUSED_USER, 'getopreturninfo'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'listopreturns', '["desc"]'), 403)
         assert_equal(rpc_status(node, REFUSED_USER, 'getblockcount'), 200)
-        # The three calls that the lists do not name are refused to both users: a list allows only what it names.
+        # The four calls that the lists do not name are refused to both users: a list allows only what it names.
         blockhash = node.getbestblockhash()
         txid = node.getblockopreturns(blockhash)['rows'][0]['txid']
         for user in [ALLOWED_USER, REFUSED_USER]:
             assert_equal(rpc_status(node, user, 'getblockopreturns', '["{}"]'.format(blockhash)), 403)
             assert_equal(rpc_status(node, user, 'gettxopreturns', '["{}"]'.format(txid)), 403)
             assert_equal(rpc_status(node, user, 'getmempoolopreturns'), 403)
+            assert_equal(rpc_status(node, user, 'searchopreturns', '[{"text": "x"}, "desc"]'), 403)
 
     def test_paging(self):
         self.log.info("listopreturns pages in both orders give exactly the OP_RETURN outputs getblock shows")
@@ -500,6 +570,72 @@ class OpReturnRpcTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, 'verbosity must be 0, 1 or 2', node.listopreturns, 'asc', '', 1, 0, 1, 3)
         assert_raises_rpc_error(-8, 'from_height and to_height must be whole numbers from 0 to 2147483647, and from_height must not be above to_height',
                                 node.listopreturns, 'asc', '', 1, 5, 4)
+
+    def test_search(self):
+        self.log.info("searchopreturns pages in both orders give exactly the outputs getblock shows that the filter matches")
+        node = self.nodes[0]
+        tip = node.getblockcount()
+        outputs = chain_outputs(node, 0, tip)
+        cases = [
+            ({'text': 'page 1'}, lambda data: b'page 1' in data),
+            ({'prefix': b'page'.hex(), 'max_data_size': 6}, lambda data: data.startswith(b'page') and len(data) <= 6),
+            ({'contains': b'ge 1'.hex(), 'min_data_size': 7}, lambda data: b'ge 1' in data and len(data) >= 7),
+            ({'min_data_size': 0, 'not_flags': ['empty']}, lambda data: len(data) > 0),
+        ]
+        for search_filter, matches in cases:
+            expected = {key for key, script in outputs.items() if matches(opreturn_data(script))}
+            assert expected
+            for order in ['asc', 'desc']:
+                seen, scanned, cursor = [], 0, ''
+                # Each call examines at least one output, so the search ends within as many calls as there are outputs.
+                for _ in range(len(outputs) + 1):
+                    # Through ferrite-cli, with every numeric argument: count, from_height, to_height, verbosity, maxscan.
+                    page = node.cli.searchopreturns(search_filter, order, cursor, 2, 0, tip, 2, 5)
+                    assert len(page['rows']) <= 2 and page['scanned'] <= 5
+                    assert_equal(page['partial'], 0)
+                    for row in page['rows']:
+                        key = (row['blockhash'], row['txid'], row['vout'])
+                        assert_equal((row['script'], row['data']), (outputs[key], opreturn_data(outputs[key]).hex()))
+                        seen.append(key)
+                    scanned += page['scanned']
+                    if not page['more']:
+                        break
+                    # With "more", "next" is past the cursor given, also after a call that found no match.
+                    assert page['next'] != cursor
+                    cursor = page['next']
+                else:
+                    raise AssertionError('the search did not end')
+                assert_equal(set(seen), expected)
+                assert_equal(len(seen), len(expected))
+                assert_equal(scanned, len(outputs))
+
+        self.log.info("... a payer given as an address, and as its script")
+        payer = next(r['paid_by'] for r in node.listopreturns('desc', '', 1000)['rows']
+                     if r['paid_by']['type'] == 'script' and 'address' in r['paid_by'])
+        everything, cursor = [], ''
+        while True:
+            page = node.listopreturns('asc', cursor, 1000)
+            everything += page['rows']
+            if not page['more']:
+                break
+            cursor = page['next']
+        paid = {r['txid'] for r in everything if r['paid_by'].get('script') == payer['script']}
+        for given in [payer['address'], payer['script']]:
+            rows = node.searchopreturns({'paid_by': given}, 'asc', '', 1000, 0, None, 0, 1000000)['rows']
+            assert_equal({r['txid'] for r in rows}, paid)
+
+        self.log.info("... and its errors: constant messages, -5 for an MWEB address")
+        mweb = node.getnewaddress(address_type='mweb')
+        assert_raises_rpc_error(-5, 'paid_by is an MWEB address, which no transparent input spends', node.searchopreturns,
+                                {'paid_by': mweb}, 'desc')
+        assert_raises_rpc_error(-5, 'paid_by is not a valid address or hex script', node.searchopreturns,
+                                {'paid_by': '<b>'}, 'desc')
+        assert_raises_rpc_error(-8, 'filter must be an object with at least one key', node.searchopreturns, {}, 'desc')
+        assert_raises_rpc_error(-8, 'filter has an unknown or repeated key', node.searchopreturns, {'regex': 'a'}, 'desc')
+        assert_raises_rpc_error(-8, 'contains and prefix must be hex strings of 1 to 256 bytes, and text a string of 1 to 256 bytes',
+                                node.searchopreturns, {'text': 'x' * 257}, 'desc')
+        assert_raises_rpc_error(-8, 'maxscan must be a whole number from 1 to 1000000', node.cli.searchopreturns,
+                                {'text': 'x'}, 'desc', '', 1, 0, tip, 1, 1000001)
 
     def test_block(self):
         self.log.info("getblockopreturns gives each block's OP_RETURN outputs, and a proof as gettxoutproof makes it")
@@ -729,6 +865,36 @@ class OpReturnRpcTest(BitcoinTestFramework):
         late.check()
         txids = [key[1] for key in late.rows]
         assert late_txid in txids and early not in txids
+
+    def test_search_follow(self):
+        self.log.info("A follower of one search holds exactly the matching outputs of the chain: new blocks, page ends inside blocks")
+        node = self.nodes[0]
+        follower = SearchFollower(node, {'prefix': b'sf:'.hex()}, lambda data: data.startswith(b'sf:'),
+                                  from_height=node.getblockcount() - 10)
+        follower.run(self)
+        follower.check()
+        for i in range(8):
+            self.send_message(b'sf:%d' % i)
+            self.send_message(b'other %d' % i)
+            if i % 3 == 2:
+                self.mine()
+        self.mine()
+        follower.run(self)
+        follower.check()
+        assert_equal(len(follower.rows), 8)
+
+        self.log.info("... and a reorganisation below its cursor, recovered from the stored block hashes")
+        fork = node.getblockcount() - 1
+        self.disconnect_nodes(0, 1)
+        node.invalidateblock(node.getblockhash(fork))
+        self.send_message(b'sf:new branch')
+        self.mine_branch(3)
+        self.wait_for_index(node, node.getblockcount())
+        follower.run(self)
+        follower.check()
+        assert_equal(len(follower.rows), 9)
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
 
     def test_reorg(self):
         self.log.info("A cursor inside, at and below a fork; invalidateblock while a client pages")

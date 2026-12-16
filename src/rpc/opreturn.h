@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ namespace opreturn {
 enum class State : uint8_t;
 struct MempoolEntry;
 struct MempoolOutput;
+struct OutputFilter;
 struct RowView;
 struct TxBrief;
 struct Visibility;
@@ -85,8 +87,9 @@ static constexpr std::chrono::milliseconds WAIT_BUDGET{2000};
 static constexpr size_t READ_RANGE_ROWS{64};
 //! The most inputs whose spent coins gettxopreturns lists (`prevouts`).
 static constexpr size_t MAX_PREVOUTS{1000};
-//! The most calls that may wait at once for something slow (gettxopreturns while it waits for the mempool): so that
-//! they never hold more than two of the rpc server's threads. Another call fails at once with Failure::SLOW_CALLS.
+//! The most calls that may run at once for something slow (searches, and gettxopreturns while it waits for the
+//! mempool): so that they never hold more than two of the rpc server's threads. Another call fails at once with
+//! Failure::SLOW_CALLS.
 static constexpr int MAX_SLOW_CALLS{2};
 //! The longest gettxopreturns waits for the mempool's answer, after its waits for the index.
 static constexpr std::chrono::milliseconds MEMPOOL_WAIT{2000};
@@ -97,6 +100,15 @@ static constexpr size_t MAX_ANSWER_REMOVALS{1000};
 //! every client (many parse numbers as IEEE 754 doubles), so that any client can pass back the `next` it was given.
 //! The list's sequence numbers stay far below it: it counts at most a few changes per transaction the mempool takes.
 static constexpr int64_t MAX_SINCE{9007199254740991};
+//! The default `maxscan` of searchopreturns, and the largest: the outputs a build of its answer may examine.
+static constexpr int DEFAULT_MAXSCAN{100000};
+static constexpr int MAX_MAXSCAN{1000000};
+//! The longest searchopreturns searches, both builds of its answer together (AnswerFromOneChain), besides its waits
+//! for the index: so that a search holds a slot of the slow calls for a few seconds at most.
+static constexpr std::chrono::milliseconds SEARCH_BUDGET{2000};
+//! How often a search calls the node's interruption point, in outputs examined, so that it ends when the node shuts
+//! down: as often as dumptxoutset calls it in its walk over the coins.
+static constexpr size_t INTERRUPTION_INTERVAL{5000};
 
 /**
  * Every error the calls make besides the server's own (a wrong number of arguments, the warm-up, an unknown
@@ -131,6 +143,17 @@ enum class Failure : uint8_t {
                       //!< as getblockfilter uses for a damaged index)
     SINCE,            //!< -8: `since` is not a whole number from 0 to MAX_SINCE
     MEMPOOL_OFF,      //!< -1: the list of unconfirmed outputs is not kept (switched off, not started yet, or stopped)
+    MAXSCAN,          //!< -8: `maxscan` is not a whole number from 1 to MAX_MAXSCAN
+    FILTER,           //!< -8: `filter` is not an object with at least one key
+    FILTER_KEY,       //!< -8: `filter` has a key that is not one of its keys, or a key twice
+    FILTER_BYTES,     //!< -8: `contains` or `prefix` is not 1 to MAX_NEEDLE_SIZE bytes in hex, or `text` is not a
+                      //!< string of 1 to MAX_NEEDLE_SIZE bytes
+    FILTER_SIZES,     //!< -8: `min_data_size` or `max_data_size` is not a whole number from 0 to MAX_DATA_SIZE_ARG,
+                      //!< or the first is above the second
+    FILTER_FLAGS,     //!< -8: `flags` or `not_flags` is not an array of flag names
+    PAID_BY,          //!< -5: `paid_by` is neither an address of this chain nor a script in hex (as the tree's calls
+                      //!< answer an address that is not valid)
+    PAID_BY_MWEB,     //!< -5: `paid_by` is an MWEB address
 };
 
 //! The code and the message of a failure: constants, which never hold anything a caller sent.
@@ -157,6 +180,16 @@ int ParseCount(const UniValue& value);
 int ParseVerbosity(const UniValue& value);
 //! `since`: 0 to MAX_SINCE; 0 when null.
 uint64_t ParseSince(const UniValue& value);
+//! `maxscan`: 1 to MAX_MAXSCAN; DEFAULT_MAXSCAN when null.
+int ParseMaxScan(const UniValue& value);
+/**
+ * `filter`: an object with at least one key, each a key of the filter and given once; then each value, in the order
+ * of the keys in the help: `contains` and `prefix` 1 to MAX_NEEDLE_SIZE bytes in hex, `text` a string of 1 to
+ * MAX_NEEDLE_SIZE bytes, `paid_by` as ParsePayer reads it, `min_data_size` and `max_data_size` whole numbers from 0
+ * to MAX_DATA_SIZE_ARG and the first not above the second, `flags` and `not_flags` arrays of flag names. A key given
+ * the value null is refused as any other wrong value of that key. Required: null throws Failure::FILTER.
+ */
+OutputFilter ParseFilter(const UniValue& value);
 
 //! The heights a call is asked to deal with: `from_height` and, when given, `to_height`.
 struct HeightBounds {
@@ -322,6 +355,33 @@ UniValue TxAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
 
 //! The slow calls running now, of at most MAX_SLOW_CALLS.
 int SlowCallsRunning();
+
+//! The clock of a search's time limit: steady_clock's, or a test's.
+using SearchClock = std::function<std::chrono::steady_clock::time_point()>;
+
+/**
+ * The answer of searchopreturns with `params` (the call's arguments, in order) for `record`: a page of listopreturns
+ * that holds only the outputs the filter matches (opreturn/filter.h), by the one-chain rule (AnswerFromOneChain), in
+ * one of the MAX_SLOW_CALLS slots from its argument checks to its answer. A build examines the outputs in the page's
+ * order until `count` of them match, `maxscan` are examined, `search_budget` is spent by both builds together (as
+ * `now` measures it; each build examines at least one output), or the page ends where a page of listopreturns ends;
+ * `next` then names the last output examined, matching or not: an answer with `more` has examined an output or passed
+ * a gap, so its `next` is past the cursor given, and a client that calls again with it always gets further.
+ * `interruption_point` is called every INTERRUPTION_INTERVAL outputs examined, and what it throws ends the call.
+ * Throws the call's errors (Failure).
+ *
+ * Cost, whatever the index holds: waits of at most `wait_budget` for the index; then, in each of at most two builds,
+ * at most `maxscan` rows, read in ranges of at most READ_RANGE_ROWS with their script heads only when the filter
+ * tests the data, and for each row at most one read of the first SEARCHED_SCRIPT_BYTES of its script and a test
+ * linear in the bytes it reads (opreturn/filter.h); for the rows returned, what listopreturns reads (at most `count`
+ * rows and MAX_ANSWER_BYTES of scripts, plus one row); at most MAX_ANSWER_GAPS gaps; cs_main as listopreturns takes
+ * it, never while the index is read.
+ */
+UniValue SearchAnswer(interfaces::OpReturnRecord& record, const UniValue& params,
+                      const std::function<void()>& interruption_point,
+                      std::chrono::milliseconds wait_budget = WAIT_BUDGET,
+                      std::chrono::milliseconds search_budget = SEARCH_BUDGET,
+                      const SearchClock& now = std::chrono::steady_clock::now);
 
 /**
  * The answer of getopreturninfo for `record`: a copy of its status, of its newest MAX_ANSWER_GAPS gaps and of the

@@ -267,6 +267,7 @@ BITCOIN_TESTS =\
   test/netbase_tests.cpp \
   test/opreturn_cursor_tests.cpp \
   test/opreturn_fake_tests.cpp \
+  test/opreturn_filter_tests.cpp \
   test/opreturn_format_tests.cpp \
   test/opreturn_log_tests.cpp \
   test/opreturn_mempool_tests.cpp \

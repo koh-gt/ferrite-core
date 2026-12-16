@@ -6,7 +6,7 @@ explorers, the relay server of a messenger and indexers of layer-2 tokens read i
 ferrite-qt-fext shows it.
 
 This document describes the index's options, its states, and its RPC calls `getopreturninfo`, `listopreturns`,
-`getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`. The calls are marked EXPERIMENTAL in this release:
+`searchopreturns`, `getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`. The calls are marked EXPERIMENTAL in this release:
 their shapes may change once their first users have tried them.
 
 ## Switching it on
@@ -215,6 +215,78 @@ the rest of the range it ends in (at most 63 outputs), and for a range that begi
 transaction's first output; and the scripts only of the outputs it returns. It takes the node's main lock only for
 short lookups in the block index, never while it reads the index.
 
+## searchopreturns
+
+```
+searchopreturns filter "order" ( "cursor" count from_height to_height verbosity maxscan )
+```
+
+Searches the outputs that `listopreturns` returns for those whose data, payer, size or flags match a filter, a page
+at a time, so that a service can follow only the outputs it needs (for example the inscriptions of one token
+protocol) without an index of its own. The search compares bytes exactly: there is no case folding, no handling of
+invisible characters and no pattern language. The text and pattern searches of the FEXT tab need the GUI's Unicode
+tables and its pattern language; over RPC that language would become an interface that must stay stable, so this
+release offers byte-exact keys only. Further keys can be added later without changing the call.
+
+| # | Argument | Default | Accepted |
+|---|---|---|---|
+| 1 | `filter` | required | an object with at least one of the keys below, each given once; an output must match every key given |
+| 2 to 7 | `order`, `cursor`, `count`, `from_height`, `to_height`, `verbosity` | | as for `listopreturns`; `count` counts matching outputs, and a cursor goes on with the search that gave it |
+| 8 | `maxscan` | 100000 | 1 to 1000000: the most outputs a call examines |
+
+| Key | Accepted | An output matches when |
+|---|---|---|
+| `contains` | hex, 1 to 256 bytes | its data contains these bytes |
+| `prefix` | hex, 1 to 256 bytes | its data starts with these bytes |
+| `text` | a string of 1 to 256 bytes of UTF-8 | its data contains exactly these bytes |
+| `paid_by` | an address of this chain, or a script in hex of 1 to 10000 bytes; not an MWEB address | the coin its transaction's first input spends has this script; an output whose payer is "pending", "unavailable", "coinbase" or "hogex" never matches |
+| `min_data_size`, `max_data_size` | 0 to 1000000, the first not above the second | its `data_size` is in the range |
+| `flags` | an array of one or more flag names | it has all of them |
+| `not_flags` | an array of one or more flag names | it has none of them |
+
+The answer is that of `listopreturns`, with only the matching outputs in `rows`, and two more fields: `scanned`, the
+number of outputs the call examined, and `partial`, the number of those it could not test whole. `prefix`,
+`contains` and `text` are tested on the data within the first 65536 bytes of an output's script: an output whose
+data goes on after them and does not match there is counted in `partial` and not returned. `next` names the last
+output examined, matching or not, and `more` is true when the call ended at `count`, at `maxscan`, at the byte budget
+of `listopreturns`, at 100 gaps or at its time limit: call again at once with `next`, and a search runs to its end in
+bounded pieces. A call that ends with `more` true has always examined an output or passed a gap, so its `next` is
+past the cursor it was given, also when it found no match. An answer that does not move past its cursor has `more`
+false: the search has reached the end of its heights, or `waiting` says what it waits for. A gap inside the searched
+heights means "not known", not "no match".
+
+Order `"asc"` follows as `listopreturns` does: a follower with one filter, the same `from_height` and the `next` of
+the answer before gets every matching output once, and none of them changes later. Its page ends before a block the
+index has not read and before an output whose transaction still has a coin to look up, whether that output would
+match or not.
+
+Its errors are those of `listopreturns`, and:
+
+| Code | Message |
+|---|---|
+| -8 | filter must be an object with at least one key |
+| -8 | filter has an unknown or repeated key |
+| -8 | contains and prefix must be hex strings of 1 to 256 bytes, and text a string of 1 to 256 bytes |
+| -8 | min_data_size and max_data_size must be whole numbers from 0 to 1000000, and min_data_size must not be above max_data_size |
+| -8 | flags and not_flags must be non-empty arrays holding only: push_only, parse_error, empty, utf8, multi_push, number_push, over_83 |
+| -8 | maxscan must be a whole number from 1 to 1000000 |
+| -5 | paid_by is not a valid address or hex script |
+| -5 | paid_by is an MWEB address, which no transparent input spends |
+| -1 | Too many slow OP_RETURN calls are running, try again |
+| -9 | Shutting down (the node began to stop during the search) |
+
+The index's state is checked first, then the arguments in their order, the filter's keys before its values.
+
+Limits and costs: a call examines at most `maxscan` outputs and searches for at most 2 seconds, after waiting at most
+2 seconds for the index; when the chain changes while it reads, it builds its answer once more, with what is left of
+the 2 seconds and at least one output. An output costs at most one read of the first 65536 bytes of its script and a
+test linear in them: the search for `contains` and `text` (Knuth-Morris-Pratt) makes at most two byte comparisons per
+byte of data, whatever the bytes. The outputs it returns are read as `listopreturns` reads them, under the same byte
+budget. A search holds one of two slots that it shares with `gettxopreturns` calls that wait for the mempool: a third
+such call at that moment gets -1 at once, so that these calls never hold more than two of the RPC server's threads.
+An operator who wants no searches leaves `searchopreturns` out of a user's `-rpcwhitelist`; `getrpcinfo` shows a
+running search and how long it has run.
+
 ## getblockopreturns
 
 `getblockopreturns "blockhash" ( verbosity )` returns the OP_RETURN outputs of one block on the active chain. It works
@@ -286,8 +358,8 @@ and 2 the whole output script of each output, at verbosity 2 its data once more;
 whatever its size. Coin scripts longer than 67 bytes are given, in input order, while they come to at most 1048576
 bytes in all (below verbosity 2 the read takes only enough of them for the paying coin); after that they are left out
 and `script_size` still gives their size. A call waits at most 2 seconds for the index and, for an unconfirmed
-transaction, at most 2 seconds for the mempool, in one of two slots for such calls: a third call at that moment gets
--1 at once. A client that goes away does not end its call sooner: the call ends when the mempool answers or the 2
+transaction, at most 2 seconds for the mempool, in one of the two slots it shares with `searchopreturns`: a third
+such call at that moment gets -1 at once. A client that goes away does not end its call sooner: the call ends when the mempool answers or the 2
 seconds run out. It takes the node's main lock only for short lookups in the block index, never while it reads the
 index.
 
@@ -407,6 +479,8 @@ once.
   are on nobody's list until an operator adds them. Give each service that reads the index a user of its own
   (`-rpcauth`) whose list names the calls it needs, for example
   `rpcwhitelist=explorer:getopreturninfo,listopreturns,getblockopreturns,gettxopreturns,getmempoolopreturns,getblockcount,getbestblockhash,getblockhash,getblockheader`.
+  `searchopreturns` is left out of that example on purpose: a service that passes its visitors' searches to the node
+  hands them the node's two slots for slow calls. Add it for a service that needs it.
 - **Bytes written by others.** Data and scripts are returned in hex only, because anyone can write them and they need
   not be text. Decode `data` as text only when its flags include `utf8`, with a strict UTF-8 decoder, and treat the
   result as untrusted text: never as HTML, a link, a command or a payment request; replace control, direction and
