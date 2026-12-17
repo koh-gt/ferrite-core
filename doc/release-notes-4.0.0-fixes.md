@@ -105,16 +105,50 @@ In these notes a transparent coin, input or address is one that is not in the MW
   MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
   was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to
   pay an MWEB address from such a wallet.
+* Many MWEB coins (Ferrite fix): nodes do not relay a transaction with more than 1,000 MWEB inputs, and the
+  wallet did not know that limit. A wallet with many small MWEB coins could make such a transaction for a
+  large payment in `sendtoaddress`, `sendmany`, `bumpfee` or the send dialog of ferrite-qt: it returned a
+  txid, the transaction was never sent, and its inputs counted as spent until `abandontransaction`. The
+  wallet now pays such an amount from its 1,000 largest MWEB coins and its transparent coins where they are
+  enough. Otherwise, and where some inputs are fixed, as with coin control or in `bumpfee`, the payment fails
+  with an error that says to send a smaller amount, or first to combine coins by sending part of the balance
+  to an MWEB address of the wallet; nothing is added to the wallet.
+* A wallet restored from its seed (Ferrite fix): a wallet that knows one of its MWEB coins and the spend of
+  that coin only from blocks, as a wallet restored from its seed does after its rescan, did not record the
+  spend. It showed the coin in `getbalance`, `getbalances` and `listunspent`, and a payment could choose it;
+  nodes refused such a payment, while the wallet counted its inputs as spent until `abandontransaction`.
+  The wallet now records such a spend as an entry of its own: `listwallettransactions` and `gettransaction`
+  show it under an ID of its own, `txcount` of `getwalletinfo` counts it, and the wallet file keeps it in a
+  record of a new type. Where a wallet that follows the chain saw such a spend in a block, `getbalance`
+  counted the coin until the wallet was loaded again; it no longer does. A wallet restored with an earlier
+  version gets the spends that it lacks with one `rescanblockchain` with this version. Earlier versions skip
+  the new records, so there the wallet shows such coins as unspent again; back in this version it knows the
+  spends again.
+* Change into the MWEB in the funding calls (Ferrite fix): `fundrawtransaction`, `walletcreatefundedpsbt`
+  and `send` with the option `change_type` "mweb" ended in an internal error ("Internal bug detected").
+  Their change is transparent, so they now refuse that change type with error -5. Use "legacy",
+  "p2sh-segwit" or "bech32", or `sendtoaddress` or `sendmany`, which put the change into the MWEB when the
+  payment has an MWEB part. Known issue, not changed in this release: a wallet started with
+  `-changetype=mweb` fails every payment with the same internal error, and a wallet started with
+  `-addresstype=mweb` fails the same way for a payment to an MWEB address and for one that pays no bech32
+  address. Do not use "mweb" for these two options.
+* Mining to an MWEB address (Ferrite fix): `generateblock` and `generatetodescriptor` took an MWEB address, or
+  a descriptor of one, for the block reward. The reward is paid by the coinbase, which has only transparent
+  outputs: before MWEB was active, `generateblock` mined a block that paid the reward to an empty script,
+  which anyone can spend, and once MWEB was active both calls ended in an internal error. These two calls and
+  `generatetoaddress` now refuse an MWEB address with error -5; use a transparent address. Known issue, not
+  changed in this release: once MWEB is active, `generateblock` ends in an internal error for every address;
+  use `generatetoaddress` or `generatetodescriptor`.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
 counted as spent until `abandontransaction` is called for it.
 
 A wallet can also hold transactions of these kinds from an earlier version:
-* A transaction that was never sent because its peg-in was below the dust threshold has 0 confirmations
-  and is not in the memory pool. Call `abandontransaction` for it; its inputs then count as unspent again.
-  If `bumpfee` made it, the transaction that it was to replace stays marked as replaced and cannot be
-  bumped again.
+* A transaction that was never sent because its peg-in was below the dust threshold, or because it had
+  more than 1,000 MWEB inputs, has 0 confirmations and is not in the memory pool. Call `abandontransaction`
+  for it; its inputs then count as unspent again. If `bumpfee` made it, the transaction that it was to
+  replace stays marked as replaced and cannot be bumped again.
 * A transaction that spends an MWEB coin which another transaction spent in a block is marked as
   conflicted by one `rescanblockchain` with this version, also where the rescan of an earlier version had
   marked it as confirmed, which an earlier version also does when it loads a wallet that this version has
@@ -165,3 +199,19 @@ A wallet can also hold transactions of these kinds from an earlier version:
   transaction on an output of a transaction that is conflicted or abandoned now has negative `confirmations`,
   or `abandoned` true, and its inputs count as unspent again (was: 0 confirmations, not abandoned, its inputs
   counted as spent).
+* `sendtoaddress`, `sendmany`: new error -6 "Transaction would have more than 1000 MWEB inputs, the most that
+  nodes relay. Send a smaller amount, or first combine coins by sending part of the balance to an MWEB
+  address of this wallet." (was: the txid of a transaction that was never sent). `bumpfee`: the same text
+  after "Unable to create transaction. ", code -4.
+* `getbalance`, `getbalances`, `listunspent` of a wallet that knows an MWEB coin and its spend only from
+  blocks, such as a wallet restored from its seed: the coin no longer counts and is not listed (was: shown
+  as unspent). `listwallettransactions` and `gettransaction` show the spend as an entry with an ID of its
+  own, and `txcount` in `getwalletinfo` counts it.
+* `fundrawtransaction`, `walletcreatefundedpsbt`, `send`: `change_type` "mweb" now gives error -5 "This call
+  cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32"." (was:
+  error -1, "Internal bug detected"). The help of `change_type` says so.
+* `generatetoaddress`, `generatetodescriptor`, `generateblock`: an MWEB address, an `addr()` descriptor of one
+  or an `mweb()` descriptor now gives error -5 "The block reward cannot be paid to an MWEB address. Use a
+  transparent (non-MWEB) address." (was: -5 "Error: Invalid address" from `generatetoaddress`; error -1 from
+  the other two, or from `generateblock` before MWEB was active a block that paid the reward to an empty
+  script). The help of each says so.
