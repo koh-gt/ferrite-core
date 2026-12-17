@@ -2,7 +2,9 @@ name: Depends sources
 
 # Keeps the depends source mirror (the depends-sources release, see "Source mirror" in
 # depends/README.md) filled: fetches every source file from its own host, uploads the
-# files the mirror lacks and reads every file back to check its SHA-256 hash.
+# files the mirror lacks and reads every file back to check its SHA-256 hash. Only a push
+# to ferrite-main and a run started by hand upload; a push to a fec-v* branch only reads
+# every file back, so that only the job that uploads can write to the repository's releases.
 on:
   workflow_dispatch:
   push:
@@ -28,10 +30,12 @@ jobs:
     name: Fill and check the depends source mirror
     # The mirror is a release of this repository and holds the sources of its release
     # branches: forks and other copies skip the job, and so does a run that was started by
-    # hand for any other branch.
+    # hand for any other branch. A push to a fec-v* branch runs the next job instead.
     if: >-
       github.repository == 'koh-gt/ferrite-core' &&
-      (github.ref == 'refs/heads/ferrite-main' || startsWith(github.ref, 'refs/heads/fec-v'))
+      ((github.event_name == 'push' && github.ref == 'refs/heads/ferrite-main') ||
+       (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/ferrite-main' || startsWith(github.ref, 'refs/heads/fec-v'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -45,3 +49,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: contrib/devtools/depends-sources.sh --upload --verify "$RUNNER_TEMP/depends-sources"
+
+  check:
+    name: Check the depends source mirror
+    # A push to a fec-v* branch only checks that the mirror holds every file with its hash,
+    # which needs no write access: the files are read back over HTTPS, without gh. Files that
+    # the mirror lacks make the job fail; a run started by hand for the branch uploads them.
+    if: >-
+      github.repository == 'koh-gt/ferrite-core' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/heads/fec-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check every file
+        run: contrib/devtools/depends-sources.sh --verify "$RUNNER_TEMP/depends-sources"

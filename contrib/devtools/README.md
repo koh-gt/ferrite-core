@@ -107,9 +107,12 @@ That run has to pass, and it puts the files that only the mirror has into the ou
 directory as well.
 
 The "Depends sources" workflow (`.github/workflows/depends-sources.yml`) runs this
-command on GitHub whenever a depends recipe changes on `ferrite-main` or a `fec-v*`
-branch, and when it is started by hand from the Actions tab for one of those branches.
-Run the script yourself only when the workflow cannot run.
+command on GitHub whenever a depends recipe changes on `ferrite-main`, and when it is
+started by hand from the Actions tab for `ferrite-main` or a `fec-v*` branch. When a
+recipe changes on a `fec-v*` branch, it runs the script with `--verify` only, without
+write access to the repository, so it fails if the mirror lacks a file: start it by hand
+for that branch to upload the file. Run the script yourself only when the workflow cannot
+run.
 
 gen-manpages.sh
 ===============

@@ -166,13 +166,16 @@ next host. qrencode 3.4.4 is no longer on its own host (fukuchi.org answers 404)
 comes from the mirror or from `FALLBACK_DOWNLOAD_PATH` (bitcoincore.org).
 
 When a package is added or its version changes, the "Depends sources" workflow
-(`.github/workflows/depends-sources.yml`) fills the mirror on GitHub. It runs
+(`.github/workflows/depends-sources.yml`) fills the mirror on GitHub. On a push to
+`ferrite-main`, and when it is started by hand, it runs
 `contrib/devtools/depends-sources.sh --upload --verify`, which fetches every source for
 the Linux, Windows and macOS builds from their own hosts (or from `FALLBACK_DOWNLOAD_PATH`
 where the own host fails, as for qrencode), uploads the files the mirror does not have
-yet and reads every file back to check it against the hash that its recipe pins. A file
-that no host serves any more is only a warning there as long as the mirror has it. The
-script also runs on any machine with the GitHub CLI signed in; see
+yet and reads every file back to check it against the hash that its recipe pins. On a
+push to a `fec-v*` branch it runs the script with `--verify` only, without write access to
+the repository: it fails if the mirror lacks a file, which a run started by hand for that
+branch uploads. A file that no host serves any more is only a warning there as long as
+the mirror has it. The script also runs on any machine with the GitHub CLI signed in; see
 [contrib/devtools/README.md](../contrib/devtools/README.md).
 
 To build on a machine without network access, run `make download` (or `download-win`,
