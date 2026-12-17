@@ -19,11 +19,12 @@
 #
 # Every hash is the one that the depends recipe pins, never the hash of the file at hand:
 # a file in <outdir>/sources that does not match its pinned hash is reported and not
-# uploaded. A file that could not be fetched is read back from the mirror: if the mirror
-# has it, that is only a warning, because depends will take it from there. The script
-# fails when a file was neither fetched nor is on the mirror. Whenever the download failed,
-# "make download" finally runs once more with the mirror and has to pass, so that a file
-# missing from the list of pinned hashes cannot go unnoticed.
+# uploaded. Before anything is fetched or uploaded, the list of pinned hashes is checked
+# against the files that depends fetches: each of them once, with one hash. A file that
+# could not be fetched is read back from the mirror: if the mirror has it, that is only a
+# warning, because depends will take it from there. The script fails when a file was
+# neither fetched nor is on the mirror. Whenever the download failed, "make download"
+# finally runs once more with the mirror and has to pass.
 
 export LC_ALL=C
 set -euo pipefail
@@ -88,6 +89,38 @@ if [ ! -s "$OUTDIR/SHA256SUMS" ]; then
     exit 1
 fi
 
+# The list is read from the wording of the commands that the dry run prints, so check it
+# before anything is fetched or uploaded: every file that depends fetches (each fetch
+# starts with "test -f <SOURCES_PATH>/<name>"; the stamps of the packages are in a
+# subdirectory) has exactly one hash in the list, and no hash is pinned for two files.
+# Every count that the script prints is the number of files in this list.
+fetched_names=$(printf '%s\n' "$dry_run" | { grep -o 'test -f [^ )]*' || true; } | cut -c9- |
+    awk -v dir="$OUTDIR/sources/" 'index($0, dir) == 1 && index(substr($0, length(dir) + 1), "/") == 0 { print substr($0, length(dir) + 1) }' |
+    sort -u)
+list_names=$(cut -d' ' -f3 "$OUTDIR/SHA256SUMS" | sort)
+total=$(awk 'END { print NR }' "$OUTDIR/SHA256SUMS")
+list_errors=0
+for name in $(comm -23 <(printf '%s\n' "$fetched_names") <(printf '%s\n' "$list_names" | sort -u)); do
+    echo "depends fetches $name, but the list of pinned hashes lacks it." >&2
+    list_errors=$((list_errors + 1))
+done
+for name in $(comm -13 <(printf '%s\n' "$fetched_names") <(printf '%s\n' "$list_names" | sort -u)); do
+    echo "The list of pinned hashes holds $name, but depends does not fetch it." >&2
+    list_errors=$((list_errors + 1))
+done
+for name in $(printf '%s\n' "$list_names" | uniq -d); do
+    echo "The list of pinned hashes holds $name more than once." >&2
+    list_errors=$((list_errors + 1))
+done
+for hash in $(cut -d' ' -f1 "$OUTDIR/SHA256SUMS" | sort | uniq -d); do
+    echo "The list of pinned hashes holds $hash for more than one file." >&2
+    list_errors=$((list_errors + 1))
+done
+if [ "$list_errors" -ne 0 ]; then
+    echo "The list of pinned hashes read from a dry run of make download ($total entries) does not match the files that depends fetches; nothing was fetched or uploaded." >&2
+    exit 1
+fi
+
 if [ "$upload" -eq 1 ]; then
     # Done before the download, so that a missing or signed-out gh stops the script at
     # once. A pre-release is never shown as the latest Ferrite Core release.
@@ -103,11 +136,9 @@ fi
 make_status=0
 make -k -C "$TOPDIR/depends" SOURCES_PATH="$OUTDIR/sources" MIRROR_DOWNLOAD_PATH= download || make_status=$?
 
-total=0
 missing=0
 unfetched=
 while read -r hash name; do
-    total=$((total + 1))
     file=$OUTDIR/sources/$name
     if [ ! -f "$file" ]; then
         echo "$name could not be fetched." >&2
@@ -182,10 +213,9 @@ if [ "$mirror_only" -ne 0 ]; then
 fi
 if [ "$make_status" -ne 0 ]; then
     # Every file of the list that was not fetched is on the mirror, or the script has stopped
-    # by now. The list is read from make's output, though, and could lack a file. So depends
-    # fetches what it still misses once more, this time with the mirror, and checks it
-    # against its pinned hash. That fails if a file is neither on its hosts nor on the
-    # mirror, whether the list has it or not, and if make failed for any other reason.
+    # by now. So depends fetches what it still misses once more, this time with the mirror,
+    # and checks it against its pinned hash. That fails if a file is neither on its hosts nor
+    # on the mirror, and if make failed for any other reason.
     echo "make download failed; running it again with the mirror."
     if ! make -C "$TOPDIR/depends" SOURCES_PATH="$OUTDIR/sources" MIRROR_DOWNLOAD_PATH="$MIRROR" download; then
         echo "make download failed, and it fails with the mirror as well; see its output above." >&2

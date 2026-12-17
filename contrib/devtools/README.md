@@ -97,7 +97,11 @@ hash; the script names each file that is missing or does not match, and fails.
 contrib/devtools/depends-sources.sh --upload --verify ../depends-sources
 ```
 
-Every hash is the one that the depends recipe pins, not the hash of the file at hand. A
+Every hash is the one that the depends recipe pins, not the hash of the file at hand. The
+script reads these hashes from a dry run of `make download`, and before it fetches or
+uploads anything it checks that list against the files that depends fetches: each file
+once, with one hash, and no hash for two files. If they differ, it names the files and
+stops. Every count that it prints is the number of files in that list. A
 file in the output directory that does not match its pinned hash is named and is never
 uploaded. A file that could not be fetched, because no host serves it any more, is read
 back from the mirror: if the mirror has it, the script only warns, since depends takes
