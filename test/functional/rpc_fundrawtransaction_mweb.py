@@ -10,6 +10,9 @@ outputs, the wallet added MWEB coins and the MWEB part was dropped: the result h
 place of the one asked for, and send committed a transaction without inputs to the wallet. Now these calls fail with
 an error and leave the wallet as it was. Where the transparent coins are enough they work as before, and bumpfee,
 which keeps the MWEB part, still adds MWEB coins.
+
+The change of these calls is a transparent output as well, so they refuse an MWEB change type, which used to end in an
+internal error, and an MWEB change address.
 """
 
 from decimal import Decimal
@@ -20,6 +23,8 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 NO_MWEB_ERROR = ("This call cannot spend MWEB coins, and the wallet's available transparent (non-MWEB) coins are not enough. Use "
                  "sendtoaddress or sendmany, or first send MWEB coins to a transparent address of this wallet.")
+CHANGE_TYPE_ERROR = 'This call cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32".'
+CHANGE_ADDRESS_ERROR = "Custom MWEB change addresses not yet supported"
 MWEB_COIN = Decimal('1')
 
 
@@ -42,10 +47,10 @@ class RPCFundRawTransactionMWEBTest(BitcoinTestFramework):
             'mempool': self.nodes[0].getrawmempool(),
         }
 
-    def check_refused(self, wallet, call, *args, message=NO_MWEB_ERROR):
+    def check_refused(self, wallet, call, *args, code=-4, message=NO_MWEB_ERROR):
         """The call fails with the error, and neither the wallet nor the mempool changes."""
         before = self.wallet_state(wallet)
-        assert_raises_rpc_error(-4, message, call, *args)
+        assert_raises_rpc_error(code, message, call, *args)
         assert_equal(self.wallet_state(wallet), before)
 
     def new_wallet(self, name, transparent_amount=None):
@@ -82,6 +87,21 @@ class RPCFundRawTransactionMWEBTest(BitcoinTestFramework):
         assert_equal([(txin['txid'], txin['vout']) for txin in decoded['vin']], [(transparent_coin['txid'], transparent_coin['vout'])])
         script = self.funder.getaddressinfo(address)['scriptPubKey']
         assert_equal([txout['value'] for txout in decoded['vout'] if txout['scriptPubKey']['hex'] == script], [Decimal('0.3')])
+
+        self.log.info("Each funding call refuses an MWEB change type and an MWEB change address")
+        # The transparent coin pays these, so only the change makes them fail.
+        mweb_change = wallet.getnewaddress(address_type='mweb')
+        raw = node.createrawtransaction([], {address: Decimal('0.3')})
+        for options, code, message in [({'change_type': 'mweb'}, -5, CHANGE_TYPE_ERROR), ({'changeAddress': mweb_change}, -4, CHANGE_ADDRESS_ERROR)]:
+            self.check_refused(wallet, wallet.fundrawtransaction, raw, options, code=code, message=message)
+            self.check_refused(wallet, wallet.walletcreatefundedpsbt, [], {address: Decimal('0.3')}, 0, options, code=code, message=message)
+        self.check_refused(wallet, wallet.send, {address: Decimal('0.3')}, None, 'unset', None, {'change_type': 'mweb'}, code=-5, message=CHANGE_TYPE_ERROR)
+        self.check_refused(wallet, wallet.send, {address: Decimal('0.3')}, None, 'unset', None, {'change_address': mweb_change}, code=-4, message=CHANGE_ADDRESS_ERROR)
+        assert_raises_rpc_error(-5, "MWEB address type not yet supported for raw transactions", wallet.getrawchangeaddress, 'mweb')
+        # A transparent change type works as before.
+        funded = node.decoderawtransaction(wallet.fundrawtransaction(raw, {'change_type': 'legacy'})['hex'])
+        change = [txout for txout in funded['vout'] if txout['scriptPubKey']['hex'] != script]
+        assert_equal([txout['scriptPubKey']['type'] for txout in change], ['pubkeyhash'])
 
         self.log.info("Where the transparent coin does not pay them, the call is refused, also with that coin as a given input")
         given_input = [{'txid': transparent_coin['txid'], 'vout': transparent_coin['vout']}]
