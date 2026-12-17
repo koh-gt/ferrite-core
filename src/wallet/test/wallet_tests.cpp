@@ -56,10 +56,15 @@ static void TestUnloadWallet(std::shared_ptr<CWallet>&& wallet)
     UnloadWallet(std::move(wallet));
 }
 
+// The fee of a test spend. Bitcoin's helper paid DEFAULT_TRANSACTION_MAXFEE, which is 0.1 BTC there but 500 FEC on
+// Ferrite, more than the 100 FEC of a regtest coinbase: the spend had a negative output and its block was rejected.
+// This is Bitcoin's amount.
+static const CAmount TEST_SPEND_FEE{COIN / 10};
+
 static CMutableTransaction TestSimpleSpend(const CTransaction& from, uint32_t index, const CKey& key, const CScript& pubkey)
 {
     CMutableTransaction mtx;
-    mtx.vout.push_back({from.vout[index].nValue - DEFAULT_TRANSACTION_MAXFEE, pubkey});
+    mtx.vout.push_back({from.vout[index].nValue - TEST_SPEND_FEE, pubkey});
     mtx.vin.push_back({CTxIn{from.GetHash(), index}});
     FillableSigningProvider keystore;
     keystore.AddKey(key);
