@@ -128,7 +128,7 @@ APPTESTS_LINES=(
 EXTENSION_PATTERN='g_gui_extension|GuiExtension|qt/guiextension\.h'
 
 # New files a commit range may add: the record's, then the FEXT GUI's.
-NEW_FILES='^(src/opreturn/[a-z0-9_]+\.(h|cpp)|src/rpc/opreturn\.(h|cpp)|src/interfaces/opreturn\.h|src/test/opreturn_[a-z0-9_]+\.cpp|src/test/util/opreturn\.(h|cpp)|src/test/fuzz/opreturn_[a-z0-9_]+\.cpp|src/test/data/opreturn_[a-z0-9_.]+|src/bench/opreturn_[a-z0-9_]+\.cpp|test/functional/(feature|rpc)_opreturn[a-z0-9_]*\.py|test/lint/[^ ]*fext[^ ]*|contrib/devtools/[^ ]*fext[^ ]*|contrib/devtools/gen-opreturn-[a-z0-9-]+\.py|doc/[^ ]+'
+NEW_FILES='^(src/opreturn/[a-z0-9_]+\.(h|cpp)|src/rpc/opreturn\.(h|cpp)|src/interfaces/opreturn\.h|src/test/opreturn_[a-z0-9_]+\.cpp|src/test/util/opreturn\.(h|cpp)|src/test/fuzz/opreturn_[a-z0-9_]+\.cpp|src/test/data/opreturn_[a-z0-9_.]+|src/bench/opreturn_[a-z0-9_]+\.cpp|test/functional/(feature|rpc)_opreturn[a-z0-9_]*\.py|test/lint/[^ ]*fext[^ ]*|contrib/devtools/[^ ]*fext[^ ]*|contrib/devtools/gen-opreturn-[a-z0-9-]+\.py|contrib/opreturn/[^ ]+|doc/[^ ]+'
 NEW_FILES+='|src/qt/guiextension\.(h|cpp)|src/fext/[^ ]+|src/qt/fext/[^ ]+|src/qt/forms/fext[a-z0-9_]*\.ui|src/qt/res/ferrite-qt-fext-res\.rc|src/qt/test/fext[a-z0-9_]*\.(h|cpp)|src/test/fext_[a-z0-9_]+\.cpp|src/test/util/fext[a-z0-9_]*\.(h|cpp)|src/test/fuzz/fext_[a-z0-9_]+\.cpp|src/test/data/fext_[^ ]+|src/bench/fext_[a-z0-9_]+\.cpp|test/functional/feature_fext[a-z0-9_]*\.py)$'
 
 # Existing files a commit range may change: the record's, then the FEXT GUI's (the build files and .gitignore, the
