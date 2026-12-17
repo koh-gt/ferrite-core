@@ -9,6 +9,10 @@ ferrite-tx with outaddr. An MWEB address has no output script, so an output to o
 can spend: the result looked funded and signed, and send kept a transaction in the wallet that nodes do not relay.
 Now these calls fail with an error and the wallet stays as it was. Transparent addresses work as before, and
 sendtoaddress still pays an MWEB address.
+
+The mining calls build the coinbase output from an address or descriptor, and refuse an MWEB one too: generateblock
+used to mine a block that paid the reward to an empty script, and once MWEB was active it, and generatetodescriptor,
+ended in an internal error.
 """
 
 import json
@@ -21,6 +25,7 @@ from test_framework.fec_util import setup_mweb_chain
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 RPC_ERROR = "This call cannot pay an MWEB address. Use sendtoaddress or sendmany to pay one."
+MINING_ERROR = "The block reward cannot be paid to an MWEB address. Use a transparent (non-MWEB) address."
 TX_TOOL_ERROR = "error: cannot pay an MWEB address in a raw transaction; a wallet pays one with sendtoaddress or sendmany"
 
 
@@ -47,6 +52,21 @@ class RPCRawTransactionMWEBTest(BitcoinTestFramework):
         assert_raises_rpc_error(-5, RPC_ERROR, call, *args)
         assert_equal(self.wallet_state(wallet), before)
 
+    def check_mining_refused(self, call, *args):
+        """The mining call fails with the error, and no block is added."""
+        tip = self.nodes[0].getbestblockhash()
+        assert_raises_rpc_error(-5, MINING_ERROR, call, *args)
+        assert_equal(self.nodes[0].getbestblockhash(), tip)
+
+    def check_mining_calls(self, mweb_address, pubkey):
+        """Each mining call refuses an MWEB address, an addr() descriptor of one, and an mweb() descriptor."""
+        node = self.nodes[0]
+        self.check_mining_refused(node.generatetoaddress, 1, mweb_address)
+        for descriptor in ['addr(%s)' % mweb_address, 'mweb(%s)' % pubkey]:
+            self.check_mining_refused(node.generatetodescriptor, 1, descriptor)
+            self.check_mining_refused(node.generateblock, descriptor, [])
+        self.check_mining_refused(node.generateblock, mweb_address, [])
+
     def tx_tool(self):
         """The path of ferrite-tx. A build configured with --disable-util-tx has none, and test/config.ini does not say."""
         return os.path.join(self.config["environment"]["BUILDDIR"], "src", "ferrite-tx" + self.config["environment"]["EXEEXT"])
@@ -56,11 +76,21 @@ class RPCRawTransactionMWEBTest(BitcoinTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        setup_mweb_chain(node)
         wallet = node.get_wallet_rpc(self.default_wallet_name)
         mweb_address = wallet.getnewaddress(address_type='mweb')
         address = wallet.getnewaddress(address_type='bech32')
         script = wallet.getaddressinfo(address)['scriptPubKey']
+        pubkey = wallet.getaddressinfo(address)['pubkey']
+
+        self.log.info("Before MWEB is active, each mining call refuses an MWEB address or descriptor")
+        self.check_mining_calls(mweb_address, pubkey)
+        setup_mweb_chain(node)
+
+        self.log.info("Once MWEB is active, too; a transparent address and descriptor work as before")
+        self.check_mining_calls(mweb_address, pubkey)
+        for block_hash in node.generatetoaddress(1, address) + node.generatetodescriptor(1, 'addr(%s)' % address):
+            coinbase = node.getblock(block_hash, 2)['tx'][0]
+            assert_equal(coinbase['vout'][0]['scriptPubKey']['hex'], script)
 
         self.log.info("A transparent address gets its script, as before")
         decoded = node.decoderawtransaction(node.createrawtransaction([], {address: Decimal('1')}))
