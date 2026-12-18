@@ -34,7 +34,10 @@ has no wallet; it follows node 0's chain.
 - mweb (after tx): a peg-in with an OP_RETURN output, and its block with the
   block's HogEx, through both calls: the peg-in's hex hashes to its txid, it
   has no fee, and neither the HogEx nor the coinbase, whose only OP_RETURN
-  output is its witness commitment, is found;
+  output is its witness commitment, is found; then an MWEB-to-MWEB payment
+  and a peg-out in a block with a message: the block's rows are the
+  message's alone, and neither MWEB transaction nor the HogEx, which holds
+  the peg-out, is found;
 - follow_cases: a follower that works as the help of listopreturns says
   holds exactly the outputs of the active chain after new blocks, a page
   boundary inside a block, a reorganisation below its cursor (and a second
@@ -803,6 +806,52 @@ class OpReturnRpcTest(BitcoinTestFramework):
                      [COMMITMENT_START])
         not_found = 'No such transaction with OP_RETURN outputs in the OP_RETURN index or the mempool'
         for txid in [hogex, coinbase]:
+            assert_equal(rpc_error(node.gettxopreturns, txid), (-5, not_found))
+
+        self.log.info("An MWEB-to-MWEB payment and a peg-out, in a block with a message, go through both calls")
+        # The node runs with -walletbroadcast=0: the wallet builds each transaction, which is sent with its MWEB part.
+        def build(txid):
+            built = FromHex(CTransaction(), wallet.gettransaction(txid)['hex'])
+            assert built.mweb_tx is not None
+            return built
+        payment_id = wallet.sendtoaddress(wallet.getnewaddress(address_type='mweb'), 1)
+        payment = build(payment_id)
+        # MWEB to MWEB: no transparent input or output at all.
+        assert_equal([payment.vin, payment.vout], [[], []])
+        node.sendrawtransaction(payment.serialize_with_mweb().hex())
+        # More than the wallet's transparent coins hold, to a transparent address: paid from MWEB coins, a peg-out.
+        # Two wallets are loaded now, so the first is named.
+        first_wallet = node.get_wallet_rpc(self.default_wallet_name)
+        receiver = first_wallet.getnewaddress()
+        amount = (wallet.getbalances()['mine']['trusted'] / 2).quantize(Decimal('0.00000001'))
+        pegout_id = wallet.sendtoaddress(receiver, amount)
+        pegout = build(pegout_id)
+        assert_equal([pegout.vin, pegout.vout], [[], []])
+        node.sendrawtransaction(pegout.serialize_with_mweb().hex())
+        funded = first_wallet.fundrawtransaction(node.createrawtransaction([], [{'data': b'beside MWEB'.hex()}]))
+        message = node.sendrawtransaction(first_wallet.signrawtransactionwithwallet(funded['hex'])['hex'])
+        self.mine_alone()
+        self.wait_until(lambda: node.getopreturninfo()['synced'])
+        blockhash = node.getbestblockhash()
+        block = node.getblock(blockhash, 2)
+        coinbase, hogex = block['tx'][0]['txid'], block['tx'][-1]['txid']
+        assert_equal([t['txid'] for t in block['tx']], [coinbase, message, hogex])
+        # The peg-out is an output of the block's HogEx, which has no OP_RETURN output.
+        hogex_outputs = block['tx'][-1]['vout']
+        assert receiver in [a for o in hogex_outputs for a in o['scriptPubKey'].get('addresses', [])]
+        assert 'nulldata' not in [o['scriptPubKey']['type'] for o in hogex_outputs]
+        listed = node.getblockopreturns(blockhash, 2)
+        assert_equal([listed[k] for k in ['nTx', 'recorded', 'opreturns', 'more']], [3, True, 1, False])
+        assert_equal({(r['blockhash'], r['txid'], r['vout']) for r in listed['rows']},
+                     chain_rows(node, block['height'], block['height']))
+        assert_equal([r['txid'] for r in listed['rows']], [message])
+        assert_equal(node.verifytxoutproof(listed['proof']), [message])
+        answer = node.gettxopreturns(message, 2)
+        assert_equal([answer[k] for k in ['blockhash', 'pegin', 'hogex', 'opreturns']], [blockhash, False, False, 1])
+        assert_equal(node.decoderawtransaction(answer['hex'])['txid'], message)
+        # Neither MWEB transaction has a transparent part, and the HogEx and the coinbase have no OP_RETURN output
+        # of their own: none of them is found.
+        for txid in [hogex, coinbase, payment_id, pegout_id]:
             assert_equal(rpc_error(node.gettxopreturns, txid), (-5, not_found))
 
     def test_follow_cases(self):
