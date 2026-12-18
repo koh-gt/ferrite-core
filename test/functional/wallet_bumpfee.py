@@ -34,7 +34,6 @@ INSUFFICIENT =      1
 ECONOMICAL   =     50
 NORMAL       =    100
 HIGH         =    500
-TOO_HIGH     = 100000
 
 
 class BumpFeeTest(BitcoinTestFramework):
@@ -113,8 +112,10 @@ class BumpFeeTest(BitcoinTestFramework):
 
         self.log.info("Test invalid fee rate settings")
         assert_raises_rpc_error(-8, "Insufficient total fee 0.00", rbf_node.bumpfee, rbfid, {"fee_rate": 0})
-        assert_raises_rpc_error(-4, "Specified or calculated fee 0.141 is too high (cannot be higher than -maxtxfee 0.10",
-            rbf_node.bumpfee, rbfid, {"fee_rate": TOO_HIGH})
+        # Bitcoin's test checks here that a fee rate whose fee is above -maxtxfee is refused ("Specified or calculated
+        # fee ... is too high"). With Ferrite's default -maxtxfee of 500 FEC no fee rate reaches that for this
+        # 141-vbyte transaction: fee_rate takes at most 60221400 sat/vB (an amount up to MAX_MONEY), which gives a
+        # fee of 84.91 FEC. So test_maxtxfee_fails checks it, where -maxtxfee is low.
         assert_raises_rpc_error(-3, "Amount out of range", rbf_node.bumpfee, rbfid, {"fee_rate": -1})
         for value in [{"foo": "bar"}, True]:
             assert_raises_rpc_error(-3, "Amount is not a number or string", rbf_node.bumpfee, rbfid, {"fee_rate": value})
@@ -350,6 +351,9 @@ def test_maxtxfee_fails(self, rbf_node, dest_address):
     rbf_node.walletpassphrase(WALLET_PASSPHRASE, WALLET_PASSPHRASE_TIMEOUT)
     rbfid = spend_one_input(rbf_node, dest_address)
     assert_raises_rpc_error(-4, "Unable to create transaction. Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)", rbf_node.bumpfee, rbfid)
+    # A given fee rate whose fee is above -maxtxfee is refused as well: 141 vbytes at 100 sat/vB.
+    assert_raises_rpc_error(-4, "Specified or calculated fee 0.000141 is too high (cannot be higher than -maxtxfee 0.000025)",
+        rbf_node.bumpfee, rbfid, {"fee_rate": NORMAL})
     self.restart_node(1, self.extra_args[1])
     rbf_node.walletpassphrase(WALLET_PASSPHRASE, WALLET_PASSPHRASE_TIMEOUT)
     self.connect_nodes(1, 0)
@@ -509,9 +513,12 @@ def test_unconfirmed_not_spendable(self, rbf_node, rbf_node_address):
 
 def test_bumpfee_metadata(self, rbf_node, dest_address):
     self.log.info('Test that bumped txn metadata persists to new txn record')
-    assert(rbf_node.getbalance() < 49)
+    # Ferrite's coinbase maturity is 10 blocks (Bitcoin's 100), so the blocks of 100 FEC that this node mined to clear
+    # the mempool in the cases before have matured: it holds about 400 FEC here. The payment is 1000 FEC (Bitcoin's
+    # test: 49) so that it still needs the coins of the blocks mined here.
+    assert(rbf_node.getbalance() < 1000)
     rbf_node.generatetoaddress(101, rbf_node.getnewaddress())
-    rbfid = rbf_node.sendtoaddress(dest_address, 49, "comment value", "to value")
+    rbfid = rbf_node.sendtoaddress(dest_address, 1000, "comment value", "to value")
     bumped_tx = rbf_node.bumpfee(rbfid)
     bumped_wtx = rbf_node.gettransaction(bumped_tx["txid"])
     assert_equal(bumped_wtx["comment"], "comment value")

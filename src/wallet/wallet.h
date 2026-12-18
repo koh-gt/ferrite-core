@@ -807,6 +807,32 @@ private:
      */
     std::map<mw::Hash, uint256> mapKernelsMWEB GUARDED_BY(cs_wallet); // MW: TODO - Could be multiple transactions. Need to handle conflicts?
     void AddMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Erase the entries of mapOutputsMWEB and mapKernelsMWEB that name @p wtx. Returns whether one was erased. */
+    bool EraseMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Erase the entries for the MWEB coins that @p wtx creates and that the wallet found in a block without it
+     * (MWEB::WalletTxInfo::received_coin), from memory and with @p batch from the wallet file; @p wtx becomes the
+     * origin of those coins. Only a confirmed @p wtx erases them; beside an unconfirmed one they stay, and
+     * m_mweb_txs_beside_entries notes it. Returns how many were erased.
+     */
+    size_t EraseMWEBReceiptsOf(WalletBatch& batch, const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * EraseMWEBReceiptsOf() for every transaction of the wallet, when it is loaded: repairs a file that an earlier
+     * version wrote, and notes the transactions that entries stay beside.
+     */
+    void EraseMWEBReceiptsOfAllTxs() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * For each MWEB coin whose entry stays beside an unconfirmed wallet transaction that creates the coin (see
+     * EraseMWEBReceiptsOf()), that transaction's hash. Memory only: loading the wallet notes them again.
+     * Memory: at most one element for each MWEB output of the wallet's transactions.
+     */
+    std::map<mw::Hash, uint256> m_mweb_txs_beside_entries GUARDED_BY(cs_wallet);
+    /**
+     * Mark dirty the entries whose cached balances count the coin that @p input spends: the coin's origin
+     * (FindPrevTx()) and, where that is an entry that stays beside a transaction, that transaction. Returns the
+     * origin, or nullptr where the wallet has none.
+     */
+    CWalletTx* MarkSpentCoinDirty(const CTxInput& input) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**
      * Add a transaction to the wallet, or update it.  pIndex and posInBlock should
@@ -825,6 +851,15 @@ private:
 
     /* Mark a transaction (and its in-wallet descendants) as conflicting with a particular block. */
     void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
+
+    /**
+     * Record the spend of the wallet's MWEB coin @p spent_id by a transaction that the wallet does not have, in the
+     * block @p block_hash at @p block_height, and mark every wallet transaction that spends the coin, and its
+     * descendants, as conflicted with that block. For a block when it is connected and in a rescan, where
+     * FindMWEBSpendInBlock() finds no entry for the spend. @p flush_on_close is passed to AddToWallet().
+     * Cost: one MarkConflicted() for each wallet entry that spends the coin.
+     */
+    void RecordMWEBSpend(const mw::Hash& spent_id, const uint256& block_hash, int block_height, bool flush_on_close) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /* Mark a transaction's inputs dirty, thus forcing the outputs to be recomputed */
     void MarkInputsDirty(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1450,6 +1485,16 @@ public:
     const CWalletTx* FindWalletTx(const OutputIndex& output) const;
     const CWalletTx* FindPrevTx(const CTxInput& input) const;
     CWalletTx* FindPrevTx(const CTxInput& input);
+
+    /**
+     * The wallet entry that records a block's spend of the wallet's MWEB coin @p spent_id, for a rescan of that block
+     * and for the block when it is connected: the wallet transaction that spends the coin and is in the block, else an
+     * entry for a spend by a transaction that the wallet does not have, else nullptr. Any other wallet transaction that
+     * spends the coin is not in the block and conflicts with it.
+     * @param[in] txs_in_block  the hashes of the wallet transactions whose kernels the block holds
+     * Cost: one lookup in mapWallet for each wallet entry that spends the coin.
+     */
+    const CWalletTx* FindMWEBSpendInBlock(const mw::Hash& spent_id, const std::set<uint256>& txs_in_block) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     const std::shared_ptr<MWEB::Wallet>& GetMWWallet() const noexcept { return mweb_wallet; }
     // MWEB: END
