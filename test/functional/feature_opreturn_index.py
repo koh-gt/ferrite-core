@@ -76,8 +76,12 @@ class OpReturnIndexTest(BitcoinTestFramework):
         return self.debug_log()[position:]
 
     def rows_at(self, height):
-        """The OP_RETURN outputs the index holds for the active chain's block at `height`, as (block hash, txid)."""
-        page = self.nodes[0].listopreturns('asc', '', 1000, height, height, 0)
+        """The OP_RETURN outputs the index holds for the active chain's block at `height`, as (block hash, txid). An
+        answer of order "asc" holds a block's rows only once the index has looked up the coins that they spend, a
+        moment after it has written the block: until then the answer says that it is waiting, and holds no row."""
+        node = self.nodes[0]
+        self.wait_until(lambda: 'waiting' not in node.listopreturns('asc', '', 1000, height, height, 0))
+        page = node.listopreturns('asc', '', 1000, height, height, 0)
         assert_equal(page['gaps'], [])
         return [(row['blockhash'], row['txid']) for row in page['rows']]
 
