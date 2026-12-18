@@ -68,7 +68,8 @@ jobs:
             mweb_p2p_mutated_compactblock.py mweb_pegout_all.py mweb_pre_activation_hogex_marker.py \
             mweb_reorg.py mweb_wallet_basic.py mweb_weight.py mweb_wtxid_recentrejects.py \
             feature_generated_config.py feature_opreturn_backfill.py feature_opreturn_index.py \
-            feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py interface_http.py \
+            feature_opreturn_logs.py feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py \
+            interface_http.py \
             mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
@@ -82,8 +83,9 @@ jobs:
         # exactly them: they switch the index on and off themselves (a node that connects blocks with the index off is
         # what two of them test the index's reading of older blocks with) and run in the step above. Afterwards every
         # start of every node must have had the option on (no test of the list starts a node without it, so there is
-        # no exception), must show the index running, and no node may show that it failed
-        # (contrib/devtools/fext-node-logs.py --option-at-every-start).
+        # no exception), must show the index running, and no node may show that it failed, except in a start for
+        # which its test announced the failure in the log (contrib/devtools/fext-node-logs.py
+        # --option-at-every-start; feature_opreturn_logs.py tests that check).
         timeout-minutes: 60
         env:
           INDEX_PROGRAM: ${{ github.workspace }}/src/ferrited
@@ -240,7 +242,8 @@ jobs:
         # part of what it checks, and feature_opreturn_off.py, which checks the programs that keep the index off by
         # default and skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every
         # start of every node must show the index running where it is on and not where it is off, and no node may
-        # show that the index failed (contrib/devtools/fext-node-logs.py).
+        # show that the index failed, except in a start for which its test announced the failure in the log
+        # (contrib/devtools/fext-node-logs.py).
         timeout-minutes: 60
         env:
           FEXT_PROGRAM: ${{ github.workspace }}/src/qt/ferrite-qt-fext

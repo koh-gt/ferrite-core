@@ -24,6 +24,14 @@ naming the log and the start, when
     index off, it ran;
   - with --option-at-every-start, a start did not set -opreturnindex or -fextindex on.
 
+A test that makes the index fail on purpose says so in the log: while the node is stopped, it appends the line
+
+    fext-node-logs: the OP_RETURN index is expected to fail in the next start
+
+to the node's debug.log. In the start that follows, a failed index is then no fault and the index need not run; but
+the failure must come: the check fails when that start shows no "state FAILED" line, when the index is off in it, or
+when no start follows the line. The line holds for one start.
+
 Other lines of the index and of the FEXT GUI do not count. Exit status 0 when every start passed, 1 when one did not,
 2 on wrong usage.
 """
@@ -40,8 +48,11 @@ COMMAND_LINE_ARG = re.compile(r'^Command-line arg: ([^=]+)=(.*)$')
 CONFIG_FILE_ARG = re.compile(r'^Config file arg: (?:\[([^\]]*)\] )?([^=]+)=(.*)$')
 SETTINGS_FILE_ARG = re.compile(r'^Setting file arg: (\S+) = (.*)$')
 RUNNING = ('OP_RETURN index: state RUNNING', 'OP_RETURN index: state BACKFILLING')
+# The line a test appends to a stopped node's log before a start in which it makes the index fail on purpose.
+EXPECTED_FAILURE = 'fext-node-logs: the OP_RETURN index is expected to fail in the next start'
+INDEX_FAILED = 'OP_RETURN index: state FAILED'
 FAILURES = (
-    ('OP_RETURN index: state FAILED', 'the OP_RETURN index failed'),
+    (INDEX_FAILED, 'the OP_RETURN index failed'),
     ('FEXT: the OP_RETURN index could not be made', 'the GUI could not make the OP_RETURN index'),
     ('FEXT: an unexpected error in the ', 'a hook of the GUI caught an error'),
 )
@@ -51,11 +62,13 @@ SOURCES = ('command line', 'settings file', 'regtest section', 'top of ferrite.c
 
 
 class Start:
-    def __init__(self, line_number):
+    def __init__(self, line_number, expected_failure):
         self.line_number = line_number
         self.options = {source: {} for source in SOURCES}
         self.logged_options = False
         self.running = False
+        self.expected_failure = expected_failure  # a test announced that the index fails in this start
+        self.failed = False                       # ... and it did
 
     def add_option(self, source, name, value):
         self.logged_options = True
@@ -107,18 +120,27 @@ def as_bool(value):
 
 
 def check_log(path, errors, option_at_every_start):
-    """Checks one node's log, adding what fails to errors; the number of starts and of those with the index on."""
+    """Checks one node's log, adding what fails to errors; the number of starts, of those with the index on, and of
+    those in which the index failed as a test had announced."""
     starts = []
+    announced = False  # the line EXPECTED_FAILURE came, and no start since
     with open(path, encoding='utf-8', errors='replace') as f:
         for line_number, line in enumerate(f, start=1):
             line = line.rstrip('\n')
             message = line[PREFIX.match(line).end():]
+            if message == EXPECTED_FAILURE:
+                announced = True
+                continue
             if message.startswith(START):
-                starts.append(Start(line_number))
+                starts.append(Start(line_number, announced))
+                announced = False
                 continue
             for text, failure in FAILURES:
                 if message.startswith(text):
-                    errors.append('{}:{}: {}: {}'.format(path, line_number, failure, message))
+                    if text == INDEX_FAILED and starts and starts[-1].expected_failure:
+                        starts[-1].failed = True
+                    else:
+                        errors.append('{}:{}: {}: {}'.format(path, line_number, failure, message))
             if not starts:
                 continue
             start = starts[-1]
@@ -142,7 +164,10 @@ def check_log(path, errors, option_at_every_start):
                     start.logged_options = True
     if not starts:
         errors.append('{}: no start of a node'.format(path))
+    if announced:
+        errors.append('{}: a failure of the OP_RETURN index was announced, but no start followed'.format(path))
     on = 0
+    failed_as_announced = 0
     for number, start in enumerate(starts, start=1):
         where = '{}:{}: start {}'.format(path, start.line_number, number)
         if not start.logged_options:
@@ -152,11 +177,20 @@ def check_log(path, errors, option_at_every_start):
             errors.append('{}: the option of the OP_RETURN index is not on in this start'.format(where))
         if start.index_on():
             on += 1
-            if not start.running:
+            if start.expected_failure:
+                if start.failed:
+                    failed_as_announced += 1
+                else:
+                    errors.append('{}: a failure of the OP_RETURN index was announced for this start, but the index '
+                                  'did not fail'.format(where))
+            elif not start.running:
                 errors.append('{}: the OP_RETURN index is on, but it never ran'.format(where))
         elif start.running:
             errors.append('{}: the OP_RETURN index is off, but it ran'.format(where))
-    return len(starts), on
+        elif start.expected_failure:
+            errors.append('{}: a failure of the OP_RETURN index was announced for this start, but the index is off '
+                          'in it'.format(where))
+    return len(starts), on, failed_as_announced
 
 
 def main():
@@ -173,17 +207,19 @@ def main():
         if os.path.basename(directory) == 'regtest' and 'debug.log' in files:
             logs.append(os.path.join(directory, 'debug.log'))
     errors = []
-    starts = on = 0
+    starts = on = failed_as_announced = 0
     for path in sorted(logs):
-        log_starts, log_on = check_log(path, errors, option_at_every_start)
+        log_starts, log_on, log_failed = check_log(path, errors, option_at_every_start)
         starts += log_starts
         on += log_on
+        failed_as_announced += log_failed
     if not logs:
         errors.append('{}: no regtest/debug.log below it'.format(top))
     for error in errors:
         print('::error::{}'.format(error))
-    print('{} logs, {} starts of a node, {} of them with the OP_RETURN index on: {}'.format(
-        len(logs), starts, on, '{} failures'.format(len(errors)) if errors else 'as expected'))
+    print('{} logs, {} starts of a node, {} of them with the OP_RETURN index on, {} of those with a failure that a test '
+          'announced: {}'.format(len(logs), starts, on, failed_as_announced,
+                                 '{} failures'.format(len(errors)) if errors else 'as expected'))
     return 1 if errors else 0
 
 

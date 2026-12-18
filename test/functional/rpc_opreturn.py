@@ -1085,6 +1085,10 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.log.info("An index that cannot open its files has failed: getopreturninfo says why, listopreturns refuses")
         node = self.nodes[0]
         self.stop_node(0)
+        # CI checks the nodes' logs afterwards and takes a failed index for a fault, unless the log says before the
+        # start that a test makes the index fail (contrib/devtools/fext-node-logs.py).
+        with open(os.path.join(node.datadir, self.chain, 'debug.log'), 'a', encoding='utf-8') as f:
+            f.write('fext-node-logs: the OP_RETURN index is expected to fail in the next start\n')
         index_dir = os.path.join(node.datadir, self.chain, 'indexes', 'opreturn')
         shutil.rmtree(index_dir)
         # A file where the index's directory belongs.
