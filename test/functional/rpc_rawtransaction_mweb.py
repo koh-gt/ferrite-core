@@ -101,8 +101,11 @@ class RPCRawTransactionMWEBTest(BitcoinTestFramework):
         self.check_refused(wallet, node.createrawtransaction, [], [{address: Decimal('1')}, {mweb_address: Decimal('1')}])
         self.check_refused(wallet, node.createpsbt, [], {mweb_address: Decimal('1')})
         self.check_refused(wallet, wallet.walletcreatefundedpsbt, [], {mweb_address: Decimal('1')})
-        # send used to keep a transaction with an empty output script in the wallet, unbroadcast.
+        # send used to keep a transaction with an empty output script in the wallet, unbroadcast, and to return it
+        # as complete when told not to add it to the wallet.
         self.check_refused(wallet, wallet.send, {mweb_address: Decimal('1')})
+        self.check_refused(wallet, wallet.send, {mweb_address: Decimal('1')}, None, "unset", None,
+                           {"add_to_wallet": False})
 
         if os.path.isfile(self.tx_tool()):
             self.log.info("ferrite-tx refuses an MWEB address in outaddr, and takes a transparent one")
