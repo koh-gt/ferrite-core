@@ -91,7 +91,11 @@ contrib/devtools/depends-sources.sh ../depends-sources
 that may edit the repository's releases. If the `depends-sources` release does not exist
 yet, it is created first, as a pre-release, so that it is never shown as the latest
 Ferrite Core release. `--verify` reads every file back from the mirror and checks its
-hash; the script names each file that is missing or does not match, and fails.
+hash; the script names each file that is missing or does not match, and fails. A release
+serves a file only some time after its upload, and a host can turn downloads away for a
+while: for a file that the run has just uploaded, or that the mirror refused with another
+status than "not found", the script asks again for up to ten minutes in all (the
+environment variable `MIRROR_WAIT`, in seconds) before it gives up and names the status.
 
 ```bash
 contrib/devtools/depends-sources.sh --upload --verify ../depends-sources

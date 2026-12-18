@@ -25,6 +25,11 @@
 # warning, because depends will take it from there. The script fails when a file was
 # neither fetched nor is on the mirror. Whenever the download failed, "make download"
 # finally runs once more with the mirror and has to pass.
+#
+# A release serves a file only some time after its upload, and a host can turn downloads
+# away for a while. So the read-back asks again for a file that this run has just uploaded,
+# or that the mirror refused with another status than "not found", for up to MIRROR_WAIT
+# seconds in all (600 unless the environment sets it), and names the status when it gives up.
 
 export LC_ALL=C
 set -euo pipefail
@@ -36,6 +41,10 @@ usage() {
 
 upload=0
 verify=0
+uploaded=0
+# How long the read-back waits, in seconds and for all files together, for files that the
+# mirror does not serve yet (see fetch_from_mirror).
+MIRROR_WAIT=${MIRROR_WAIT:-600}
 outdir=
 for arg in "$@"; do
     case "$arg" in
@@ -163,6 +172,7 @@ else
         # asset of the same name that an interrupted upload left unusable.
         gh release upload "$TAG" "$OUTDIR"/mirror/* --repo "$REPO" --clobber
         echo "Uploaded them to the $TAG release of $REPO."
+        uploaded=1
     elif [ -n "$REPO" ]; then
         echo "Upload them with:"
         echo "  gh release upload $TAG $OUTDIR/mirror/* --repo $REPO"
@@ -170,6 +180,24 @@ else
         echo "Copy them to $MIRROR."
     fi
 fi
+
+# Fetches the file of hash $1 from the mirror into $tmp, and leaves the status of the last
+# try in $mirror_status (000 where there is none, as for a file:// mirror). A file that the
+# mirror does not have (404, or no status) is missing at once, unless this run has just
+# uploaded files: a release serves a new file only some time after its upload. Any other
+# refusal, such as a host that turns downloads away for a while when many follow each other,
+# can pass. In both cases the file is asked for again every 15 seconds, for as long as
+# MIRROR_WAIT lasts: that many seconds for all files together.
+fetch_from_mirror() {
+    while ! mirror_status=$(curl -sfL --retry 3 -o "$tmp" -w '%{http_code}' "$MIRROR/$1"); do
+        case "$mirror_status" in
+            404|000) [ "$uploaded" -eq 1 ] || return 1 ;;
+        esac
+        [ "$MIRROR_WAIT" -ge 15 ] || return 1
+        sleep 15
+        MIRROR_WAIT=$((MIRROR_WAIT - 15))
+    done
+}
 
 # Read files back from the mirror and check their hash: every file with --verify, and in
 # any case each file that was not fetched, which the mirror must then have already.
@@ -183,8 +211,12 @@ while read -r hash name; do
         *) fetched=1 ;;
     esac
     [ "$verify" -eq 1 ] || [ "$fetched" -eq 0 ] || continue
-    if ! curl -sfL --retry 3 -o "$tmp" "$MIRROR/$hash"; then
-        echo "$name: $MIRROR/$hash cannot be fetched." >&2
+    if ! fetch_from_mirror "$hash"; then
+        if [ "$mirror_status" = 000 ]; then
+            echo "$name: $MIRROR/$hash cannot be fetched." >&2
+        else
+            echo "$name: $MIRROR/$hash cannot be fetched (HTTP status $mirror_status)." >&2
+        fi
         bad=$((bad + 1))
     elif [ "$(sha256 "$tmp")" != "$hash" ]; then
         echo "$name: $MIRROR/$hash does not match its hash." >&2
