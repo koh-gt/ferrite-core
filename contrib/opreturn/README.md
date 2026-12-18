@@ -4,12 +4,14 @@
 read and to test an indexer against, not a product: it keeps its whole history in one JSON file and applies it again
 from the start after a reorganisation, which is simple to check but slow for a long history.
 
-FEC-20 is a convention for tokens written as JSON into OP_RETURN outputs, described in the README of the repository
-[ferritecoin/fec-20-fext](https://github.com/ferritecoin/fec-20-fext). The node interprets nothing of it.
-[doc/fec-20.md](../../doc/fec-20.md) explains what the node offers an indexer, and lists the points that the
-convention's README leaves open. The reader settles each point it had to settle with an assumption, stated at the top
-of the script, most of them as a named constant. **The assumptions are this example's, not the convention's rules**:
-an indexer that must agree with others applies the rules the convention's authors set.
+FEC-20 is a convention for tokens written as JSON into OP_RETURN outputs. The README of the repository
+[koh-gt/fec-20-fext](https://github.com/koh-gt/fec-20-fext) describes it, and the FEC-20 rules in that repository, a
+draft at the time of this release ([pull request 1](https://github.com/koh-gt/fec-20-fext/pull/1)), complete the
+README with the rules an indexer applies. The node interprets nothing of it. [doc/fec-20.md](../../doc/fec-20.md)
+explains what the node offers an indexer, and sets the draft's rules point by point beside what this reader does. The
+reader follows every rule that the draft decides. For each point that the draft leaves open, it makes a choice of its
+own, stated at the top of the script, most of them as a named constant. **These choices are this example's, not the
+convention's rules**: an indexer that must agree with others applies what the convention's authors decide.
 
 ## Running it
 
@@ -24,8 +26,10 @@ python3 contrib/opreturn/fec20_reader.py --state fec20-state.json --once
 `--once` prints the balances once the reader has caught up with the node, and ends. Without it, the reader runs until
 it is stopped with Ctrl-C, which loses nothing, and prints the balances each time it has caught up and they changed.
 While it waits for the node, it says so once on standard error. Run it again with the same `--state` file and it goes
-on where it stopped. The output is JSON: for each ticker its `max`, `lim` and `minted`, and the `balances` of the
-addresses that hold some, with every amount as a string of decimal digits; `through` is the newest block it has read.
+on where it stopped. The output is JSON: for each token, under its ticker as its deploy wrote it, its `dec`, `max`,
+`lim` and `minted`, and the `balances` of the addresses that hold some. `max`, `lim`, `minted` and each balance are
+strings of decimal digits, with a point and exactly `dec` digits after it for a token with decimals (`"2.50"` for a
+`dec` of 2); `through` is the newest block it has read.
 `--verbose` says on standard error what each candidate output did.
 
 | Option | Meaning |
@@ -53,12 +57,17 @@ rpcwhitelistdefault=0
 
 It follows `searchopreturns` in order "asc" with one filter that never changes, as the follower loop of
 [doc/opreturn-index.md](../../doc/opreturn-index.md) does, and keeps every candidate output with the facts its
-operation depends on: the data, the flags and sizes of its script, the sender (`paid_by`), the number of OP_RETURN
-outputs of the transaction and, for a transfer, the destination, which it reads with `gettxopreturns` at verbosity 2
-and `decoderawtransaction`. A receiver's address is taken as `paid_by` takes a sender's: for an output that pays to a
-public key, the reader gets the address of the key's hash with `getdescriptorinfo` and `deriveaddresses`. Each page
-is saved together with the new cursor: the reader writes the whole state to a new file and puts it in place of the
-old one, so that a crash leaves the old state or the new one, never a mix.
+operation depends on: the data, the flags and sizes of its script, the sender (`paid_by`), whether another output of
+the transaction holds an FEC-20 operation and, for a transfer, the receiver. It reads the last two from the
+transaction's outputs, with `gettxopreturns` at verbosity 2 and `decoderawtransaction`, for a transfer and for a
+transaction with more than one OP_RETURN output. It reads such a transaction once, however many candidates it holds,
+and finds what each of them needs in one pass over its outputs: the time a transaction takes is in proportion to its
+size, at most 1,000,000 bytes without its witness, whatever the number of its candidates. A transaction with more than
+one FEC-20 operation, valid or not, carries none for the reader: its choice on a point that the draft leaves open. A
+receiver's address is taken as `paid_by` takes a sender's: for an output that pays to a public key, the reader gets
+the address of the key's hash with `getdescriptorinfo` and `deriveaddresses`. Each page is saved together with the
+new cursor: the reader writes the whole state to a new file and puts it in place of the old one, so that a crash
+leaves the old state or the new one, never a mix.
 
 - **A reorganisation**: the call fails with -5; the reader calls with the block hashes of the candidates it keeps,
   newest first, until the node accepts one, drops the candidates above it, and applies the rest again from the first.
@@ -68,11 +77,21 @@ old one, so that a crash leaves the old state or the new one, never a mix.
   them.
 - **A gap, or a payer the node does not know** ("unavailable"): the balances cannot be complete, so the reader stops
   with an error before it saves that page. Run it on a node that does not prune.
-- **A state file that is not the reader's, or one of another chain, another `--from-height` or another filter**: the
-  reader refuses it with one line, as it does a `--state` in a directory that does not exist or cannot be written.
+- **A state file that is not the reader's, or one of another version of the reader, another chain, another
+  `--from-height` or another filter**: the reader refuses it with one line, as it does a `--state` in a directory that
+  does not exist or cannot be written.
 
 ## Testing
 
-`test/functional/tool_opreturn_reader.py` runs the reader against a regtest node through deploys, mints and
-transfers, an invalid operation of each kind, a reorganisation that undoes a transfer and a restart of the reader in
-the middle of the history, and compares its balances with a model of the same assumptions in the test.
+`test/functional/tool_opreturn_reader.py` runs the reader against a regtest node through the three examples of the
+convention's README, byte for byte, more deploys, mints and transfers, an invalid operation of each kind, a case for
+each rule of the draft and each choice and reading of the reader, operations on which a right and a wrong reading of
+a rule differ, a reorganisation that undoes a transfer and a restart of the reader in the middle of the history, and
+compares its balances with a model of the same rules and choices in the test. Six points have no case of their own:
+which address is the sender, which the reader takes from the node's `paid_by` (in the test, the first input of each
+operation's transaction spends a coin of an ordinary address, or the transaction is a coinbase); that only an
+operation in a block counts, as the reader reads only the rows of blocks; the order of the operations of one
+transaction, which changes nothing for this reader, as none of several operations of a transaction counts; the
+signature hash type of the first input, which the reader does not check; that the HogEx, which holds the data sent
+out of MWEB by every peg-out of a block, is one transaction like any other (the test's wallet cannot send data out of
+MWEB); and that operations at every height count (every operation of the test is above height 200).
