@@ -262,6 +262,11 @@ void FextPage::setUpViewSwitch()
     m_view_buttons->setExclusive(true);
     m_view_buttons->addButton(ui->viewTableButton);
     m_view_buttons->addButton(ui->viewCardsButton);
+    // The arrow keys move the focus between the two buttons. Qt 5.9, which the releases use, moves it only between
+    // buttons that are auto-exclusive (newer Qt also between the buttons of an exclusive group), so both buttons are
+    // auto-exclusive too. The group still decides which button is checked.
+    ui->viewTableButton->setAutoExclusive(true);
+    ui->viewCardsButton->setAutoExclusive(true);
     fext::SafeConnect(ui->viewTableButton, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) { showView(fext::ListView::TABLE); });
     fext::SafeConnect(ui->viewCardsButton, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) { showView(fext::ListView::CARDS); });
     QShortcut* const toggle{new QShortcut(QKeySequence(Qt::CTRL + Qt::SHIFT + Qt::Key_V), this)};
