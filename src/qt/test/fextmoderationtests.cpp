@@ -8,6 +8,7 @@
 #include <key_io.h>
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextbannerarea.h>
+#include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextmoderation.h>
 #include <qt/fext/fextmoderationdialog.h>
@@ -45,8 +46,10 @@
 #include <QFile>
 #include <QFontMetrics>
 #include <QFileInfo>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMimeData>
 #include <QPushButton>
 #include <QScrollBar>
@@ -1410,6 +1413,189 @@ void FextModerationTests::muteDialogPlain()
     record.Show({{0, 6}});
     record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {6, 6}));
     QCOMPARE(l.f.messages().size(), 3);
+}
+
+/**
+ * The row menu's "Hide this message" hides the rows the menu is opened on, as Delete hides the rows chosen: the row
+ * under the pointer, or every selected row when it is opened on one of them, asking first when there are more than
+ * ten. It hides the rows it was opened on also when the list changes under the open menu, and is not enabled on a
+ * gap row.
+ */
+void FextModerationTests::rowMenuHides()
+{
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    AddMessageRun(record, 0, 14);
+    AddMessageRun(record, 20, 29);
+    record.Show({{0, 14}, {20, 29}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    FextPage& page{*l.f.page};
+    FextMessageActions& actions{*page.messageActions()};
+    QAction* const hide{Action(page, "rowHideAction")};
+    QVERIFY(hide);
+    // A group of its own in the row menu, after the copy actions and before Export….
+    QStringList entries;
+    for (const QAction* const action : actions.rowMenu()->actions()) entries << (action->isSeparator() ? QStringLiteral("-") : action->text());
+    QCOMPARE(QStringList(entries.mid(entries.indexOf(QStringLiteral("Copy block height")))),
+             (QStringList{QStringLiteral("Copy block height"), QStringLiteral("-"), QStringLiteral("Hide this message"),
+                          QStringLiteral("Hide messages with this text"), QStringLiteral("Mute this payer…"), QStringLiteral("-"),
+                          QStringLiteral("Export…")}));
+    QCOMPARE(l.f.kinds(), QString(15, QLatin1Char('M')) + QStringLiteral("G") + QString(10, QLatin1Char('M')));
+    actions.prepareRowMenu(15);
+    QVERIFY(!hide->isEnabled());
+
+    // The row under the pointer, not the current row, which is another one, selected alone.
+    Choose(page, RowOf(l.f, QStringLiteral("message 3")));
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("message 5")));
+    QVERIFY(hide->isEnabled());
+    QCOMPARE(hide->text(), QStringLiteral("Hide this message"));
+    hide->trigger();
+    QVERIFY(l.f.settle());
+    QCOMPARE(RowOf(l.f, QStringLiteral("message 5")), -1);
+    QVERIFY(RowOf(l.f, QStringLiteral("message 3")) >= 0);
+    QCOMPARE(page.statusLine()->text(), QStringLiteral("The message is hidden on this computer."));
+    QVERIFY(Contents(l.file("hidden-messages")).contains(Txid(6).GetHex().c_str()));
+
+    // Opened on one of the selected rows: every selected message (the gap row among them is none), after the question.
+    FextTableView& view{*page.shownView()};
+    view.selectionModel()->select(QItemSelection(view.model()->index(RowOf(l.f, QStringLiteral("message 8")), 0),
+                                                 view.model()->index(RowOf(l.f, QStringLiteral("message 24")), FextMessageModel::COLUMN_COUNT - 1)),
+                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("message 20")));
+    QCOMPARE(hide->text(), QStringLiteral("Hide the selected messages"));
+    const QStringList question{QStringLiteral("Hide 12 messages? They are only not shown, on this computer: Hidden and muted shows them again.")};
+    {
+        MessageBoxAnswerer cancel{QString{}};
+        hide->trigger();
+        QVERIFY(l.f.settle());
+        QCOMPARE(cancel.texts, question);
+    }
+    QCOMPARE(page.moderation()->messages().size(), size_t{1});
+    {
+        MessageBoxAnswerer yes{QStringLiteral("Hide")};
+        hide->trigger();
+        QVERIFY(l.f.settle());
+        QCOMPARE(yes.texts, question);
+    }
+    QCOMPARE(page.moderation()->messages().size(), size_t{13});
+    QCOMPARE(page.statusLine()->text(), QStringLiteral("12 messages are hidden on this computer."));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMMMMMMGMMMMM"));
+
+    // The menu is opened on "message 27"; then a block replaced below the menu's row takes a row out of the list, and
+    // the rows after it move up. The menu still hides "message 27".
+    Choose(page, RowOf(l.f, QStringLiteral("message 27")));
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("message 27")));
+    record.RaiseRemovals();
+    record.EraseRows({25, 25});
+    record.Show({{0, 14}, {20, 29}});
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED, {25, 25}, {25, 25}));
+    QVERIFY(l.f.settle());
+    QCOMPARE(RowOf(l.f, QStringLiteral("message 25")), -1);
+    hide->trigger();
+    QVERIFY(l.f.settle());
+    QCOMPARE(RowOf(l.f, QStringLiteral("message 27")), -1);
+    QVERIFY(RowOf(l.f, QStringLiteral("message 26")) >= 0);
+    QVERIFY(RowOf(l.f, QStringLiteral("message 28")) >= 0);
+}
+
+/**
+ * The row menu's "Hide messages with this text" hides every copy of the text of the row it is opened on, as the More
+ * menu's entry does for the current row; it is not enabled on a gap row, nor on a message with nothing visible (whose
+ * message itself can be hidden).
+ */
+void FextModerationTests::rowMenuHidesTheText()
+{
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    AddTexts(record, {"Buy cheap coins now", "something else", "BUY  cheap\xE2\x80\x8B coins\xC2\xA0now", "   ", "another text"});
+    AddMessage(record, 9, 0, "after a gap", 10);
+    record.Show({{0, 4}, {9, 9}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    FextPage& page{*l.f.page};
+    FextMessageActions& actions{*page.messageActions()};
+    QAction* const hide_text{Action(page, "rowHideTextAction")};
+    QVERIFY(hide_text);
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMMMMGM"));
+    actions.prepareRowMenu(5);
+    QVERIFY(!hide_text->isEnabled());
+    actions.prepareRowMenu(3);
+    QVERIFY(!hide_text->isEnabled());
+    QVERIFY(Action(page, "rowHideAction")->isEnabled());
+
+    // The text of the row under the pointer, not of the current row.
+    Choose(page, RowOf(l.f, QStringLiteral("another text")));
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("Buy cheap coins now")));
+    QVERIFY(hide_text->isEnabled());
+    hide_text->trigger();
+    QVERIFY(l.f.settle());
+    QCOMPARE(RowOf(l.f, QStringLiteral("Buy cheap coins now")), -1);
+    QVERIFY(l.f.messages().filter(QStringLiteral("cheap"), Qt::CaseInsensitive).isEmpty());
+    QVERIFY(RowOf(l.f, QStringLiteral("something else")) >= 0);
+    QVERIFY(RowOf(l.f, QStringLiteral("another text")) >= 0);
+    QCOMPARE(page.statusLine()->text(), QStringLiteral("Messages with this text are hidden on this computer."));
+    QCOMPARE(page.moderation()->texts().size(), size_t{1});
+    QCOMPARE(page.moderation()->texts()[0].sample, std::string{"Buy cheap coins now"});
+}
+
+/**
+ * The row menu's "Mute this payer…" asks with the mute dialog, as the More menu's entry does, and mutes the payer of
+ * the row it is opened on; it is not enabled for a payer whose script has no address, nor on a gap row.
+ */
+void FextModerationTests::rowMenuMutesThePayer()
+{
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    for (int32_t h = 0; h < 6; ++h) {
+        opreturn::TxBrief tx{Brief(uint32_t(h + 1), 1700000000 + uint32_t(h))};
+        // Heights 1, 3 and 5 are paid by one payer, height 4 by a script without an address.
+        if (h % 2 == 1) tx.paid_by = Brief(777, 0).paid_by;
+        if (h == 4) tx.paid_by = CScript() << OP_TRUE;
+        record.AddRow({h, 0}, Script(strprintf("message %d", h)), tx);
+    }
+    AddMessage(record, 9, 0, "after a gap", 10);
+    record.Show({{0, 5}, {9, 9}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    FextPage& page{*l.f.page};
+    FextMessageActions& actions{*page.messageActions()};
+    QAction* const mute{Action(page, "rowMuteAction")};
+    QVERIFY(mute);
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMMMMMGM"));
+    actions.prepareRowMenu(6);
+    QVERIFY(!mute->isEnabled());
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("message 4")));
+    QVERIFY(!mute->isEnabled());
+    QVERIFY(Action(page, "rowHideAction")->isEnabled());
+
+    // The payer of the row under the pointer, not of the current row; the dialog asks first, and Cancel mutes nothing.
+    Choose(page, RowOf(l.f, QStringLiteral("message 0")));
+    actions.prepareRowMenu(RowOf(l.f, QStringLiteral("message 3")));
+    QVERIFY(mute->isEnabled());
+    CTxDestination destination;
+    QVERIFY(ExtractDestination(Brief(777, 0).paid_by, destination));
+    const QString address{QString::fromStdString(EncodeDestination(destination))};
+    MuteAnswer cancel;
+    cancel.Arm();
+    mute->trigger();
+    QVERIFY(cancel.seen);
+    QVERIFY(cancel.plain);
+    QVERIFY(cancel.cancel_default);
+    QCOMPARE(cancel.address, address);
+    QVERIFY(page.moderation()->payers().empty());
+    QCOMPARE(l.f.messages().size(), 8);
+
+    MuteAnswer yes;
+    yes.mute = true;
+    yes.Arm();
+    mute->trigger();
+    QVERIFY(yes.seen);
+    QCOMPARE(yes.address, address);
+    QVERIFY(l.f.settle());
+    for (const char* text : {"message 1", "message 3", "message 5"}) QCOMPARE(RowOf(l.f, QString::fromLatin1(text)), -1);
+    for (const char* text : {"message 0", "message 2", "message 4"}) QVERIFY(RowOf(l.f, QString::fromLatin1(text)) >= 0);
+    QCOMPARE(page.statusLine()->text(), QStringLiteral("The payer is muted on this computer."));
 }
 
 //! With "Hide repeated texts" on, the first copy the list reads (the newest) is shown and stays shown when older

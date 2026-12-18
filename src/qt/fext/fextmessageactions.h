@@ -18,6 +18,7 @@
 #include <memory>
 #include <vector>
 
+#include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
@@ -44,9 +45,9 @@ QT_END_NAMESPACE
  *
  * The row menu is made once and its entries are enabled for the row it opens on: Show details, Show transaction;
  * Copy text, Copy as hex (the message's bytes or the whole script), Copy transaction ID, Copy message ID
- * (txid:vout), Copy paid-by address (when the payer has one) and Copy block height (a confirmed message); Export…,
- * always. No entry's text holds anything of a message. The menu acts on the row it was opened on, by that row's
- * identity: the list can grow or change under an open menu.
+ * (txid:vout), Copy paid-by address (when the payer has one) and Copy block height (a confirmed message); the page's
+ * entries of hiding and muting (addRowEntries); Export…, always. No entry's text holds anything of a message. The
+ * menu acts on the row it was opened on, by that row's identity: the list can grow or change under an open menu.
  *
  * Export (fextmessageexport.h): from the row menu or the page's More menu, of the selected messages or of all that
  * the list holds; one export at a time, in a dialog of its own, on a worker of its own.
@@ -88,6 +89,12 @@ public:
     void addView(FextTableView* view);
     //! Adds Export… to the page's More menu; `shown_view` tells the view whose selection it exports.
     void addToPageMenu(QMenu* menu, std::function<FextTableView*()> shown_view);
+    /**
+     * Adds the page's entries for the rows the menu is opened on (hiding and muting, fextpage.h) to the row menu, as a
+     * group of their own before Export…. Each time the menu is made ready for a row (showRowMenu, prepareRowMenu),
+     * `prepare` is called with that row (-1: none) before the menu shows, and sets them for it.
+     */
+    void addRowEntries(const QList<QAction*>& entries, std::function<void(int row)> prepare);
     //! The index to read; until then, and after detach(), nothing is read and no window opens.
     void attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record);
     //! Stops reading and lets go of the index. Idempotent.
@@ -184,6 +191,8 @@ private:
     QAction* m_copy_payer;
     QAction* m_copy_height;
     QAction* m_export_action;
+    //! Sets the page's entries (addRowEntries) for the row the menu is made ready for; empty without them.
+    std::function<void(int row)> m_prepare_entries;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTMESSAGEACTIONS_H

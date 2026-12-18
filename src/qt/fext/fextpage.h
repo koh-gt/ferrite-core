@@ -21,6 +21,8 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <string>
+#include <vector>
 
 #include <QByteArray>
 #include <QPointer>
@@ -86,7 +88,8 @@ QT_END_NAMESPACE
  *
  * Local moderation (fextmoderation.h): the user hides the selected messages (Delete, or More), the messages with
  * the current one's text, or mutes its payer (after FextMuteDialog), and More > Hidden and muted… lists them all to
- * show any again. A change of the lists, or of the switches of moderation in the settings (repeated texts, ASCII
+ * show any again. The row menu (fextmessageactions.h) offers the same three for the rows it is opened on, copied
+ * when it opens. A change of the lists, or of the switches of moderation in the settings (repeated texts, ASCII
  * only, a minimum fee rate), becomes part of the model's filter, and the list is read anew around the first row on
  * the screen (or from the newest end when the screen follows it). The line under the search says what a hiding
  * did, with Undo for ten seconds. The lists are read when the page is handed the index, from the directory the
@@ -252,9 +255,43 @@ private:
     std::vector<const FextRowData*> chosenRows() const;
     //! The current row, when it is a message the list has read.
     const FextRowData* currentRowData() const;
+    /**
+     * What the entries of hiding and muting act on, copied from the rows when it is decided, so that the list may
+     * change after: the messages of the rows chosen, by their transaction and output, and the text and the payer of
+     * the one row they name, while that text can be hidden (it has a text hash) and that payer muted (it has an
+     * address).
+     */
+    struct HidingTarget {
+        std::vector<fext::HiddenMessage> messages;
+        bool text{false};
+        uint64_t text_hash{0};
+        std::string text_sample;
+        CScript payer; //!< empty: no payer to mute
+        QString payer_address;
+    };
+    static HidingTarget TargetOf(const std::vector<const FextRowData*>& rows, const FextRowData* row);
+    //! What the row menu made ready for `row` (-1: none) acts on: the selected rows when `row` is one of them, else
+    //! `row` alone; and the text and payer of `row`.
+    HidingTarget rowMenuTarget(int row) const;
+    //! A menu's entries of hiding and muting: the More menu's, and the row menu's (fextmessageactions.h).
+    struct HidingEntries {
+        QAction* hide{nullptr};
+        QAction* hide_text{nullptr};
+        QAction* mute{nullptr};
+    };
+    HidingEntries makeHidingEntries();
+    //! Enables a menu's entries for what `target` allows, and names its hiding of one message or of several.
+    static void ShowHidingTarget(const HidingEntries& entries, const HidingTarget& target);
+    static void SetHideText(QAction& hide, size_t messages);
+    // The More menu's entries and Delete: on the rows chosen and the current row, as they are when triggered.
     void hideChosen();
     void hideCurrentText();
     void muteCurrentPayer();
+    // What the entries do, in both menus. Each takes its own copy of the target: a question runs an event loop, in
+    // which a menu may be made ready again.
+    void hideMessages(HidingTarget target);
+    void hideText(HidingTarget target);
+    void mutePayer(HidingTarget target);
     void searchCurrentPayer();
     void undoModeration();
     //! What the More menu's entries of moderation may do for the current row.
@@ -350,10 +387,12 @@ private:
     FextModeration* m_moderation{nullptr};
     QPointer<FextModerationDialog> m_moderation_dialog;
     QString m_list_directory;
-    QAction* m_hide_action{nullptr};
-    QAction* m_hide_text_action{nullptr};
-    QAction* m_mute_action{nullptr};
+    //! The More menu's entries of hiding and muting (its hiding also takes Delete in the lists).
+    HidingEntries m_page_hiding;
     QAction* m_paid_by_action{nullptr};
+    //! The row menu's, and what it acts on, as decided when it was last made ready.
+    HidingEntries m_row_hiding;
+    HidingTarget m_row_target;
     //! What Undo takes back: the last hiding or muting, while its notice shows.
     struct Undo {
         enum class Kind { NONE, MESSAGES, TEXT, PAYER };

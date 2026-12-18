@@ -122,6 +122,14 @@ void FextMessageActions::addToPageMenu(QMenu* menu, std::function<FextTableView*
     fext::SafeConnect(action, &QAction::triggered, this, GuardPlace::PAGE, [this, shown_view](bool) { exportMessages(shown_view()); });
 }
 
+void FextMessageActions::addRowEntries(const QList<QAction*>& entries, std::function<void(int row)> prepare)
+{
+    // After the copy actions and their separator, apart from Export…, which acts on the selection or the whole list.
+    m_menu->insertActions(m_export_action, entries);
+    m_menu->insertSeparator(m_export_action);
+    m_prepare_entries = std::move(prepare);
+}
+
 void FextMessageActions::exportMessages(FextTableView* view)
 {
     // One export at a time. A dialog that closed goes at the event loop's next turn: it is no longer the export.
@@ -273,6 +281,7 @@ void FextMessageActions::prepareRowMenu(int row)
     m_copy_height->setEnabled(message && m_menu_target.id.confirmed);
     // Export… is always offered while the index is there: the selection, or all the list holds.
     m_export_action->setEnabled(bool(m_record));
+    if (m_prepare_entries) m_prepare_entries(row);
 }
 
 void FextMessageActions::showRowMenu(FextTableView* view, const QPoint& position)

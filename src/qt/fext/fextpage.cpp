@@ -1366,37 +1366,49 @@ void FextPage::setUpModeration()
         applyRules();
         updateBanners();
     });
-    m_hide_action = new QAction(tr("Hide this message"), this);
-    m_hide_action->setObjectName(QStringLiteral("hideAction"));
+    m_page_hiding = makeHidingEntries();
+    m_page_hiding.hide->setObjectName(QStringLiteral("hideAction"));
+    m_page_hiding.hide_text->setObjectName(QStringLiteral("hideTextAction"));
+    m_page_hiding.mute->setObjectName(QStringLiteral("muteAction"));
     // Delete in the list, not in the search box: the list views take the shortcut.
-    m_hide_action->setShortcut(QKeySequence(QKeySequence::Delete));
-    m_hide_action->setShortcutContext(Qt::WidgetShortcut);
-    for (FextTableView* const list : {ui->tableView, ui->cardView}) list->addAction(m_hide_action);
-    m_hide_text_action = new QAction(tr("Hide messages with this text"), this);
-    m_hide_text_action->setObjectName(QStringLiteral("hideTextAction"));
-    m_mute_action = new QAction(tr("Mute this payer…"), this);
-    m_mute_action->setObjectName(QStringLiteral("muteAction"));
+    m_page_hiding.hide->setShortcut(QKeySequence(QKeySequence::Delete));
+    m_page_hiding.hide->setShortcutContext(Qt::WidgetShortcut);
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) list->addAction(m_page_hiding.hide);
     m_paid_by_action = new QAction(tr("Messages paid by this payer"), this);
     m_paid_by_action->setObjectName(QStringLiteral("paidByAction"));
     QAction* const lists{new QAction(tr("Hidden and muted…"), this)};
     lists->setObjectName(QStringLiteral("moderationAction"));
     // At the top of the More menu, apart from the entries of the whole tab.
     QAction* const first{m_page_menu->actions().value(0)};
-    m_page_menu->insertActions(first, {m_hide_action, m_hide_text_action, m_mute_action, m_paid_by_action});
+    m_page_menu->insertActions(first, {m_page_hiding.hide, m_page_hiding.hide_text, m_page_hiding.mute, m_paid_by_action});
     m_page_menu->insertSeparator(first);
     m_page_menu->insertAction(first, lists);
     m_page_menu->insertSeparator(first);
-    fext::SafeConnect(m_hide_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideChosen(); });
-    fext::SafeConnect(m_hide_text_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideCurrentText(); });
-    fext::SafeConnect(m_mute_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { muteCurrentPayer(); });
+    fext::SafeConnect(m_page_hiding.hide, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideChosen(); });
+    fext::SafeConnect(m_page_hiding.hide_text, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideCurrentText(); });
+    fext::SafeConnect(m_page_hiding.mute, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { muteCurrentPayer(); });
     fext::SafeConnect(m_paid_by_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { searchCurrentPayer(); });
     fext::SafeConnect(lists, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { openModeration(); });
     // The entries say what they can do for the current row while the menu shows; otherwise they stay enabled, so
     // that Delete always reaches its handler, which looks at the rows itself.
     fext::SafeConnect(m_page_menu, &QMenu::aboutToShow, this, GuardPlace::PAGE, [this] { updateModerationActions(); });
     fext::SafeConnect(m_page_menu, &QMenu::aboutToHide, this, GuardPlace::PAGE, [this] {
-        for (QAction* const action : {m_hide_action, m_hide_text_action, m_mute_action, m_paid_by_action}) action->setEnabled(true);
+        for (QAction* const action : {m_page_hiding.hide, m_page_hiding.hide_text, m_page_hiding.mute, m_paid_by_action}) action->setEnabled(true);
     });
+    // The row menu offers the same entries for the rows it is opened on, decided and copied when it is made ready: it
+    // acts on them by their identity, as on its own row, also when the list changes under it. Its hiding takes no
+    // key: Delete is the More menu's, for the rows chosen in the list.
+    m_row_hiding = makeHidingEntries();
+    m_row_hiding.hide->setObjectName(QStringLiteral("rowHideAction"));
+    m_row_hiding.hide_text->setObjectName(QStringLiteral("rowHideTextAction"));
+    m_row_hiding.mute->setObjectName(QStringLiteral("rowMuteAction"));
+    m_actions->addRowEntries({m_row_hiding.hide, m_row_hiding.hide_text, m_row_hiding.mute}, [this](int row) {
+        m_row_target = rowMenuTarget(row);
+        ShowHidingTarget(m_row_hiding, m_row_target);
+    });
+    fext::SafeConnect(m_row_hiding.hide, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideMessages(m_row_target); });
+    fext::SafeConnect(m_row_hiding.hide_text, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideText(m_row_target); });
+    fext::SafeConnect(m_row_hiding.mute, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { mutePayer(m_row_target); });
     fext::SafeConnect(m_status_line, &FextStatusLine::undoClicked, this, GuardPlace::PAGE, [this] { undoModeration(); });
     fext::SafeConnect(m_status_line, &FextStatusLine::noticeEnded, this, GuardPlace::PAGE, [this] {
         m_undo = Undo{};
@@ -1482,18 +1494,70 @@ const FextRowData* FextPage::currentRowData() const
     return current.isValid() ? m_model->rowDataAt(current.row()) : nullptr;
 }
 
+FextPage::HidingTarget FextPage::TargetOf(const std::vector<const FextRowData*>& rows, const FextRowData* row)
+{
+    HidingTarget target;
+    for (const FextRowData* const chosen : rows) target.messages.push_back({chosen->txid, chosen->vout, chosen->height, 0});
+    if (row && row->has_text_hash) {
+        target.text = true;
+        target.text_hash = row->text_hash;
+        // The list shows the user which text it is by the start of the row's line, as the list showed it.
+        target.text_sample = row->preview.text().toStdString();
+    }
+    // The loader gives a payer's script only when it has an address: the list keeps and shows the address.
+    if (row && !row->payer_script.empty()) {
+        target.payer = row->payer_script;
+        target.payer_address = row->paid_by_address;
+    }
+    return target;
+}
+
+FextPage::HidingTarget FextPage::rowMenuTarget(int row) const
+{
+    // A right click on a selected row keeps the selection, and on another row selects that one alone (Qt's views); the
+    // menu key opens the menu on the current row, which may be outside the selection.
+    const FextRowData* const data{m_model->rowDataAt(row)};
+    const QItemSelectionModel* const selection{shownView()->selectionModel()};
+    std::vector<const FextRowData*> rows;
+    if (row >= 0 && selection && selection->isRowSelected(row, QModelIndex())) {
+        rows = chosenRows();
+    } else if (data) {
+        rows.push_back(data);
+    }
+    return TargetOf(rows, data);
+}
+
+void FextPage::SetHideText(QAction& hide, size_t messages)
+{
+    if (messages > 1) {
+        hide.setText(tr("Hide the selected messages"));
+    } else {
+        hide.setText(tr("Hide this message"));
+    }
+}
+
+FextPage::HidingEntries FextPage::makeHidingEntries()
+{
+    HidingEntries entries;
+    entries.hide = new QAction(this);
+    SetHideText(*entries.hide, 1);
+    entries.hide_text = new QAction(tr("Hide messages with this text"), this);
+    entries.mute = new QAction(tr("Mute this payer…"), this);
+    return entries;
+}
+
+void FextPage::ShowHidingTarget(const HidingEntries& entries, const HidingTarget& target)
+{
+    SetHideText(*entries.hide, target.messages.size());
+    entries.hide->setEnabled(!target.messages.empty());
+    entries.hide_text->setEnabled(target.text);
+    entries.mute->setEnabled(!target.payer.empty());
+}
+
 void FextPage::updateModerationActions()
 {
-    const std::vector<const FextRowData*> rows{chosenRows()};
-    if (rows.size() > 1) {
-        m_hide_action->setText(tr("Hide the selected messages"));
-    } else {
-        m_hide_action->setText(tr("Hide this message"));
-    }
-    m_hide_action->setEnabled(!rows.empty());
     const FextRowData* const current{currentRowData()};
-    m_hide_text_action->setEnabled(current && current->has_text_hash);
-    m_mute_action->setEnabled(current && !current->payer_script.empty());
+    ShowHidingTarget(m_page_hiding, TargetOf(chosenRows(), current));
     m_paid_by_action->setEnabled(current && !current->paid_by_address.isEmpty());
 }
 
@@ -1513,9 +1577,23 @@ bool FextPage::reportChange(FextModeration::Change change, FextStatusLine::Probl
 
 void FextPage::hideChosen()
 {
-    // What the rows name is copied first: the list may change while the user is asked.
-    std::vector<fext::HiddenMessage> messages;
-    for (const FextRowData* const row : chosenRows()) messages.push_back({row->txid, row->vout, row->height, 0});
+    hideMessages(TargetOf(chosenRows(), nullptr));
+}
+
+void FextPage::hideCurrentText()
+{
+    hideText(TargetOf({}, currentRowData()));
+}
+
+void FextPage::muteCurrentPayer()
+{
+    mutePayer(TargetOf({}, currentRowData()));
+}
+
+void FextPage::hideMessages(HidingTarget target)
+{
+    // What the rows name was copied first (the target): the list may change while the user is asked.
+    const std::vector<fext::HiddenMessage>& messages{target.messages};
     if (messages.empty()) return;
     if (messages.size() > HIDE_WITHOUT_ASKING &&
         !fext::AskToConfirm(this, tr("Hide %1 messages? They are only not shown, on this computer: Hidden and muted shows them again.")
@@ -1530,32 +1608,25 @@ void FextPage::hideChosen()
     m_status_line->showNotice(FextStatusLine::Notice::HIDDEN, int(messages.size()));
 }
 
-void FextPage::hideCurrentText()
+void FextPage::hideText(HidingTarget target)
 {
-    const FextRowData* const row{currentRowData()};
-    if (!row || !row->has_text_hash) return;
-    const uint64_t hash{row->text_hash};
-    // The list shows the user which text it is by the start of the row's line, as the list showed it.
-    const std::string sample{row->preview.text().toStdString()};
-    if (!reportChange(m_moderation->hideText(hash, sample), FextStatusLine::Problem::TEXTS_FULL)) return;
+    if (!target.text) return;
+    if (!reportChange(m_moderation->hideText(target.text_hash, target.text_sample), FextStatusLine::Problem::TEXTS_FULL)) return;
     m_undo = Undo{};
     m_undo.kind = Undo::Kind::TEXT;
-    m_undo.text = hash;
+    m_undo.text = target.text_hash;
     m_status_line->showNotice(FextStatusLine::Notice::TEXT_HIDDEN);
 }
 
-void FextPage::muteCurrentPayer()
+void FextPage::mutePayer(HidingTarget target)
 {
-    const FextRowData* const row{currentRowData()};
-    if (!row || row->payer_script.empty()) return;
-    const CScript script{row->payer_script};
-    const QString address{row->paid_by_address};
-    FextMuteDialog dialog(address, this);
+    if (target.payer.empty()) return;
+    FextMuteDialog dialog(target.payer_address, this);
     if (dialog.exec() != QDialog::Accepted) return;
-    if (!reportChange(m_moderation->mutePayer(script), FextStatusLine::Problem::PAYERS_FULL)) return;
+    if (!reportChange(m_moderation->mutePayer(target.payer), FextStatusLine::Problem::PAYERS_FULL)) return;
     m_undo = Undo{};
     m_undo.kind = Undo::Kind::PAYER;
-    m_undo.payer = script;
+    m_undo.payer = target.payer;
     m_status_line->showNotice(FextStatusLine::Notice::MUTED);
 }
 
