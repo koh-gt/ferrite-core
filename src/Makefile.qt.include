@@ -373,7 +373,10 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fexthistorydialog.h \
   qt/fext/fextlinepainter.h \
   qt/fext/fextloader.h \
+  qt/fext/fextmessageactions.h \
   qt/fext/fextmessagedelegate.h \
+  qt/fext/fextmessagedetails.h \
+  qt/fext/fextmessagedialog.h \
   qt/fext/fextmessagemodel.h \
   qt/fext/fextmoderation.h \
   qt/fext/fextmoderationdialog.h \
@@ -385,7 +388,10 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextstyle.h \
   qt/fext/fexttableview.h \
   qt/fext/fexttexts.h \
+  qt/fext/fexttextview.h \
+  qt/fext/fexttransactiondialog.h \
   qt/fext/fextunread.h \
+  qt/fext/fextworker.h \
   qt/fext/safeconnect.h
 
 BITCOIN_QT_FEXT_STRICT_CPP = \
@@ -396,7 +402,10 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fexthistorydialog.cpp \
   qt/fext/fextlinepainter.cpp \
   qt/fext/fextloader.cpp \
+  qt/fext/fextmessageactions.cpp \
   qt/fext/fextmessagedelegate.cpp \
+  qt/fext/fextmessagedetails.cpp \
+  qt/fext/fextmessagedialog.cpp \
   qt/fext/fextmessagemodel.cpp \
   qt/fext/fextmoderation.cpp \
   qt/fext/fextmoderationdialog.cpp \
@@ -407,7 +416,10 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextstyle.cpp \
   qt/fext/fexttableview.cpp \
   qt/fext/fexttexts.cpp \
-  qt/fext/fextunread.cpp
+  qt/fext/fexttextview.cpp \
+  qt/fext/fexttransactiondialog.cpp \
+  qt/fext/fextunread.cpp \
+  qt/fext/fextworker.cpp
 
 QT_FEXT_FORMS_UI = \
   qt/forms/fexthistorydialog.ui \
@@ -421,13 +433,16 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextbannerarea.cpp \
   qt/fext/moc_fextcarddelegate.cpp \
   qt/fext/moc_fexthistorydialog.cpp \
+  qt/fext/moc_fextmessageactions.cpp \
   qt/fext/moc_fextmessagedelegate.cpp \
+  qt/fext/moc_fextmessagedialog.cpp \
   qt/fext/moc_fextmessagemodel.cpp \
   qt/fext/moc_fextmoderation.cpp \
   qt/fext/moc_fextmoderationdialog.cpp \
   qt/fext/moc_fextpage.cpp \
   qt/fext/moc_fextsearchbar.cpp \
-  qt/fext/moc_fextsettingsdialog.cpp
+  qt/fext/moc_fextsettingsdialog.cpp \
+  qt/fext/moc_fexttransactiondialog.cpp
 
 QT_FEXT_QRC_CPP = qt/fext/qrc_fext.cpp
 QT_FEXT_QRC = qt/fext/fext.qrc

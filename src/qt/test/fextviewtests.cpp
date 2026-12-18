@@ -4,27 +4,38 @@
 
 #include <qt/test/fextviewtests.h>
 
+#include <crypto/common.h>
 #include <fext/log.h>
 #include <interfaces/handler.h>
 #include <opreturn/script.h>
+#include <qt/fext/displaytext.h>
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextmessageactions.h>
+#include <qt/fext/fextmessagedetails.h>
+#include <qt/fext/fextmessagedialog.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
+#include <qt/fext/fexttextview.h>
+#include <qt/fext/fexttransactiondialog.h>
+#include <qt/fext/fextworker.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiutil.h>
 #include <qt/test/fexttestutil.h>
+#include <script/standard.h>
 #include <test/util/opreturn.h>
 #include <test/util/setup_common.h>
 #include <tinyformat.h>
+#include <util/strencodings.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -37,19 +48,28 @@
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFont>
 #include <QHeaderView>
 #include <QImage>
+#include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPalette>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QTabWidget>
+#include <QTableView>
+#include <QThread>
 #include <QTest>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
 
 using namespace fexttest;
@@ -2995,6 +3015,1450 @@ void FextViewTests::copyFromTheList()
     const QString address{Cell(f.model(), 1, Column::PAID_BY_COLUMN, FextMessageModel::PaidByRole)};
     QVERIFY(address.size() > 25);
     QCOMPARE(QApplication::clipboard()->text(), address);
+}
+
+// ---- the details window, the transaction view, the row menu and copying ----
+
+namespace {
+
+//! The texts of the labels of a window, in the order of its children.
+QStringList LabelTexts(QWidget& window)
+{
+    QStringList texts;
+    for (const QLabel* label : window.findChildren<QLabel*>()) texts << label->text();
+    return texts;
+}
+
+//! The details window of the list's row `row`, opened by the page's actions as Enter, a double click or the row
+//! menu opens it (or the one already open, raised), once its worker has read the message.
+FextMessageDialog* OpenDetails(PageFixture& f, int row)
+{
+    FextMessageActions& actions{*f.page->messageActions()};
+    const FextRowData* const data{f.model().rowDataAt(row)};
+    if (!data) return nullptr;
+    const uint256 txid{data->txid};
+    const uint32_t vout{data->vout};
+    actions.showDetails(row);
+    for (FextMessageDialog* const window : actions.detailsWindows()) {
+        if (window->messageId().txid != txid || window->messageId().vout != vout) continue;
+        return WaitFor([&] { return !window->reading(); }) ? window : nullptr;
+    }
+    return nullptr;
+}
+
+//! The transaction view of the list's row `row`, once read; `answer` answers the requests of the unconfirmed list
+//! while it waits (an unconfirmed transaction comes from the mempool).
+FextTransactionDialog* OpenTransaction(PageFixture& f, int row, bool answer = false)
+{
+    FextMessageActions& actions{*f.page->messageActions()};
+    const FextRowData* const data{f.model().rowDataAt(row)};
+    if (!data) return nullptr;
+    const uint256 txid{data->txid};
+    actions.showTransaction(row);
+    for (FextTransactionDialog* const window : actions.transactionWindows()) {
+        if (window->messageId().txid != txid) continue;
+        const bool read{WaitFor([&] {
+            if (answer) f.record->AnswerRequests();
+            return !window->reading();
+        })};
+        return read ? window : nullptr;
+    }
+    return nullptr;
+}
+
+//! Shows the Hex tab of a details window, which gives the hex view its lines (in parts, one event each), and waits
+//! until it shows them all.
+bool ShowHexTab(FextMessageDialog& window)
+{
+    QTabWidget* const tabs{window.findChild<QTabWidget*>()};
+    tabs->setCurrentWidget(window.hexView()->parentWidget());
+    return WaitFor([&] { return window.hexShown(); });
+}
+
+//! A key of a P2PKH script and its address.
+CScript KeyScript(uint32_t n)
+{
+    uint160 key;
+    WriteLE32(key.begin(), n + 1000);
+    return GetScriptForDestination(PKHash(key));
+}
+
+QString AddressOf(const CScript& script)
+{
+    CTxDestination destination;
+    ExtractDestination(script, destination);
+    return fext::AddressText(destination);
+}
+
+//! The transaction of a message row (height, txpos 0) as the index keeps it: `scripts` its OP_RETURN outputs (rows
+//! 0, 1, ... of the height), then the payments `payments`, paid by the coins `coins`.
+opreturn::TxView MakeTxView(int32_t height, uint32_t txid_n, const std::vector<std::vector<unsigned char>>& scripts,
+                            const std::vector<std::pair<CAmount, CScript>>& payments, const std::vector<opreturn::TxInView>& coins)
+{
+    opreturn::TxView view;
+    view.key = {height, 0};
+    view.txid = Txid(txid_n);
+    view.version = 2;
+    view.size = 300;
+    view.vsize = 250;
+    view.weight = 1000;
+    view.fee = 1000;
+    view.vin = coins;
+    for (size_t i = 0; i < scripts.size(); ++i) {
+        opreturn::TxOutView out;
+        out.is_row = true;
+        out.row_n = uint32_t(i);
+        out.script = CScript(scripts[i].begin(), scripts[i].end());
+        out.script_size = uint32_t(scripts[i].size());
+        view.vout.push_back(out);
+    }
+    for (const auto& payment : payments) {
+        opreturn::TxOutView out;
+        out.value = payment.first;
+        out.script = payment.second;
+        out.script_size = uint32_t(payment.second.size());
+        view.vout.push_back(out);
+    }
+    if (scripts.size() > 1) view.tx_flags |= opreturn::TX_MULTI_OPRETURN;
+    return view;
+}
+
+//! An input that spends a known coin of `script`.
+opreturn::TxInView KnownCoin(uint32_t prev_n, CAmount value, const CScript& script, uint32_t height, bool coinbase = false)
+{
+    opreturn::TxInView in;
+    in.prevout = COutPoint(Txid(prev_n), 1);
+    in.spent_state = opreturn::SpentState::KNOWN;
+    in.spent = Coin(CTxOut(value, script), int(height), coinbase, false);
+    in.spent_script_size = uint32_t(script.size());
+    return in;
+}
+
+//! Adds the row `key` of output `vout` of the transaction `tx`.
+void AddOutputRow(FakeRecord& record, const opreturn::RowKey& key, uint32_t vout, const std::vector<unsigned char>& script, const opreturn::TxBrief& tx)
+{
+    opreturn::RowView row;
+    row.key = key;
+    row.vout = vout;
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturn(script, opreturn::PARSE_FACTS)};
+    row.flags = parsed.flags;
+    row.data_size = uint32_t(parsed.data_size);
+    row.tx = tx;
+    record.AddView(row, script);
+}
+
+//! Adds a message whose transaction has a record, as the index keeps one for every transaction with rows.
+void AddMessageWithTransaction(FakeRecord& record, int32_t height, const std::string& text, uint32_t txid_n)
+{
+    AddMessage(record, height, 0, text, txid_n);
+    record.AddTransaction(MakeTxView(height, txid_n, {Script(text)}, {{5000, KeyScript(txid_n)}}, {KnownCoin(txid_n + 100, 6000, Brief(txid_n, 0).paid_by, 1)}));
+    record.SetBlock(height, BlockId(uint32_t(height)), 1700000000 + uint32_t(height));
+}
+
+//! The entry of the row menu with this text, its submenu's included; null when there is none.
+QAction* RowMenuEntry(FextMessageActions& actions, const QString& text)
+{
+    for (QAction* const action : actions.rowMenu()->actions()) {
+        if (action->text() == text) return action;
+        if (!action->menu()) continue;
+        for (QAction* const sub : action->menu()->actions()) {
+            if (sub->text() == text) return sub;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+//! Enter or a double click on a message opens its details window at once, with what the list read, and the worker
+//! then gives the whole message as text and as hex; a message has one window, and at most eight are open.
+void FextViewTests::detailsOpenFromTheList()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    for (int32_t h = 0; h <= 9; ++h) AddMessageWithTransaction(record, h, strprintf("message %d", h), uint32_t(h + 1));
+    AddMessageWithTransaction(record, 10, "two\nlines", 11);
+    record.Show({{0, 10}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(500, "unconfirmed message"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MMMMMMMMMMMU"});
+    FextTableView& view{*f.page->tableView()};
+    FextMessageActions& actions{*f.page->messageActions()};
+    QVERIFY(actions.detailsWindows().empty());
+
+    view.setCurrentIndex(f.model().index(10, Column::MESSAGE_COLUMN));
+    QTest::keyClick(&view, Qt::Key_Return);
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    FextMessageDialog* const window{actions.detailsWindows().front()};
+    QVERIFY(window->isVisible());
+    QVERIFY(!window->isModal());
+    QVERIFY(window->testAttribute(Qt::WA_DeleteOnClose));
+    QCOMPARE(window->windowTitle(), QString{"Message details"});
+    // At once: what the list knows.
+    QVERIFY(LabelTexts(*window).contains(fext::TxidText(Txid(11))));
+    QVERIFY(WaitFor([&] { return !window->reading(); }));
+    QVERIFY(window->details() && window->details()->read);
+    const QStringList labels{LabelTexts(*window)};
+    QVERIFY2(labels.contains("Confirmed in block 10 (1 confirmation)"), qPrintable(labels.join(" | ")));
+    QVERIFY(labels.contains("Output 0"));
+    QVERIFY(labels.contains(fext::TxidText(BlockId(10))));
+    QVERIFY(labels.contains(AddressOf(Brief(11, 0).paid_by)));
+    QVERIFY(labels.contains("1,000 atoms · 5.0 atom/vB"));
+    QVERIFY(labels.contains("9 bytes of message in a script of 11 bytes"));
+    QVERIFY(labels.contains("Text (UTF-8)"));
+    // The text on its two lines, and the bytes; nothing was replaced, so no notes.
+    QCOMPARE(window->textView()->copiedText(), QString{"two\nlines"});
+    QCOMPARE(window->textView()->document()->blockCount(), 2);
+    // The hex view gets its lines when its tab is shown: offset, two groups of eight bytes (the empty places of a
+    // short line kept), the bytes as ASCII.
+    QVERIFY(window->hexView()->toPlainText().isEmpty());
+    QVERIFY(ShowHexTab(*window));
+    QCOMPARE(window->hexView()->toPlainText(), QString{"00000000  74 77 6f 0a 6c 69 6e 65  73"} + QString(23, ' ') + QString{"two.lines"});
+    QVERIFY(labels.filter("Shown with replacements").isEmpty());
+    Shot(*window, "details-window");
+
+    // The same message again raises its window; a double click on another opens a second one.
+    QTest::keyClick(&view, Qt::Key_Return);
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    const QPoint row_9{view.visualRect(f.model().index(9, Column::MESSAGE_COLUMN)).center()};
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, row_9);
+    QTest::mouseDClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, row_9);
+    QCOMPARE(int(actions.detailsWindows().size()), 2);
+
+    // An unconfirmed message: its time is when this node first saw it, and it has no block yet.
+    FextMessageDialog* const unconfirmed{OpenDetails(f, 11)};
+    QVERIFY(unconfirmed);
+    const QStringList unconfirmed_labels{LabelTexts(*unconfirmed)};
+    QVERIFY(unconfirmed_labels.contains("Unconfirmed, first seen " + GUIUtil::dateTimeStr(1800000000)));
+    QVERIFY(unconfirmed_labels.contains("none yet"));
+    QCOMPARE(unconfirmed->textView()->copiedText(), QString{"unconfirmed message"});
+
+    // At most eight windows: opening more closes the oldest (the window of block 10 first).
+    const QPointer<FextMessageDialog> first{window};
+    for (int row = 0; row <= 8; ++row) actions.showDetails(row);
+    QCOMPARE(int(actions.detailsWindows().size()), 8);
+    QCOMPARE(actions.detailsWindows().back()->messageId().txid, Txid(9));
+    // Closed, and deleted once the event loop gets to it.
+    QVERIFY(first && !first->isVisible());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QVERIFY(!first);
+    // The windows go with the page.
+    const QPointer<FextMessageDialog> last{actions.detailsWindows().back()};
+    f.mirror.reset();
+    f.page.reset();
+    QVERIFY(!last);
+}
+
+//! The details window says that the block time is set by the miner.
+void FextViewTests::blockTimeLabelled()
+{
+    PageFixture f(false);
+    AddMessageWithTransaction(*f.record, 0, "hello", 1);
+    f.record->Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const window{OpenDetails(f, 0)};
+    QVERIFY(window);
+    QVERIFY(LabelTexts(*window).contains(GUIUtil::dateTimeStr(1700000000) + " (time set by the miner)"));
+    QVERIFY(LabelTexts(*window).contains("Block time:"));
+}
+
+//! A message of 998,000 bytes, and each overlong grapheme cluster of the text rules' samples, opens in the details
+//! window: its text cut at 262,144 characters into display blocks of 2,048 characters and its bytes cut at 256 KiB,
+//! each with a plain line that says so; Copy as hex copies the whole message. With FEXT_MEASURE set it also checks
+//! that each opens within 200 ms, from the request to the painted window, and that no frame of the GUI thread
+//! (making the window, applying the worker's read, painting) takes 50 ms, and prints the times.
+void FextViewTests::hugeMessageOpens()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    struct Sample {
+        const char* name;
+        std::string bytes;
+    };
+    const std::vector<Sample> samples{
+        {"998,000 bytes on one line", std::string(998000, 'x')},
+        {"131,072 Hangul jamo", Utf8Repeated({0x1100}, 131072)},
+        {"a letter and 131,072 spacing marks", "a" + Utf8Repeated({0x0903}, 131072)},
+        {"40,000 emoji joined by ZWJ", Utf8Repeated({0x1F469, 0x200D}, 80000) + Utf8Repeated({0x1F469}, 1)},
+        {"a thumbs up and 40,000 skin tones", Utf8Repeated({0x1F44D}, 1) + Utf8Repeated({0x1F3FD}, 40000)},
+    };
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const int32_t height{int32_t(i)};
+        record.AddRow({height, 0}, opreturn::test::OneDataPush(std::vector<unsigned char>(samples[i].bytes.begin(), samples[i].bytes.end())),
+                      Brief(uint32_t(i + 1), 1700000000));
+    }
+    record.Show({{0, int32_t(samples.size()) - 1}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    const bool measure{!qEnvironmentVariableIsEmpty("FEXT_MEASURE")};
+    QStringList times;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        FextMessageActions& actions{*f.page->messageActions()};
+        QElapsedTimer open;
+        open.start();
+        actions.showDetails(int(i));
+        FextMessageDialog* const window{actions.detailsWindows().back()};
+        const qint64 create_ms{open.elapsed()};
+        QVERIFY(WaitFor([&] { return !window->reading(); }, 30000));
+        window->repaint();
+        const qint64 open_ms{open.elapsed()};
+        QVERIFY(window->details() && window->details()->read);
+        const FextMessageDetails& details{*window->details()};
+        // The parts of the GUI thread, each a frame of its own: making the window, applying what the worker read,
+        // painting. They are measured on a second window whose worker is stopped, given the same result.
+        QElapsedTimer part;
+        part.start();
+        const auto stopped = std::make_shared<FextWorker>(f.record);
+        stopped->stop();
+        FextMessageId id;
+        id.txid = details.txid;
+        FextMessageDialog second{stopped, id, nullptr, nullptr};
+        second.setAttribute(Qt::WA_DeleteOnClose, false);
+        second.show();
+        QCoreApplication::processEvents();
+        const qint64 second_create_ms{part.elapsed()};
+        part.restart();
+        second.onDetails(window->details());
+        const qint64 apply_ms{part.elapsed()};
+        part.restart();
+        second.repaint();
+        const qint64 paint_ms{part.elapsed()};
+        // The hex view's lines when its tab is shown: the first part at once, then a part per event.
+        part.restart();
+        second.findChild<QTabWidget*>()->setCurrentWidget(second.hexView()->parentWidget());
+        second.repaint();
+        qint64 hex_ms{part.elapsed()};
+        while (!second.hexShown()) {
+            part.restart();
+            QCoreApplication::processEvents();
+            hex_ms = std::max(hex_ms, part.elapsed());
+        }
+        // What the worker does, off the GUI thread.
+        part.restart();
+        const std::atomic<bool> no_stop{false};
+        const FextMessageDetails again{fext::ReadMessageDetails(*f.record, window->messageId(), no_stop)};
+        const qint64 read_ms{part.elapsed()};
+        QCOMPARE(again.text_code_points, details.text_code_points);
+        const qint64 longest_frame{std::max({create_ms, second_create_ms, apply_ms, paint_ms, hex_ms})};
+        times << QString("%1: open %2 ms; GUI thread: window %3 ms, applying the read %4 ms, painting %5 ms, the hex tab's longest part %6 ms; worker read %7 ms")
+                     .arg(samples[i].name).arg(open_ms).arg(std::max(create_ms, second_create_ms)).arg(apply_ms).arg(paint_ms).arg(hex_ms).arg(read_ms);
+        if (measure) {
+            QVERIFY2(open_ms < 200, qPrintable(times.back()));
+            QVERIFY2(longest_frame < 50, qPrintable(times.back()));
+        }
+        // No display block is longer than 2,048 code points (2 x 2,048 UTF-16 units for those outside the BMP).
+        for (const fext::DisplayBlock& block : details.text) QVERIFY(block.text.text().size() <= 2 * int(fext::DISPLAY_BLOCK_CODE_POINTS));
+        if (i == 0) {
+            QVERIFY(details.text_cut && details.hex_cut);
+            QCOMPARE(details.text_code_points, fext::DETAILS_TEXT_CODE_POINTS);
+            QCOMPARE(window->textView()->document()->blockCount(), int(fext::DETAILS_TEXT_CODE_POINTS / fext::DISPLAY_BLOCK_CODE_POINTS));
+            QCOMPARE(window->textView()->document()->lastBlock().userState(), FextTextView::CONTINUATION);
+            QVERIFY(ShowHexTab(*window));
+            QCOMPARE(window->hexView()->document()->blockCount(), int(fext::DETAILS_HEX_BYTES / fext::HEX_LINE_BYTES));
+            QCOMPARE(window->hexView()->document()->lastBlock().text(), QString{"0003fff0  78 78 78 78 78 78 78 78  78 78 78 78 78 78 78 78  xxxxxxxxxxxxxxxx"});
+            const QStringList labels{LabelTexts(*window)};
+            QVERIFY(labels.contains("Showing the first 262,144 characters of 998,000 bytes. Copy as hex copies the whole message."));
+            QVERIFY(labels.contains("Showing the first 262,144 of 998,000 bytes. Copy as hex copies the whole message."));
+            // Copy as hex copies every byte, Copy text the characters shown.
+            for (QPushButton* const button : window->findChildren<QPushButton*>()) {
+                if (button->text() == "Copy as hex") button->click();
+            }
+            QCOMPARE(QApplication::clipboard()->text().size(), 2 * 998000);
+            for (QPushButton* const button : window->findChildren<QPushButton*>()) {
+                if (button->text() == "Copy text") button->click();
+            }
+            QCOMPARE(QApplication::clipboard()->text(), QString(262144, 'x'));
+            Shot(*window, "details-huge-message");
+        } else {
+            // A cluster keeps its first 32 code points, and one replacement character stands for the rest.
+            QVERIFY(!details.text_cut);
+            QVERIFY(details.text_code_points <= fext::MAX_CLUSTER_CODE_POINTS + 1);
+            QVERIFY(details.counts.Total() > 0);
+            QVERIFY(LabelTexts(*window).filter("Shown with replacements: ").size() == 1);
+        }
+    }
+    if (measure) qInfo("FEXT measurement, details window: %s", qPrintable(times.join("; ")));
+}
+
+//! Copying from a text view across the cut of a long line into display blocks gives the message's own text: the
+//! blocks of one line are joined with nothing between them, and lines keep their line breaks.
+void FextViewTests::copyJoinsBlocks()
+{
+    PageFixture f(false);
+    const std::string line(5000, 'x');
+    AddMessageWithTransaction(*f.record, 0, line + "\nend", 1);
+    f.record->Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const window{OpenDetails(f, 0)};
+    QVERIFY(window);
+    FextTextView& view{*window->textView()};
+    // 5,000 characters in blocks of at most 2,048, then the second line.
+    QCOMPARE(view.document()->blockCount(), 4);
+    QCOMPARE(view.document()->findBlockByNumber(1).userState(), FextTextView::CONTINUATION);
+    QCOMPARE(view.document()->findBlockByNumber(2).userState(), FextTextView::CONTINUATION);
+    QVERIFY(view.document()->findBlockByNumber(3).userState() != FextTextView::CONTINUATION);
+    // All of it.
+    view.selectAll();
+    view.copy();
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromStdString(line + "\nend"));
+    QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{"text/plain"});
+    // A selection across the first cut: forty characters, no line break.
+    QTextCursor cursor{view.document()};
+    cursor.setPosition(2028);
+    cursor.setPosition(2069, QTextCursor::KeepAnchor);
+    view.setTextCursor(cursor);
+    view.copy();
+    QCOMPARE(QApplication::clipboard()->text(), QString(40, 'x'));
+    // From the end of the line into the next: the line break is the message's own. The line's third block holds
+    // its last 904 characters from position 4,098 (each block before it holds 2,048 and its separator).
+    cursor.setPosition(4098 + 904 - 3);
+    cursor.setPosition(view.document()->characterCount() - 1, QTextCursor::KeepAnchor);
+    view.setTextCursor(cursor);
+    view.copy();
+    QCOMPARE(QApplication::clipboard()->text(), QString{"xxx\nend"});
+}
+
+//! A NUL shows as its control picture in the details window, and its byte is in the hex view.
+void FextViewTests::nulShownAndExported()
+{
+    PageFixture f(false);
+    AddMessageWithTransaction(*f.record, 0, std::string("a\0b", 3), 1);
+    f.record->Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const window{OpenDetails(f, 0)};
+    QVERIFY(window);
+    QCOMPARE(window->textView()->copiedText(), QString{"a"} + QChar(0x2400) + QString{"b"});
+    QVERIFY(ShowHexTab(*window));
+    QVERIFY(window->hexView()->toPlainText().startsWith("00000000  61 00 62"));
+    QVERIFY(LabelTexts(*window).contains("Shown with replacements: 1 control character. The exact bytes are on the Hex tab."));
+}
+
+//! The hex view shows a byte as its ASCII character only from 0x20 to 0x7E; every other byte as '.': the controls,
+//! DEL and every byte from 0x80 up (which Latin-1 would show as letters, controls or a soft hyphen).
+void FextViewTests::hexShowsPrintableAsciiOnly()
+{
+    std::vector<unsigned char> all(256);
+    for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<unsigned char>(i);
+    const std::vector<fext::DisplayBlock> lines{fext::MakeHexLines(all, all.size())};
+    QCOMPARE(int(lines.size()), 16);
+    for (size_t line = 0; line < lines.size(); ++line) {
+        QString ascii;
+        for (size_t i = 16 * line; i < 16 * line + 16; ++i) ascii += (i >= 0x20 && i < 0x7f) ? QChar(char(i)) : QChar('.');
+        QVERIFY2(lines[line].text.text().endsWith("  " + ascii), qPrintable(lines[line].text.text()));
+    }
+    // In the details window: a text whose bytes hold DEL and bytes from 0x80 up (no-break space, soft hyphen, y with
+    // diaeresis).
+    PageFixture f(false);
+    AddMessageWithTransaction(*f.record, 0, "A\x7f\xc2\xa0\xc2\xad\xc3\xbf" "B", 1);
+    f.record->Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const window{OpenDetails(f, 0)};
+    QVERIFY(window);
+    QVERIFY(ShowHexTab(*window));
+    QCOMPARE(window->hexView()->toPlainText(), QString{"00000000  41 7f c2 a0 c2 ad c3 bf  42"} + QString(23, ' ') + QString{"A.......B"});
+}
+
+//! Copy text in the row menu copies what the details window shows: of a longer text, its first 262,144 characters;
+//! Copy as hex copies the whole message.
+void FextViewTests::copyTextIsCut()
+{
+    PageFixture f(false);
+    const std::string text(fext::DETAILS_TEXT_CODE_POINTS + 1000, 'x');
+    AddMessageWithTransaction(*f.record, 0, text, 1);
+    f.record->Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.prepareRowMenu(0);
+    QApplication::clipboard()->clear();
+    RowMenuEntry(actions, "Copy text")->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QCOMPARE(QApplication::clipboard()->text(), QString(int(fext::DETAILS_TEXT_CODE_POINTS), 'x'));
+    RowMenuEntry(actions, "Message bytes")->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QCOMPARE(QApplication::clipboard()->text().size(), int(2 * text.size()));
+}
+
+//! The windows follow their message to another row of its block (the block written again, its rows in another order):
+//! each takes the message's new key, so that its next look reads that row at once and looks nothing up.
+void FextViewTests::windowsTakeTheNewKey()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "moved", 1);
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const details{OpenDetails(f, 0)};
+    FextTransactionDialog* const transaction{OpenTransaction(f, 0)};
+    QVERIFY(details && transaction);
+    QCOMPARE(int(details->messageId().key.n), 0);
+    // Block 0 written again: another transaction's message first, this one second.
+    record.RaiseRemovals();
+    record.EraseRows({0, 0});
+    AddMessage(record, 0, 0, "first now", 9);
+    const std::vector<unsigned char> script{Script("moved")};
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturn(script, opreturn::PARSE_FACTS)};
+    opreturn::RowView moved;
+    moved.key = {0, 1};
+    moved.txpos = 1;
+    moved.flags = parsed.flags;
+    moved.data_size = uint32_t(parsed.data_size);
+    moved.tx = Brief(1, 1700000000);
+    record.AddView(moved, script);
+    opreturn::TxView view{MakeTxView(0, 1, {script}, {{5000, KeyScript(1)}}, {KnownCoin(101, 6000, Brief(1, 0).paid_by, 1)})};
+    view.key = {0, 1};
+    view.vout[0].row_n = 1;
+    record.AddTransaction(view);
+    record.Show({{0, 0}});
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED, {0, 0}, {0, 0}));
+    QVERIFY(f.settle());
+    QVERIFY(WaitFor([&] { return !details->reading() && !transaction->reading() && details->messageId().key.n == 1 && transaction->messageId().key.n == 1; }));
+    QVERIFY(LabelTexts(*details).contains("Confirmed in block 0 (1 confirmation)"));
+    QVERIFY(LabelTexts(*transaction).contains("Confirmed in block 0 (1 confirmation), position 2 of 2 in the block"));
+    // The next look: the row at the new key and the block, nothing looked up.
+    for (const bool details_window : {true, false}) {
+        const size_t before{record.ReadSnapshots().size()};
+        if (details_window) {
+            details->recheck();
+        } else {
+            transaction->recheck();
+        }
+        QVERIFY(WaitFor([&] { return !details->reading() && !transaction->reading(); }));
+        QCOMPARE(record.ReadSnapshots().size() - before, size_t{2});
+    }
+}
+
+//! A read of a window or a copy that throws (which no read should) is one that failed: the details window and the
+//! transaction view say that the message could not be read now and read it at the next notification; a copy copies
+//! nothing and says so.
+void FextViewTests::throwingReadIsAFailedRead()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "after a throw", 1);
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    // The list has settled: the next read is the worker's, and it throws.
+    std::atomic<bool> armed{false};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        if (armed.exchange(false)) throw std::runtime_error("a read that throws");
+    });
+    FextMessageActions& actions{*f.page->messageActions()};
+    armed = true;
+    actions.showDetails(0);
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    FextMessageDialog* const window{actions.detailsWindows().front()};
+    QVERIFY(WaitFor([&] { return !window->reading(); }));
+    QVERIFY(!armed && window->details() && !window->details()->read);
+    QVERIFY(LabelTexts(*window).contains("This message could not be read now. The window reads it again with the next block."));
+    armed = true;
+    actions.showTransaction(0);
+    QCOMPARE(int(actions.transactionWindows().size()), 1);
+    FextTransactionDialog* const transaction{actions.transactionWindows().front()};
+    QVERIFY(WaitFor([&] { return !transaction->reading(); }));
+    QVERIFY(!armed && transaction->details() && !transaction->details()->read);
+    QVERIFY(LabelTexts(*transaction).contains("This transaction could not be read now. The window reads it again with the next block."));
+    MessageBoxAnswerer answerer{QString{}};
+    QApplication::clipboard()->setText("before");
+    armed = true;
+    actions.prepareRowMenu(0);
+    RowMenuEntry(actions, "Copy text")->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled() && !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), QString{"The message could not be read, so nothing was copied. It may have left the chain or the mempool."});
+    QCOMPARE(QApplication::clipboard()->text(), QString{"before"});
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return window->details()->read && transaction->details()->read; }));
+    QCOMPARE(window->textView()->copiedText(), QString{"after a throw"});
+}
+
+//! The details window and the transaction view follow their message: confirmations grow with new blocks; when its
+//! block leaves the chain they say so and keep what they showed; when the message comes back unconfirmed and is
+//! then confirmed in another block, they say that; when old blocks are removed for the size limit, they say that.
+void FextViewTests::detailsFollowTheMessage()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    for (int32_t h = 0; h <= 4; ++h) AddMessageWithTransaction(record, h, strprintf("message %d", h), uint32_t(h + 1));
+    record.Show({{0, 4}});
+    record.SetMempool(true);
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextMessageDialog* const window{OpenDetails(f, 4)};
+    QVERIFY(window);
+    const auto status_shown = [&](const QString& status) { return WaitFor([&] { return LabelTexts(*window).contains(status); }); };
+    QVERIFY(status_shown("Confirmed in block 4 (1 confirmation)"));
+    // The transaction view follows the transaction the same way.
+    FextTransactionDialog* const transaction{OpenTransaction(f, 4)};
+    QVERIFY(transaction);
+    const auto transaction_shown = [&](const QString& status) { return WaitFor([&] { return LabelTexts(*transaction).contains(status); }); };
+    QVERIFY(transaction_shown("Confirmed in block 4 (1 confirmation), position 1 of 1 in the block"));
+
+    AddMessageWithTransaction(record, 5, "message 5", 6);
+    record.Show({{0, 5}});
+    record.Notify(Change(RecordChange::ROWS_ADDED, {5, 5}));
+    QVERIFY(status_shown("Confirmed in block 4 (2 confirmations)"));
+
+    // Blocks 4 and 5 leave the chain; another block 4 holds another message.
+    record.RaiseRemovals();
+    record.EraseRows({4, 5});
+    AddMessageWithTransaction(record, 4, "another message", 90);
+    record.Show({{0, 4}});
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED, {4, 4}, {4, 5}));
+    QVERIFY(status_shown("This message is no longer in the main chain (reorganisation)"));
+    QVERIFY(transaction_shown("This transaction is no longer in the main chain (reorganisation)"));
+    QCOMPARE(transaction->outputsModel()->index(0, FextTransactionTableModel::OUT_ADDRESS).data().toString(), QString{"message 4"});
+    QCOMPARE(window->textView()->copiedText(), QString{"message 4"});
+    QVERIFY(LabelTexts(*window).contains(fext::TxidText(Txid(5))));
+    QVERIFY(LabelTexts(*window).contains(fext::TxidText(BlockId(4))));
+
+    // Back in the mempool, then in a new block 5.
+    record.PutUnconfirmed(Unconfirmed(5, "message 4"));
+    record.PublishMempool();
+    QVERIFY(status_shown("Unconfirmed, first seen " + GUIUtil::dateTimeStr(1800000000)));
+    QVERIFY(transaction_shown("Unconfirmed, first seen " + GUIUtil::dateTimeStr(1800000000)));
+    record.AddRow({5, 0}, Script("message 4"), Brief(5, 1700000005));
+    record.AddTransaction(MakeTxView(5, 5, {Script("message 4")}, {}, {}));
+    record.SetBlock(5, BlockId(55), 1700000005);
+    record.Show({{0, 5}});
+    record.RemoveUnconfirmed(Txid(5), MempoolRemovalReason::CONFIRMED, BlockId(55));
+    record.PublishMempool();
+    record.Notify(Change(RecordChange::ROWS_ADDED, {5, 5}));
+    QVERIFY(status_shown("Confirmed in block 5 (1 confirmation)"));
+    QVERIFY(transaction_shown("Confirmed in block 5 (1 confirmation), position 1 of 1 in the block"));
+    QVERIFY(LabelTexts(*window).contains(fext::TxidText(BlockId(55))));
+
+    // Old blocks removed for the size limit, block 5 with them.
+    AddMessageWithTransaction(record, 6, "message 6", 7);
+    record.RaiseRemovals();
+    record.EraseRows({0, 5});
+    record.Show({{6, 6}}, 6);
+    record.Notify(Change(RecordChange::ROWS_REMOVED | RecordChange::ROWS_ADDED, {6, 6}, {0, 5}));
+    QVERIFY(status_shown("This message was removed from the FEXT record to keep the record under its size limit"));
+    QVERIFY(transaction_shown("This transaction was removed from the FEXT record to keep the record under its size limit"));
+    QCOMPARE(window->textView()->copiedText(), QString{"message 4"});
+
+    // An unconfirmed message whose transaction leaves the mempool.
+    record.PutUnconfirmed(Unconfirmed(700, "soon gone"));
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return f.kinds().endsWith("MU"); }));
+    FextMessageDialog* const unconfirmed{OpenDetails(f, f.model().rowCount() - 1)};
+    QVERIFY(unconfirmed);
+    record.RemoveUnconfirmed(Txid(700), MempoolRemovalReason::REPLACED);
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return LabelTexts(*unconfirmed).contains("This message is no longer in this node's mempool"); }));
+    QCOMPARE(unconfirmed->textView()->copiedText(), QString{"soon gone"});
+}
+
+//! When the index removes rows under every try of a read, nothing of it counts (the interface's rule): the details
+//! window and the transaction view say that the message could not be read now and show nothing of it, a copy copies
+//! nothing and says so; at the index's next notification the windows read the message again.
+void FextViewTests::staleReadsCountForNothing()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "stale message", 1);
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    // From now on the removal counter moves before every read, so that no try is confirmed. The list has settled:
+    // only the worker of the windows and the copies reads.
+    enum class Removing { NO, RAISE, RAISE_AND_ERASE };
+    std::atomic<Removing> removing{Removing::RAISE};
+    std::atomic<int> reads{0};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        if (removing.load() == Removing::NO) return;
+        ++reads;
+        record.RaiseRemovals();
+        if (removing.load() == Removing::RAISE_AND_ERASE) record.EraseRows({0, 0});
+    });
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.showDetails(0);
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    FextMessageDialog* const window{actions.detailsWindows().front()};
+    QVERIFY(WaitFor([&] { return !window->reading(); }));
+    QVERIFY(window->details() && !window->details()->read);
+    QCOMPARE(int(window->details()->status.where), int(FextMessageStatus::Where::READ_FAILED));
+    QVERIFY(LabelTexts(*window).contains("This message could not be read now. The window reads it again with the next block."));
+    QVERIFY(window->textView()->toPlainText().isEmpty());
+    // Each of the tries read, and none counted.
+    QVERIFY(reads.load() >= fext::STALE_TRIES);
+    FextTransactionDialog* const transaction{OpenTransaction(f, 0)};
+    QVERIFY(transaction && transaction->details() && !transaction->details()->read);
+    QVERIFY(LabelTexts(*transaction).contains("This transaction could not be read now. The window reads it again with the next block."));
+    QCOMPARE(transaction->outputsModel()->rowCount(), 0);
+
+    MessageBoxAnswerer answerer{QString{}};
+    QApplication::clipboard()->setText("before");
+    actions.prepareRowMenu(0);
+    RowMenuEntry(actions, "Copy text")->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QVERIFY(WaitFor([&] { return !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), QString{"The message could not be read, so nothing was copied. It may have left the chain or the mempool."});
+    QCOMPARE(QApplication::clipboard()->text(), QString{"before"});
+
+    // The removals end and the index publishes a snapshot that carries the counter; at its notification both
+    // windows read again.
+    removing = Removing::NO;
+    record.Show({{0, 0}});
+    record.Notify(Change(RecordChange::STATUS));
+    QVERIFY(WaitFor([&] { return window->details() && window->details()->read && transaction->details() && transaction->details()->read; }));
+    QCOMPARE(window->textView()->copiedText(), QString{"stale message"});
+    QVERIFY(LabelTexts(*window).contains("Confirmed in block 0 (1 confirmation)"));
+    QCOMPARE(transaction->outputsModel()->index(0, FextTransactionTableModel::OUT_ADDRESS).data().toString(), QString{"stale message"});
+
+    // Where the message is, read under removals, changes nothing either: the row goes under the reads, which would
+    // say that it left the chain, and the windows keep what they show.
+    removing = Removing::RAISE_AND_ERASE;
+    window->recheck();
+    transaction->recheck();
+    QVERIFY(WaitFor([&] { return !window->reading() && !transaction->reading(); }));
+    removing = Removing::NO;
+    QVERIFY(LabelTexts(*window).contains("Confirmed in block 0 (1 confirmation)"));
+    QVERIFY(LabelTexts(*transaction).contains("Confirmed in block 0 (1 confirmation), position 1 of 1 in the block"));
+}
+
+//! A copy that a worker reads lands on the clipboard only as the answer to its action: when the clipboard changes
+//! while the read runs (the user copied something elsewhere) it is withdrawn, and past its deadline nothing is copied
+//! and a box says so; what the read returns later changes nothing. A read of an unconfirmed message waits for the
+//! mempool's answer once, not once per try: with no answer the window says that the message could not be read now,
+//! and reads it at the next notification.
+void FextViewTests::lateCopyWithdrawn()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "the message", 1);
+    record.Show({{0, 0}});
+    record.SetMempool(true);
+    // An unconfirmed message whose script is longer than the head the list keeps: its read asks the mempool.
+    const std::string long_text(opreturn::SCRIPT_HEAD_SIZE + 100, 'u');
+    opreturn::MempoolEntry entry{Unconfirmed(600, long_text)};
+    entry.outputs[0].script_prefix.resize(opreturn::SCRIPT_HEAD_SIZE);
+    record.PutUnconfirmed(entry);
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MU"});
+    FextMessageActions& actions{*f.page->messageActions()};
+    // The worker's reads wait while `hold` is set.
+    std::atomic<bool> hold{true};
+    std::atomic<int> held{0};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        ++held;
+        while (hold) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    // A read of the worker that ends after every read asked for before it, and whose end the case can see.
+    const auto worker_done = [&] {
+        FextTransactionDialog* const view{OpenTransaction(f, 0)};
+        if (view) view->close();
+        return view != nullptr;
+    };
+
+    QApplication::clipboard()->setText("before");
+    actions.prepareRowMenu(0);
+    RowMenuEntry(actions, "Copy text")->trigger();
+    QVERIFY(WaitFor([&] { return held.load() > 0; }));
+    QVERIFY(!actions.copySettled());
+    QApplication::clipboard()->setText("copied elsewhere");
+    QVERIFY(actions.copySettled());
+    hold = false;
+    QVERIFY(worker_done());
+    QCOMPARE(QApplication::clipboard()->text(), QString{"copied elsewhere"});
+
+    // Past its deadline: nothing is copied, and the box says so.
+    actions.setCopyDeadlineForTest(std::chrono::milliseconds{50});
+    MessageBoxAnswerer answerer{QString{}};
+    held = 0;
+    hold = true;
+    RowMenuEntry(actions, "Message bytes")->trigger();
+    QVERIFY(WaitFor([&] { return held.load() > 0; }));
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QVERIFY(WaitFor([&] { return !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), QString{"The message could not be read in time, so nothing was copied. Try again."});
+    QCOMPARE(answerer.formats.front(), Qt::PlainText);
+    hold = false;
+    QVERIFY(worker_done());
+    QCOMPARE(QApplication::clipboard()->text(), QString{"copied elsewhere"});
+    QCOMPARE(answerer.texts.size(), 1);
+    // A copy that returns in time is made.
+    actions.setCopyDeadlineForTest(FextMessageActions::COPY_DEADLINE);
+    RowMenuEntry(actions, "Message bytes")->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QCOMPARE(QApplication::clipboard()->text(), QString::fromStdString(HexStr(MakeUCharSpan(std::string{"the message"}))));
+
+    // The mempool never answers: one request, and the window says that the message could not be read now.
+    const size_t requests{record.SpentScriptLimits().size()};
+    FextMessageDialog* const window{OpenDetails(f, 1)};
+    QVERIFY(window && window->details() && !window->details()->read);
+    QCOMPARE(record.SpentScriptLimits().size(), requests + 1);
+    QVERIFY(LabelTexts(*window).contains("This message could not be read now. The window reads it again with the next block."));
+    // At the next notification it asks again, and this time the answer comes.
+    opreturn::TxView view{MakeTxView(-1, 600, {Script(long_text)}, {}, {})};
+    view.key = {-1, 0};
+    record.SetMempoolTransaction(Txid(600), view);
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] {
+        record.AnswerRequests();
+        return window->details() && window->details()->read;
+    }));
+    QCOMPARE(window->textView()->copiedText(), QString::fromStdString(long_text));
+}
+
+namespace {
+
+/**
+ * A record that forwards every call to a FakeRecord and counts the reads of the index's files made on the GUI thread,
+ * which must never make one: the windows, the copy actions and the export read only on worker threads.
+ */
+class GuiThreadChecked final : public interfaces::OpReturnRecord
+{
+public:
+    explicit GuiThreadChecked(std::shared_ptr<FakeRecord> fake) : m_fake(std::move(fake)) {}
+    std::atomic<int> gui_reads{0};
+    std::atomic<int> other_reads{0};
+
+    opreturn::RecordStatus getStatus() override { return m_fake->getStatus(); }
+    opreturn::VisibilityRef getVisibility() override { return m_fake->getVisibility(); }
+    uint64_t getRemovals() override { return m_fake->getRemovals(); }
+    opreturn::RowBatch readRows(const opreturn::RowRequest& request) override { return count(), m_fake->readRows(request); }
+    opreturn::ReadResult readRow(const opreturn::RowKey& key, opreturn::RowView& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->readRow(key, out, v); }
+    opreturn::ReadResult readScript(const opreturn::RowKey& key, size_t offset, size_t max_bytes, std::vector<unsigned char>& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->readScript(key, offset, max_bytes, out, v); }
+    opreturn::ReadResult readTransaction(const opreturn::TxKey& key, size_t a, size_t b, opreturn::TxView& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->readTransaction(key, a, b, out, v); }
+    opreturn::ReadResult readBlock(int32_t height, opreturn::BlockView& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->readBlock(height, out, v); }
+    opreturn::ReadResult findTransaction(const uint256& txid, opreturn::TxKey& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->findTransaction(txid, out, v); }
+    opreturn::ReadResult findHeightForTime(int64_t time, int32_t& out, const opreturn::VisibilityRef& v) override { return count(), m_fake->findHeightForTime(time, out, v); }
+    bool waitForTip(int timeout_ms) override { return count(), m_fake->waitForTip(timeout_ms); }
+    opreturn::MempoolSnapshotRef getMempoolSnapshot() override { return m_fake->getMempoolSnapshot(); }
+    std::unique_ptr<interfaces::Handler> requestMempoolTransaction(const uint256& txid, size_t a, size_t b, std::function<void(bool, opreturn::TxView)> done) override { return m_fake->requestMempoolTransaction(txid, a, b, std::move(done)); }
+    void markOwn(const uint256& txid) override { m_fake->markOwn(txid); }
+    void setStartOptions(const opreturn::Options& options) override { m_fake->setStartOptions(options); }
+    void setRecordEnabled(bool enabled) override { m_fake->setRecordEnabled(enabled); }
+    void setMempoolEnabled(bool enabled) override { m_fake->setMempoolEnabled(enabled); }
+    bool setMaxSize(uint64_t bytes) override { return m_fake->setMaxSize(bytes); }
+    void requestRebuild() override { m_fake->requestRebuild(); }
+    std::unique_ptr<interfaces::Handler> handleChanged(std::function<void(const opreturn::RecordChange&)> fn) override { return m_fake->handleChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleMempoolChanged(std::function<void()> fn) override { return m_fake->handleMempoolChanged(std::move(fn)); }
+
+private:
+    void count()
+    {
+        if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+            ++gui_reads;
+        } else {
+            ++other_reads;
+        }
+    }
+    const std::shared_ptr<FakeRecord> m_fake;
+};
+
+} // namespace
+
+//! The windows and the copy actions never read the index on the GUI thread, also while they follow their messages
+//! through the index's notifications.
+void FextViewTests::windowsReadOffTheGuiThread()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    for (int32_t h = 0; h <= 3; ++h) AddMessageWithTransaction(record, h, strprintf("message %d", h), uint32_t(h + 1));
+    record.Show({{0, 3}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(500, "unconfirmed"));
+    record.PublishMempool();
+    const auto checked = std::make_shared<GuiThreadChecked>(f.record);
+    f.page->attachRecord(checked);
+    f.messages();
+    FextMessageActions& actions{*f.page->messageActions()};
+    for (int row = 0; row < f.model().rowCount(); ++row) {
+        QVERIFY(OpenDetails(f, row));
+        actions.showTransaction(row);
+    }
+    for (FextTransactionDialog* const window : actions.transactionWindows()) {
+        QVERIFY(WaitFor([&] {
+            record.AnswerRequests();
+            return !window->reading();
+        }));
+    }
+    actions.prepareRowMenu(0);
+    for (QAction* const action : actions.rowMenu()->findChildren<QAction*>()) {
+        if (action->text().startsWith("Copy") && action->isEnabled() && !action->menu()) action->trigger();
+        QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    }
+    // A block comes: every window looks again where its message is.
+    const int before{checked->other_reads.load()};
+    AddMessageWithTransaction(record, 4, "message 4", 5);
+    record.Show({{0, 4}});
+    record.Notify(Change(RecordChange::ROWS_ADDED, {4, 4}));
+    QVERIFY(WaitFor([&] { return LabelTexts(*actions.detailsWindows().front()).contains("Confirmed in block 0 (5 confirmations)"); }));
+    QVERIFY(checked->other_reads.load() > before);
+    QCOMPARE(checked->gui_reads.load(), 0);
+}
+
+//! A transaction of more than 10,000 inputs lists the first 10,000 and says how many more there are; showing it takes
+//! the GUI thread no longer than a short one (with FEXT_MEASURE set it checks that applying the read takes less than
+//! 50 ms, and prints the times).
+void FextViewTests::transactionOfManyInputs()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    const size_t inputs{fext::TX_TABLE_ROWS + 1};
+    opreturn::TxBrief brief{Brief(1, 1700000000)};
+    brief.n_in = uint32_t(inputs);
+    record.AddRow({0, 0}, Script("many inputs"), brief);
+    std::vector<opreturn::TxInView> coins;
+    for (size_t i = 0; i < inputs; ++i) coins.push_back(KnownCoin(uint32_t(i + 10), 1000, KeyScript(uint32_t(i % 7)), 5));
+    record.AddTransaction(MakeTxView(0, 1, {Script("many inputs")}, {{500, KeyScript(1)}}, coins));
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    QElapsedTimer open;
+    open.start();
+    FextTransactionDialog* const window{OpenTransaction(f, 0)};
+    QVERIFY(window);
+    window->repaint();
+    const qint64 open_ms{open.elapsed()};
+    QCOMPARE(window->inputsModel()->rowCount(), int(fext::TX_TABLE_ROWS));
+    QVERIFY(LabelTexts(*window).contains("and 1 more input, not shown"));
+    QVERIFY(LabelTexts(*window).contains("10,001 inputs, 10,001,000 atoms · 2 outputs, 500 atoms"));
+    // The GUI thread's part: a view whose worker is stopped, given the same read.
+    const auto stopped = std::make_shared<FextWorker>(f.record);
+    stopped->stop();
+    FextTransactionDialog second{stopped, window->messageId(), nullptr};
+    second.setAttribute(Qt::WA_DeleteOnClose, false);
+    second.show();
+    QCoreApplication::processEvents();
+    QElapsedTimer apply;
+    apply.start();
+    second.onTransaction(window->details());
+    second.repaint();
+    const qint64 apply_ms{apply.elapsed()};
+    QCOMPARE(second.inputsModel()->rowCount(), int(fext::TX_TABLE_ROWS));
+    if (!qEnvironmentVariableIsEmpty("FEXT_MEASURE")) {
+        QVERIFY2(apply_ms < 50, qPrintable(QString::number(apply_ms)));
+        qInfo("FEXT measurement, transaction of %d inputs: open %lld ms; applying the read and painting %lld ms", int(inputs), (long long)open_ms, (long long)apply_ms);
+    }
+}
+
+//! The transaction view lists every input with the coin it spends (who paid, the same address again, a coin this
+//! node no longer has) and every output (this message, another OP_RETURN output, change back to the payer, a
+//! payment), with the fee, the sizes and the note on two OP_RETURN outputs; a double click on the other message
+//! opens its details, and the tables copy what they show.
+void FextViewTests::transactionShowsInputsAndOutputs()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    opreturn::TxBrief brief{Brief(4, 1700000003)};
+    brief.n_in = 3;
+    brief.n_out = 4;
+    brief.n_rows = 2;
+    brief.tx_flags = opreturn::TX_MULTI_OPRETURN;
+    brief.paid_by = KeyScript(1);
+    AddOutputRow(record, {3, 0}, 0, Script("hello"), brief);
+    AddOutputRow(record, {3, 1}, 1, Script("second"), brief);
+    opreturn::TxInView unavailable;
+    unavailable.prevout = COutPoint(Txid(102), 2);
+    unavailable.spent_state = opreturn::SpentState::UNAVAILABLE;
+    record.AddTransaction(MakeTxView(3, 4, {Script("hello"), Script("second")}, {{20000, KeyScript(1)}, {59000, KeyScript(2)}},
+                                     {KnownCoin(100, 50000, KeyScript(1), 90), KnownCoin(101, 30000, KeyScript(1), 91, true), unavailable}));
+    record.SetBlock(3, BlockId(3), 1700000003);
+    record.Show({{0, 3}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    FextTransactionDialog* const window{OpenTransaction(f, 0)};
+    QVERIFY(window);
+    QVERIFY(window->details() && window->details()->read);
+    QCOMPARE(window->windowTitle(), QString{"Transaction"});
+    const QStringList labels{LabelTexts(*window)};
+    QVERIFY2(labels.contains("Confirmed in block 3 (1 confirmation), position 1 of 1 in the block"), qPrintable(labels.join(" | ")));
+    QVERIFY(labels.contains("Ordinary transaction"));
+    QVERIFY(labels.contains("300 bytes · 250 vbytes · weight 1,000"));
+    QVERIFY(labels.contains("1,000 atoms · 4.0 atom/vB"));
+    QVERIFY(labels.contains("2 OP_RETURN outputs. Standard transactions carry at most one; this one does not keep to the standard rules."));
+    // One coin is not known: no total of the inputs.
+    QVERIFY(labels.contains("3 inputs · 4 outputs, 79,000 atoms"));
+    const QString address_1{AddressOf(KeyScript(1))};
+    const FextTransactionTableModel& inputs{*window->inputsModel()};
+    QCOMPARE(inputs.rowCount(), 3);
+    const auto in = [&](int row, int column) { return inputs.index(row, column).data().toString(); };
+    QCOMPARE(in(0, FextTransactionTableModel::IN_ADDRESS), address_1);
+    QCOMPARE(in(0, FextTransactionTableModel::IN_NOTES), QString{"paid by"});
+    QCOMPARE(in(0, FextTransactionTableModel::IN_AMOUNT), QString{"50,000 atoms"});
+    QCOMPARE(in(0, FextTransactionTableModel::IN_COIN), QString{"block 90"});
+    QCOMPARE(in(1, FextTransactionTableModel::IN_NOTES), QString{"same address as input 0"});
+    QCOMPARE(in(1, FextTransactionTableModel::IN_COIN), QString{"coinbase, block 91"});
+    QCOMPARE(in(2, FextTransactionTableModel::IN_AMOUNT), QString{"not known"});
+    QVERIFY(in(2, FextTransactionTableModel::IN_ADDRESS).startsWith("not known"));
+    QCOMPARE(inputs.previousOutputAt(0), fext::TxidText(Txid(100)) + ":1");
+    const CScript payer{KeyScript(1)};
+    QCOMPARE(inputs.scriptHexAt(0), QString::fromStdString(HexStr(payer)));
+    const FextTransactionTableModel& outputs{*window->outputsModel()};
+    QCOMPARE(outputs.rowCount(), 4);
+    const auto out = [&](int row, int column) { return outputs.index(row, column).data().toString(); };
+    QCOMPARE(out(0, FextTransactionTableModel::OUT_KIND), QString{"this message"});
+    QVERIFY(outputs.index(0, FextTransactionTableModel::OUT_KIND).data(Qt::FontRole).value<QFont>().bold());
+    QCOMPARE(out(0, FextTransactionTableModel::OUT_ADDRESS), QString{"hello"});
+    QCOMPARE(out(1, FextTransactionTableModel::OUT_KIND), QString{"message"});
+    QCOMPARE(out(1, FextTransactionTableModel::OUT_NOTES), QString{"another OP_RETURN output (not standard)"});
+    QCOMPARE(out(2, FextTransactionTableModel::OUT_KIND), QString{"payment or change"});
+    QCOMPARE(out(2, FextTransactionTableModel::OUT_NOTES), QString{"back to the address of input 0"});
+    QCOMPARE(out(3, FextTransactionTableModel::OUT_ADDRESS), AddressOf(KeyScript(2)));
+    QCOMPARE(outputs.addressAt(3), AddressOf(KeyScript(2)));
+    // No role but the text holds anything of the chain, and no cell has a tooltip.
+    for (int row = 0; row < outputs.rowCount(); ++row) {
+        for (int column = 0; column < outputs.columnCount(); ++column) QVERIFY(!outputs.index(row, column).data(Qt::ToolTipRole).isValid());
+    }
+    Shot(*window, "transaction-view");
+    // The other message's details, from its row in the outputs.
+    QVERIFY(QTest::qWaitForWindowExposed(window));
+    QTableView& view{*window->outputsView()};
+    const QModelIndex other{outputs.index(1, FextTransactionTableModel::OUT_KIND)};
+    view.scrollTo(other);
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, view.visualRect(other).center());
+    QTest::mouseDClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, view.visualRect(other).center());
+    FextMessageActions& actions{*f.page->messageActions()};
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    FextMessageDialog* const details{actions.detailsWindows().front()};
+    QCOMPARE(details->messageId().vout, uint32_t{1});
+    QVERIFY(WaitFor([&] { return !details->reading(); }));
+    QCOMPARE(details->textView()->copiedText(), QString{"second"});
+    // The transaction once more: the same view, raised.
+    actions.showTransaction(0);
+    QCOMPARE(int(actions.transactionWindows().size()), 1);
+}
+
+//! The transaction view of each kind of transaction: a coinbase (no payer, its data as bytes, the witness
+//! commitment, no fee), the MWEB integrating transaction (no input paid; its first output holds the coins inside
+//! MWEB), a peg-in, a payer whose script has no address, and a coin still looked up, which the view reads again until
+//! it is known.
+void FextViewTests::transactionOfEachKind()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    const auto add = [&](int32_t height, uint32_t vout, const std::string& text, const opreturn::TxBrief& brief, opreturn::TxView view) {
+        AddOutputRow(record, {height, 0}, vout, Script(text), brief);
+        view.key = {height, 0};
+        view.txid = brief.txid;
+        view.tx_flags = brief.tx_flags;
+        view.version = 2;
+        view.size = 300;
+        view.vsize = 250;
+        view.weight = 1000;
+        record.AddTransaction(view);
+        record.SetBlock(height, BlockId(uint32_t(height)), 1700000000 + uint32_t(height));
+    };
+    const auto output = [](CAmount value, const CScript& script, bool row = false) {
+        opreturn::TxOutView out;
+        out.value = value;
+        out.script = script;
+        out.script_size = uint32_t(script.size());
+        out.is_row = row;
+        return out;
+    };
+    const auto coin = [](uint32_t prev_n, CAmount value, const CScript& script, uint32_t height, bool pegout = false) {
+        opreturn::TxInView in;
+        in.prevout = COutPoint(Txid(prev_n), 0);
+        in.spent_state = opreturn::SpentState::KNOWN;
+        in.spent = Coin(CTxOut(value, script), int(height), false, pegout);
+        in.spent_script_size = uint32_t(script.size());
+        return in;
+    };
+    const std::vector<unsigned char> coinbase_data{0x02, 0x39, 0x30, 0x0b, '/', 'p', 'o', 'o', 'l', '/', 0x00, 0xff, '<', 'b', '>'};
+    const CScript hog_in{CScript() << OP_8 << std::vector<unsigned char>(32, 0x11)};
+    const CScript hog_out{CScript() << OP_8 << std::vector<unsigned char>(32, 0x33)};
+    const CScript pegin{CScript() << OP_9 << std::vector<unsigned char>(32, 0x22)};
+    const CScript commitment{CScript() << OP_RETURN << std::vector<unsigned char>{0xaa, 0x21, 0xa9, 0xed, 1, 2, 3, 4}};
+    const CScript no_address{CScript() << OP_TRUE};
+    const auto script_of = [](const std::string& text) {
+        const std::vector<unsigned char> bytes{Script(text)};
+        return CScript(bytes.begin(), bytes.end());
+    };
+
+    // A coinbase: its one input spends no coin, its data are the miner's.
+    opreturn::TxBrief coinbase{Brief(20, 1700000010)};
+    coinbase.paid_by_kind = opreturn::PaidByKind::COINBASE;
+    coinbase.paid_by.clear();
+    coinbase.fee = -1;
+    coinbase.tx_flags = opreturn::TX_COINBASE;
+    opreturn::TxView coinbase_view;
+    opreturn::TxInView coinbase_in;
+    coinbase_in.spent_state = opreturn::SpentState::NONE;
+    coinbase_in.script_sig = CScript(coinbase_data.begin(), coinbase_data.end());
+    coinbase_view.vin = {coinbase_in};
+    coinbase_view.vout = {output(0, script_of("from the miner"), true), output(5000000000, KeyScript(20)), output(0, commitment)};
+    add(0, 0, "from the miner", coinbase, coinbase_view);
+    // The MWEB integrating transaction: its input 0 spends the coins inside MWEB, its input 1 a peg-in; its first output
+    // holds the coins inside MWEB again, the others peg out.
+    opreturn::TxBrief hogex{Brief(21, 1700000011)};
+    hogex.paid_by_kind = opreturn::PaidByKind::HOGEX;
+    hogex.paid_by.clear();
+    hogex.fee = -1;
+    hogex.tx_flags = opreturn::TX_HOGEX;
+    opreturn::TxView hogex_view;
+    hogex_view.vin = {coin(120, 1000000, hog_in, 10), coin(121, 20000, pegin, 10)};
+    hogex_view.vout = {output(1015000, hog_out), output(0, script_of("from a peg-out"), true), output(5000, KeyScript(21))};
+    add(1, 1, "from a peg-out", hogex, hogex_view);
+    // A peg-in: one output moves coins into MWEB.
+    opreturn::TxBrief pegin_brief{Brief(22, 1700000012)};
+    pegin_brief.tx_flags = opreturn::TX_HAS_PEGIN | opreturn::TX_HAS_MWEB;
+    pegin_brief.fee = -1;
+    opreturn::TxView pegin_view;
+    pegin_view.vin = {coin(122, 50000, KeyScript(22), 9)};
+    pegin_view.vout = {output(0, script_of("into MWEB"), true), output(30000, pegin), output(19000, KeyScript(22))};
+    pegin_view.n_pegin = 1;
+    pegin_view.n_kernel = 1;
+    add(2, 0, "into MWEB", pegin_brief, pegin_view);
+    // Its coin is still looked up.
+    opreturn::TxBrief pending{Brief(23, 1700000013)};
+    pending.paid_by_kind = opreturn::PaidByKind::PENDING;
+    pending.paid_by.clear();
+    pending.fee = -1;
+    pending.tx_flags = opreturn::TX_SPENT_PENDING;
+    opreturn::TxView pending_view;
+    opreturn::TxInView looked_up;
+    looked_up.prevout = COutPoint(Txid(123), 0);
+    looked_up.spent_state = opreturn::SpentState::PENDING;
+    pending_view.vin = {looked_up};
+    pending_view.vout = {output(0, script_of("soon known"), true), output(9000, KeyScript(23))};
+    add(3, 0, "soon known", pending, pending_view);
+    // Paid by a coin whose script has no address, with another coin of that script and change back to it; it also
+    // has an MWEB part.
+    opreturn::TxBrief scripted{Brief(24, 1700000014)};
+    scripted.paid_by = no_address;
+    scripted.tx_flags = opreturn::TX_HAS_MWEB;
+    opreturn::TxView scripted_view;
+    scripted_view.vin = {coin(124, 7000, no_address, 8), coin(125, 2000, no_address, 8)};
+    scripted_view.vout = {output(0, script_of("from a script"), true), output(6000, KeyScript(24)), output(2000, no_address)};
+    scripted_view.fee = 1000;
+    scripted_view.n_pegin = 2;
+    scripted_view.n_pegout = 1;
+    scripted_view.n_kernel = 3;
+    add(4, 0, "from a script", scripted, scripted_view);
+    // A payer whose coin this node does not have.
+    opreturn::TxBrief unavailable{Brief(26, 1700000015)};
+    unavailable.paid_by_kind = opreturn::PaidByKind::UNAVAILABLE;
+    unavailable.paid_by.clear();
+    unavailable.fee = -1;
+    opreturn::TxView unavailable_view;
+    opreturn::TxInView unknown;
+    unknown.prevout = COutPoint(Txid(126), 0);
+    unknown.spent_state = opreturn::SpentState::UNAVAILABLE;
+    unavailable_view.vin = {unknown};
+    unavailable_view.vout = {output(0, script_of("from an old coin"), true)};
+    add(5, 0, "from an old coin", unavailable, unavailable_view);
+    record.Show({{0, 5}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MMMMMM"});
+    const auto cell = [](const FextTransactionTableModel& model, int row, int column) { return model.index(row, column).data().toString(); };
+    using Table = FextTransactionTableModel;
+
+    FextTransactionDialog* const coinbase_window{OpenTransaction(f, 0)};
+    QVERIFY(coinbase_window && coinbase_window->details()->read);
+    QStringList labels{LabelTexts(*coinbase_window)};
+    QVERIFY(labels.contains("Coinbase: new coins for the miner"));
+    QVERIFY(labels.contains("none: new coins pay no fee"));
+    const Table& coinbase_in_table{*coinbase_window->inputsModel()};
+    QCOMPARE(cell(coinbase_in_table, 0, Table::IN_SPENDS), QString{"new coins (coinbase)"});
+    for (const int column : {Table::IN_ADDRESS, Table::IN_AMOUNT, Table::IN_COIN, Table::IN_NOTES}) QCOMPARE(cell(coinbase_in_table, 0, column), QString{});
+    const Table& coinbase_out_table{*coinbase_window->outputsModel()};
+    QCOMPARE(cell(coinbase_out_table, 0, Table::OUT_KIND), QString{"this message"});
+    QCOMPARE(cell(coinbase_out_table, 1, Table::OUT_KIND), QString{"payment or change"});
+    QCOMPARE(cell(coinbase_out_table, 2, Table::OUT_KIND), QString{"witness commitment"});
+    // Its data as bytes and printable ASCII, never as text.
+    FextTextView* const data_view{coinbase_window->findChild<FextTextView*>()};
+    QVERIFY(data_view && data_view->isVisibleTo(coinbase_window));
+    QCOMPARE(data_view->toPlainText(), QString{"00000000  02 39 30 0b 2f 70 6f 6f  6c 2f 00 ff 3c 62 3e     .90./pool/..<b>"});
+
+    FextTransactionDialog* const hogex_window{OpenTransaction(f, 1)};
+    QVERIFY(hogex_window && hogex_window->details()->read);
+    QVERIFY(LabelTexts(*hogex_window).contains("HogEx: the MWEB peg-outs of this block"));
+    const Table& hogex_in{*hogex_window->inputsModel()};
+    QCOMPARE(cell(hogex_in, 0, Table::IN_NOTES), QString{});
+    QCOMPARE(cell(hogex_in, 1, Table::IN_NOTES), QString{});
+    const Table& hogex_out{*hogex_window->outputsModel()};
+    QCOMPARE(cell(hogex_out, 0, Table::OUT_KIND), QString{"coins held in MWEB"});
+    QCOMPARE(cell(hogex_out, 0, Table::OUT_ADDRESS), QString{"script"});
+    QCOMPARE(cell(hogex_out, 0, Table::OUT_NOTES), QString{});
+    QCOMPARE(cell(hogex_out, 1, Table::OUT_KIND), QString{"this message"});
+    QCOMPARE(cell(hogex_out, 2, Table::OUT_KIND), QString{"payment or change"});
+
+    FextTransactionDialog* const pegin_window{OpenTransaction(f, 2)};
+    QVERIFY(pegin_window && pegin_window->details()->read);
+    QCOMPARE(cell(*pegin_window->outputsModel(), 1, Table::OUT_KIND), QString{"MWEB peg-in"});
+    QCOMPARE(cell(*pegin_window->outputsModel(), 2, Table::OUT_NOTES), QString{"back to the address of input 0"});
+    QVERIFY(LabelTexts(*pegin_window).contains("This transaction also has an MWEB part: 1 peg-in, 0 peg-outs, 1 kernel. MWEB amounts and addresses are hidden by design."));
+    QVERIFY(LabelTexts(*pegin_window).contains("not known: the transaction has an MWEB part, whose amounts are hidden by design"));
+
+    FextTransactionDialog* const pending_window{OpenTransaction(f, 3)};
+    QVERIFY(pending_window && pending_window->details()->read);
+    QCOMPARE(cell(*pending_window->inputsModel(), 0, Table::IN_ADDRESS), QString{"looking up…"});
+    QVERIFY(LabelTexts(*pending_window).contains("not known yet: the coins it spends are still being looked up"));
+    // The coin becomes known, and the index says so: the view reads the whole transaction again.
+    pending.paid_by_kind = opreturn::PaidByKind::SCRIPT;
+    pending.paid_by = KeyScript(25);
+    pending.fee = 1000;
+    pending.tx_flags = 0;
+    pending_view.vin = {coin(123, 10000, KeyScript(25), 7)};
+    pending_view.fee = 1000;
+    add(3, 0, "soon known", pending, pending_view);
+    RecordChange update{Change(RecordChange::ROWS_UPDATED)};
+    update.updated = {3, 3};
+    record.Notify(update);
+    QVERIFY(WaitFor([&] { return cell(*pending_window->inputsModel(), 0, Table::IN_ADDRESS) == AddressOf(KeyScript(25)); }));
+    QCOMPARE(cell(*pending_window->inputsModel(), 0, Table::IN_AMOUNT), QString{"10,000 atoms"});
+    QVERIFY(WaitFor([&] { return LabelTexts(*pending_window).contains("1,000 atoms · 4.0 atom/vB"); }));
+
+    FextTransactionDialog* const scripted_window{OpenTransaction(f, 4)};
+    QVERIFY(scripted_window && scripted_window->details()->read);
+    QCOMPARE(cell(*scripted_window->inputsModel(), 0, Table::IN_ADDRESS), QString{"script"});
+    QCOMPARE(cell(*scripted_window->inputsModel(), 0, Table::IN_NOTES), QString{"paid by"});
+    QCOMPARE(scripted_window->inputsModel()->scriptHexAt(0), QString{"51"});
+    QVERIFY(scripted_window->inputsModel()->addressAt(0).isEmpty());
+    // Without an address, the notes speak of the script.
+    QCOMPARE(cell(*scripted_window->inputsModel(), 1, Table::IN_NOTES), QString{"same script as input 0"});
+    QCOMPARE(cell(*scripted_window->outputsModel(), 2, Table::OUT_NOTES), QString{"back to the script of input 0"});
+    QVERIFY(LabelTexts(*scripted_window).contains("This transaction also has an MWEB part: 2 peg-ins, 1 peg-out, 3 kernels. MWEB amounts and addresses are hidden by design."));
+
+    // The details windows: who paid, and the note on what that does not prove only where a coin is spent.
+    const QString note{"The coin spent by the first input; not proof of who wrote this."};
+    const auto note_shown = [&](FextMessageDialog& window) {
+        for (const QLabel* label : window.findChildren<QLabel*>()) {
+            if (label->text() == note) return label->isVisibleTo(&window);
+        }
+        return false;
+    };
+    struct Payer {
+        int row;
+        QString paid_by;
+        QString output;
+        bool note;
+    };
+    const std::vector<Payer> payers{
+        {0, "new coins (coinbase): the miner's payout, which spends no coin", "Output 0", false},
+        {1, "MWEB peg-out: the paying side is inside MWEB, hidden by design", "Output 1", false},
+        {4, "a script without an address", "Output 0", true},
+        {5, "not known: this node no longer has the data of the coin (it may prune old blocks)", "Output 0", true},
+    };
+    for (const Payer& payer : payers) {
+        FextMessageDialog* const window{OpenDetails(f, payer.row)};
+        QVERIFY(window && window->details()->read);
+        const QStringList texts{LabelTexts(*window)};
+        QVERIFY2(texts.contains(payer.paid_by), qPrintable(texts.join(" | ")));
+        QVERIFY(texts.contains(payer.output));
+        QCOMPARE(note_shown(*window), payer.note);
+    }
+}
+
+//! The keyboard reaches what the mouse does. Enter on another message of a transaction view opens its details (a
+//! double click on a payment opens nothing). The ids of the windows (transaction ID, block hash, the payer's address)
+//! take the focus by Tab and copy themselves, by Ctrl+C or their own menu, as plain text only.
+void FextViewTests::keyboardOpensAndCopies()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    opreturn::TxBrief brief{Brief(4, 1700000000)};
+    brief.n_out = 3;
+    brief.n_rows = 2;
+    brief.tx_flags = opreturn::TX_MULTI_OPRETURN;
+    AddOutputRow(record, {0, 0}, 0, Script("first"), brief);
+    AddOutputRow(record, {0, 1}, 1, Script("second"), brief);
+    record.AddTransaction(MakeTxView(0, 4, {Script("first"), Script("second")}, {{20000, KeyScript(2)}}, {KnownCoin(100, 50000, brief.paid_by, 9)}));
+    record.SetBlock(0, BlockId(7), 1700000000);
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MM"});
+    FextMessageActions& actions{*f.page->messageActions()};
+    FextTransactionDialog* const transaction{OpenTransaction(f, 0)};
+    QVERIFY(transaction);
+    QVERIFY(QTest::qWaitForWindowExposed(transaction));
+    QTableView& outputs{*transaction->outputsView()};
+    const QModelIndex payment{transaction->outputsModel()->index(2, FextTransactionTableModel::OUT_KIND)};
+    QCOMPARE(payment.data().toString(), QString{"payment or change"});
+    QTest::mouseClick(outputs.viewport(), Qt::LeftButton, Qt::NoModifier, outputs.visualRect(payment).center());
+    QTest::mouseDClick(outputs.viewport(), Qt::LeftButton, Qt::NoModifier, outputs.visualRect(payment).center());
+    QCOMPARE(int(actions.detailsWindows().size()), 0);
+    outputs.setCurrentIndex(transaction->outputsModel()->index(1, FextTransactionTableModel::OUT_KIND));
+    QTest::keyClick(&outputs, Qt::Key_Return);
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    FextMessageDialog* const details{actions.detailsWindows().front()};
+    QCOMPARE(details->messageId().vout, uint32_t{1});
+    QVERIFY(WaitFor([&] { return !details->reading(); }));
+
+    // Tab reaches the ids after the message and the tables, so that a window opens with the focus on its content.
+    const auto tab_chain = [](QWidget& window) {
+        std::vector<QWidget*> chain;
+        for (QWidget* widget = window.nextInFocusChain(); widget != &window; widget = widget->nextInFocusChain()) {
+            if ((widget->focusPolicy() & Qt::TabFocus) && widget->isVisibleTo(&window)) chain.push_back(widget);
+        }
+        return chain;
+    };
+    const auto before_ids = [&](QWidget& window, QWidget* content) {
+        const std::vector<QWidget*> chain{tab_chain(window)};
+        bool content_seen{false};
+        for (QWidget* const widget : chain) {
+            if (widget == content) content_seen = true;
+            if (dynamic_cast<FextIdLabel*>(widget) && !content_seen) return false;
+        }
+        return content_seen && !chain.empty() && !dynamic_cast<FextIdLabel*>(chain.front());
+    };
+    QVERIFY(before_ids(*details, details->textView()));
+    QVERIFY(before_ids(*transaction, transaction->outputsView()));
+
+    // The ids of both windows.
+    const auto id_label = [](QWidget& window, const QString& text) -> FextIdLabel* {
+        for (QLabel* const label : window.findChildren<QLabel*>()) {
+            if (label->text() == text) return dynamic_cast<FextIdLabel*>(label);
+        }
+        return nullptr;
+    };
+    const QString txid{fext::TxidText(Txid(4))};
+    const QString hash{fext::TxidText(BlockId(7))};
+    const QString payer{AddressOf(brief.paid_by)};
+    for (FextIdLabel* const label : {id_label(*details, txid), id_label(*details, hash), id_label(*details, payer), id_label(*transaction, txid), id_label(*transaction, hash)}) {
+        QVERIFY(label);
+        QCOMPARE(label->focusPolicy(), Qt::StrongFocus);
+        QApplication::clipboard()->clear();
+        label->setFocus();
+        QTest::keyClick(label, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QApplication::clipboard()->text(), label->text());
+        QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{"text/plain"});
+    }
+    // Its own menu has one entry, which copies the same way.
+    FextIdLabel& hash_label{*id_label(*details, hash)};
+    QApplication::clipboard()->clear();
+    // A right click given to the window, which makes the context menu event of it.
+    QVERIFY(QTest::qWaitForWindowExposed(details));
+    QTest::mouseClick(details->windowHandle(), Qt::RightButton, Qt::NoModifier, hash_label.mapTo(details, QPoint(2, 2)));
+    QVERIFY(WaitFor([&] { return hash_label.findChild<QMenu*>() != nullptr; }));
+    QMenu* const menu{hash_label.findChild<QMenu*>()};
+    QVERIFY(menu);
+    QCOMPARE(menu->actions().size(), 1);
+    QCOMPARE(menu->actions().front()->text(), QString{"Copy"});
+    menu->actions().front()->trigger();
+    menu->close();
+    QCOMPARE(QApplication::clipboard()->text(), hash);
+    QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{"text/plain"});
+}
+
+//! The transaction of an unconfirmed message comes from the mempool; when it leaves the mempool, the view and the
+//! details window say so and keep what they showed.
+void FextViewTests::unconfirmedTransaction()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    record.Show({});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(600, "waiting"));
+    record.PublishMempool();
+    opreturn::TxView view{MakeTxView(-1, 600, {Script("waiting")}, {{7000, KeyScript(3)}}, {KnownCoin(601, 8000, KeyScript(4), 50)})};
+    view.key = {-1, 0};
+    view.fee = 1000;
+    record.SetMempoolTransaction(Txid(600), view);
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"U"});
+    FextTransactionDialog* const window{OpenTransaction(f, 0, true)};
+    QVERIFY(window);
+    QVERIFY(window->details() && window->details()->read);
+    QVERIFY(LabelTexts(*window).contains("Unconfirmed, first seen " + GUIUtil::dateTimeStr(1800000000)));
+    QVERIFY(LabelTexts(*window).contains("1 input, 8,000 atoms · 2 outputs, 7,000 atoms"));
+    QCOMPARE(window->outputsModel()->index(0, FextTransactionTableModel::OUT_ADDRESS).data().toString(), QString{"waiting"});
+    QCOMPARE(window->inputsModel()->index(0, FextTransactionTableModel::IN_ADDRESS).data().toString(), AddressOf(KeyScript(4)));
+    FextMessageDialog* const details{OpenDetails(f, 0)};
+    QVERIFY(details);
+
+    record.RemoveUnconfirmed(Txid(600), MempoolRemovalReason::EXPIRED);
+    record.PublishMempool();
+    QVERIFY(WaitFor([&] { return LabelTexts(*window).contains("This transaction is no longer in this node's mempool"); }));
+    QVERIFY(WaitFor([&] { return LabelTexts(*details).contains("This message is no longer in this node's mempool"); }));
+    QCOMPARE(window->outputsModel()->rowCount(), 2);
+}
+
+//! The row menu acts on the row it opened on: each entry is enabled only where it applies, the ids, the payer's
+//! address and the height are copied from what the list read, and the text and the bytes after a worker read them.
+void FextViewTests::rowMenuAndCopy()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "two\nlines", 1);
+    AddMessageWithTransaction(record, 5, "after a gap", 6);
+    record.Show({{0, 0}, {5, 5}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(500, "unconfirmed"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MGMU"});
+    FextMessageActions& actions{*f.page->messageActions()};
+    QMenu& menu{*actions.rowMenu()};
+    // Every entry, the submenu's included, by its text.
+    std::map<QString, QAction*> entries;
+    for (QAction* const action : menu.actions()) {
+        if (action->isSeparator()) continue;
+        entries[action->text()] = action;
+        if (action->menu()) {
+            for (QAction* const sub : action->menu()->actions()) entries[sub->text()] = sub;
+        }
+    }
+    for (const char* text : {"Show details", "Show transaction", "Copy text", "Copy as hex", "Message bytes", "Whole script", "Copy transaction ID",
+                             "Copy message ID", "Copy paid-by address", "Copy block height"}) {
+        QVERIFY2(entries.count(text), text);
+    }
+    const auto copied = [&](const char* entry) {
+        QApplication::clipboard()->clear();
+        entries[entry]->trigger();
+        if (!WaitFor([&] { return actions.copySettled(); })) return QString{"(not settled)"};
+        return QApplication::clipboard()->text();
+    };
+
+    // A confirmed message.
+    actions.prepareRowMenu(0);
+    for (const auto& entry : entries) QVERIFY2(entry.second->isEnabled(), qPrintable(entry.first));
+    QCOMPARE(copied("Copy transaction ID"), fext::TxidText(Txid(1)));
+    QCOMPARE(copied("Copy message ID"), fext::TxidText(Txid(1)) + ":0");
+    QCOMPARE(copied("Copy paid-by address"), AddressOf(Brief(1, 0).paid_by));
+    QCOMPARE(copied("Copy block height"), QString{"0"});
+    QCOMPARE(copied("Copy text"), QString{"two\nlines"});
+    QCOMPARE(copied("Message bytes"), QString{"74776f0a6c696e6573"});
+    QCOMPARE(copied("Whole script"), QString{"6a0974776f0a6c696e6573"});
+    QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{"text/plain"});
+    entries["Show details"]->trigger();
+    QCOMPARE(int(actions.detailsWindows().size()), 1);
+    entries["Show transaction"]->trigger();
+    QCOMPARE(int(actions.transactionWindows().size()), 1);
+
+    // A gap: nothing to act on.
+    actions.prepareRowMenu(1);
+    for (const auto& entry : entries) QVERIFY2(!entry.second->isEnabled(), qPrintable(entry.first));
+
+    // An unconfirmed message has no block, and its payer is not looked up yet.
+    actions.prepareRowMenu(3);
+    QVERIFY(entries["Copy text"]->isEnabled());
+    QVERIFY(!entries["Copy block height"]->isEnabled());
+    QVERIFY(!entries["Copy paid-by address"]->isEnabled());
+    QCOMPARE(copied("Copy text"), QString{"unconfirmed"});
+
+    // A copy of a message that is gone copies nothing and says so.
+    actions.prepareRowMenu(2);
+    record.RaiseRemovals();
+    record.EraseRows({5, 5});
+    record.Show({{0, 0}});
+    MessageBoxAnswerer answerer{QString{}};
+    QApplication::clipboard()->setText("before");
+    entries["Copy text"]->trigger();
+    QVERIFY(WaitFor([&] { return actions.copySettled(); }));
+    QCOMPARE(QApplication::clipboard()->text(), QString{"before"});
+    QVERIFY(WaitFor([&] { return !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), QString{"The message could not be read, so nothing was copied. It may have left the chain or the mempool."});
+    QCOMPARE(answerer.formats.front(), Qt::PlainText);
 }
 
 //! The state icons and the failed banner's icon are drawn in the palette's text colour, so that they show on a dark

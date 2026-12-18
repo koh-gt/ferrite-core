@@ -30,8 +30,8 @@ QT_END_NAMESPACE
  * by its transaction and output; a payer by its address. Nothing else of a message is kept or shown.
  *
  * The mute dialog asks before a payer is muted: a program sentence in one label and the payer's address in a label
- * of its own, both plain text; Cancel is the default button. Not a message box: the address of a stranger stays out
- * of program sentences.
+ * of its own, both plain text (the address in a FextIdLabel, whose copy is plain text only); Cancel is the default
+ * button. Not a message box: the address of a stranger stays out of program sentences.
  *
  * GUI thread only.
  */

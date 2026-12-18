@@ -320,9 +320,11 @@ public:
 
     RowKind kindAt(int row) const;
     /**
-     * The facts the list has read of a message's row (a confirmed or an unconfirmed message), or null while it has
-     * not read them (or they could not be read). For the page's actions on the rows the user chose: rows on the
-     * screen have been read. Leaves the cache's order alone.
+     * The facts the list has read of a message's row (a confirmed message whose cell is cached and was read, or an
+     * unconfirmed message), or null for any other row, and while it has not read them (or they could not be read).
+     * For the actions on the rows the user chose (the page's hiding, the row menu and the windows): rows on the screen
+     * have been read. Asks for nothing and leaves the cache's order alone. The pointer holds until the model next
+     * changes.
      */
     const FextRowData* rowDataAt(int row) const;
     //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.

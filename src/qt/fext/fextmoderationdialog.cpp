@@ -9,6 +9,7 @@
 #include <qt/fext/fextmoderation.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
+#include <qt/fext/fexttextview.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiutil.h>
 #include <script/standard.h>
@@ -320,8 +321,11 @@ FextMuteDialog::FextMuteDialog(const QString& address, QWidget* parent)
     m_question->setText(tr("Mute this payer? Every message that a coin of this address pays for will be hidden, on this computer only. "
                            "You can unmute it in Hidden and muted."));
     layout->addWidget(m_question);
-    // The address in a label of its own, never inside the sentence.
-    m_address = fext::AddressLabel(address, this);
+    // The address in a label of its own, never inside the sentence: plain text in the fixed-pitch font (a look-alike
+    // character shows as different), which the keyboard reaches and whose copy is plain text only, as the ids of the
+    // tab's windows.
+    m_address = new FextIdLabel(this);
+    fext::SetPlain(*m_address, fext::DataText(address));
     // A description, not a name: the name of a label is what a screen reader reads instead of its text (the address).
     m_address->setAccessibleDescription(tr("The payer's address"));
     layout->addWidget(m_address);

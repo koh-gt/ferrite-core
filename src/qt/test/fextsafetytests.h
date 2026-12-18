@@ -41,6 +41,11 @@ private Q_SLOTS:
     void qtWarningsClean();
     void nothingOpens();
     void dragAndDropRefused();
+    // The details window, the transaction view, the row menu and copying.
+    void windowsArePlain();
+    void clipboardOnlyOnCopy();
+    void dragIsPlain();
+    void windowsOpenNothing();
 };
 
 #endif // BITCOIN_QT_TEST_FEXTSAFETYTESTS_H

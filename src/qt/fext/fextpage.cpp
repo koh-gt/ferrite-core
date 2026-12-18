@@ -9,6 +9,7 @@
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextcarddelegate.h>
+#include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagedelegate.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextstyle.h>
@@ -104,7 +105,8 @@ QString Number(int64_t number)
 FextPage::FextPage(QWidget* parent)
     : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this)),
       m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this)), m_page_menu(new QMenu(this)),
-      m_guard_catches_at_start(fext::GuardCatches().load()), m_guard_catches_seen(m_guard_catches_at_start)
+      m_guard_catches_at_start(fext::GuardCatches().load()), m_guard_catches_seen(m_guard_catches_at_start),
+      m_actions(new FextMessageActions(this, m_model))
 {
     ui->setupUi(this);
 
@@ -124,6 +126,7 @@ FextPage::FextPage(QWidget* parent)
 
     setUpTable();
     setUpCards();
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) m_actions->addView(list);
     setUpViewSwitch();
     setUpPageMenu();
     // Precise: a coarse timer may fire a little early, while the hold has not ended yet.
@@ -392,6 +395,7 @@ void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
         // filter follows them (applyRules, through FextModeration::changed).
         m_moderation->load(m_list_directory);
         m_model->start(m_loader.get(), m_record.get());
+        m_actions->attachRecord(m_record);
         m_had_record = true;
     } catch (...) {
         // Nothing of a half-made attachment stays: no listener with the index, no loader, the page as it was.
@@ -415,6 +419,7 @@ void FextPage::detach()
     m_mempool_handler.reset();
     QObject::disconnect(m_quit_connection);
     m_model->stop();
+    m_actions->detach();
     if (m_loader) m_loader->stop();
     m_loader.reset();
     m_relay.reset();
@@ -423,6 +428,7 @@ void FextPage::detach()
 
 void FextPage::setAmountFormatter(std::function<QString(CAmount)> formatter)
 {
+    m_actions->setAmountFormatter(formatter);
     m_model->setAmountFormatter(std::move(formatter));
 }
 
@@ -709,6 +715,7 @@ void FextPage::onRecordChanged(opreturn::RecordChange change)
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
         m_model->applyRecordChange(change);
+        m_actions->recordChanged();
         refreshStatus();
     });
 }
@@ -719,6 +726,7 @@ void FextPage::onMempoolChanged()
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
         m_model->applyMempoolChange();
+        m_actions->mempoolChanged();
         // Whether the list is kept, for the switches, and what it dropped, for a banner.
         updateBanners();
         showHistoryFacts();

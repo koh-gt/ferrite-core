@@ -38,6 +38,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -46,6 +47,7 @@
 #include <QFileInfo>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -1911,8 +1913,8 @@ void FextModerationTests::fullListRefuses()
     delete dialog;
 }
 
-//! Every label of the moderation's dialogs is plain text and opens no link, and every control has a name for
-//! screen readers that holds no message text.
+//! Every label of the moderation's dialogs is plain text and opens no link, the mute dialog's address is copied as
+//! plain text only, and every control has a name for screen readers that holds no message text.
 void FextModerationTests::dialogsArePlain()
 {
     ListsFixture l;
@@ -1931,6 +1933,11 @@ void FextModerationTests::dialogsArePlain()
     QCOMPARE(AccessibleText(mute.address()), mute.address()->text());
     QVERIFY(mute.address()->text().contains(QStringLiteral("mfnpKdTw4Z9M")));
     QCOMPARE(AccessibleText(mute.address(), QAccessible::Description), QStringLiteral("The payer's address"));
+    // Its copy (Ctrl+C) puts the address on the clipboard as plain text only.
+    QApplication::clipboard()->setText(QStringLiteral("before"));
+    QTest::keyClick(mute.address(), Qt::Key_C, Qt::ControlModifier);
+    QCOMPARE(QApplication::clipboard()->text(), mute.address()->text());
+    QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{QStringLiteral("text/plain")});
     for (QWidget* const top : {static_cast<QWidget*>(dialog), static_cast<QWidget*>(&mute)}) {
         for (QLabel* const label : top->findChildren<QLabel*>()) {
             QCOMPARE(label->textFormat(), Qt::PlainText);

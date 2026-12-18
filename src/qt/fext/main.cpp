@@ -7,6 +7,7 @@
 #include <qt/bitcoin.h>
 #include <qt/fext/fextextension.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextworker.h>
 #include <qt/guiextension.h>
 
 #include <util/system.h>
@@ -38,9 +39,12 @@ int main(int argc, char* argv[])
     opreturn::SetGuiHost();
     Q_INIT_RESOURCE(fext);
     const int result{GuiMain(argc, argv)};
-    // The GUI has ended and the node has stopped. A loader thread still in a read (once stopped it makes nothing of
-    // what it reads) gets a second to end, so that it does not outlive this program's statics; then the program ends
-    // anyway. The GUI never waits for it while it is live.
-    FextLoader::WaitForThreads(std::chrono::seconds{1});
+    // The GUI has ended and the node has stopped. A loader or worker thread still in a read (once stopped it makes
+    // nothing of what it reads) gets a second to end, so that it does not outlive this program's statics; then the
+    // program ends anyway. The GUI never waits for them while it is live.
+    const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{1}};
+    const auto left = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()); };
+    FextLoader::WaitForThreads(left());
+    FextWorker::WaitForThreads(left());
     return result;
 }

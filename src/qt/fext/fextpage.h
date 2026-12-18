@@ -29,6 +29,7 @@
 
 class FextBannerArea;
 class FextCardDelegate;
+class FextMessageActions;
 class FextMessageDelegate;
 class FextMessageModel;
 class FextTableView;
@@ -152,6 +153,8 @@ public:
     FextStatusLine* statusLine() const { return m_status_line; }
     //! Whether a search (of a text or a payer) decides which messages the list shows.
     bool searching() const { return m_searching; }
+    //! The row menu, the windows of one message and the copy actions (fextmessageactions.h).
+    FextMessageActions* messageActions() const { return m_actions; }
 
     //! Shows the list as a table or as chat cards; see the class comment. The choice is stored.
     void showView(fext::ListView view);
@@ -374,6 +377,10 @@ private:
     bool m_size_fee_hidden{false};
     bool m_table_changed{false};
     bool m_applying_columns{false}; //!< the page hides or shows columns itself: not the user's change
+
+    //! What the user can do with a message: its menu, its details and transaction, copying. It reads with a worker
+    //! of its own, which it starts when first needed and stops with the loader.
+    FextMessageActions* const m_actions;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTPAGE_H

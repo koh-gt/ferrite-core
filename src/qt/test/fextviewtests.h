@@ -86,6 +86,26 @@ private Q_SLOTS:
     void screenCellsReadFirst();
     void tabOrderFollowsThePage();
     void copyFromTheList();
+    // The details window, the transaction view, the row menu and copying.
+    void detailsOpenFromTheList();
+    void blockTimeLabelled();
+    void hugeMessageOpens();
+    void copyJoinsBlocks();
+    void nulShownAndExported();
+    void hexShowsPrintableAsciiOnly();
+    void copyTextIsCut();
+    void windowsTakeTheNewKey();
+    void throwingReadIsAFailedRead();
+    void detailsFollowTheMessage();
+    void staleReadsCountForNothing();
+    void lateCopyWithdrawn();
+    void windowsReadOffTheGuiThread();
+    void transactionOfManyInputs();
+    void transactionShowsInputsAndOutputs();
+    void transactionOfEachKind();
+    void keyboardOpensAndCopies();
+    void unconfirmedTransaction();
+    void rowMenuAndCopy();
     void iconsFollowThePalette();
     void cacheDropsTheRowsUsedLeastRecently();
     void spanningRemovalLeavesStandingBlocks();
