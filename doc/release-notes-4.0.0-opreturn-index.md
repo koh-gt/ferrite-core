@@ -19,7 +19,7 @@ set it writes no line about it to its log. Its options:
 * `-opreturnmaxsize=<n>`: keep it under `<n>` MiB by removing its oldest outputs (0 for no limit, or 100 to 4194304;
   default: on a pruned node the larger of the prune target and 1024, and 1024 with manual pruning; otherwise 0).
 * `-opreturnmempool`: also keep the unconfirmed OP_RETURN outputs of the mempool in a list in memory, at most 1356
-  transactions and 12 MiB of their scripts (default: 1).
+  transactions and 12 MiB of their scripts, which `getmempoolopreturns` returns (default: 1).
 * `-opreturnreindex`: delete the index at start and build it again from the blocks on disk.
 
 Each option also works under a second name, `-fextindex`, `-fextmaxsize`, `-fextmempool` and `-fextreindex`. Switched

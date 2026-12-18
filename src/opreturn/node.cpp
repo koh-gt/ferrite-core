@@ -89,9 +89,10 @@ std::string HelpText(Option option)
     case Option::MEMPOOL:
         // Each program prints what is true in it: the GUI host's tab keeps the list also while the index is off
         // (it then shows unconfirmed messages only), but not without a wallet, where it shows no tab; in the other
-        // programs only the index's readers read the list.
+        // programs only the index's readers read the list. The one rpc call that returns the list is named, so that
+        // the operator of a service that follows it learns which option feeds it.
         return strprintf("Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory, for the FEXT tab of "
-                         "ferrite-qt-fext%s (default: 1)",
+                         "ferrite-qt-fext and the rpc call getmempoolopreturns, which returns them%s (default: 1)",
                          g_gui_host ? strprintf(", also while %s is off; with -disablewallet only while it is kept", RECORD_NOUN) :
                                       strprintf(". It has an effect only while %s is kept", RECORD_NOUN));
     }

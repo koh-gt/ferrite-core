@@ -13,9 +13,10 @@
 
   -opreturnmempool
        Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory,
-       for the FEXT tab of ferrite-qt-fext. It has an effect only while
-       the OP_RETURN index is kept (default: 1). -fextmempool is another
-       name for it
+       for the FEXT tab of ferrite-qt-fext and the rpc call
+       getmempoolopreturns, which returns them. It has an effect only
+       while the OP_RETURN index is kept (default: 1). -fextmempool is
+       another name for it
 
   -opreturnreindex
        Delete the OP_RETURN index at start and build it again from the blocks

@@ -313,17 +313,22 @@ BOOST_AUTO_TEST_CASE(options_registered)
         // The help of the list of unconfirmed outputs is true in the program that prints it: in the GUI host the tab
         // keeps the list also while the index is off, but not without a wallet; elsewhere it is kept only with the
         // index.
-        const std::string mempool_text = std::string("Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory, for the FEXT tab of ferrite-qt-fext") +
+        const std::string mempool_text = std::string("Keep the unconfirmed OP_RETURN outputs of this node's mempool in memory, for the FEXT tab of "
+                                                     "ferrite-qt-fext and the rpc call getmempoolopreturns, which returns them") +
                                          (gui_host ? std::string(", also while ") + RECORD_NOUN + " is off; with -disablewallet only while it is kept (default: 1). " :
                                                      std::string(". It has an effect only while ") + RECORD_NOUN + " is kept (default: 1). ") +
                                          OptionAlias(Option::MEMPOOL) + " is another name for it ";
         BOOST_CHECK_MESSAGE(text.find(mempool_text) != std::string::npos, mempool_text);
-        // The rpc calls are named by what their names share, not one by one, so that the text stays true as calls are
-        // added; and the option's text is the only one that names them.
-        for (const char* word : {"getopreturn", "listopreturns", "getmempoolopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
+        // The rpc calls that read the index are named by what their names share, not one by one, so that the text
+        // stays true as calls are added; only the text of the list of unconfirmed outputs names a call, the one that
+        // returns the list. No other text names an rpc call.
+        for (const char* word : {"getopreturn", "listopreturns"}) BOOST_CHECK(text.find(word) == std::string::npos);
+        size_t mempool_call_count{0};
+        for (size_t at = text.find("getmempoolopreturns"); at != std::string::npos; at = text.find("getmempoolopreturns", at + 1)) ++mempool_call_count;
+        BOOST_CHECK_EQUAL(mempool_call_count, 1U);
         size_t rpc_count{0};
         for (size_t at = text.find("rpc"); at != std::string::npos; at = text.find("rpc", at + 1)) ++rpc_count;
-        BOOST_CHECK_EQUAL(rpc_count, 1U);
+        BOOST_CHECK_EQUAL(rpc_count, 2U);
     }
 
     // Every name of every option is accepted.
