@@ -26,11 +26,20 @@ has no wallet; it follows node 0's chain.
 - block: getblockopreturns, through ferrite-cli, gives each block's
   OP_RETURN outputs and the proof that gettxoutproof makes for their
   transactions, which verifytxoutproof accepts; and its errors;
-- tx (last): gettxopreturns, through ferrite-cli, gives each confirmed transaction
+- tx (near the end): gettxopreturns, through ferrite-cli, gives each confirmed transaction
   with OP_RETURN outputs as getrawtransaction shows it, its hex as
   decoderawtransaction reads it, and the coins it spends with their
   addresses; an unconfirmed one from the mempool, and the coin of its child
   without a height until a block holds it; and its errors;
+- backfill_reorgs (last): node 1's index is rebuilt and held above a height,
+  so that it reads older blocks only down to it; a reorganisation that forks
+  below that height, and a second one that puts the old branch back, longer,
+  happen while the older blocks are unread; a follower above the height, one
+  that waits below it and a new one hold exactly the outputs of the active
+  chain once the index has read every block; and again after a third
+  reorganisation while node 1 runs without its index, whose next start cuts
+  the index at the fork, so that it reads the new branch's blocks, which hold
+  no OP_RETURN output, at heights that still hold the old branch's rows;
 - mweb (after tx): a peg-in with an OP_RETURN output, and its block with the
   block's HogEx, through both calls: the peg-in's hex hashes to its txid, it
   has no fee, and neither the HogEx nor the coinbase, whose only OP_RETURN
@@ -426,6 +435,7 @@ class OpReturnRpcTest(BitcoinTestFramework):
         # Last: its wallet transactions would otherwise be undone by the reorganisations of the tests above.
         self.test_tx()
         self.test_mweb()
+        self.test_backfill_reorgs()
 
     def test_info(self):
         self.log.info("getopreturninfo follows the index as blocks with OP_RETURN outputs connect")
@@ -853,6 +863,97 @@ class OpReturnRpcTest(BitcoinTestFramework):
         # of their own: none of them is found.
         for txid in [hogex, coinbase, payment_id, pegout_id]:
             assert_equal(rpc_error(node.gettxopreturns, txid), (-5, not_found))
+
+    def test_backfill_reorgs(self):
+        self.log.info("Followers of an index that is reading older blocks meet two reorganisations")
+        node0, node1 = self.nodes
+        # Node 0 runs with two wallets and -walletbroadcast=0 since test_mweb: messages are paid by the first wallet.
+        wallet = node0.get_wallet_rpc(self.default_wallet_name)
+
+        def mine_messages(count, tag):
+            for i in range(count):
+                raw = node0.createrawtransaction([], [{'data': '{} {}'.format(tag, i).encode().hex()}])
+                funded = wallet.fundrawtransaction(raw)
+                node0.sendrawtransaction(wallet.signrawtransactionwithwallet(funded['hex'])['hex'])
+                node0.generate(1)
+        # test_mweb mined on node 0 alone.
+        self.connect_nodes(0, 1)
+        mine_messages(12, 'old')
+        self.sync_blocks()
+        tip = node0.getblockcount()
+        # Node 1's index is rebuilt and may read older blocks only down to `low`: below it, heights stay pending.
+        low = tip - 6
+        self.restart_node(1, [INDEX_ON, '-disablewallet', REINDEX_OPTION, '{}={}'.format(TEST_BACKFILL_LOW_OPTION, low)])
+        self.connect_nodes(0, 1)
+        self.wait_until(lambda: node1.getopreturninfo().get('backfill_height') == low - 1)
+        above = Follower(node1, from_height=low)
+        above.run(self)
+        above.check()
+        # A follower from below `low` waits at its first height, which the index has not read.
+        fork = low - 3
+        below = Follower(node1, from_height=fork - 2)
+        page = below.step()
+        assert_equal(page['waiting']['reason'], 'pending')
+
+        # The first reorganisation forks below `low`, where the index has not read the blocks yet: a longer branch
+        # replaces the blocks it has read.
+        old_first = node0.getblockhash(fork)
+        node0.invalidateblock(old_first)
+        mine_messages(tip - fork + 2, 'branch')
+        self.sync_blocks()
+        self.wait_for_index(node1, node1.getblockcount())
+        # The index recorded the new branch's blocks as they connected, from the fork up, below `low` too: what it has
+        # left to read ends below the fork.
+        assert_equal(node1.getopreturninfo()['backfill_height'], fork - 1)
+        above.run(self)
+        above.check()
+
+        # The second puts the old branch back, longer, while the index still has not read below `low`.
+        branch_first = node0.getblockhash(fork)
+        node0.reconsiderblock(old_first)
+        node0.invalidateblock(branch_first)
+        mine_messages(3, 'old again')
+        self.sync_blocks()
+        assert_equal(node1.getblockhash(fork), old_first)
+        self.wait_for_index(node1, node1.getblockcount())
+        assert_equal(node1.getopreturninfo()['backfill_height'], fork - 1)
+        above.run(self)
+        above.check()
+
+        # Let the index read the rest: every follower then holds exactly the outputs of the active chain.
+        self.restart_node(1, [INDEX_ON, '-disablewallet'])
+        self.connect_nodes(0, 1)
+        self.wait_until(lambda: node1.getopreturninfo()['synced'])
+        for follower in [above, below, Follower(node1)]:
+            follower.run(self)
+            follower.check()
+
+        # A third reorganisation, while node 1 runs without its index. Its next start cuts what the index covers at
+        # the fork, and the index reads the new branch's blocks as older blocks, at heights that still hold the rows
+        # of the old branch's blocks, which it must replace. The new branch mines the two old blocks' messages in its
+        # first block, so that its block at the old tip's height holds no OP_RETURN output: an old row left in place
+        # there shows. That path runs in CI's steps "Functional tests" and "Functional tests with ferrite-qt-fext as
+        # the node", whose programs keep the index off here (ferrited by default, ferrite-qt-fext with -disablewallet).
+        # The step "Functional tests with the OP_RETURN index on" starts every node with the index, so there node 1
+        # keeps it on through this third reorganisation, and the case passes without reaching that path.
+        self.restart_node(1, ['-disablewallet'])
+        self.connect_nodes(0, 1)
+        old_tip = node0.getblockcount()
+        assert chain_rows(node0, old_tip, old_tip)
+        third_first = node0.getblockhash(old_tip - 1)
+        node0.invalidateblock(third_first)
+        node0.generate(3)
+        assert_equal(chain_rows(node0, old_tip, old_tip), set())
+        self.sync_blocks()
+        self.restart_node(1, [INDEX_ON, '-disablewallet'])
+        self.connect_nodes(0, 1)
+        self.wait_until(lambda: node1.getopreturninfo()['synced'])
+        for follower in [above, below, Follower(node1)]:
+            follower.run(self)
+            follower.check()
+        node0.reconsiderblock(branch_first)
+        node0.reconsiderblock(third_first)
+        self.sync_blocks()
 
     def test_follow_cases(self):
         self.log.info("A follower holds exactly the chain's outputs: new blocks, a page boundary inside a block, a restart")
