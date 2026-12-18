@@ -218,6 +218,9 @@ A wallet can also hold transactions of these kinds from an earlier version:
   transparent (non-MWEB) address." (was: -5 "Error: Invalid address" from `generatetoaddress`; error -1 from
   the other two, or from `generateblock` before MWEB was active a block that paid the reward to an empty
   script). The help of each says so.
+* The help of every RPC call: the `curl` example now uses `http://127.0.0.1:9573/`, the RPC port of
+  Ferrite's main network (was: port 8332, which is Bitcoin's). The help of `-rpcwallet` in `ferrite-cli`
+  names the same port in its example (was: 0573).
 
 ### Updated settings
 * `-changetype=mweb`: payments use the change type that the wallet uses without `-changetype`, and bech32
