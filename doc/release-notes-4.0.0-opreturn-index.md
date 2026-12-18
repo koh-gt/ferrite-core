@@ -64,5 +64,7 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 `doc/opreturn-index.md` describes the index, its options, states and gaps, each call, cursors and reorganisations, a
 complete client that follows the chain and the mempool, the safe handling of the bytes, service accounts and what an
 operator does when the index fails. `doc/fec-20.md` tells the authors of indexers of FEC-20 tokens how to read the
-operations through the node, and lists the points that the convention's README leaves open.
-`contrib/opreturn/fec20_reader.py` is a reference reader of FEC-20 tokens, an example to read and to test against.
+operations through the node, and sets out the FEC-20 rules, a draft in the convention's repository at the time of this
+release, point by point: what the draft decides, what it leaves open, and what the reference reader does.
+`contrib/opreturn/fec20_reader.py` is that reader, an example to read and to test against: it follows the rules that
+the draft decides and names its own choice for each point that the draft leaves open.

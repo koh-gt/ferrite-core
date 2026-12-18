@@ -1,8 +1,10 @@
 # Reading FEC-20 tokens through the node
 
 FEC-20 is a convention for tokens on Ferrite, described in the README of the repository
-[ferritecoin/fec-20-fext](https://github.com/ferritecoin/fec-20-fext). An operation is a JSON object written into an
-OP_RETURN output, for example:
+[koh-gt/fec-20-fext](https://github.com/koh-gt/fec-20-fext). Its rules are written down in the FEC-20 rules of the
+same repository, which complete the README. At the time of this release the FEC-20 rules are a draft, in
+[pull request 1](https://github.com/koh-gt/fec-20-fext/pull/1) of the repository, and mark some points as open. An
+operation is a JSON object written into an OP_RETURN output, for example:
 
 ```
 {"p":"fec-20","op":"deploy","tick":"FEXT","max":"60221400","lim":"3461"}
@@ -19,13 +21,13 @@ multimedia and documents.
 rule of any convention. The node's OP_RETURN index stores every OP_RETURN output of the chain and returns its bytes
 and facts about its transaction; deciding which outputs are operations, which are valid and what they do is the work
 of an indexer, under the rules that the convention's authors set. This guide tells the author of an indexer how to get
-from the node exactly what the convention needs, what the node guarantees about it, and which points the README
-leaves open that an indexer must settle to give the same balances as every other indexer.
+from the node exactly what the convention needs and what the node guarantees about it, and it sets out, point by
+point, what the FEC-20 rules (draft) decide and which points they still leave open.
 
 The calls, their arguments and their errors are described in [doc/opreturn-index.md](opreturn-index.md), which this
-guide assumes. A small reader that applies the three fec-20 operations under stated assumptions is in
-[contrib/opreturn/](../contrib/opreturn/README.md): an example to read and to test against. Every example answer below
-comes from a node on regtest, where addresses begin with `rfec1`.
+guide assumes. A small reader that applies the three FEC-20 operations under the rules of the draft, with a choice of
+its own for each point the draft leaves open, is in [contrib/opreturn/](../contrib/opreturn/README.md): an example to
+read and to test against. Every example answer below comes from a node on regtest, where addresses begin with `rfec1`.
 
 Contents:
 
@@ -38,7 +40,8 @@ Contents:
 - [Unconfirmed operations](#unconfirmed-operations)
 - [A complete history](#a-complete-history)
 - [Size limits](#size-limits)
-- [Checklist for the authors of the token rules](#checklist-for-the-authors-of-the-token-rules)
+- [The FEC-20 rules point by point](#the-fec-20-rules-point-by-point)
+- [The reference reader](#the-reference-reader)
 
 ## What the indexer needs from the node
 
@@ -71,10 +74,18 @@ the loop:
   that are longer and did not match there (an output that the filter's other keys refuse, such as `max_data_size`, is
   never counted). A follower whose rules accept data that long reads with `listopreturns`, or stops when `partial` is
   above 0. A JSON string can also spell the same value with escapes
-  (`"fec\u002d20"`); if the rules accept that, no byte filter finds it, and the indexer reads with `listopreturns`.
-  Further keys narrow the filter only where the rules imply them: `"flags":["utf8"]` if the rules require well-formed
-  UTF-8, `"not_flags":["multi_push"]` if they require the JSON in one push (the indexer then tests the sizes, as the
-  checklist's Pushes row says), `"max_data_size"` if they set a size limit.
+  (`"fec\u002d20"`); whether the rules accept escapes is open in the draft, and if they do, no byte filter finds such an
+  operation, and the indexer reads with `listopreturns`. Further keys narrow the filter only where the rules imply
+  them: `"flags":["utf8"]`, as the rules require well-formed UTF-8; `"max_data_size":80`, the most data that the rules
+  allow a version 1 operation; `"not_flags":["multi_push"]` if the indexer reads the JSON only from one push, which the
+  draft leaves open (the indexer then tests the sizes, as the Pushes row of the
+  [table](#the-fec-20-rules-point-by-point) says).
+
+Whatever the filter, an operation can depend on the other OP_RETURN outputs of its transaction, which the filter may
+not return: the draft leaves open what happens when one transaction holds more than one FEC-20 operation. A row's
+`opreturns` is the number of OP_RETURN outputs of its transaction. When it is above 1, an indexer that needs the
+others reads the transaction, as for the destination of a transfer: `gettxopreturns` at verbosity 2 and
+`decoderawtransaction` give every output with its whole script.
 
 The first candidate of the regtest chain, at verbosity 1, which adds `data`:
 
@@ -131,7 +142,7 @@ $ ferrite-cli searchopreturns '{"text":"fec-20"}' asc "" 1
 well-formed UTF-8, `push_only` that the script after `OP_RETURN` is pushes only, and the absence of `multi_push` that
 it holds no more than one data push. `OP_0` and `OP_RESERVED` set no flag, so the sizes tell whether the JSON is one
 push with nothing beside it: here `script_size` 74 is `data_size` 72 plus 2, `OP_RETURN` and the push's length byte
-(the test for every size is under [Pushes](#checklist-for-the-authors-of-the-token-rules)). `opreturns` is the number
+(the test for every size is under [Pushes](#the-fec-20-rules-point-by-point)). `opreturns` is the number
 of OP_RETURN outputs of the transaction. `scanned` is the number of outputs the call examined, and `partial` the
 number of those that it could not test whole, because their data goes on beyond the first 65536 bytes of the script
 and did not match there: none here. `more` is true because `count` was 1: the next call passes `next` as the cursor.
@@ -146,16 +157,17 @@ block is reported by error -5, after which the follower deletes what it stored a
 
 The README credits a mint to "the sender's address" and lets a transfer move only tokens that "the source address"
 holds. A transaction has no sender field: it spends coins, and anyone can put anyone's coins in, if they can sign for
-them. The node reports one fact, `paid_by`: the coin that the transaction's first input spends. Which input counts
-as the sender is for the rules to say (see the [checklist](#checklist-for-the-authors-of-the-token-rules)); the
-first input is the natural choice, because the node reports it on every row and `searchopreturns` can filter by it.
+them. The node reports one fact, `paid_by`: the coin that the transaction's first input spends. The FEC-20 rules
+(draft) take the sender from that coin: "The sender is the address of the coin that the transaction's first input
+spends. A `mint` or `transfer` whose transaction has no such address is void." The node reports that coin on every
+row, and `searchopreturns` can filter by it.
 
 | `paid_by.type` | What it is | What it means for an indexer |
 |---|---|---|
-| "script", with `address` | the first input spends a coin with this script, and the node made `address` from it | the sender's address. For a script of one public key, the address is that of the key's hash |
-| "script", without `address` | a script that has no address: a bare multisig script, also one of a single key, or a script that is not standard | `script` (hex) is all there is; the rules must say whether such a sender can hold tokens |
-| "coinbase" | the transaction is a coinbase: new coins, no input | no sender |
-| "hogex" | the output belongs to the block's MWEB integrating transaction (the HogEx): data sent out of MWEB with a peg-out | no sender the chain shows: the coins came from MWEB |
+| "script", with `address` | the first input spends a coin with this script, and the node made `address` from it | the sender's address. For a script of one public key, `address` is that of the key's hash, which the reference reader takes as the sender's (see below) |
+| "script", without `address` | a script that has no address: a bare multisig script, also one of a single key, or a script that is not standard | `script` (hex) is all there is: no sender's address for the reference reader (see below), so a mint or a transfer is void; whether a deploy counts is open (see the [table](#the-fec-20-rules-point-by-point)) |
+| "coinbase" | the transaction is a coinbase: new coins, no input | no sender's address: as above |
+| "hogex" | the output belongs to the block's MWEB integrating transaction (the HogEx): data sent out of MWEB with a peg-out | no sender's address the chain shows, as the coins came from MWEB: as above |
 | "unavailable" | the node no longer has the coin's data (pruned undo data, or undo data that could not be read) | the indexer cannot decide: it stops, and runs on a node that does not prune |
 | "pending" | not looked up yet | never in an answer of order "asc"; wait and read again |
 
@@ -165,13 +177,17 @@ differ for two kinds of script: a pay-to-public-key script (type "pubkey") has t
 `paid_by` and no address in `decoderawtransaction`; a bare multisig script (type "multisig"), also one of a single
 key, has no address in `paid_by` and one address for each key in `decoderawtransaction`. The other scripts that have
 an address ("pubkeyhash", "scripthash", "witness_v0_keyhash", "witness_v0_scripthash", "witness_v1_taproot" and
-"witness_unknown") have the same one in both. The rules must take the address of a sender and that of a receiver in
-one way: see [The destination of a transfer](#the-destination-of-a-transfer).
+"witness_unknown") have the same one in both. The draft does not say what "the address of the coin" is for a
+pay-to-public-key or a bare multisig coin. The reference reader takes the one `paid_by` gives, a reading of its own: a
+mint paid by a pay-to-public-key coin credits the address of the key's hash, and one paid by a bare multisig coin is
+void. A reader that takes the address from `decoderawtransaction` makes the first void and credits the second to the
+key's address when the script has one key. The draft leaves open what a receiving output that pays no ordinary single
+address receives: see [The destination of a transfer](#the-destination-of-a-transfer).
 
 A transaction that moves coins into MWEB (a peg-in, `pegin` true) has ordinary inputs: its `paid_by` is the coin its
 first input spends, as for any other transaction. Its fee is partly paid in MWEB, so `fee` is absent.
 
-Wallets choose the coins they spend. If the sender is the coin of the first input, a mint credits the address of that
+Wallets choose the coins they spend. As the sender is the coin of the first input, a mint credits the address of that
 coin, not an address the user typed. The wallet of Ferrite Core chooses that coin itself, often one the user never
 looked at, such as the change of an earlier payment: on regtest, a mint sent with `fundrawtransaction` was credited
 to a change address of the wallet. To choose the sender, build the transaction with `createrawtransaction` and put a
@@ -182,10 +198,13 @@ who the writer claims to be.
 
 ## The destination of a transfer
 
-The README asks a transfer for "a valid destination `vout`" and does not say which output that is. An indexer needs
-the transaction's outputs: `gettxopreturns` at verbosity 2 returns the transaction in hex (without witness and MWEB
-data; its hash is the txid), and `decoderawtransaction` lists its outputs with their addresses. It needs no
-`-txindex`, and works for a transaction of a block the node has pruned. A transfer on regtest, built with
+The README asks a transfer for "a valid destination `vout`". The FEC-20 rules (draft) say which output that is:
+without a key that names the receiving output, "the receiver is the first output, by index, that is not an
+`OP_RETURN` output". The draft lets a transfer name the receiving output by its index with a key whose name is still
+open, and says that wallets that place change at an unpredictable position should always name the receiving output.
+An indexer needs the transaction's outputs: `gettxopreturns` at verbosity 2 returns the transaction in hex (without
+witness and MWEB data; its hash is the txid), and `decoderawtransaction` lists its outputs with their addresses. It
+needs no `-txindex`, and works for a transaction of a block the node has pruned. A transfer on regtest, built with
 `createrawtransaction` with a payment to the receiver as output 0, the operation as output 1 and the change as
 output 2:
 
@@ -310,33 +329,41 @@ $ ferrite-cli decoderawtransaction 0200000001376e4b0e027172d0c9f64c27d9baf916ce4
 }
 ```
 
-`vout` lists every output in order with its `scriptPubKey.addresses`; `n` is the output number. The OP_RETURN output
-is the one of `type` "nulldata". Take the sizes from `gettxopreturns`, not from the decoded transaction: the hex
-holds no witness, so its `size`, `vsize` and `weight` are not those of the transaction. `prevouts` at verbosity 2
+`vout` lists every output in order with its `scriptPubKey.addresses`; `n` is the output number. An OP_RETURN output is
+one whose script (`scriptPubKey.hex`) begins with OP_RETURN, `6a`, as the index counts them: `decoderawtransaction`
+gives it the type "nulldata" only when the rest of its script is pushes, and "nonstandard" otherwise (`6a61`,
+OP_RETURN OP_NOP, for example), so an indexer that looks for the first output that is not an OP_RETURN output tests
+the first byte of each script. Take the sizes from `gettxopreturns`, not from the decoded transaction: the hex holds no
+witness, so its `size`, `vsize` and `weight` are not those of the transaction. `prevouts` at verbosity 2
 lists the coins that the inputs spend, with their addresses, for rules that look at more inputs than the first.
 
 The addresses that `decoderawtransaction` lists are not always the address that `paid_by` gives the same script once
 its coin is spent (see [Who sent it](#who-sent-it)): a pay-to-public-key output has none here, and its coin sends
 with the address of its key's hash; a bare multisig output of one key has that key's address here, and its coin has
-no sender's address. Take an indexer that reads the receiver's address from `decoderawtransaction` and the sender's
-from `paid_by`. A transfer to a pay-to-public-key output credits nobody. A transfer to a bare multisig output of one
-key credits that key's address, from which the receiving coin itself cannot send. It disagrees with an indexer that
-takes both as `paid_by` does. The rules must name one way for both. The recommendation is to take the receiver's
-address as `paid_by` takes the sender's, so that the coin that received the tokens can send them on: only an output
-whose script has such an address can receive, a pay-to-public-key output at the address of its key's hash, and a
-bare multisig output not at all. The node gives that address with `deriveaddresses` and the descriptor `pkh(<key>)`,
-whose checksum `getdescriptorinfo` returns. Both refuse a key that is not a valid public key (error -5), although
-`decoderawtransaction` gives its script the type "pubkey": no coin of such a script can ever be spent, and the rules
-should say whether it can receive.
+no sender's address. An output that moves coins into MWEB (a peg-in, type "witness_mweb_pegin") has no address here
+either. The FEC-20 rules (draft) leave open what happens when the receiving output pays no ordinary single address,
+for example bare multisig or pay-to-public-key, and indexers can differ there. Take an indexer that reads the
+receiver's address from `decoderawtransaction` and the sender's from `paid_by`. A transfer to a pay-to-public-key
+output credits nobody. A transfer to a bare multisig output of one key credits that key's address, from which the
+receiving coin itself cannot send. It disagrees with an indexer that takes both as `paid_by` does. The reference
+reader takes the receiver's address as `paid_by` takes the sender's, so that the coin that received the tokens can
+send them on: a pay-to-public-key output receives at the address of its key's hash, and a bare multisig output and an
+output that moves coins into MWEB cannot receive, so a transfer to one moves nothing. The node gives the address of a
+key's hash with `deriveaddresses` and the descriptor `pkh(<key>)`, whose checksum `getdescriptorinfo` returns. Both
+refuse a key that is not a valid public key (error -5), although `decoderawtransaction` gives its script the type
+"pubkey": no coin of such a script can ever be spent, and the reader counts such an output as one that cannot
+receive.
 
 ## The order of operations
 
 The README says that "A token cannot be minted or transferred unless it is deployed", so validity depends on order: a
 deploy must come before the mints of its ticker, and a transfer needs the balance that the operations before it left.
-The order of the chain is the order of the rows of an answer of order "asc": by block `height`, then by the
-transaction's place in its block (`blockindex`, 0 for the coinbase), then by output number (`vout`). It is the same
-on every node. Two operations in one block are ordered by `blockindex`; two in one transaction (a transaction with
-several OP_RETURN outputs) by `vout`, if the rules accept them at all.
+The FEC-20 rules (draft) apply operations in chain order: block height, then the transaction's position in its block,
+then the output index; only an operation in a block counts. That is the order of the rows of an answer of order
+"asc": by block `height`, then by the transaction's place in its block (`blockindex`, 0 for the coinbase), then by
+output number (`vout`). It is the same on every node. Two operations in one block are ordered by `blockindex`; two in
+one transaction by `vout`, if they count at all: the draft leaves open whether none or each of several FEC-20
+operations in one transaction counts.
 
 The order in which transactions reached a node's mempool is not this order and differs between nodes: it never
 decides anything.
@@ -378,7 +405,8 @@ shown once, by txid and vout (see [doc/opreturn-index.md](opreturn-index.md#from
 ## A complete history
 
 Balances depend on every operation from the first one on, so an indexer must read every height from the first
-deploy (or from 0) and must know that it did. Missing history shows in three ways, and in each the indexer stops
+deploy (or from 0) and must know that it did. (The draft leaves open whether operations before a given height count;
+the reference reader counts them all.) Missing history shows in three ways, and in each the indexer stops
 rather than goes on with balances that other indexers would not have:
 
 - **A gap in an answer.** An answer of order "asc" lists in `gaps` the heights it passed whose outputs the index
@@ -396,9 +424,13 @@ explains.
 
 ## Size limits
 
-The README asks for JSON "smaller than 80 bytes". That figure matches the built-in relay limit of v3.3.0 and earlier
-releases: an OP_RETURN script of at most 83 bytes, which is 80 bytes of data. The `ferrite.conf` that v3.2.0 and v3.3.0
-wrote into a new data directory raised that limit to 10,000 bytes. From v4.0.0 a node relays much more:
+The FEC-20 rules (draft) set the size of an operation: the data of a version 1 operation is at most 80 bytes, and an
+operation with more data is void; the limit of version 2 is open. "The limit applies to operations in blocks. How much
+data a node relays is its own policy and does not decide whether an operation is valid." The README's "Ensure that the
+JSON is smaller than 80 bytes" is its advice to the writer of an operation; whether an operation is valid is what the
+draft decides, so 80 bytes of data do not make an operation void. 80 bytes of data is what the built-in relay limit of
+v3.3.0 and earlier releases allowed: an OP_RETURN script of at most 83 bytes. The `ferrite.conf` that v3.2.0 and
+v3.3.0 wrote into a new data directory raised that limit to 10,000 bytes. From v4.0.0 a node relays much more:
 
 - **`-datacarriersize`**, the largest OP_RETURN script a node relays and mines, is 100,000 bytes by default. By default
   the standard weight of a transaction limits first: one OP_RETURN output of an ordinary transaction can carry just
@@ -410,53 +442,58 @@ wrote into a new data directory raised that limit to 10,000 bytes. From v4.0.0 a
   and several in one transaction, whatever any node relays.
 
 Relay limits differ between nodes and change between releases; they never decide whether an operation in a block is
-valid. If the rules want a limit, they state it in bytes of data, and the indexer applies it to `data_size`; the flag
-`over_83` marks scripts longer than 83 bytes, the built-in limit of v3.3.0 and earlier. The README's 80 bytes is either
-such a rule or advice for the writer; the rules should say which.
+valid. An indexer applies the limit of the rules to `data_size`. The flag `over_83` marks scripts longer than 83 bytes,
+the built-in limit of v3.3.0 and earlier: a script of one push in its shortest form is longer than 83 bytes when its
+data is longer than 80 bytes.
 
-## Checklist for the authors of the token rules
+## The FEC-20 rules point by point
 
-Two indexers give the same balances only if they apply the same rules to the same rows. The README leaves the points
-below open. This list is drawn from the README alone: for more on mint and transfer, the README points to the wiki of
-the fec-20-fext repository, which this guide does not cover. Where the README says something about a point, the row
-gives it first. The node decides none of these points, and this guide recommends without deciding, and only where the
-README is silent: the rules are the convention's authors' to set. For each point, the rules should say what an
-indexer does, and the recommendation is one way to make it deterministic.
+Two indexers give the same balances only if they apply the same rules to the same rows. The FEC-20 rules, a draft at
+the time of this release ([pull request 1](https://github.com/koh-gt/fec-20-fext/pull/1) of the convention's
+repository), decide most points and mark the others as open. For each point, the table gives the rule as the draft
+states it, or **Open** where the draft has not decided it yet, and what the reference reader does. The reader's
+choices on open points are its own, not rules of the convention: an indexer that must agree with others follows what
+the convention's authors decide, and checks again when the draft changes. The draft announces test vectors, a list of
+operations and the balances they give, which every reader must pass. The node decides none of these points.
 
-| Point | Question | Recommendation |
+| Point | The FEC-20 rules (draft) | The reference reader |
 |---|---|---|
-| Sender | A transaction can have several inputs, from several addresses. Which one is "the sender"? | The address of the coin of the first input: `paid_by`, reported on every row and usable as a filter |
-| Sender without an address | The README: a deploy does "not require ownership". But `paid_by` can be a script without an address, a coinbase, a HogEx output or unavailable: what of a mint or a transfer then? | A mint or a transfer without a sender's address is invalid; a deploy needs none; "unavailable" stops the indexer |
-| Destination | Which output is "a valid destination `vout`"? | Name it explicitly in the operation, by output number; otherwise define it exactly (for example: the first output that is not an OP_RETURN output) and say what happens when it has no address or is the sender |
-| Addresses | `paid_by` and `decoderawtransaction` give a pay-to-public-key and a bare multisig script different addresses. Which address does a script have, as a sender and as a receiver? | One way for both, that of `paid_by`: a pay-to-public-key script has the address of its key's hash, and a bare multisig script has none, so it cannot receive |
-| Duplicate keys | `{"p":"fec-20","op":"mint","op":"deploy",...}`: which value counts? | The operation is invalid |
-| Key order and white space | The README allows white space: "Spaces can be omitted", and it shows a deploy written over several lines. Which white space, and where? May the keys come in another order than the README's? | Accept any key order and the white space JSON allows, also before and after the object |
-| Ticker | Which characters may a ticker hold, how many, and in which Unicode form? A zero-width space, a direction control, a trailing space or a letter of another script that looks like a Latin one (a Greek capital omicron for O) makes a second ticker that looks like the first | State the allowed characters, for example printable ASCII without the space, and a length; any other ticker makes the operation invalid |
-| Letter case | Are `"P"`, `"FEC-20"`, `"Mint"` and the tickers `"FEXT"` and `"fext"` the same? | Keys and values compared exactly; for tickers, state whether they are folded, and with which rule (only ASCII letters, for example) |
-| Escapes | Is `"fec\u002d20"` the same as `"fec-20"`? | Not accepted: then a byte filter finds every operation |
-| Values that are not strings | The README writes every value in double quotes. What of a number, `null`, an array or an object as a value, also of a key the rules do not know? | The operation is invalid, whatever the key |
-| Numbers | The README says that `max` and `lim` "Must be an integer". A sign, a leading zero, white space or an exponent in the string? The form of `amt`? | Only strings of decimal digits without a leading zero, a sign or white space, for `amt` too |
-| Bounds | What are the largest `max`, `lim` and `amt`? May they be zero? | State an upper bound (for example 2^64 - 1) and that zero is invalid |
-| Invalid UTF-8 | Data that is not well-formed UTF-8 | Invalid; the flag `utf8` tells |
-| Pushes | The README shows the content as `OP_RETURN <JSON_data>`. What of the JSON split over several pushes, mixed with number pushes, next to `OP_0` or `OP_RESERVED` (which add nothing to the data and set no flag), in a push written in a longer form than needed, or in a script that is not push-only? | Only one push of the whole JSON with nothing beside it: flags `push_only`, no `multi_push`, no `number_push`, and `script_size` equal to `data_size` + 2 for data of 1 to 75 bytes, + 3 for 76 to 255, + 4 for 256 to 65535 and + 6 above. This test also refuses one push in a longer form than needed (72 bytes after `OP_PUSHDATA1`: `script_size` 75, not 74); the rules must say whether such a push is valid |
-| Several OP_RETURN outputs | A transaction with two operations (not relayed, but valid in a block) | None of them counts, or each in output order; state which |
-| Coinbase, HogEx, MWEB | An operation in a coinbase, in the HogEx (data sent out of MWEB), or in a transaction that moves coins into MWEB | The rules of every other transaction: neither a coinbase nor the HogEx has a sender's address, so a mint or a transfer there is invalid, and a deploy, which needs none, counts; in a peg-in transaction the first input is the sender |
-| Deploy of an existing ticker | The README says it is void. And two deploys of one ticker in one block? | The first in chain order counts |
-| Deploy fields | Is `lim` required? May `lim` exceed `max`? | Both required; `lim` not above `max` |
-| Mint above the limit | The README: `max` is "The maximum supply of the token" and `lim` "The maximum amount of token that can be issued in a single mint operation". What of a mint whose `amt` is above `lim`, or above what is left of `max`? | Invalid as a whole (no partial mint), or capped; state which |
-| Transfer above the balance | The README requires that the source address "possess the tokens". What of an `amt` above what the sender holds? | Invalid as a whole: nothing moves |
-| Size | The README asks for JSON "smaller than 80 bytes". Is data of 80 bytes or more invalid, or is that advice for the writer? | A rule: data of 80 bytes or more is no operation (see [Size limits](#size-limits)) |
-| Unknown keys, operations and conventions | Extra keys; an `op` other than the three; a `"p"` of fec-721 or fec-m | Extra keys with string values ignored; unknown operations and other conventions ignored by a fec-20 indexer |
-| Burned coins | The OP_RETURN output can itself carry coins, which no one can spend again. Does an operation in it count? | Yes, as in any other: the value of the OP_RETURN output plays no part |
-| Confirmations | When does an operation count? | In a block; how many confirmations a display waits for is the indexer's choice |
-| Order | Mempool order, time, or chain order? | Chain order only: height, position in the block, output number |
+| What an operation is | The data of one OP_RETURN output that is well-formed UTF-8 JSON holding one object, in which every key and every value is a string, no key appears twice, and `"p"` is exactly `"fec-20"`. Anything else is not an FEC-20 operation | Follows it. The flag `utf8` tells whether the data is well-formed UTF-8 |
+| White space and key order | JSON white space around the object and between its parts; keys in any order | Follows it |
+| Pushes | **Open**: how the data is read from the script: every push joined, or one push in its shortest form with nothing else | One push in its shortest form with nothing else: flags `push_only`, no `multi_push`, no `number_push`, and `script_size` equal to `data_size` + 2 for data of 1 to 75 bytes, + 3 for 76 to 255, + 4 for 256 to 65535 and + 6 above. The sizes also show `OP_0` or `OP_RESERVED` beside the push, which add nothing to the data and set no flag, and one push in a longer form than needed (72 bytes after `OP_PUSHDATA1`: `script_size` 75, not 74). Data pushed in any other way is no FEC-20 operation for the reader |
+| Escapes | **Open**: whether JSON escapes (a backslash in a string) are allowed | Data with a backslash is void, so that a byte filter finds every operation the reader applies. It is still an FEC-20 operation (see "Several operations") |
+| Versions | `"v"` is optional. An operation without it is a version 1 operation; `"v":"2"` marks a version 2 operation | An operation that has `"v"` is not applied: the draft does not specify version 2 yet and gives no meaning to another value, `"1"` included |
+| Unknown keys | A key that a reader does not know makes the operation void; a new key arrives only with a new version of the rules and their test vectors | A reading of its own: it knows `p`, `op` and `v`, and the keys of each operation below as that operation's own, so `amt` in a deploy is a key it does not know there |
+| Size | Version 1: the data is at most 80 bytes, and an operation with more data is void. Version 2: **Open**. The limit applies to operations in blocks, whatever a node relays | Follows it for version 1 (see [Size limits](#size-limits)) |
+| Sender | The sender is the address of the coin that the transaction's first input spends. A mint or transfer whose transaction has no such address is void | Takes the address that `paid_by` gives that coin, so a mint or a transfer is void when `paid_by` has no address (a script without one, a coinbase, the HogEx). For a pay-to-public-key coin that is the address of its key's hash, and a bare multisig coin, also one of a single key, has none: a reading, as the draft does not say which address such a coin has (see [Who sent it](#who-sent-it)). In a transaction that moves coins into MWEB, the first input is the sender, as in any other. `paid_by` "unavailable" stops the reader |
+| Deploy without a sender | **Open**: whether a deploy whose transaction has no sender address (for example a coinbase) is valid | It counts, as the README says that a deploy does not require ownership: in a coinbase, in the HogEx and from a coin without an address |
+| Order | Chain order: block height, then the transaction's position in its block, then the output index. Only an operation in a block counts; when a block is replaced, its operations are undone | Follows it |
+| Confirmations | How many confirmations a reader waits for before it shows a balance is the reader's choice | Counts an operation once a block holds it |
+| Several operations | **Open**: what happens when one transaction holds more than one FEC-20 operation: none counts, or each counts in output order | None counts. It counts FEC-20 operations, valid or not otherwise, each read as one push (see "Pushes"), and reads them from the transaction when `opreturns` is above 1: another OP_RETURN output, such as a text, does not stop an operation from counting. A reading of its own: the HogEx of a block, which holds the data sent out of MWEB by every peg-out of that block, is one transaction like any other, so two operations sent out in one block are two operations in one transaction, and neither counts |
+| Start height | **Open**: whether operations before a given block height count | All count: it reads from height 0 (its option `--from-height` starts later, for a chain without operations below that height) |
+| Ticker | `"tick"` is 1 to 8 bytes of printable ASCII with no space | Follows it |
+| Letter case | Tickers are compared without regard to case, so `FEXT` and `fext` are the same ticker. A token is shown with its ticker in the case of its deploy | Follows it, folding the ASCII letters of tickers. Keys and the values of `p` and `op` are compared exactly: `"Mint"` is not `mint` |
+| Reserved ticker | `FEC` is reserved in any case, and a deploy of it is void | Follows it |
+| Token identity | **Open**: whether a token is identified by its ticker alone, or by the block and position of its deploy, with the ticker as its display name | By its ticker, compared without regard to case |
+| Numbers | `max`, `lim`, `amt` and `dec` are strings of decimal digits with no sign, no leading zero and no white space. `max`, `lim` and `amt` are above zero | Follows it: a sign, a leading zero, white space or an exponent makes the operation void. A JSON number in place of a string is no FEC-20 operation at all (see "What an operation is") |
+| Decimals | `dec` is optional, from 0 to 18. Without it, a token has no decimals and every amount is a whole number. With `dec` above 0, an amount may have one point followed by at most that many digits | Three readings of its own. Only `amt` is an amount, which may have a point: the draft says that "an amount may have one point" but not whether `max` and `lim` are amounts, and the README says of each "Must be an integer", so a point in `max` or `lim` makes the deploy void. The digits after a point count as written, so `"1.50"` with `"dec":"1"` is void. A point needs a digit after it: `"1."` is void. The reader keeps every number exactly in units of 10^-dec |
+| Largest number | **Open**: 2^64 - 1, or 20 digits | At most 20 digits in all, the point not counted, so that a token with decimals keeps a useful supply |
+| Amount below 1 | **Open**: how an amount below 1 is written | With one zero before the point: `"0.5"`, with `dec` 1 or more; `".5"` is void |
+| Deploy | Keys `tick`, `max`, `lim`, and optionally `dec`. `lim` is not above `max`. A deploy of a ticker that already exists, in any case, is void, so the first in chain order counts | Follows it, with a reading of its own: a ticker exists once a valid deploy of it counts, so a void deploy (for example one with `lim` above `max`) does not stop a later valid deploy of the same ticker |
+| `lim` left out | **Open**: whether `lim` may be left out, and then equals `max` | Void: `lim` is required |
+| Mint | Keys `tick` and `amt`. `amt` is not above the token's `lim`. A mint credits the sender. A mint that would take the total minted past `max` mints nothing; a mint of exactly what is left counts | Follows it |
+| Mint to another output | **Open**: whether a version 2 mint may name another receiving output | Applies no version 2 operation |
+| Transfer | Keys `tick` and `amt`, and optionally a key that names the receiving output by its index. An `amt` above the sender's balance moves nothing. Without that key, the receiver is the first output, by index, that is not an OP_RETURN output | Follows it, with a reading and a choice of its own: an OP_RETURN output is every output whose script begins with OP_RETURN (see [The destination of a transfer](#the-destination-of-a-transfer)), and a transfer whose transaction has no other output moves nothing |
+| Key of the receiving output | **Open**: the name of the key that names the receiving output | Knows no such key yet: any such key makes the transfer void |
+| Receiving output without an ordinary address | **Open**: what happens when the receiving output pays no ordinary single address (for example bare multisig or pay-to-public-key) | Takes the receiver's address as `paid_by` takes a sender's: a pay-to-public-key output receives at the address of its key's hash. A bare multisig output, an output that moves coins into MWEB and a pay-to-public-key output whose key is not valid cannot receive: the transfer moves nothing |
+| Other operations and conventions | An `"op"` other than `deploy`, `mint` and `transfer` has no effect. A `"p"` other than `"fec-20"` is not an FEC-20 operation | Follows it |
+| Burned coins | The coin value of the OP_RETURN output plays no part | Follows it |
+| Outputs not signed | **Open**: a transaction whose first input is signed without covering the outputs (signature hash types `NONE` and `SINGLE`). Proposed: such an operation is void | Does not check it. The node's OP_RETURN calls return a transaction without its witness, where a segwit input keeps its signature: an indexer that applies the proposal reads the block with `getblock` at verbosity 2 on a node that keeps its blocks |
 
 ## The reference reader
 
 [contrib/opreturn/fec20_reader.py](../contrib/opreturn/fec20_reader.py) follows the chain as this guide describes,
-applies the three fec-20 operations under assumptions it states at its top, one for each point it had to settle,
-keeps its position and its state in one file, survives reorganisations and restarts, and prints balances. It takes a
-receiver's address as `paid_by` takes a sender's, as recommended above: a pay-to-public-key output receives at the
-address of its key's hash, which the reader gets from the node with `getdescriptorinfo` and `deriveaddresses`; one
-whose key the node refuses as not a valid public key cannot receive, nor can a bare multisig output. It is an
-example to read and to test an indexer against, not a product; its assumptions are not the convention's rules.
+applies the three FEC-20 operations under the rules of the draft and, for each point that the draft leaves open, under
+the choice of the table's last column, which it names at its top. It keeps its position and its state in one file,
+survives reorganisations and restarts, and prints balances. It is an example to read and to test an indexer against,
+not a product; its choices are not the convention's rules.
