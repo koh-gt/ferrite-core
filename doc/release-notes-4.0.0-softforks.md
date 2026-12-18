@@ -158,7 +158,7 @@ What the warning does not do:
 
 #### P2MR outputs (BIP 360)
 `p2mr` implements
-[BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki),
+[BIP 360](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki),
 version 0.13.0. A P2MR output is a native SegWit output of witness version 2 whose 32-byte program is the Merkle root
 of a tree of scripts, built as in Taproot but with no key path: every spend reveals one leaf script and its Merkle
 path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses

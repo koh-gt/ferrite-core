@@ -55,4 +55,4 @@ LIPs implemented by Litecoin Core (up-to-date up to v0.21.3)
 * [`LIP006`](https://github.com/litecoin-project/lips/blob/c01068d06136fb21bf35fd6dac2977de60057714/LIP-0006.mediawiki): New p2p messages for supporting light-client syncing of MWEB components.
 
 BIPs implemented by Ferrite Core
-* [`BIP 360`](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki): Pay to Merkle Root (P2MR) outputs, as specified by version 0.13.0 of the BIP, are implemented as of **v4.0.0** as the `p2mr` soft fork, which miners signal for from block 1,300,000; it is not active before miners lock it in, and its rules apply from block 1,320,200 at the earliest ([guide for developers](p2mr.md)).
+* [`BIP 360`](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki): Pay to Merkle Root (P2MR) outputs, as specified by version 0.13.0 of the BIP, are implemented as of **v4.0.0** as the `p2mr` soft fork, which miners signal for from block 1,300,000; it is not active before miners lock it in, and its rules apply from block 1,320,200 at the earliest ([guide for developers](p2mr.md)).

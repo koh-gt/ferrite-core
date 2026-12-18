@@ -1,7 +1,7 @@
 # P2MR outputs (BIP 360): a guide for developers
 
 Ferrite Core v4.0.0 implements Pay to Merkle Root (P2MR) outputs, as specified by
-[BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki)
+[BIP 360](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki)
 version 0.13.0, through the soft fork `p2mr`. This guide is for developers who know how Bitcoin transactions,
 SegWit and Taproot script paths work and who have not read BIP 360. It explains what a P2MR output is, what it
 protects and what it does not, from when it is safe to use, which rules a spend must follow, and how to build and
@@ -811,7 +811,7 @@ other transaction IDs, and so the transactions, the message hash and the signatu
 
 ## References
 
-- [BIP 360](https://github.com/bitcoin/bips/blob/c1adae92e056679a24d0849d46a9909e5f3cbf93/bip-0360.mediawiki),
+- [BIP 360](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki),
   version 0.13.0, the specification implemented here; its "Motivation" and "Security" sections explain what P2MR
   protects.
 - [BIP 340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) (Schnorr signatures),

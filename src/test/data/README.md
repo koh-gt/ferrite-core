@@ -13,6 +13,6 @@ http://www.opensource.org/licenses/mit-license.php.
 The files `p2mr_construction.json`, `p2mr_pqc_construction.json` and
 `p2mr_spending.json` are the test vectors of BIP 360 version 0.13.0, copied
 unchanged from the BIPs repository (`bip-0360/ref-impl/common/tests/data` at
-commit c1adae92e056679a24d0849d46a9909e5f3cbf93). BIP 360 is licensed under
+commit 0920e60638546bbb982dd5f2b7ad21a9f4617ea6). BIP 360 is licensed under
 the 3-clause BSD license. `p2mr_spend.json` is a vector of this project.
 

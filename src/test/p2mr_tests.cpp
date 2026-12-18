@@ -510,6 +510,7 @@ struct VectorCounts {
     size_t other_leaf_version = 0;
     size_t op_success = 0;
     size_t executed = 0;
+    size_t empty_script = 0;
 };
 
 VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, const std::string& file)
@@ -605,6 +606,14 @@ VectorCounts CheckConstructionVectors(const unsigned char* data, size_t size, co
                     // <32-byte key> OP_CHECKSIG finds no signature on the empty stack.
                     CheckError(consensus, SCRIPT_ERR_INVALID_STACK_OPERATION, leaf_name + " key and OP_CHECKSIG (block flags)");
                     CheckError(policy, SCRIPT_ERR_INVALID_STACK_OPERATION, leaf_name + " key and OP_CHECKSIG (relay flags)");
+                }
+                if (leaf.script.empty()) {
+                    // An empty script leaves the initial stack as it is, and a witness script must end with exactly one
+                    // true element: an empty initial stack fails, a stack of [0x01] satisfies the leaf.
+                    CheckError(consensus, SCRIPT_ERR_CLEANSTACK, leaf_name + " empty script (block flags)");
+                    CheckError(policy, SCRIPT_ERR_CLEANSTACK, leaf_name + " empty script (relay flags)");
+                    CheckSpendBoth(script_pubkey, {valtype{0x01}, leaf.script, control}, SCRIPT_ERR_OK, leaf_name + " empty script with the initial stack [0x01]");
+                    ++counts.empty_script;
                 }
                 ++counts.executed;
             }
@@ -1465,11 +1474,12 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
     const VectorCounts construction = CheckConstructionVectors(json_tests::p2mr_construction, sizeof(json_tests::p2mr_construction), "p2mr_construction.json");
     BOOST_CHECK_EQUAL(construction.error_vectors, 2U);
     BOOST_CHECK_EQUAL(construction.error_vectors_with_script, 1U);
-    BOOST_CHECK_EQUAL(construction.spends, 16U);
+    BOOST_CHECK_EQUAL(construction.spends, 18U);
     BOOST_CHECK_EQUAL(construction.depth_zero, 1U);
     BOOST_CHECK_EQUAL(construction.other_leaf_version, 1U);
     BOOST_CHECK_EQUAL(construction.op_success, 0U);
-    BOOST_CHECK_EQUAL(construction.executed, 15U);
+    BOOST_CHECK_EQUAL(construction.executed, 17U);
+    BOOST_CHECK_EQUAL(construction.empty_script, 1U);
 
     const VectorCounts pqc = CheckConstructionVectors(json_tests::p2mr_pqc_construction, sizeof(json_tests::p2mr_pqc_construction), "p2mr_pqc_construction.json");
     BOOST_CHECK_EQUAL(pqc.error_vectors, 1U);
@@ -1479,6 +1489,7 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
     BOOST_CHECK_EQUAL(pqc.other_leaf_version, 1U);
     BOOST_CHECK_EQUAL(pqc.op_success, 11U);
     BOOST_CHECK_EQUAL(pqc.executed, 1U);
+    BOOST_CHECK_EQUAL(pqc.empty_script, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(bip360_spending_vectors)
