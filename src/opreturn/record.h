@@ -253,6 +253,10 @@ struct RecordTestHooks {
     std::function<void(size_t items, size_t bytes)> queued;
     //! The longest a step of the backfill reads; a test lengthens it, so that the step's other bounds end it.
     std::chrono::milliseconds backfill_step_time{BACKFILL_STEP_TIME};
+    //! A hold of cs_main by the worker longer than this is logged, and the worker then backs off (WithCsMain). A test
+    //! that times the holds sets it far above any delay in scheduling a thread, so that only the holds it makes long
+    //! count, however busy the machine.
+    std::chrono::milliseconds cs_main_slice{CS_MAIN_SLICE};
     std::shared_ptr<WorkerHold> hold;
     //! Called before each batch is written; may throw dbwrapper_error (a failed write) or TestCrash.
     std::function<void(const BatchInfo&)> before_write;

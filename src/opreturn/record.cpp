@@ -892,11 +892,11 @@ private:
 
 namespace {
 
-//! Runs f under cs_main for the worker, keeping its holds short: after a hold longer than CS_MAIN_SLICE, the next one
-//! may begin only twice that long later (next_hold), and the worker does its other work meanwhile. The wait for the
-//! lock is not part of the hold.
+//! Runs f under cs_main for the worker, keeping its holds short: after a hold longer than `slice` (CS_MAIN_SLICE, the
+//! record's test hook cs_main_slice), the next one may begin only twice that long later (next_hold), and the worker
+//! does its other work meanwhile. The wait for the lock is not part of the hold.
 template <typename F>
-void WithCsMain(Clock::time_point& next_hold, F f)
+void WithCsMain(Clock::time_point& next_hold, std::chrono::milliseconds slice, F f)
 {
     Clock::duration held;
     {
@@ -905,7 +905,7 @@ void WithCsMain(Clock::time_point& next_hold, F f)
         f();
         held = Clock::now() - begun;
     }
-    if (held > CS_MAIN_SLICE) {
+    if (held > slice) {
         Log(LogEvent::CS_MAIN_HELD, std::chrono::duration_cast<std::chrono::milliseconds>(held).count());
         next_hold = Clock::now() + 2 * held;
     }
@@ -1836,7 +1836,7 @@ bool Record::ResolvePending()
     bool undo_kept = false;
     bool undo_read = false;
     // A hold of cs_main for one block's undo data, which is about a tenth of the block's size: a few milliseconds.
-    WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         undo_kept = index->nStatus & BLOCK_HAVE_UNDO;
         if (undo_kept) undo_read = UndoReadFromDisk(undo, index);
         if (m_hooks.in_cs_main) m_hooks.in_cs_main();
@@ -3270,7 +3270,7 @@ bool Record::WalkMissing(int32_t height)
     WorkerState& w = *m_w;
     const HeightRange run = RunAround(height);
     int32_t lowest = height + 1; // the lowest height found without its block
-    WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         const CBlockIndex* index = w.tip->GetAncestor(height);
         for (int32_t looked = 0; index && looked < BACKFILL_WALK_HEIGHTS; ++looked, index = index->pprev) {
             if (index->nStatus & BLOCK_HAVE_DATA) break;
@@ -3338,7 +3338,7 @@ bool Record::ReadOlderBlocks()
             if (m_hooks.reading_block) m_hooks.reading_block(holds_cs_main);
             read_ok = ReadRawBlockFromDisk(raw, pos, Params().MessageStart());
         };
-        WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
             have_data = index->nStatus & BLOCK_HAVE_DATA;
             if (!have_data) return;
             pos = index->GetBlockPos();
@@ -3358,7 +3358,7 @@ bool Record::ReadOlderBlocks()
             // A transaction with rows spends coins: the block's undo data, in a hold of its own (the file may go
             // between the two holds on a node that prunes: then the coins are not available, as for undo data the
             // node deleted before).
-            WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
                 if (!(index->nStatus & BLOCK_HAVE_UNDO)) {
                     read.undo_state = BackfillRead::Undo::MISSING;
                     return;
@@ -3540,7 +3540,9 @@ bool Record::Maintain(bool idle)
         if (m_hooks.initial_download) {
             download = m_hooks.initial_download();
         } else {
-            WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) { download = ::ChainstateActive().IsInitialBlockDownload(); });
+            WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+                download = ::ChainstateActive().IsInitialBlockDownload();
+            });
         }
         if (!download) {
             LOCK(m_mutex);
@@ -3609,7 +3611,9 @@ bool Record::Measure(bool now)
     // What the node's next flush of its coins cache may need, as the node itself reckons it (FLUSH_BYTES_PER_COIN):
     // one short hold of cs_main.
     uint64_t coins = 0;
-    WithCsMain(w.next_cs_main, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) { coins = ::ChainstateActive().CoinsTip().GetCacheSize(); });
+    WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        coins = ::ChainstateActive().CoinsTip().GetCacheSize();
+    });
     const uint64_t needed = NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES + FLUSH_BYTES_PER_COIN * coins;
     uint64_t free = std::numeric_limits<uint64_t>::max();
     if (m_hooks.free_space) {

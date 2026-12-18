@@ -3545,8 +3545,10 @@ BOOST_AUTO_TEST_CASE(empty_height_replaced)
 BOOST_AUTO_TEST_CASE(cs_main_back_off)
 {
     // The worker times its own holds of cs_main, not its wait for the lock: after another thread held cs_main for a
-    // long time, the worker's next hold follows at once. After a hold of its own longer than CS_MAIN_SLICE, its next
+    // long time, the worker's next hold follows at once. After a hold of its own longer than the slice, its next
     // hold waits twice as long; meanwhile it writes the blocks that connect, and stop() does not wait for it.
+    // The slice is 500 ms here, not CS_MAIN_SLICE: far above any delay in scheduling the worker on a busy machine,
+    // so that only the hold the case makes long (1 s) counts as long.
     LogInstance().EnableCategory(BCLog::BENCH);
     LogLines log;
     auto hold = std::make_shared<WorkerHold>();
@@ -3556,6 +3558,7 @@ BOOST_AUTO_TEST_CASE(cs_main_back_off)
     std::vector<std::pair<Clock::time_point, Clock::time_point>> times; // of each hold: its start and its end
     RecordTestHooks hooks;
     hooks.hold = hold;
+    hooks.cs_main_slice = Ms{500};
     hooks.in_cs_main = [&] {
         const Clock::time_point begun = Clock::now();
         if (slow > 0) {
