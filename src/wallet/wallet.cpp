@@ -4184,6 +4184,11 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
             error = strprintf(_("Unknown change type '%s'"), gArgs.GetArg("-changetype", ""));
             return nullptr;
         }
+        // Payments do not use an MWEB change type (see TxAssembler::GetChangeType). The wallet still loads, so that a
+        // node with this setting starts as before, and the log says what payments use instead.
+        if (out_type == OutputType::MWEB) {
+            walletInstance->WalletLogPrintf("-changetype=mweb is not a type of transparent change; payments choose the change type as without -changetype (bech32 where that would be mweb)\n");
+        }
         walletInstance->m_default_change_type = out_type;
     }
 

@@ -1,3 +1,6 @@
+// TxAssembler builds the transactions of a wallet: it selects the coins, adds the change and the fee, and has the MWEB
+// part built where the transaction has one.
+
 #include <wallet/txassembler.h>
 
 #include <consensus/tx_check.h>
@@ -719,12 +722,17 @@ void TxAssembler::UpdateChangeAddress(InProcessTx& new_tx) const
     }
 }
 
+// The change type is the type of the transparent change output: UpdateChangeAddress() reserves an address of this
+// type and needs its output script. An MWEB address has none, so this never returns OutputType::MWEB. A change type
+// "mweb" (-changetype=mweb) counts as not given, and where the rule below ends at the wallet's default address type
+// and that is MWEB, the change is bech32. This does not decide whether the change goes into the MWEB: the change of a
+// transaction with an MWEB part goes to the wallet's MWEB change address inside the MWEB part, whatever this returns.
 OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
 {
     Optional<OutputType> change_type = new_tx.coin_control.m_change_type ? *new_tx.coin_control.m_change_type : m_wallet.m_default_change_type;
 
     // If -changetype is specified, always use that change type.
-    if (change_type) {
+    if (change_type && *change_type != OutputType::MWEB) {
         return *change_type;
     }
 
@@ -745,6 +753,9 @@ OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
         }
     }
 
-    // else use m_default_address_type for change
+    // else use m_default_address_type for change (bech32 in place of MWEB, see above)
+    if (m_wallet.m_default_address_type == OutputType::MWEB) {
+        return OutputType::BECH32;
+    }
     return m_wallet.m_default_address_type;
 }
