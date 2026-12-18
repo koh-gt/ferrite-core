@@ -128,10 +128,13 @@ In these notes a transparent coin, input or address is one that is not in the MW
   and `send` with the option `change_type` "mweb" ended in an internal error ("Internal bug detected").
   Their change is transparent, so they now refuse that change type with error -5. Use "legacy",
   "p2sh-segwit" or "bech32", or `sendtoaddress` or `sendmany`, which put the change into the MWEB when the
-  payment has an MWEB part. Known issue, not changed in this release: a wallet started with
-  `-changetype=mweb` fails every payment with the same internal error, and a wallet started with
-  `-addresstype=mweb` fails the same way for a payment to an MWEB address and for one that pays no bech32
-  address. Do not use "mweb" for these two options.
+  payment has an MWEB part. A wallet started with `-changetype=mweb` failed every payment with the same
+  internal error, and a wallet started with `-addresstype=mweb` failed the same way for every payment that
+  paid no bech32 address, such as a payment to a legacy or to an MWEB address. Payments now work with both
+  settings. The change of a payment with an MWEB part, one that pays an MWEB address or spends MWEB coins,
+  goes into the MWEB to the wallet's MWEB change address, as without these settings. The change of any other
+  payment is transparent: `-changetype=mweb` counts as not given, and where the change type would be "mweb",
+  from `-addresstype=mweb`, it is bech32.
 * Mining to an MWEB address (Ferrite fix): `generateblock` and `generatetodescriptor` took an MWEB address, or
   a descriptor of one, for the block reward. The reward is paid by the coinbase, which has only transparent
   outputs: before MWEB was active, `generateblock` mined a block that paid the reward to an empty script,
@@ -215,3 +218,14 @@ A wallet can also hold transactions of these kinds from an earlier version:
   transparent (non-MWEB) address." (was: -5 "Error: Invalid address" from `generatetoaddress`; error -1 from
   the other two, or from `generateblock` before MWEB was active a block that paid the reward to an empty
   script). The help of each says so.
+
+### Updated settings
+* `-changetype=mweb`: payments use the change type that the wallet uses without `-changetype`, and bech32
+  where that would be "mweb" (was: every payment, from `sendtoaddress`, `sendmany`, `fundrawtransaction`,
+  `walletcreatefundedpsbt` or `send`, ended in error -1 "Internal bug detected"). A node with this setting
+  starts as before, and each wallet that it loads writes one line to the debug log that says that "mweb" is
+  not a type of transparent change. `getrawchangeaddress` without an address type fails with error -5 under
+  this setting, as before. The help of `-changetype` says what "mweb" does.
+* `-addresstype=mweb`: the transparent change of a payment is bech32 unless `-changetype` sets another type
+  (was: error -1 "Internal bug detected" for every payment that paid no bech32 address). `getnewaddress`
+  gives MWEB addresses as before.
