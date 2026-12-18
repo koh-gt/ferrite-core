@@ -14,6 +14,7 @@
 #include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagedetails.h>
 #include <qt/fext/fextmessagedialog.h>
+#include <qt/fext/fextmessageexport.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextstyle.h>
@@ -46,11 +47,13 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFont>
 #include <QHeaderView>
 #include <QImage>
+#include <QItemSelection>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -60,11 +63,13 @@
 #include <QPalette>
 #include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QTabWidget>
 #include <QTableView>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QTest>
 #include <QTextBlock>
@@ -3861,8 +3866,8 @@ private:
 
 } // namespace
 
-//! The windows and the copy actions never read the index on the GUI thread, also while they follow their messages
-//! through the index's notifications.
+//! The windows, the copy actions and the export never read the index on the GUI thread, also while the windows
+//! follow their messages through the index's notifications.
 void FextViewTests::windowsReadOffTheGuiThread()
 {
     PageFixture f(false);
@@ -3891,6 +3896,13 @@ void FextViewTests::windowsReadOffTheGuiThread()
         if (action->text().startsWith("Copy") && action->isEnabled() && !action->menu()) action->trigger();
         QVERIFY(WaitFor([&] { return actions.copySettled(); }));
     }
+    QTemporaryDir directory;
+    actions.setExportFileForTest(directory.filePath("all.csv"));
+    actions.exportMessages(f.page->tableView());
+    QVERIFY(actions.exportDialog());
+    MessageBoxAnswerer answerer{QString{}};
+    actions.exportDialog()->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
     // A block comes: every window looks again where its message is.
     const int before{checked->other_reads.load()};
     AddMessageWithTransaction(record, 4, "message 4", 5);
@@ -4435,9 +4447,9 @@ void FextViewTests::rowMenuAndCopy()
     entries["Show transaction"]->trigger();
     QCOMPARE(int(actions.transactionWindows().size()), 1);
 
-    // A gap: nothing to act on.
+    // A gap: nothing to act on but the export.
     actions.prepareRowMenu(1);
-    for (const auto& entry : entries) QVERIFY2(!entry.second->isEnabled(), qPrintable(entry.first));
+    for (const auto& entry : entries) QVERIFY2(entry.second->isEnabled() == (entry.first == "Export…"), qPrintable(entry.first));
 
     // An unconfirmed message has no block, and its payer is not looked up yet.
     actions.prepareRowMenu(3);
@@ -4459,6 +4471,643 @@ void FextViewTests::rowMenuAndCopy()
     QVERIFY(WaitFor([&] { return !answerer.texts.isEmpty(); }));
     QCOMPARE(answerer.texts.front(), QString{"The message could not be read, so nothing was copied. It may have left the chain or the mempool."});
     QCOMPARE(answerer.formats.front(), Qt::PlainText);
+}
+
+// ---- the export ----
+
+namespace {
+
+//! The lines of a file.
+QStringList FileLines(const QString& path)
+{
+    QFile file{path};
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QString::fromUtf8(file.readAll()).split('\n');
+}
+
+//! An export request of the messages `items` into `path`, with the texts of the program and a disk of `free` bytes.
+FextExportRequest ExportRequest(const QString& path, std::vector<FextExportItem> items, uint64_t free = uint64_t{1} << 40)
+{
+    FextExportRequest request;
+    request.path = path;
+    request.items = std::move(items);
+    request.columns = {"Block", "Time (UTC)", "Transaction ID", "Output", "Paid by", "Fee rate (atom/vB)", "Size (bytes)", "Text", "Hex"};
+    request.unconfirmed = "unconfirmed";
+    request.payer_script = "script";
+    request.payer_pending = "looking up";
+    request.payer_unavailable = "not known";
+    request.payer_coinbase = "new coins (coinbase)";
+    request.payer_hogex = "MWEB peg-out";
+    request.free_space = [free](const QString&) { return free; };
+    return request;
+}
+
+FextExportItem ConfirmedItem(int32_t height, uint32_t n = 0)
+{
+    FextExportItem item;
+    item.confirmed = true;
+    item.key = {height, n};
+    return item;
+}
+
+/**
+ * The cells of a line of a CSV file as a lenient reader splits it at `separator`: a quoted part (its doubled quotes
+ * made single) and then whatever follows up to the next separator, as Python's csv module reads in its "excel"
+ * dialect and as Excel and LibreOffice read. With the comma, the export's own separator, the cells are its fields.
+ */
+QStringList Cells(const QString& line, QChar separator)
+{
+    enum class State { START, UNQUOTED, QUOTED, QUOTE_IN_QUOTED };
+    QStringList cells;
+    QString cell;
+    State state{State::START};
+    for (const QChar c : line) {
+        if (state == State::QUOTED) {
+            if (c == '"') {
+                state = State::QUOTE_IN_QUOTED;
+            } else {
+                cell += c;
+            }
+        } else if (state == State::QUOTE_IN_QUOTED && c == '"') {
+            cell += c;
+            state = State::QUOTED;
+        } else if (c == separator) {
+            cells << cell;
+            cell.clear();
+            state = State::START;
+        } else if (state == State::START && c == '"') {
+            state = State::QUOTED;
+        } else {
+            // After a closing quote too: the rest up to the separator is appended.
+            cell += c;
+            state = State::UNQUOTED;
+        }
+    }
+    cells << cell;
+    return cells;
+}
+
+//! The cells of the lines that a spreadsheet could take for a formula: the first character other than white space
+//! is =, +, - or @ or a full-width form of them. Read with the comma and with the semicolon as the separator.
+QStringList FormulaCells(const QStringList& lines)
+{
+    QStringList found;
+    for (const QString& line : lines) {
+        for (const QChar separator : {QChar(','), QChar(';')}) {
+            for (const QString& cell : Cells(line, separator)) {
+                const QString start{cell.trimmed()};
+                if (start.isEmpty()) continue;
+                const ushort c{start.at(0).unicode()};
+                if (c == '=' || c == '+' || c == '-' || c == '@' || c == 0xFF1D || c == 0xFF0B || c == 0xFF0D || c == 0xFF20) {
+                    found << QString("separator %1: %2").arg(separator).arg(cell);
+                }
+            }
+        }
+    }
+    return found;
+}
+
+//! Whether the directory holds no file but these.
+bool OnlyFiles(const QString& directory, const QStringList& names)
+{
+    QStringList entries{QDir(directory).entryList(QDir::Files | QDir::Hidden | QDir::System)};
+    entries.sort();
+    QStringList expected{names};
+    expected.sort();
+    return entries == expected;
+}
+
+} // namespace
+
+//! A field of the export that a spreadsheet could take for a formula gets an apostrophe in front: one that starts with
+//! =, +, - or @ (also after white space, and in their full-width forms), a tab, a carriage return or a line feed. So
+//! does each semicolon of a field before such a character (also after white space and quotes), where a reader whose
+//! separator is the semicolon starts a cell: read with either separator, no cell of an exported file begins like a
+//! formula. Every field is quoted with its quotes doubled, and the hex of each message is exact.
+void FextViewTests::exportFormulaGuard()
+{
+    for (const char* field : {"=1+1", "+cmd", "-2", "@SUM(A1)", "\tx", "\rx", "\nx", " =1", "\xe3\x80\x80=1", "\xef\xbc\x9d" "1", "\xef\xbc\x8b" "1",
+                              "\xef\xbc\x8d" "1", "\xef\xbc\xa0" "1"}) {
+        QCOMPARE(QString::fromStdString(fext::CsvField(field)), "\"'" + QString::fromUtf8(field) + "\"");
+    }
+    for (const char* field : {"1=1", "a+b", "", "'=x", "\xe2\x90\x89=1", "a;b=1", "a;", "a; b", ";;"}) {
+        QCOMPARE(QString::fromStdString(fext::CsvField(field)), "\"" + QString::fromUtf8(field) + "\"");
+    }
+    QCOMPARE(QString::fromStdString(fext::CsvField("say \"hi\"")), QString{"\"say \"\"hi\"\"\""});
+    // After a semicolon, where a reader that splits at semicolons starts a cell: an apostrophe directly after it
+    // when its next character other than white space and the quote starts a formula.
+    const std::vector<std::pair<std::string, std::string>> guarded{
+        {"x;=1+1;y", "\"x;'=1+1;y\""},
+        {";=cmd|' /C calc'!A0;", "\";'=cmd|' /C calc'!A0;\""},
+        {"x;\"=1+1;y", "\"x;'\"\"=1+1;y\""},
+        {";-)", "\";'-)\""},
+        {"a; +1;\t@b", "\"a;' +1;'\t@b\""},
+        {"a;\xe3\x80\x80\xef\xbc\x9d" "1", "\"a;'\xe3\x80\x80\xef\xbc\x9d" "1\""},
+        {"=a;-b", "\"'=a;'-b\""},
+    };
+    for (const auto& sample : guarded) QCOMPARE(QString::fromStdString(fext::CsvField(sample.first)), QString::fromStdString(sample.second));
+
+    // Through an export: the text as the list shows it, with its apostrophe; the hex exact.
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    const std::vector<std::string> texts{"=HYPERLINK(\"http://example.com\")", "+1", "-1", "@A1", "\t=1", "plain"};
+    std::vector<FextExportItem> items;
+    for (size_t i = 0; i < texts.size(); ++i) {
+        AddMessageWithTransaction(record, int32_t(i), texts[i], uint32_t(i + 1));
+        items.push_back(ConfirmedItem(int32_t(i)));
+    }
+    record.Show({{0, int32_t(texts.size()) - 1}});
+    QTemporaryDir directory;
+    const QString path{directory.filePath("formulas.csv")};
+    const std::atomic<bool> no_stop{false};
+    const FextExportResult result{fext::WriteExport(record, ExportRequest(path, items), no_stop, [] { return true; }, [](const FextExportProgress&) {})};
+    QCOMPARE(int(result.outcome), int(FextExportResult::Outcome::SAVED));
+    QCOMPARE(int(result.rows), int(texts.size()));
+    const QStringList lines{FileLines(path)};
+    QCOMPARE(lines.size(), int(texts.size()) + 2);
+    QCOMPARE(lines[0], QString{"\"Block\",\"Time (UTC)\",\"Transaction ID\",\"Output\",\"Paid by\",\"Fee rate (atom/vB)\",\"Size (bytes)\",\"Text\",\"Hex\""});
+    QVERIFY(lines.back().isEmpty());
+    const QString address{AddressOf(Brief(1, 0).paid_by)};
+    QCOMPARE(lines[1], QString{"\"0\",\"2023-11-14T22:13:20Z\",\""} + fext::TxidText(Txid(1)) + "\",\"0\",\"" + address +
+                           "\",\"5.0\",\"" + QString::number(texts[0].size()) + "\",\"'=HYPERLINK(\"\"http://example.com\"\")\",\"" + QString::fromStdString(HexStr(MakeUCharSpan(texts[0]))) + "\"");
+    QVERIFY(lines[2].contains(",\"'+1\","));
+    QVERIFY(lines[3].contains(",\"'-1\","));
+    QVERIFY(lines[4].contains(",\"'@A1\","));
+    // A tab shows as its control picture, which no spreadsheet runs.
+    QVERIFY(lines[5].contains(",\"" + QString(QChar(0x2409)) + "=1\","));
+    QVERIFY(lines[6].contains(",\"plain\","));
+    for (size_t i = 0; i < texts.size(); ++i) QVERIFY(lines[int(i) + 1].endsWith(",\"" + QString::fromStdString(HexStr(MakeUCharSpan(texts[i]))) + "\""));
+    QVERIFY2(FormulaCells(lines).isEmpty(), qPrintable(FormulaCells(lines).join(" | ")));
+
+    // Read as a comma-separated and as a semicolon-separated file, no cell of a file begins like a formula: the
+    // texts with semicolons, and a field that ends in a semicolon before one that begins with a formula character.
+    const std::vector<std::string> semicolons{"x;=1+1;y", ";=cmd|' /C calc'!A0;", "x;\"=1+1;y", "x; \" @SUM(A1)", "ends with;", ";+1;-1;", ";-)"};
+    const auto second = std::make_shared<FakeRecord>();
+    std::vector<FextExportItem> second_items;
+    for (size_t i = 0; i < semicolons.size(); ++i) {
+        AddMessageWithTransaction(*second, int32_t(i), semicolons[i], uint32_t(i + 1));
+        second_items.push_back(ConfirmedItem(int32_t(i)));
+    }
+    second->Show({{0, int32_t(semicolons.size()) - 1}});
+    const QString second_path{directory.filePath("semicolons.csv")};
+    const FextExportResult second_result{fext::WriteExport(*second, ExportRequest(second_path, second_items), no_stop, [] { return true; }, [](const FextExportProgress&) {})};
+    QCOMPARE(int(second_result.outcome), int(FextExportResult::Outcome::SAVED));
+    QStringList second_lines{FileLines(second_path)};
+    QCOMPARE(second_lines.size(), int(semicolons.size()) + 2);
+    // The text keeps every character, only apostrophes are added; the hex is exact.
+    QVERIFY(second_lines[1].contains(",\"x;'=1+1;y\","));
+    QVERIFY(second_lines[7].contains(",\";'-)\","));
+    for (size_t i = 0; i < semicolons.size(); ++i) {
+        QCOMPARE(QString{Cells(second_lines[int(i) + 1], ',').at(7)}.remove('\''), QString::fromStdString(semicolons[i]).remove('\''));
+        QVERIFY(second_lines[int(i) + 1].endsWith(",\"" + QString::fromStdString(HexStr(MakeUCharSpan(semicolons[i]))) + "\""));
+    }
+    for (const auto& fields : std::vector<std::pair<std::string, std::string>>{{"x;", "=1+1"}, {"x; ", "+1"}, {"x;\"", "@A1"}, {"x;", "\xef\xbc\x8d" "1"}}) {
+        second_lines << QString::fromStdString(fext::CsvField(fields.first) + "," + fext::CsvField(fields.second));
+    }
+    QVERIFY2(FormulaCells(second_lines).isEmpty(), qPrintable(FormulaCells(second_lines).join(" | ")));
+}
+
+//! The bounds of an export: it does not start when the disk lacks room for its estimate and 64 MiB; it stops when the
+//! disk fills while it writes, at its limit of bytes, when the user stops it and when the index removes rows; each
+//! time nothing is saved, a file already there is left as it was and no other file is left behind.
+void FextViewTests::exportLimits()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    std::vector<FextExportItem> items;
+    for (int32_t h = 0; h < 20; ++h) {
+        AddMessageWithTransaction(record, h, std::string(1000, char('a' + h)), uint32_t(h + 1));
+        items.push_back(ConfirmedItem(h));
+    }
+    record.Show({{0, 19}});
+    QTemporaryDir directory;
+    const QString path{directory.filePath("messages.csv")};
+    const auto old_file = [&] {
+        QFile file{path};
+        return file.open(QIODevice::WriteOnly) && file.write("old content") == 11;
+    };
+    const auto unchanged = [&] { return FileLines(path) == QStringList{"old content"} && OnlyFiles(directory.path(), {"messages.csv"}); };
+    const std::atomic<bool> no_stop{false};
+    const auto live = [] { return true; };
+    const auto no_progress = [](const FextExportProgress&) {};
+    using Outcome = FextExportResult::Outcome;
+
+    // Too little room before it starts: the estimate (twice the bytes for the hex, the text) and the margin.
+    QVERIFY(old_file());
+    FextExportResult result{fext::WriteExport(record, ExportRequest(path, items, fext::EXPORT_DISK_MARGIN), no_stop, live, no_progress)};
+    QCOMPARE(int(result.outcome), int(Outcome::NO_SPACE));
+    QVERIFY(result.needed > fext::EXPORT_DISK_MARGIN + 20 * 3000);
+    QCOMPARE(result.available, fext::EXPORT_DISK_MARGIN);
+    QVERIFY(unchanged());
+
+    // The disk fills while it writes: the room is checked again as it writes.
+    FextExportRequest filling{ExportRequest(path, items)};
+    filling.check_bytes = 4096;
+    int looks{0};
+    filling.free_space = [&](const QString&) { return ++looks == 1 ? uint64_t{1} << 40 : uint64_t{0}; };
+    result = fext::WriteExport(record, filling, no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::NO_SPACE));
+    QVERIFY(looks >= 2);
+    QVERIFY(unchanged());
+
+    // Its limit of bytes: here 10,000 for twenty lines of over 3,000 bytes, whose hex alone is 40,000: refused after
+    // the sizes were read, before the file is opened (twenty reads, one per message).
+    FextExportRequest limited{ExportRequest(path, items)};
+    limited.max_bytes = 10000;
+    size_t reads{record.ReadSnapshots().size()};
+    result = fext::WriteExport(record, limited, no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::TOO_LARGE));
+    QCOMPARE(record.ReadSnapshots().size() - reads, size_t{20});
+    QVERIFY(unchanged());
+    // 50,000: the hex fits, the texts take it over; it stops where it reaches the limit.
+    limited.max_bytes = 50000;
+    reads = record.ReadSnapshots().size();
+    result = fext::WriteExport(record, limited, no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::TOO_LARGE));
+    QVERIFY(record.ReadSnapshots().size() - reads > 20);
+    QVERIFY(unchanged());
+
+    // Stopped by the user after five messages.
+    int progress_reports{0};
+    int asked{0};
+    result = fext::WriteExport(record, ExportRequest(path, items), no_stop, [&] { return ++asked < 30; }, [&](const FextExportProgress&) { ++progress_reports; });
+    QCOMPARE(int(result.outcome), int(Outcome::STOPPED));
+    QVERIFY(unchanged());
+
+    // The index removes rows while it reads: what it read may not be the state of its snapshot.
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        record.BeforeRead(nullptr);
+        record.RaiseRemovals();
+    });
+    result = fext::WriteExport(record, ExportRequest(path, items), no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::CHANGED));
+    QVERIFY(unchanged());
+
+    // A read that fails.
+    record.FailNext(FakeRecord::Read::ROW, 1);
+    result = fext::WriteExport(record, ExportRequest(path, items), no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::READ_FAILED));
+    QVERIFY(unchanged());
+
+    // A message that left before the export: not in the file, and counted; the others replace the old file whole.
+    record.RaiseRemovals();
+    record.EraseRows({19, 19});
+    record.Show({{0, 18}});
+    result = fext::WriteExport(record, ExportRequest(path, items), no_stop, live, no_progress);
+    QCOMPARE(int(result.outcome), int(Outcome::SAVED));
+    QCOMPARE(int(result.rows), 19);
+    QCOMPARE(int(result.left), 1);
+    QCOMPARE(FileLines(path).size(), 21);
+    QVERIFY(OnlyFiles(directory.path(), {"messages.csv"}));
+}
+
+//! Export… in the row menu exports the selected messages, or all that the list holds, through its dialog; the result
+//! is a box of plain text that names the file and the number of messages. A NUL is exported as its control picture
+//! in the text and as its byte in the hex; an unconfirmed message has "unconfirmed" for its block. More than 100,000
+//! messages are refused before anything is read. An export that runs when the page lets go of the index stops and
+//! saves nothing.
+void FextViewTests::exportFromTheMenu()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, std::string("a\0b", 3), 1);
+    AddMessageWithTransaction(record, 1, "second", 2);
+    AddMessageWithTransaction(record, 2, "third", 3);
+    record.Show({{0, 2}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(500, "unconfirmed message"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MMMU"});
+    QTemporaryDir directory;
+    const QString path{directory.filePath("export.csv")};
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.setExportFileForTest(path);
+    FextTableView& view{*f.page->tableView()};
+    view.selectionModel()->select(QItemSelection(f.model().index(0, 0), f.model().index(0, Column::COLUMN_COUNT - 1)),
+                                  QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    view.selectionModel()->select(QItemSelection(f.model().index(3, 0), f.model().index(3, Column::COLUMN_COUNT - 1)),
+                                  QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    actions.prepareRowMenu(0);
+    MessageBoxAnswerer answerer{QString{}};
+    std::map<QString, QAction*> entries;
+    for (QAction* const action : actions.rowMenu()->findChildren<QAction*>()) entries[action->text()] = action;
+    actions.showRowMenu(&view, view.visualRect(f.model().index(0, Column::MESSAGE_COLUMN)).center());
+    actions.rowMenu()->hide();
+    entries["Export…"]->trigger();
+    FextExportDialog* const dialog{actions.exportDialog()};
+    QVERIFY(dialog);
+    QCOMPARE(dialog->windowTitle(), QString{"Export FEXT messages"});
+    QStringList choices;
+    for (const QRadioButton* button : dialog->findChildren<QRadioButton*>()) choices << button->text();
+    QCOMPARE(choices, (QStringList{"Selected messages (2)", "All messages the list holds (4)"}));
+    Shot(*dialog, "export-dialog");
+    // The note is shown whole: the dialog has the height its wrapped text needs.
+    QVERIFY(QTest::qWaitForWindowExposed(dialog));
+    for (const QLabel* label : dialog->findChildren<QLabel*>()) {
+        if (!label->isVisibleTo(dialog) || !label->wordWrap()) continue;
+        QVERIFY2(label->height() >= label->heightForWidth(label->width()), qPrintable(QString("%1: %2 < %3").arg(label->text()).arg(label->height()).arg(label->heightForWidth(label->width()))));
+    }
+    dialog->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), "Exported 2 messages to " + QDir::toNativeSeparators(path) + ".");
+    QCOMPARE(answerer.formats.front(), Qt::PlainText);
+    const QStringList lines{FileLines(path)};
+    QCOMPARE(lines.size(), 4);
+    QVERIFY2(lines[1].contains(",\"a" + QString(QChar(0x2400)) + "b\",\"610062\""), qPrintable(lines[1]));
+    QVERIFY2(lines[2].startsWith("\"unconfirmed\",\"2027-01-15T08:00:00Z\",\"" + fext::TxidText(Txid(500)) + "\",\"0\",\"looking up\",\"\","), qPrintable(lines[2]));
+    QVERIFY(lines[2].endsWith(",\"unconfirmed message\",\"" + QString::fromStdString(HexStr(MakeUCharSpan(std::string{"unconfirmed message"}))) + "\""));
+
+    // All of them, from the More menu.
+    QAction* const more{f.page->findChild<QAction*>("exportAction")};
+    QVERIFY(more);
+    more->trigger();
+    QVERIFY(actions.exportDialog());
+    for (QRadioButton* const button : actions.exportDialog()->findChildren<QRadioButton*>()) {
+        if (button->text().startsWith("All")) button->setChecked(true);
+    }
+    answerer.texts.clear();
+    actions.exportDialog()->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), "Exported 4 messages to " + QDir::toNativeSeparators(path) + ".");
+    QCOMPARE(FileLines(path).size(), 6);
+
+    // A selection of too many: refused in the dialog, nothing read and no file asked for. Of a list that holds too
+    // many, the newest are offered, and not refused.
+    int asked{0};
+    FextExportDialog refusing{f.record, {}, fext::EXPORT_MAX_ROWS + 1, {}, 300000, [&] { ++asked; return QString{}; }, nullptr};
+    refusing.setAttribute(Qt::WA_DeleteOnClose, false);
+    QStringList refusing_choices;
+    for (const QRadioButton* button : refusing.findChildren<QRadioButton*>()) refusing_choices << button->text();
+    QCOMPARE(refusing_choices, (QStringList{"Selected messages (100,001)", "The newest 100,000 messages (the list holds 300,000)"}));
+    refusing.exportButton()->click();
+    QCOMPARE(asked, 0);
+    QVERIFY(!refusing.running());
+    bool said{false};
+    for (const QLabel* label : refusing.findChildren<QLabel*>()) said = said || label->text() == "These are 100,001 messages, more than an export takes (100,000). Select fewer messages and export them.";
+    QVERIFY(said);
+    for (QRadioButton* const button : refusing.findChildren<QRadioButton*>()) {
+        if (button->text().startsWith("The newest")) button->setChecked(true);
+    }
+    refusing.exportButton()->click();
+    QCOMPARE(asked, 1);
+
+    // The page lets go of the index (the program quits) while an export writes: it stops, saves nothing and leaves no
+    // file behind. All four messages: the export's fifth read is its first of the messages' bytes, after it opened
+    // its file (it reads the three rows and looks the unconfirmed message up in the index before).
+    QTemporaryDir late_directory;
+    actions.setExportFileForTest(late_directory.filePath("late.csv"));
+    std::atomic<int> reads{0};
+    std::atomic<bool> release{false};
+    // Released whatever happens, so that a failed check leaves no thread waiting.
+    struct Releaser {
+        std::atomic<bool>& flag;
+        ~Releaser() { flag = true; }
+    } releaser{release};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        if (++reads != 5) return;
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    actions.exportMessages(&view);
+    QVERIFY(actions.exportDialog());
+    for (QRadioButton* const button : actions.exportDialog()->findChildren<QRadioButton*>()) {
+        if (button->text().startsWith("All")) button->setChecked(true);
+    }
+    answerer.texts.clear();
+    actions.exportDialog()->exportButton()->click();
+    QVERIFY(WaitFor([&] { return reads.load() >= 5; }));
+    f.page->shutdown();
+    QVERIFY(!actions.exportDialog());
+    release = true;
+    QVERIFY(WaitFor([&] { return FextWorker::RunningThreads() == 0; }));
+    record.BeforeRead(nullptr);
+    QVERIFY(OnlyFiles(late_directory.path(), {}));
+    QVERIFY(answerer.texts.isEmpty());
+}
+
+//! An export writes the messages the user chose, as the index holds them when it reads: a row whose block was
+//! replaced after the list read it (no notification yet) holds another message at its key, which is not written: the
+//! chosen one is counted as left. An unconfirmed message that a block took after the dialog opened is written with
+//! its block.
+void FextViewTests::exportWritesTheChosenMessages()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "kept", 1);
+    AddMessageWithTransaction(record, 1, "replaced", 2);
+    record.Show({{0, 1}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(700, "confirmed meanwhile"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MMU"});
+    QTemporaryDir directory;
+    const QString path{directory.filePath("chosen.csv")};
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.setExportFileForTest(path);
+    MessageBoxAnswerer answerer{QString{}};
+    // Block 1 is replaced by one that holds another message at the same key; the list has not heard of it.
+    record.RaiseRemovals();
+    record.EraseRows({1, 1});
+    AddMessageWithTransaction(record, 1, "another", 3);
+    record.Show({{0, 1}});
+    actions.exportMessages(f.page->tableView());
+    QVERIFY(actions.exportDialog());
+    // Then block 2 takes the unconfirmed message: its row shows, and the unconfirmed list lets it go.
+    AddMessageWithTransaction(record, 2, "confirmed meanwhile", 700);
+    record.Show({{0, 2}});
+    record.RemoveUnconfirmed(Txid(700), MempoolRemovalReason::CONFIRMED, BlockId(2));
+    record.PublishMempool();
+    actions.exportDialog()->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+    const QStringList lines{FileLines(path)};
+    QCOMPARE(lines.size(), 4);
+    QVERIFY2(lines[1].contains(",\"kept\","), qPrintable(lines[1]));
+    QVERIFY2(lines[2].startsWith("\"2\",\"2023-11-14T22:13:22Z\",\"" + fext::TxidText(Txid(700)) + "\",\"0\","), qPrintable(lines[2]));
+    QVERIFY(lines[2].contains(",\"confirmed meanwhile\","));
+    QVERIFY(!lines.join('\n').contains("another"));
+    QVERIFY2(answerer.texts.front().contains("1 more had left the chain or the mempool"), qPrintable(answerer.texts.front()));
+}
+
+//! How an export ended, as its box says: each count with its own singular, and a change of the index while it read.
+void FextViewTests::exportResultTexts()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    for (int32_t h = 0; h <= 2; ++h) AddMessageWithTransaction(record, h, strprintf("message %d", h), uint32_t(h + 1));
+    record.Show({{0, 2}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    QTemporaryDir directory;
+    const QString path{directory.filePath("texts.csv")};
+    const QString file{QDir::toNativeSeparators(path)};
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.setExportFileForTest(path);
+    MessageBoxAnswerer answerer{QString{}};
+    FextTableView& view{*f.page->tableView()};
+    // Exports the selected rows [first, last] and gives the box's text.
+    const auto export_rows = [&](int first, int last) {
+        view.selectionModel()->select(QItemSelection(f.model().index(first, 0), f.model().index(last, Column::COLUMN_COUNT - 1)),
+                                      QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        answerer.texts.clear();
+        actions.exportMessages(&view);
+        if (!actions.exportDialog()) return QString{"(no dialog)"};
+        for (QRadioButton* const button : actions.exportDialog()->findChildren<QRadioButton*>()) {
+            if (button->text().startsWith("Selected")) button->setChecked(true);
+        }
+        actions.exportDialog()->exportButton()->click();
+        if (!WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); })) return QString{"(no box)"};
+        return answerer.texts.front();
+    };
+    QCOMPARE(export_rows(0, 0), "Exported 1 message to " + file + ".");
+    QCOMPARE(export_rows(0, 1), "Exported 2 messages to " + file + ".");
+    // Blocks 1 and 2 replaced, the list not told yet: their messages had left.
+    record.RaiseRemovals();
+    record.EraseRows({1, 2});
+    AddMessageWithTransaction(record, 1, "other 1", 11);
+    AddMessageWithTransaction(record, 2, "other 2", 12);
+    record.Show({{0, 2}});
+    QCOMPARE(export_rows(0, 2), "Exported 1 message to " + file + ". 2 more had left the chain or the mempool and are not in the file.");
+    QCOMPARE(export_rows(0, 1), "Exported 1 message to " + file + ". 1 more had left the chain or the mempool and is not in the file.");
+    // The index removes rows while the export reads.
+    std::atomic<bool> armed{true};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        if (armed.exchange(false)) record.RaiseRemovals();
+    });
+    QCOMPARE(export_rows(0, 0), QString{"The messages changed while they were exported (blocks left the chain, or old blocks were removed). Nothing was saved. Export again."});
+    QVERIFY(!armed);
+}
+
+//! The user stops an export with Stop, with Escape or by closing its window: it saves nothing and leaves no file, and
+//! the page says so once it has stopped. Escape and closing hide the window at once. Stop is not the default button:
+//! Enter does not stop an export.
+void FextViewTests::exportStoppedByTheUser()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "message 0", 1);
+    AddMessageWithTransaction(record, 1, "message 1", 2);
+    record.Show({{0, 1}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    QTemporaryDir directory;
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.setExportFileForTest(directory.filePath("stopped.csv"));
+    MessageBoxAnswerer answerer{QString{}};
+    // The export's third read is its first of the messages' bytes, after it opened its file: it waits there.
+    std::atomic<int> reads{0};
+    std::atomic<bool> release{false};
+    // Released whatever happens, so that a failed check leaves no thread waiting.
+    struct Releaser {
+        std::atomic<bool>& flag;
+        ~Releaser() { flag = true; }
+    } releaser{release};
+    record.BeforeRead([&](const opreturn::VisibilityRef&) {
+        if (++reads != 3) return;
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    });
+    enum class How { STOP, ESCAPE, CLOSE };
+    for (const How how : {How::STOP, How::ESCAPE, How::CLOSE}) {
+        reads = 0;
+        release = false;
+        answerer.texts.clear();
+        actions.exportMessages(f.page->tableView());
+        FextExportDialog* const dialog{actions.exportDialog()};
+        QVERIFY(dialog);
+        dialog->exportButton()->click();
+        QVERIFY(WaitFor([&] { return reads.load() >= 3; }));
+        QVERIFY(dialog->running());
+        QVERIFY(!dialog->stopButton()->autoDefault() && !dialog->stopButton()->isDefault());
+        dialog->stopButton()->setFocus();
+        QTest::keyClick(dialog, Qt::Key_Return);
+        QVERIFY(dialog->stopButton()->isEnabled());
+        switch (how) {
+        case How::STOP:
+            dialog->stopButton()->click();
+            QVERIFY(actions.exportDialog());
+            break;
+        case How::ESCAPE:
+            QTest::keyClick(dialog, Qt::Key_Escape);
+            QVERIFY(!actions.exportDialog());
+            break;
+        case How::CLOSE:
+            dialog->close();
+            QVERIFY(!actions.exportDialog());
+            break;
+        }
+        QVERIFY(answerer.texts.isEmpty());
+        release = true;
+        QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+        QCOMPARE(answerer.texts.front(), QString{"Export stopped. Nothing was saved."});
+        QVERIFY(OnlyFiles(directory.path(), {}));
+    }
+    record.BeforeRead(nullptr);
+}
+
+//! All that the list holds is its messages, without its gap rows; of a list of more messages than an export takes,
+//! the newest ones, in the list's order.
+void FextViewTests::exportOffersTheNewest()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    AddMessageWithTransaction(record, 0, "first", 1);
+    AddMessageWithTransaction(record, 5, "after a gap", 6);
+    record.Show({{0, 0}, {5, 5}});
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(500, "unconfirmed"));
+    record.PublishMempool();
+    f.page->attachRecord(f.record);
+    f.messages();
+    QCOMPARE(f.kinds(), QString{"MGMU"});
+    size_t total{0};
+    const std::vector<FextItemKey> first_two{f.model().messageItems(0, 3, 2, total)};
+    QCOMPARE(int(total), 3);
+    QCOMPARE(int(first_two.size()), 2);
+    QCOMPARE(first_two[0].key.height, 0);
+    QCOMPARE(first_two[1].key.height, 5);
+    total = 0;
+    const std::vector<FextItemKey> newest_two{f.model().messageItems(0, 3, 2, total, true)};
+    QCOMPARE(int(total), 3);
+    QCOMPARE(int(newest_two.size()), 2);
+    QCOMPARE(newest_two[0].key.height, 5);
+    QCOMPARE(newest_two[0].txid, Txid(6));
+    QCOMPARE(int(newest_two[1].kind), int(FextMessageModel::RowKind::UNCONFIRMED));
+    QCOMPARE(newest_two[1].txid, Txid(500));
+    // Exported: the three messages, no gap.
+    QTemporaryDir directory;
+    const QString path{directory.filePath("gap.csv")};
+    FextMessageActions& actions{*f.page->messageActions()};
+    actions.setExportFileForTest(path);
+    MessageBoxAnswerer answerer{QString{}};
+    actions.exportMessages(nullptr);
+    QVERIFY(actions.exportDialog());
+    actions.exportDialog()->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+    QCOMPARE(answerer.texts.front(), "Exported 3 messages to " + QDir::toNativeSeparators(path) + ".");
+    QCOMPARE(FileLines(path).size(), 5);
+}
+
+//! The Text column holds a message's text on one line, its line breaks shown as U+21B5, and at most 65,536 characters;
+//! the Hex column all of its bytes.
+void FextViewTests::exportTextOnOneLine()
+{
+    const auto record = std::make_shared<FakeRecord>();
+    AddMessageWithTransaction(*record, 0, "first line\nsecond line", 1);
+    const std::string longer(fext::EXPORT_TEXT_CODE_POINTS + 100, 'x');
+    AddMessageWithTransaction(*record, 1, longer, 2);
+    record->Show({{0, 1}});
+    QTemporaryDir directory;
+    const QString path{directory.filePath("lines.csv")};
+    const std::atomic<bool> no_stop{false};
+    const FextExportResult result{fext::WriteExport(*record, ExportRequest(path, {ConfirmedItem(0), ConfirmedItem(1)}), no_stop, [] { return true; }, [](const FextExportProgress&) {})};
+    QCOMPARE(int(result.outcome), int(FextExportResult::Outcome::SAVED));
+    const QStringList lines{FileLines(path)};
+    QCOMPARE(lines.size(), 4);
+    QCOMPARE(Cells(lines[1], ',').at(7), QString{"first line"} + QChar(0x21B5) + QString{"second line"});
+    QCOMPARE(Cells(lines[2], ',').at(7), QString(int(fext::EXPORT_TEXT_CODE_POINTS), 'x'));
+    QCOMPARE(Cells(lines[2], ',').at(8), QString::fromStdString(HexStr(MakeUCharSpan(longer))));
 }
 
 //! The state icons and the failed banner's icon are drawn in the palette's text colour, so that they show on a dark

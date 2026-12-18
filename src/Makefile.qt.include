@@ -377,6 +377,7 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextmessagedelegate.h \
   qt/fext/fextmessagedetails.h \
   qt/fext/fextmessagedialog.h \
+  qt/fext/fextmessageexport.h \
   qt/fext/fextmessagemodel.h \
   qt/fext/fextmoderation.h \
   qt/fext/fextmoderationdialog.h \
@@ -406,6 +407,7 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextmessagedelegate.cpp \
   qt/fext/fextmessagedetails.cpp \
   qt/fext/fextmessagedialog.cpp \
+  qt/fext/fextmessageexport.cpp \
   qt/fext/fextmessagemodel.cpp \
   qt/fext/fextmoderation.cpp \
   qt/fext/fextmoderationdialog.cpp \
@@ -436,6 +438,7 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextmessageactions.cpp \
   qt/fext/moc_fextmessagedelegate.cpp \
   qt/fext/moc_fextmessagedialog.cpp \
+  qt/fext/moc_fextmessageexport.cpp \
   qt/fext/moc_fextmessagemodel.cpp \
   qt/fext/moc_fextmoderation.cpp \
   qt/fext/moc_fextmoderationdialog.cpp \

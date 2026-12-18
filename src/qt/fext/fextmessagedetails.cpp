@@ -531,6 +531,12 @@ FextTransactionDetails ReadTransactionDetails(interfaces::OpReturnRecord& record
     return details;
 }
 
+ReadResult ReadUnconfirmedScript(interfaces::OpReturnRecord& record, const uint256& txid, uint32_t vout, size_t script_size,
+                                 const std::atomic<bool>& stop, std::vector<unsigned char>& script)
+{
+    return RequestUnconfirmedScript(record, txid, vout, script_size, stop, script);
+}
+
 QString JoinedText(const std::vector<DisplayBlock>& blocks)
 {
     QString text;

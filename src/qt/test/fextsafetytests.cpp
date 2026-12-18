@@ -12,6 +12,7 @@
 #include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagedetails.h>
 #include <qt/fext/fextmessagedialog.h>
+#include <qt/fext/fextmessageexport.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextsettingsdialog.h>
@@ -36,6 +37,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDesktopServices>
+#include <QFile>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMenu>
@@ -46,6 +48,7 @@
 #include <QSignalSpy>
 #include <QTabWidget>
 #include <QTableView>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QTextEdit>
 #include <QUrl>
@@ -385,7 +388,9 @@ public:
 //! The details window and the transaction view of every hostile message hold its text only in their text views and
 //! their tables' cells, through the display rules: every label is plain text without links, no title, tip or
 //! accessible name holds any of it, nothing is rich text, and Qt writes no message that holds any of it. The row
-//! menu's entries are the program's own texts.
+//! menu's entries are the program's own texts. The export's dialog is plain too, and its file holds each text as
+//! the list shows it, without a control character. Every control of the windows and of the dialog has an
+//! accessible name.
 void FextSafetyTests::windowsArePlain()
 {
     PageFixture f(false);
@@ -434,6 +439,27 @@ void FextSafetyTests::windowsArePlain()
     FextMessageActions& actions{*f.page->messageActions()};
     actions.prepareRowMenu(0);
     for (const QAction* action : actions.rowMenu()->findChildren<QAction*>()) QVERIFY(!action->text().contains(Marker()));
+    // The export of every hostile message: its dialog is plain, and the file holds each text as the list shows it.
+    QTemporaryDir directory;
+    const QString path{directory.filePath("hostile.csv")};
+    actions.setExportFileForTest(path);
+    f.page->tableView()->selectAll();
+    actions.exportMessages(f.page->tableView());
+    FextExportDialog* const dialog{actions.exportDialog()};
+    QVERIFY(dialog);
+    QVERIFY2(WhereTheMarkerIs(*dialog).isEmpty(), qPrintable(WhereTheMarkerIs(*dialog)));
+    QVERIFY2(UnnamedControl(*dialog).isEmpty(), qPrintable(UnnamedControl(*dialog)));
+    MessageBoxAnswerer answerer{QString{}};
+    dialog->exportButton()->click();
+    QVERIFY(WaitFor([&] { return !actions.exportDialog() && !answerer.texts.isEmpty(); }));
+    QVERIFY(answerer.texts.front().startsWith("Exported "));
+    QVERIFY(!answerer.texts.front().contains(Marker()));
+    QFile file{path};
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QString exported{QString::fromUtf8(file.readAll())};
+    QVERIFY(exported.contains(Marker()));
+    // No control character but the line feeds that end the lines: the text is the display text, on one line.
+    for (const QChar c : exported) QVERIFY(c == QChar(QChar::LineFeed) || c.category() != QChar::Other_Control);
     for (const QString& text : messages.texts()) QVERIFY2(!text.contains(Marker()), qPrintable(text));
 }
 

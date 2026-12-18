@@ -6,20 +6,24 @@
 
 #include <qt/fext/displaytext.h>
 #include <qt/fext/fextmessagedialog.h>
+#include <qt/fext/fextmessageexport.h>
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fexttransactiondialog.h>
 #include <qt/fext/fextworker.h>
 #include <qt/fext/safeconnect.h>
+#include <qt/guiutil.h>
 
 #include <algorithm>
 #include <utility>
 
 #include <QAction>
-#include <QItemSelectionModel>
 #include <QChar>
+#include <QDir>
+#include <QItemSelectionModel>
 #include <QMenu>
 #include <QPoint>
+#include <QStandardPaths>
 #include <QWidget>
 
 namespace {
@@ -84,6 +88,9 @@ void FextMessageActions::setUpMenu()
     m_copy_message_id = m_menu->addAction(tr("Copy message ID"));
     m_copy_payer = m_menu->addAction(tr("Copy paid-by address"));
     m_copy_height = m_menu->addAction(tr("Copy block height"));
+    m_menu->addSeparator();
+    m_export_action = m_menu->addAction(tr("Export…"));
+    fext::SafeConnect(m_export_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { exportMessages(m_menu_view); });
     const auto on = [this](QAction* action, std::function<void(const Target&)> act) {
         fext::SafeConnect(action, &QAction::triggered, this, GuardPlace::PAGE, [this, act](bool) {
             if (m_menu_target.message) act(m_menu_target);
@@ -108,6 +115,67 @@ void FextMessageActions::addView(FextTableView* view)
     fext::SafeConnect(view, &QAbstractItemView::activated, this, GuardPlace::PAGE, [this](const QModelIndex& index) { showDetails(index.row()); });
 }
 
+void FextMessageActions::addToPageMenu(QMenu* menu, std::function<FextTableView*()> shown_view)
+{
+    QAction* const action{menu->addAction(tr("Export…"))};
+    action->setObjectName(QStringLiteral("exportAction"));
+    fext::SafeConnect(action, &QAction::triggered, this, GuardPlace::PAGE, [this, shown_view](bool) { exportMessages(shown_view()); });
+}
+
+void FextMessageActions::exportMessages(FextTableView* view)
+{
+    // One export at a time. A dialog that closed goes at the event loop's next turn: it is no longer the export.
+    if (m_export && m_export->isVisible()) {
+        m_export->raise();
+        m_export->activateWindow();
+        return;
+    }
+    if (!m_record) return;
+    // The selection's rows, joined, in the list's order: a selection of whole rows is ranges of rows.
+    std::vector<std::pair<int, int>> rows;
+    if (view && view->selectionModel()) {
+        for (const QItemSelectionRange& range : view->selectionModel()->selection()) rows.emplace_back(range.top(), range.bottom());
+    }
+    std::sort(rows.begin(), rows.end());
+    std::vector<FextItemKey> selected_keys;
+    size_t selected_total{0};
+    int next{0};
+    for (const std::pair<int, int>& range : rows) {
+        const int first{std::max(range.first, next)};
+        if (first > range.second) continue;
+        const size_t room{fext::EXPORT_MAX_ROWS + 1 - std::min(selected_keys.size(), fext::EXPORT_MAX_ROWS + 1)};
+        const std::vector<FextItemKey> part{m_model->messageItems(first, range.second, room, selected_total)};
+        selected_keys.insert(selected_keys.end(), part.begin(), part.end());
+        next = range.second + 1;
+    }
+    // All the list holds, or its newest EXPORT_MAX_ROWS when it holds more.
+    size_t all_total{0};
+    const std::vector<FextItemKey> all_keys{m_model->messageItems(0, m_model->rowCount() - 1, fext::EXPORT_MAX_ROWS, all_total, true)};
+    const auto items = [](const std::vector<FextItemKey>& keys) {
+        std::vector<FextExportItem> out;
+        out.reserve(keys.size());
+        for (const FextItemKey& key : keys) {
+            FextExportItem item;
+            item.confirmed = key.kind == FextMessageModel::RowKind::MESSAGE;
+            item.key = key.key;
+            item.txid = key.txid;
+            item.vout = key.vout;
+            out.push_back(item);
+        }
+        return out;
+    };
+    QWidget* const page{m_page};
+    const QString test_file{m_export_file_for_test};
+    const auto choose_file = [page, test_file] {
+        if (!test_file.isEmpty()) return test_file;
+        // The name is the program's own: nothing of a message is ever part of a file's name or path.
+        const QString suggested{QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)).filePath(QStringLiteral("fext-messages.csv"))};
+        return GUIUtil::getSaveFileName(page, tr("Export FEXT messages"), suggested, tr("Comma separated file (*.csv)"), nullptr);
+    };
+    m_export = new FextExportDialog(m_record, items(selected_keys), selected_total, items(all_keys), all_total, choose_file, m_page);
+    m_export->show();
+}
+
 void FextMessageActions::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
 {
     if (m_record) return;
@@ -116,6 +184,8 @@ void FextMessageActions::attachRecord(std::shared_ptr<interfaces::OpReturnRecord
 
 void FextMessageActions::detach()
 {
+    // An export reads too: it stops, and saves nothing.
+    if (m_export) m_export->abandon();
     if (m_worker) m_worker->stop();
     m_worker.reset();
     m_record.reset();
@@ -201,6 +271,8 @@ void FextMessageActions::prepareRowMenu(int row)
     m_copy_hex_menu->menuAction()->setEnabled(message);
     m_copy_payer->setEnabled(message && !m_menu_target.row.paid_by_address.isEmpty());
     m_copy_height->setEnabled(message && m_menu_target.id.confirmed);
+    // Export… is always offered while the index is there: the selection, or all the list holds.
+    m_export_action->setEnabled(bool(m_record));
 }
 
 void FextMessageActions::showRowMenu(FextTableView* view, const QPoint& position)
@@ -213,6 +285,7 @@ void FextMessageActions::showRowMenu(FextTableView* view, const QPoint& position
         if (index.isValid()) place = view->visualRect(index).center();
     }
     prepareRowMenu(index.isValid() ? index.row() : -1);
+    m_menu_view = view;
     m_menu->popup(view->viewport()->mapToGlobal(place));
 }
 
@@ -320,6 +393,11 @@ void FextMessageActions::onCopy(FextCopyResultPtr result)
             fext::ShowNotice(m_page, tr("The message could not be read, so nothing was copied. It may have left the chain or the mempool."));
         }
     });
+}
+
+FextExportDialog* FextMessageActions::exportDialog() const
+{
+    return m_export && m_export->isVisible() ? m_export.data() : nullptr;
 }
 
 std::vector<FextMessageDialog*> FextMessageActions::detailsWindows() const

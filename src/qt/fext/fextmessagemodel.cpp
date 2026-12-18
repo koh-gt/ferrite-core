@@ -894,6 +894,37 @@ const FextRowData* FextMessageModel::rowDataAt(int row) const
     return &it->second.data;
 }
 
+std::vector<FextItemKey> FextMessageModel::messageItems(int first, int last, size_t limit, size_t& total, bool newest) const
+{
+    std::vector<FextItemKey> items;
+    first = std::max(first, 0);
+    last = std::min(last, rowCount() - 1);
+    // The newest are the last rows: walked from the end, then turned back into the list's order.
+    const int step{newest ? -1 : 1};
+    for (int row = newest ? last : first; newest ? row >= first : row <= last; row += step) {
+        FextItemKey item;
+        if (size_t(row) < m_window.size()) {
+            if (!isMessage(m_window[size_t(row)])) continue;
+            item.key = m_window[size_t(row)];
+            // The message the list read at the key, so that the export writes that one or none.
+            const auto cached = m_cache.find(item.key);
+            if (cached != m_cache.end() && cached->second.data.read == FextRowData::Read::LOADED) {
+                item.txid = cached->second.data.txid;
+                item.vout = cached->second.data.vout;
+            }
+        } else {
+            const FextRowData& unconfirmed{m_unconfirmed[size_t(row) - m_window.size()]};
+            item.kind = RowKind::UNCONFIRMED;
+            item.txid = unconfirmed.txid;
+            item.vout = unconfirmed.vout;
+        }
+        ++total;
+        if (items.size() < limit) items.push_back(item);
+    }
+    if (newest) std::reverse(items.begin(), items.end());
+    return items;
+}
+
 FextMessageModel::Anchor FextMessageModel::anchorAt(int row) const
 {
     Anchor anchor;

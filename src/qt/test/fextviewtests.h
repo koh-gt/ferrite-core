@@ -106,6 +106,14 @@ private Q_SLOTS:
     void keyboardOpensAndCopies();
     void unconfirmedTransaction();
     void rowMenuAndCopy();
+    void exportFormulaGuard();
+    void exportLimits();
+    void exportFromTheMenu();
+    void exportWritesTheChosenMessages();
+    void exportResultTexts();
+    void exportStoppedByTheUser();
+    void exportOffersTheNewest();
+    void exportTextOnOneLine();
     void iconsFollowThePalette();
     void cacheDropsTheRowsUsedLeastRecently();
     void spanningRemovalLeavesStandingBlocks();

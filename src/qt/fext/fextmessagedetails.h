@@ -263,6 +263,15 @@ FextCopyResult ReadMessageForCopy(interfaces::OpReturnRecord& record, const Fext
  */
 FextTransactionDetails ReadTransactionDetails(interfaces::OpReturnRecord& record, const FextMessageId& id, const std::atomic<bool>& stop);
 
+/**
+ * The whole script of an unconfirmed output whose head is all that the unconfirmed list keeps: the index's thread for
+ * unconfirmed outputs takes its transaction from the mempool. Waits once, at most MEMPOOL_ANSWER_WAIT, and stops
+ * waiting when `stop` is set. FOUND with the script; NOT_FOUND when the mempool no longer holds the transaction;
+ * FAILED when no answer came in time (or work was told to stop).
+ */
+opreturn::ReadResult ReadUnconfirmedScript(interfaces::OpReturnRecord& record, const uint256& txid, uint32_t vout, size_t script_size,
+                                           const std::atomic<bool>& stop, std::vector<unsigned char>& script);
+
 //! The text that blocks make: their texts, with a line feed between two of them except before a continuation.
 QString JoinedText(const std::vector<DisplayBlock>& blocks);
 

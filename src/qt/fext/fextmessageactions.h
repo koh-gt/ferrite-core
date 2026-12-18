@@ -22,6 +22,7 @@
 #include <QPointer>
 #include <QTimer>
 
+class FextExportDialog;
 class FextMessageDialog;
 class FextMessageModel;
 class FextReply;
@@ -43,9 +44,12 @@ QT_END_NAMESPACE
  *
  * The row menu is made once and its entries are enabled for the row it opens on: Show details, Show transaction;
  * Copy text, Copy as hex (the message's bytes or the whole script), Copy transaction ID, Copy message ID
- * (txid:vout), Copy paid-by address (when the payer has one) and Copy block height (a confirmed message). No entry's
- * text holds anything of a message. The menu acts on the row it was opened on, by that row's identity: the list can
- * grow or change under an open menu.
+ * (txid:vout), Copy paid-by address (when the payer has one) and Copy block height (a confirmed message); Export…,
+ * always. No entry's text holds anything of a message. The menu acts on the row it was opened on, by that row's
+ * identity: the list can grow or change under an open menu.
+ *
+ * Export (fextmessageexport.h): from the row menu or the page's More menu, of the selected messages or of all that
+ * the list holds; one export at a time, in a dialog of its own, on a worker of its own.
  *
  * Copying happens only on these actions and on the copy buttons of the windows, and puts plain text only on the
  * clipboard (fext::CopyToClipboard). The ids, the address and the height come from what the list read; the text and
@@ -82,6 +86,8 @@ public:
 
     //! Gives a view of the list the row menu and the opening of the details window.
     void addView(FextTableView* view);
+    //! Adds Export… to the page's More menu; `shown_view` tells the view whose selection it exports.
+    void addToPageMenu(QMenu* menu, std::function<FextTableView*()> shown_view);
     //! The index to read; until then, and after detach(), nothing is read and no window opens.
     void attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record);
     //! Stops reading and lets go of the index. Idempotent.
@@ -97,6 +103,9 @@ public:
     void showTransaction(int row);
     //! Opens the row menu of `view` at `position`, in the coordinates of its viewport.
     void showRowMenu(FextTableView* view, const QPoint& position);
+    //! Opens the export's dialog with the selection of `view` (none when null) and all that the list holds; raises
+    //! the one open.
+    void exportMessages(FextTableView* view);
 
     //! For tests: the row menu, and the open windows, oldest first.
     QMenu* rowMenu() const { return m_menu; }
@@ -108,6 +117,9 @@ public:
     void setCopyDeadlineForTest(std::chrono::milliseconds deadline) { m_copy_deadline = deadline; }
     //! For tests: the copy asked for last has been made, or no copy is out.
     bool copySettled() const { return m_copy_out == 0; }
+    //! For tests: the export's dialog while it is open, and the file an export writes instead of asking the user.
+    FextExportDialog* exportDialog() const;
+    void setExportFileForTest(const QString& path) { m_export_file_for_test = path; }
 
 public Q_SLOTS:
     // A queued call from the worker (FextReply), by this name.
@@ -154,8 +166,13 @@ private:
     uint64_t m_copy_ticket{0};
     size_t m_copy_out{0};
 
+    QPointer<FextExportDialog> m_export;
+    QString m_export_file_for_test;
+
     QMenu* m_menu;
     Target m_menu_target;
+    //! The view the menu was last opened on.
+    QPointer<FextTableView> m_menu_view;
     QAction* m_show_details;
     QAction* m_show_transaction;
     QAction* m_copy_text;
@@ -166,6 +183,7 @@ private:
     QAction* m_copy_message_id;
     QAction* m_copy_payer;
     QAction* m_copy_height;
+    QAction* m_export_action;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTMESSAGEACTIONS_H

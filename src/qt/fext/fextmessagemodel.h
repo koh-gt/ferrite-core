@@ -327,6 +327,14 @@ public:
      * changes.
      */
     const FextRowData* rowDataAt(int row) const;
+    /**
+     * The messages among rows [first, last], in the list's order: confirmed ones by their keys, with the transaction
+     * and output the list read at the key (null when it has not read the row), unconfirmed ones by their transaction
+     * and output (FextItemKey); at most `limit` of them, the first or, with `newest`, the last (the newest), and
+     * `total` grows by how many there are in all. Reads nothing and leaves the cache's order alone. Costs a pass over
+     * the rows and a look-up in the cache per message.
+     */
+    std::vector<FextItemKey> messageItems(int first, int last, size_t limit, size_t& total, bool newest = false) const;
     //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.
     bool reachesNewestEnd() const { return m_newer_end; }
     //! The identity of a row, and the row with that identity, or the first row after where it was.
@@ -776,7 +784,7 @@ private:
 struct FextItemKey {
     FextMessageModel::RowKind kind{FextMessageModel::RowKind::MESSAGE};
     opreturn::RowKey key; //!< a message or gap row: its key ({first height, GAP_N} for a gap)
-    uint256 txid;         //!< an unconfirmed row: its transaction
+    uint256 txid;         //!< an unconfirmed row: its transaction (messageItems: also a confirmed message's, once read)
     uint32_t vout{0};     //!< ... and its output
 };
 Q_DECLARE_METATYPE(FextItemKey)

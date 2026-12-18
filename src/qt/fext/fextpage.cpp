@@ -129,6 +129,7 @@ FextPage::FextPage(QWidget* parent)
     for (FextTableView* const list : {ui->tableView, ui->cardView}) m_actions->addView(list);
     setUpViewSwitch();
     setUpPageMenu();
+    m_actions->addToPageMenu(m_page_menu, [this] { return shownView(); });
     // Precise: a coarse timer may fire a little early, while the hold has not ended yet.
     m_hold_timer.setSingleShot(true);
     m_hold_timer.setTimerType(Qt::PreciseTimer);
