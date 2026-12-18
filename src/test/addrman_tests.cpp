@@ -1094,10 +1094,10 @@ BOOST_AUTO_TEST_CASE(addrman_large_ids)
 BOOST_AUTO_TEST_CASE(addrman_peers_dat_format)
 {
     // peers.dat must keep the layout that earlier versions read and write.
-    // Here are two new entries and one tried entry, written with the version
-    // number of v3.3.1 (each entry carries the version of its writer): the
-    // bytes must be exactly those that v3.3.1 writes for them, and they must
-    // read back and be written again unchanged.
+    // Here are two new entries and one tried entry, written with the
+    // version number 3030100, which each entry carries: the bytes must be
+    // exactly those of the layout spelled out below, and they must read
+    // back and be written again unchanged.
     auto addrman = MakeUnique<CAddrManTest>();
     const CNetAddr source = ResolveIP("252.2.2.2");
     CAddress addr1(ResolveService("250.1.1.1", 9573), NODE_NETWORK);
@@ -1144,15 +1144,16 @@ BOOST_AUTO_TEST_CASE(addrman_peers_dat_format)
     }
     expected_hex += std::string(64, '0'); // the asmap version, null without an asmap
 
-    const int v3_3_1_version{3030100};
-    const std::string file = WrittenBytes(*addrman, v3_3_1_version);
+    // The version number the entries are written with (see the top).
+    const int write_version{3030100};
+    const std::string file = WrittenBytes(*addrman, write_version);
     BOOST_CHECK_EQUAL(HexStr(MakeUCharSpan(file)), expected_hex);
 
-    CDataStream stream(file.data(), file.data() + file.size(), SER_DISK, v3_3_1_version);
+    CDataStream stream(file.data(), file.data() + file.size(), SER_DISK, write_version);
     auto reloaded = MakeUnique<CAddrManTest>();
     stream >> *reloaded;
     BOOST_CHECK_EQUAL(reloaded->size(), 3U);
-    BOOST_CHECK(WrittenBytes(*reloaded, v3_3_1_version) == file);
+    BOOST_CHECK(WrittenBytes(*reloaded, write_version) == file);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
