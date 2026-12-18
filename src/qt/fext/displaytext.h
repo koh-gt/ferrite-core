@@ -16,6 +16,7 @@
 class uint256;
 
 QT_BEGIN_NAMESPACE
+class QLabel;
 class QWidget;
 QT_END_NAMESPACE
 
@@ -66,6 +67,13 @@ QString AddressText(const CTxDestination& destination);
 
 //! Puts `text` on the clipboard as plain text, the only format the tab ever puts there. GUI thread.
 void CopyToClipboard(const QString& text);
+
+/**
+ * An address (as AddressText made it) in a label of its own: plain text, in the fixed-pitch font, so that a
+ * look-alike character shows as different, and selectable, so that the user can copy it. The label is named for
+ * screen readers by its caller (never by the address). GUI thread.
+ */
+QLabel* AddressLabel(const QString& address, QWidget* parent);
 
 /**
  * Asks the user to confirm an action, in a modal box with a plain-text question (`question`, program text only)

@@ -11,6 +11,8 @@
 #include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
+#include <qt/fext/fextmoderation.h>
+#include <qt/fext/fextmoderationdialog.h>
 #include <qt/fext/fextpendingswitch.h>
 #include <qt/fext/fextsearchbar.h>
 #include <qt/fext/fextsettings.h>
@@ -81,6 +83,14 @@ QT_END_NAMESPACE
  * Esc) shows every message again, read around the row that was selected, if any, so that a message found keeps its
  * place among the others. Ctrl+F goes to the box.
  *
+ * Local moderation (fextmoderation.h): the user hides the selected messages (Delete, or More), the messages with
+ * the current one's text, or mutes its payer (after FextMuteDialog), and More > Hidden and muted… lists them all to
+ * show any again. A change of the lists, or of the switches of moderation in the settings (repeated texts, ASCII
+ * only, a minimum fee rate), becomes part of the model's filter, and the list is read anew around the first row on
+ * the screen (or from the newest end when the screen follows it). The line under the search says what a hiding
+ * did, with Undo for ten seconds. The lists are read when the page is handed the index, from the directory the
+ * extension gives (setListDirectory); a list that could not be read is named in a banner.
+ *
  * The tab's settings (fextsettings.h) are read once, when the page is made, and apply at once when the settings
  * dialog (fextsettingsdialog.h, More > FEXT settings…) changes them. While the page is not seen (another tab is
  * shown, or the window is minimised), the model counts the new messages (fextunread.h) and the page tells the FEXT
@@ -120,6 +130,13 @@ public:
     void openSettings();
     //! The tab's settings as the page applies them now.
     const fext::TabSettings& settings() const { return m_settings; }
+    //! Where the hidden and muted lists are kept (the data directory's "fext"); before attachRecord. Without one they
+    //! are kept in memory only.
+    void setListDirectory(const QString& directory) { m_list_directory = directory; }
+    //! Opens "Hidden and muted", or raises it when it is open.
+    void openModeration();
+    //! For tests: the lists.
+    FextModeration* moderation() const { return m_moderation; }
 
     //! For tests: the list's model and table, and whether a loader thread runs.
     FextMessageModel* messageModel() const { return m_model; }
@@ -220,6 +237,27 @@ private:
     void chooseShowUnread(bool show);
     void chooseFollowNewest(bool follow);
     void chooseSearchWhole(bool whole);
+    void chooseHideRepeated(bool hide);
+    void chooseAsciiOnly(bool only);
+    void chooseMinFeeRate(qint64 rate);
+
+    // ---- local moderation (see the class comment) ----
+    void setUpModeration();
+    //! The lists or the rules changed: the model's filter follows, read around the first row on the screen.
+    void applyRules();
+    //! The rows the user chose (the selection, else the current row) that are messages the list has read.
+    std::vector<const FextRowData*> chosenRows() const;
+    //! The current row, when it is a message the list has read.
+    const FextRowData* currentRowData() const;
+    void hideChosen();
+    void hideCurrentText();
+    void muteCurrentPayer();
+    void searchCurrentPayer();
+    void undoModeration();
+    //! What the More menu's entries of moderation may do for the current row.
+    void updateModerationActions();
+    //! Says what a change of the lists did: a full list, or a list that could not be saved.
+    bool reportChange(FextModeration::Change change, FextStatusLine::Problem full);
 
     // ---- the search (see the class comment) ----
     void setUpSearch();
@@ -228,6 +266,8 @@ private:
     void runSearch(bool asked);
     //! The filter of the tab's rules, without a search.
     fext::RowFilter rulesFilter() const;
+    //! Whether the user's lists or settings hide messages (FextStatusLine::setRulesHide).
+    bool rulesHide() const;
     //! Shows the messages `filter` passes (it holds a search), from the newest end.
     void startSearch(const fext::RowFilter& filter);
     //! Shows every message again, around the row selected, if any.
@@ -303,6 +343,23 @@ private:
 
     FextSearchBar* m_search_bar{nullptr};
     FextStatusLine* m_status_line{nullptr};
+
+    FextModeration* m_moderation{nullptr};
+    QPointer<FextModerationDialog> m_moderation_dialog;
+    QString m_list_directory;
+    QAction* m_hide_action{nullptr};
+    QAction* m_hide_text_action{nullptr};
+    QAction* m_mute_action{nullptr};
+    QAction* m_paid_by_action{nullptr};
+    //! What Undo takes back: the last hiding or muting, while its notice shows.
+    struct Undo {
+        enum class Kind { NONE, MESSAGES, TEXT, PAYER };
+        Kind kind{Kind::NONE};
+        std::vector<std::pair<uint256, uint32_t>> messages;
+        uint64_t text{0};
+        CScript payer;
+    };
+    Undo m_undo;
     //! A search of a text or a payer is the view; the mode and the text it was last run with.
     bool m_searching{false};
     FextSearchBar::Mode m_run_mode{FextSearchBar::Mode::TEXT};

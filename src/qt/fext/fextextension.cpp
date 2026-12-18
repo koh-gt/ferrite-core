@@ -16,6 +16,7 @@
 #include <qt/fext/fextunits.h>
 #include <qt/fext/fextunread.h>
 #include <qt/fext/safeconnect.h>
+#include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
 #include <qt/walletframe.h>
@@ -158,10 +159,13 @@ void FextExtension::attachNode(NodeContext& node)
         // program was started with and the index to the pages, which start their loader threads now.
         fext::RegisterLoaderMetaTypes();
         m_start_options = fext::ReadStartOptions(*node.args);
+        // The tab's own directory in the network's data directory, for the hidden and muted lists.
+        m_list_directory = GUIUtil::boostPathToQString(GetDataDir() / "fext");
         m_node_attached = true;
         for (Tab& tab : m_tabs) {
             if (!tab.page) continue;
             tab.page->setStartOptions(m_start_options);
+            tab.page->setListDirectory(m_list_directory);
             tab.page->attachRecord(record);
         }
     });
@@ -201,6 +205,7 @@ QWidget* FextExtension::wrapCentralWidget(BitcoinGUI& gui, WalletFrame& frame)
         // In the program the page is made before the node is set up; a page made later gets the index at once.
         if (m_node_attached) {
             page->setStartOptions(m_start_options);
+            page->setListDirectory(m_list_directory);
             page->attachRecord(opreturn::GetRecord());
         }
         undo.keep();

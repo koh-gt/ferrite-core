@@ -6,6 +6,7 @@
 #define BITCOIN_FEXT_QUERY_H
 
 #include <fext/matcher.h>
+#include <fext/moderation.h>
 #include <interfaces/opreturn.h>
 #include <optional.h>
 #include <script/script.h>
@@ -106,6 +107,13 @@ struct RowFilter {
     std::shared_ptr<const TextNeedle> text;
     //! Search the whole script of a long message, not only the data in its first TEXT_SEARCH_SCRIPT_BYTES bytes.
     bool whole_messages{false};
+    //! The user's hidden messages, muted payers and hidden texts (moderation.h); null: none.
+    std::shared_ptr<const ModerationSet> moderation;
+    //! Show only the messages whose text is plain ASCII (IsPlainAscii), as far as the text search reads a message.
+    bool ascii_only{false};
+    //! Hide a message whose text a message decided earlier has (MetTexts; the key is the moderation set's, so it
+    //! needs one).
+    bool hide_repeated{false};
 };
 
 //! Whether a row's data is not text: not well-formed UTF-8, or empty.
@@ -118,8 +126,28 @@ bool PaidBelow(const opreturn::TxBrief& tx, int64_t min_fee_rate);
 //! Whether a coin with this script paid for the row's transaction (opreturn::PaidByKind::SCRIPT).
 bool PaidBy(const opreturn::RowView& row, const CScript& script);
 
-//! Whether a row passes the filter's rules that need nothing but the row: all of them but the text search.
+//! Whether a row passes the filter's rules that need nothing but the row's facts: binary, fee rate, the payer
+//! searched for, the muted payers and the hidden messages.
 bool PassesRules(const opreturn::RowView& row, const RowFilter& filter);
+
+//! Whether the filter has rules that read the head of a row's script (hidden texts, repeated texts, ASCII only) or
+//! a text search: then the rows are read with their script heads.
+bool ReadsText(const RowFilter& filter);
+
+/**
+ * Whether a row passes the rules that read the head of its script (its row.script_prefix): the hidden texts and the
+ * repeated texts, by TextHash of the data in the head. `met` keeps the texts met (null: no text is a repeat); a row
+ * whose text it meets for the first time is remembered as that text's first, as the order of the calls decides.
+ * Costs a parse, a skeleton and a hash of at most SCRIPT_HEAD_SIZE bytes, only when the filter has such a rule.
+ */
+bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met);
+
+/**
+ * Whether the data of `script` (a script, or the beginning of one, whose whole script has the row flags `flags`)
+ * passes the rules that read a message's text: ASCII only and the text search. Cancelled through `cancel` as
+ * FindFolded is.
+ */
+MatchResult MatchesText(Span<const unsigned char> script, uint16_t flags, const RowFilter& filter, const std::atomic<bool>* cancel);
 
 //! Where a slice of a scan begins, which way it reads, and when it ends.
 struct ScanRequest {
@@ -170,13 +198,42 @@ struct ScanResult {
 };
 
 /**
- * One slice of a scan of the record's rows with a filter. Every read of the slice uses one snapshot, the one asked
+ * Whether one row passes the filter, decided as a scan decides each row it reads: PassesRules, then PassesHeadRules
+ * with `met`, then MatchesText, for which the rest of a long script is read with readScript and `out.visibility`
+ * (`script` is the caller's buffer for it). A script that cannot be read does not match and is counted in
+ * `out.unreadable`, a long message searched only in part in `out.searched_in_part`. Cancelled through `cancel` as
+ * FindFolded is.
+ */
+MatchResult DecideRow(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
+                      const std::atomic<bool>* cancel, MetTexts* met, std::vector<unsigned char>& script, ScanResult& out);
+
+//! How the rows a view shows change when its filter is replaced.
+enum class FilterChange : uint8_t {
+    SAME,           //!< the same rows pass
+    HIDES_MESSAGES, //!< more messages are hidden by their transaction and output, and nothing else changed
+    HIDES,          //!< more rows are hidden by any rule, and no row hidden before passes
+    SHOWS_MESSAGES, //!< fewer messages are hidden by their transaction and output, and nothing else changed
+    OTHER,          //!< a row hidden before may pass: a rule was loosened, an entry left a list, the search changed
+};
+/**
+ * How the rows `after` passes differ from those `before` passes, as far as the two filters tell. For HIDES_MESSAGES,
+ * `hidden` (when given) gets the messages `after` hides by their transaction and output that `before` did not; for
+ * SHOWS_MESSAGES, `shown` (when given) gets those `before` hid that `after` does not. Costs a look-up of each entry of
+ * `before`'s lists in `after`'s, and of each hidden message of `after`'s in `before`'s, for each list whose version
+ * differs (ModerationSet): linear in the lists that changed, which are bounded (moderation.h).
+ */
+FilterChange CompareFilters(const RowFilter& before, const RowFilter& after, std::vector<COutPoint>* hidden = nullptr,
+                            std::vector<COutPoint>* shown = nullptr);
+
+/**
+ * One slice of a scan of the record's rows with a filter, its rules in the order of their cost (PassesRules, then
+ * PassesHeadRules with `met`, then MatchesText). Every read of the slice uses one snapshot, the one asked
  * for or the record's current one; a text search reads the rest of a long script with readScript. Cancelled through
  * `cancel`, which it reads before each read of rows, after each row and in the substring search (FindFolded), but not
  * while a message's text is decoded and folded. Never throws for the record's sake, and takes no lock of its own.
  */
 ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, const RowFilter& filter,
-                const std::atomic<bool>* cancel = nullptr);
+                const std::atomic<bool>* cancel = nullptr, MetTexts* met = nullptr);
 
 } // namespace fext
 

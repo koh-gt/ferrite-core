@@ -118,6 +118,78 @@
     </widget>
    </item>
    <item>
+    <widget class="QCheckBox" name="hideRepeated">
+     <property name="accessibleName">
+      <string>Hide repeated texts</string>
+     </property>
+     <property name="toolTip">
+      <string>Of messages with the same text only one is shown: the first the list reads, usually the newest</string>
+     </property>
+     <property name="text">
+      <string>Hide repeated texts</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="asciiOnly">
+     <property name="accessibleName">
+      <string>Show only messages of plain ASCII text</string>
+     </property>
+     <property name="toolTip">
+      <string>Hides every message with a character other than the printable ASCII ones, the tab and the line ends</string>
+     </property>
+     <property name="text">
+      <string>Show only messages of plain ASCII text</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="minFeeRateLayout">
+     <item>
+      <widget class="QLabel" name="minFeeRateTitle">
+       <property name="textInteractionFlags">
+        <set>Qt::NoTextInteraction</set>
+       </property>
+       <property name="textFormat">
+        <enum>Qt::PlainText</enum>
+       </property>
+       <property name="text">
+        <string>Hide messages that paid a fee rate below:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QDoubleSpinBox" name="minFeeRate">
+       <property name="accessibleName">
+        <string>Minimum fee rate, in atoms per virtual byte</string>
+       </property>
+       <property name="specialValueText">
+        <string>none</string>
+       </property>
+       <property name="suffix">
+        <string> atom/vB</string>
+       </property>
+       <property name="keyboardTracking">
+        <bool>false</bool>
+       </property>
+       <property name="decimals">
+        <number>3</number>
+       </property>
+       <property name="maximum">
+        <double>100000.000000000000000</double>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="minFeeRateSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
     <spacer name="dialogSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
@@ -157,6 +229,9 @@
   <tabstop>mempoolSwitch</tabstop>
   <tabstop>followNewest</tabstop>
   <tabstop>searchWhole</tabstop>
+  <tabstop>hideRepeated</tabstop>
+  <tabstop>asciiOnly</tabstop>
+  <tabstop>minFeeRate</tabstop>
   <tabstop>closeButton</tabstop>
  </tabstops>
  <resources/>

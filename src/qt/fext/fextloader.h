@@ -70,7 +70,9 @@ QT_END_NAMESPACE
  * search for a rare text goes through the history slice by slice, the model asks for the next slice while the
  * screen needs more rows, and the cells of the screen (ROWS jobs, more urgent) are read between two slices. A new
  * search starts a new epoch, which stops the job of the old one at its next read (setEpoch). Every job and every
- * slice is one operation of the index (below).
+ * slice is one operation of the index (below). A CHECK decides again, for one slice, rows the list shows, when its
+ * filter has come to hide more (a hide, a mute, a stricter rule): the rows it hides now leave the list where they are,
+ * without the list being read anew.
  *
  * Lifetime. The page owns the loader (this handle), and the loader thread owns what it works with (the queue, the
  * relay, the record) through a shared state of its own. stop() withdraws the queued jobs, asks the running one to
@@ -114,6 +116,13 @@ struct FextRowData {
     //! message's bytes in it. Nothing is said of the rest.
     bool blank_head{false};
     uint32_t head_bytes{0};
+    //! The hash the message's text is hidden by (fext::TextHash of the data in the script's head, under the key of
+    //! the filter's lists); none for a text with nothing visible, or without lists.
+    bool has_text_hash{false};
+    uint64_t text_hash{0};
+    //! The payer's script, when it has an address (at most fext::MAX_MUTED_SCRIPT_BYTES): what muting the payer
+    //! keeps. Empty otherwise.
+    CScript payer_script;
 };
 
 //! What the model asks the loader to do.
@@ -124,6 +133,7 @@ struct FextJob {
         OLDER,   //!< read the keys of older rows, before `older_pos`
         NEWER,   //!< read the keys of newer rows, after `newer_pos`, in a window that does not reach the newest end
         FIND,    //!< find where a jump of the search goes: a transaction, a block or a date (`find`)
+        CHECK,   //!< decide again, under the filter, rows of `keys` that the list shows: the filter hides more now
     };
     Kind kind{Kind::ROWS};
     //! The model's number for the request, returned with the result.
@@ -151,7 +161,8 @@ struct FextJob {
     };
     Find find;
 
-    //! ROWS: the keys, at most ROWS_PER_JOB.
+    //! ROWS: the keys, at most ROWS_PER_JOB. CHECK: the keys to decide, in the order to decide them, at most
+    //! fext::CHECK_KEYS.
     std::vector<opreturn::RowKey> keys;
 
     //! REFRESH: the window is new, so the newest rows are read newest first from the index's newest row; nothing
@@ -185,6 +196,9 @@ struct FextJobResult {
     uint64_t update_count{0};
     //! The job was of an earlier window epoch and read nothing.
     bool skipped{false};
+    //! The table of texts met for "Hide repeated texts" was full and left a text untracked since it was last cleared
+    //! (fext::MetTexts::Untracked): copies of such texts show. The loader's state after the job, whatever its kind.
+    bool repeats_untracked{false};
     //! The snapshot every read of the job used.
     opreturn::VisibilityRef visibility;
     //! Rows were removed while each of STALE_TRIES tries read: nothing below counts.
@@ -216,8 +230,10 @@ struct FextJobResult {
     opreturn::RowKey from;
 
     //! ROWS: the keys asked for. REFRESH, OLDER, NEWER: the keys of the rows the list shows that the job found, in chain
-    //! order (oldest first).
+    //! order (oldest first). CHECK: the keys of the rows the filter hides now, in the order decided.
     std::vector<opreturn::RowKey> keys;
+    //! CHECK: how many of the job's keys it decided, in their order: the slice may end before the last.
+    size_t checked{0};
     //! Where the next read continues, and whether no visible row is left in that direction: the older direction
     //! for OLDER and for a REFRESH read newest first, the newer direction for NEWER and any other REFRESH.
     opreturn::RowKey next;
@@ -258,6 +274,8 @@ Q_DECLARE_METATYPE(opreturn::RecordChange)
 namespace fext {
 //! The rows a ROWS job reads at most: a page of the list.
 static constexpr size_t ROWS_PER_JOB{256};
+//! The keys a CHECK job is given at most; one slice of fext::SCAN_SLICE decides them, or as many as it reaches.
+static constexpr size_t CHECK_KEYS{4096};
 //! The keys a job that grows the list at one of its ends finds at most (fext::Scan's own limit; one slice of a
 //! scan).
 static constexpr size_t GROW_KEYS{SCAN_MAX_FOUND};
@@ -313,8 +331,8 @@ private:
  * The handle of the loader thread. See the top of this file.
  *
  * submit(), setEpoch() and stop() are for the GUI thread. The queue holds at most the few jobs the model keeps
- * asked at a time: a ROWS job per page of rows it misses, and one job that changes the window (REFRESH, OLDER or
- * NEWER).
+ * asked at a time: a ROWS job per page of rows it misses, one job that changes the window (REFRESH, OLDER or
+ * NEWER), a FIND and a CHECK.
  */
 class FextLoader
 {

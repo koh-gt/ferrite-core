@@ -4,7 +4,7 @@
 <context>
     <name>FextBannerArea</name>
     <message>
-        <location filename="../fextbannerarea.cpp" line="+224"/>
+        <location filename="../fextbannerarea.cpp" line="+257"/>
         <source>The FEXT record is off</source>
         <translation type="unfinished"></translation>
     </message>
@@ -114,6 +114,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <location line="+1"/>
+        <source>Hidden and muted lists not used</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <location line="+29"/>
         <source>Close</source>
         <translation type="unfinished"></translation>
@@ -127,7 +132,7 @@
 <context>
     <name>FextBanners</name>
     <message>
-        <location line="-243"/>
+        <location line="-277"/>
         <source>The FEXT record could not be opened. Your wallet is not affected.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -223,6 +228,31 @@
     </message>
     <message>
         <location line="+6"/>
+        <source>A list of hidden or muted messages could not be read and was set aside as %1. FEXT started without it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>%1 lists of hidden or muted messages could not be read and were set aside as %2. FEXT started without them.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Hidden or muted lists could not be read, and could not be renamed (%1): FEXT started without them and does not change these files.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Hidden or muted lists made by a newer version are not used (%1): FEXT started without them and does not change these files.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Hidden or muted lists that are not regular files are not used (%1): FEXT started without them and does not change these files.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>This node keeps only the newest blocks (pruning, %1 GB). FEXT can only read messages from blocks that are on this computer. Blocks %2 to %3 had been deleted before FEXT read them. To get those messages, the node must download the whole chain again (-reindex, about %4 GB of download), or you can read them on a node that does not prune.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -235,7 +265,7 @@
 <context>
     <name>FextDialogs</name>
     <message>
-        <location filename="../displaytext.cpp" line="+37"/>
+        <location filename="../displaytext.cpp" line="+39"/>
         <location line="+16"/>
         <source>FEXT</source>
         <translation type="unfinished"></translation>
@@ -244,14 +274,14 @@
 <context>
     <name>FextExtension</name>
     <message>
-        <location filename="../fextextension.cpp" line="+86"/>
+        <location filename="../fextextension.cpp" line="+87"/>
         <location line="+9"/>
-        <location line="+130"/>
+        <location line="+134"/>
         <source>FEXT</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="-137"/>
+        <location line="-141"/>
         <source>FEXT (%1)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -271,7 +301,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+126"/>
+        <location line="+130"/>
         <location line="+1"/>
         <source>Browse the messages written into the chain</source>
         <translation type="unfinished"></translation>
@@ -613,6 +643,175 @@
     </message>
 </context>
 <context>
+    <name>FextModerationDialog</name>
+    <message>
+        <location filename="../fextmoderationdialog.cpp" line="+154"/>
+        <location line="+1"/>
+        <source>Hidden and muted</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>What you hid and muted is only not shown, on this computer: nothing is deleted and nothing is sent anywhere. Select entries to show them again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>The lists of hidden and muted messages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+18"/>
+        <source>Columns of the list</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+24"/>
+        <source>Hidden messages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Muted payers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Hidden texts</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <location line="+1"/>
+        <source>Close</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+43"/>
+        <source>Messages (%1)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Payers (%1)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Texts (%1)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>This list holds %1 messages, as many as it can: show some again to hide others.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>This list holds %1 payers, as many as it can: unmute some to mute others.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>This list holds %1 texts, as many as it can: show some again to hide others.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+12"/>
+        <source>Unmute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Unmute the selected payers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Show again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Show the selected entries again</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextModerationListModel</name>
+    <message>
+        <location line="-191"/>
+        <source>Muted on</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Hidden on</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Message (transaction and output)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Block</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Payer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Text</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+22"/>
+        <source>not in a block when hidden</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>a script without an address</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextMuteDialog</name>
+    <message>
+        <location line="+186"/>
+        <location line="+1"/>
+        <location line="+16"/>
+        <source>Mute this payer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-11"/>
+        <source>Mute this payer? Every message that a coin of this address pays for will be hidden, on this computer only. You can unmute it in Hidden and muted.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>The payer&apos;s address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Mute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <location line="+1"/>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>FextPage</name>
     <message>
         <location filename="../../forms/fextpage.ui" line="+38"/>
@@ -682,7 +881,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location filename="../fextpage.cpp" line="+197"/>
+        <location filename="../fextpage.cpp" line="+199"/>
         <source>Columns of the message list</source>
         <translation type="unfinished"></translation>
     </message>
@@ -697,7 +896,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+361"/>
+        <location line="+367"/>
         <source>Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to bring it under the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -723,7 +922,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+120"/>
+        <location line="+139"/>
         <source>FEXT shows the messages that anyone has written into the chain. They are public and permanent: everyone can read them, and nobody can take them back.
 
 The messages are written by strangers and are shown as plain text. FEXT never pays anything because of what a message says; Ferrite Core never asks you to pay through a message.
@@ -761,6 +960,47 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="+2"/>
         <source>Rebuild</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+482"/>
+        <location line="+113"/>
+        <source>Hide this message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-107"/>
+        <source>Hide messages with this text</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Mute this payer…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Messages paid by this payer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Hidden and muted…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+99"/>
+        <source>Hide the selected messages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+32"/>
+        <source>Hide %1 messages? They are only not shown, on this computer: Hidden and muted shows them again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Hide</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -904,7 +1144,49 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+23"/>
+        <location line="+7"/>
+        <location line="+6"/>
+        <source>Hide repeated texts</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-3"/>
+        <source>Of messages with the same text only one is shown: the first the list reads, usually the newest</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <location line="+6"/>
+        <source>Show only messages of plain ASCII text</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-3"/>
+        <source>Hides every message with a character other than the printable ASCII ones, the tab and the line ends</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+18"/>
+        <source>Hide messages that paid a fee rate below:</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Minimum fee rate, in atoms per virtual byte</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>none</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source> atom/vB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+41"/>
         <location line="+3"/>
         <source>Close</source>
         <translation type="unfinished"></translation>
@@ -913,7 +1195,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextStatusLine</name>
     <message>
-        <location filename="../fextsearchbar.cpp" line="+21"/>
+        <location filename="../fextsearchbar.cpp" line="+22"/>
         <source>Search and hiding</source>
         <translation type="unfinished"></translation>
     </message>
@@ -928,7 +1210,47 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+35"/>
+        <location line="+2"/>
+        <source>Undo</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Undo the hiding or muting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+48"/>
+        <source>Hide repeated texts can keep no more texts: copies of texts read from now on are shown.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Some messages are hidden on this computer: see Hidden and muted, and FEXT settings, in More.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+16"/>
+        <source>The message is hidden on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1 messages are hidden on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Messages with this text are hidden on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>The payer is muted on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+22"/>
         <source> 1 long message was searched only in part.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -950,6 +1272,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="+5"/>
         <source>%1 found. No more messages on this computer before block %2.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Searched every message shown on this computer: %1 found.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -983,7 +1310,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+12"/>
+        <location line="+15"/>
         <source>A transaction ID has 64 hexadecimal digits.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1030,6 +1357,26 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="+3"/>
         <source>The FEXT record is not open yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>The list of hidden messages is full: show some again in Hidden and muted, or hide such messages by their text, their payer or a rule of FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>The list of muted payers is full: unmute some in Hidden and muted, or hide such messages by their text or a rule of FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>The list of hidden texts is full: show some again in Hidden and muted, or hide such messages by their payer or a rule of FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>The hidden and muted lists could not be saved on this computer; the change holds until FEXT closes.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

@@ -14,6 +14,7 @@
 
 #include <QCoreApplication>
 #include <QPointer>
+#include <QString>
 
 #ifndef ENABLE_WALLET
 #error "ferrite-qt-fext is built only with the wallet"
@@ -130,6 +131,8 @@ private:
     //! attachNode has run: a page made after it gets the index at once, and the options the program started with.
     bool m_node_attached{false};
     fext::StartOptions m_start_options;
+    //! The directory of the hidden and muted lists, which pages read when they are handed the index.
+    QString m_list_directory;
     //! The style of the tab action's icon, as the main window makes its own (made at the first tab action).
     std::unique_ptr<const PlatformStyle> m_platform_style;
 };

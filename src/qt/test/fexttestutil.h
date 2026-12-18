@@ -92,8 +92,9 @@ private:
 };
 
 /**
- * The display texts of a model as its signals alone say them: it reads the cells of rows when they are inserted and
- * when dataChanged names them, and nothing else. When the model holds other texts than the mirror, a cell changed
+ * The display texts of a model as its signals alone say them: it reads the cells of rows when they are inserted (also
+ * in one layout change: FextMessageModel::rowsChange) and when dataChanged names them, and nothing else, and drops
+ * those of rows that go. When the model holds other texts than the mirror, a cell changed
  * without a signal, and the view would keep showing the old text until something else repaints it. It reads with
  * the model passive (setPassiveForTest), so that it asks for no read. GUI thread.
  */

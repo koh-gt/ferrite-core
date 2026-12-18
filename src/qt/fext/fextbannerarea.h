@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
 class FextBanner;
@@ -52,6 +53,9 @@ QT_END_NAMESPACE
  *                        limit
  *   UNCONFIRMED_DROPPED  the unconfirmed list was full        MempoolSnapshot::dropped          Close
  *   REINDEX_SET          the index is rebuilt at every start  (its option, under either name)   Close
+ *   LISTS_SET_ASIDE      a hidden or muted list is not used:  the names of the files, by why   Close
+ *                        damaged and set aside, or left as    (the program's own names)
+ *                        it is (fextmoderation.h)
  *
  * (History… is the button "History on this computer…".)
  *
@@ -82,8 +86,9 @@ enum class BannerId : uint8_t {
     UNCONFIRMED_DROPPED, //!< the unconfirmed list was full
     BLOCKS_ONLY,         //!< -blocksonly
     REINDEX_SET,         //!< the index is rebuilt at every start
+    LISTS_SET_ASIDE,     //!< a hidden or muted list is not used: set aside, or left as it is
 };
-static constexpr size_t BANNER_COUNT{12};
+static constexpr size_t BANNER_COUNT{13};
 
 //! What the banners are decided from.
 struct BannerFacts {
@@ -104,6 +109,12 @@ struct BannerFacts {
     StartOptions options;
     //! A guard of the tab caught an exception since the page was made (fext::GuardCatches()).
     bool guard_caught{false};
+    //! The files of the hidden and muted lists that are not used: the names the damaged ones were set aside as, and
+    //! the names of those left as they are: damaged but not renamed, made by a newer version, not regular files.
+    QStringList lists_set_aside;
+    QStringList lists_left;
+    QStringList lists_newer;
+    QStringList lists_not_regular;
 };
 
 //! Fills pending_heights and pruned_below_oldest from a snapshot. One pass over its gaps (at most MAX_GAP_RANGES).

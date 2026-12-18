@@ -33,6 +33,7 @@ bool Cancelled(const std::atomic<bool>* cancel)
 MatchResult MatchText(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
                       std::vector<unsigned char>& script, ScanResult& out, const std::atomic<bool>* cancel)
 {
+    // ASCII only reads as much of a message as the text search does.
     Span<const unsigned char> bytes{row.script_prefix};
     bool in_part{false};
     if (row.script_size > row.script_prefix.size()) {
@@ -47,7 +48,7 @@ MatchResult MatchText(interfaces::OpReturnRecord& record, const opreturn::RowVie
             bytes = script;
         }
     }
-    const MatchResult result = FindFolded(SearchText(bytes, row.flags), *filter.text, cancel);
+    const MatchResult result = MatchesText(bytes, row.flags, filter, cancel);
     if (in_part && result != MatchResult::CANCELLED) ++out.searched_in_part;
     return result;
 }
@@ -135,11 +136,120 @@ bool PassesRules(const opreturn::RowView& row, const RowFilter& filter)
     if (filter.hide_binary && IsBinary(row)) return false;
     if (PaidBelow(row.tx, filter.min_fee_rate)) return false;
     if (filter.paid_by && !PaidBy(row, *filter.paid_by)) return false;
+    if (const ModerationSet* const moderation{filter.moderation.get()}) {
+        if (row.tx.paid_by_kind == opreturn::PaidByKind::SCRIPT && moderation->muted.count(row.tx.paid_by)) return false;
+        if (moderation->hidden.count(COutPoint(row.tx.txid, row.vout))) return false;
+    }
     return true;
 }
 
+bool ReadsText(const RowFilter& filter)
+{
+    const bool texts{filter.moderation && (!filter.moderation->texts.empty() || filter.hide_repeated)};
+    return (filter.text && !filter.text->Empty()) || filter.ascii_only || texts;
+}
+
+bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met)
+{
+    const ModerationSet* const moderation{filter.moderation.get()};
+    if (!moderation || (moderation->texts.empty() && !filter.hide_repeated)) return true;
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturnPrefix(row.script_prefix, row.flags, opreturn::PARSE_DATA)};
+    // A text without a skeleton (nothing visible) hides nothing and is hidden by nothing.
+    const Optional<uint64_t> hash{TextHash(moderation->key, parsed.data)};
+    if (!hash) return true;
+    if (moderation->texts.count(*hash)) return false;
+    if (filter.hide_repeated && met && met->Meet(*hash, MessageId(moderation->key, row.tx.txid, row.vout)) == MetTexts::Met::REPEAT) return false;
+    return true;
+}
+
+MatchResult MatchesText(Span<const unsigned char> script, uint16_t flags, const RowFilter& filter, const std::atomic<bool>* cancel)
+{
+    const bool search{filter.text && !filter.text->Empty()};
+    if (!search && !filter.ascii_only) return MatchResult::MATCH;
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturnPrefix(script, flags, opreturn::PARSE_DATA)};
+    if (filter.ascii_only && !IsPlainAscii(parsed.data)) return MatchResult::NO_MATCH;
+    if (!search) return MatchResult::MATCH;
+    std::vector<uint32_t> decoded;
+    DecodeUtf8(parsed.data, decoded);
+    return FindFolded(FoldForSearch(decoded, /*case_insensitive=*/true), *filter.text, cancel);
+}
+
+MatchResult DecideRow(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
+                      const std::atomic<bool>* cancel, MetTexts* met, std::vector<unsigned char>& script, ScanResult& out)
+{
+    if (!PassesRules(row, filter) || !PassesHeadRules(row, filter, met)) return MatchResult::NO_MATCH;
+    if (!(filter.text && !filter.text->Empty()) && !filter.ascii_only) return MatchResult::MATCH;
+    return MatchText(record, row, filter, script, out, cancel);
+}
+
+FilterChange CompareFilters(const RowFilter& before, const RowFilter& after, std::vector<COutPoint>* hidden, std::vector<COutPoint>* shown)
+{
+    // Another search, or another reach of it, may pass any row.
+    if (before.text != after.text || before.paid_by != after.paid_by || before.whole_messages != after.whole_messages) return FilterChange::OTHER;
+    bool hides{false};
+    // A switch turned on hides more; turned off, it may show what it hid. Repeated texts are hidden only with lists
+    // (their key).
+    const bool repeated_before{before.hide_repeated && before.moderation};
+    const bool repeated_after{after.hide_repeated && after.moderation};
+    for (const auto& rule : {std::make_pair(before.hide_binary, after.hide_binary), std::make_pair(before.ascii_only, after.ascii_only),
+                             std::make_pair(repeated_before, repeated_after)}) {
+        if (rule.first && !rule.second) return FilterChange::OTHER;
+        if (!rule.first && rule.second) hides = true;
+    }
+    const auto rate = [](int64_t rate) { return std::max<int64_t>(0, std::min(rate, MAX_MIN_FEE_RATE)); };
+    if (rate(after.min_fee_rate) < rate(before.min_fee_rate)) return FilterChange::OTHER;
+    if (rate(after.min_fee_rate) > rate(before.min_fee_rate)) hides = true;
+    // The lists: an entry that went may show rows, one that came hides rows. Hidden messages alone, told by their ids,
+    // may go or come (not both): the list can take them out or put them back where they are.
+    bool hides_messages{false};
+    std::vector<COutPoint> shown_messages;
+    if (before.moderation != after.moderation) {
+        static const ModerationSet NONE;
+        const ModerationSet& was{before.moderation ? *before.moderation : NONE};
+        const ModerationSet& now{after.moderation ? *after.moderation : NONE};
+        // Another key gives the hidden texts other hashes; a table of texts met that starts again (the switch turned on
+        // again, another key) may show other copies.
+        if (!was.texts.empty() && was.key != now.key) return FilterChange::OTHER;
+        if (repeated_before && repeated_after && was.repeated_epoch != now.repeated_epoch) return FilterChange::OTHER;
+        // A list of the same version is the same: its entries are not looked at.
+        const auto differ = [](uint64_t a, uint64_t b) { return a == 0 || a != b; };
+        if (differ(was.hidden_version, now.hidden_version)) {
+            for (const COutPoint& outpoint : was.hidden) {
+                if (!now.hidden.count(outpoint)) shown_messages.push_back(outpoint);
+            }
+            // Every entry of `was` that stayed is in `now`: `now` has more entries exactly when one came.
+            hides_messages = now.hidden.size() + shown_messages.size() > was.hidden.size();
+        }
+        if (differ(was.muted_version, now.muted_version)) {
+            for (const CScript& script : was.muted) {
+                if (!now.muted.count(script)) return FilterChange::OTHER;
+            }
+            if (now.muted.size() > was.muted.size()) hides = true;
+        }
+        if (differ(was.texts_version, now.texts_version)) {
+            for (const uint64_t hash : was.texts) {
+                if (!now.texts.count(hash)) return FilterChange::OTHER;
+            }
+            if (now.texts.size() > was.texts.size()) hides = true;
+        }
+        if (hides_messages && !hides && shown_messages.empty() && hidden) {
+            for (const COutPoint& outpoint : now.hidden) {
+                if (!was.hidden.count(outpoint)) hidden->push_back(outpoint);
+            }
+        }
+    }
+    if (!shown_messages.empty()) {
+        // A message shown again with any other change (another hidden, a rule): which rows pass is not told by ids.
+        if (hides || hides_messages) return FilterChange::OTHER;
+        if (shown) *shown = std::move(shown_messages);
+        return FilterChange::SHOWS_MESSAGES;
+    }
+    if (hides) return FilterChange::HIDES;
+    return hides_messages ? FilterChange::HIDES_MESSAGES : FilterChange::SAME;
+}
+
 ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, const RowFilter& filter,
-                const std::atomic<bool>* cancel)
+                const std::atomic<bool>* cancel, MetTexts* met)
 {
     ScanResult out;
     out.next = request.from;
@@ -151,7 +261,6 @@ ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, 
     }
     const Clock::time_point deadline = Clock::now() + request.slice;
     const size_t max_found = std::max<size_t>(request.max_found, 1);
-    const bool text = filter.text && !filter.text->Empty();
     std::vector<unsigned char> script;
     bool stop = false;
     while (!stop) {
@@ -164,22 +273,18 @@ ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, 
         rows.older = request.older;
         rows.heights = request.heights;
         rows.max_rows = READ_ROWS;
-        // Only a text search looks at the scripts.
-        rows.max_script = text ? opreturn::SCRIPT_HEAD_SIZE : 0;
+        // Only the rules that read a message's text look at the scripts.
+        rows.max_script = ReadsText(filter) ? opreturn::SCRIPT_HEAD_SIZE : 0;
         rows.visibility = out.visibility;
         const opreturn::RowBatch batch = record.readRows(rows);
         for (const opreturn::RowView& row : batch.rows) {
-            bool match = PassesRules(row, filter);
-            if (match && text) {
-                const MatchResult result = MatchText(record, row, filter, script, out, cancel);
-                if (result == MatchResult::CANCELLED) {
-                    out.cancelled = true;
-                    stop = true;
-                    break;
-                }
-                match = result == MatchResult::MATCH;
+            const MatchResult result = DecideRow(record, row, filter, cancel, met, script, out);
+            if (result == MatchResult::CANCELLED) {
+                out.cancelled = true;
+                stop = true;
+                break;
             }
-            if (match) out.found.push_back(row.key);
+            if (result == MatchResult::MATCH) out.found.push_back(row.key);
             out.next = row.key;
             out.next_time = row.tx.block_time;
             ++out.rows;

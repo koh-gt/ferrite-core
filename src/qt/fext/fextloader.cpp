@@ -32,7 +32,7 @@ const char* const RESULT_TYPE{"FextJobResultPtr"};
 
 //! How urgent a kind of job is: the cells on the screen first, then the window brought up to the index (new
 //! messages, the hand-over of the unconfirmed ones) and the jumps the user asked for, then the reads that grow the
-//! list at its ends, slice by slice. Lower is more urgent.
+//! list at its ends or decide its rows again, slice by slice. Lower is more urgent.
 int Urgency(FextJob::Kind kind)
 {
     switch (kind) {
@@ -43,6 +43,7 @@ int Urgency(FextJob::Kind kind)
         return 1;
     case FextJob::Kind::OLDER:
     case FextJob::Kind::NEWER:
+    case FextJob::Kind::CHECK:
         return 2;
     }
     return 3;
@@ -72,8 +73,22 @@ void SetTransaction(FextRowData& data, const opreturn::TxBrief& tx)
     data.paid_by_kind = tx.paid_by_kind;
     if (tx.paid_by_kind == opreturn::PaidByKind::SCRIPT) {
         CTxDestination destination;
-        if (ExtractDestination(tx.paid_by, destination)) data.paid_by_address = fext::AddressText(destination);
+        if (ExtractDestination(tx.paid_by, destination)) {
+            data.paid_by_address = fext::AddressText(destination);
+            // A script with an address is short: what the list keeps to mute the payer.
+            if (!data.paid_by_address.isEmpty() && tx.paid_by.size() <= fext::MAX_MUTED_SCRIPT_BYTES) data.payer_script = tx.paid_by;
+        }
     }
+}
+
+//! The hash the message's text is hidden by, under the key of the filter's lists (none without lists).
+void SetTextHash(FextRowData& data, Span<const unsigned char> head, uint16_t flags, const fext::RowFilter& filter)
+{
+    if (!filter.moderation) return;
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturnPrefix(head, flags, opreturn::PARSE_DATA)};
+    const Optional<uint64_t> hash{fext::TextHash(filter.moderation->key, parsed.data)};
+    data.has_text_hash = bool(hash);
+    if (hash) data.text_hash = *hash;
 }
 
 /**
@@ -115,7 +130,7 @@ std::atomic<uint64_t> g_rows_made{0};
  * so a loader that was stopped must not call it any more (the program may be ending): every read is followed by a
  * test of the stop flag before its row is made.
  */
-FextRowData RowData(const opreturn::RowView& row)
+FextRowData RowData(const opreturn::RowView& row, const fext::RowFilter& filter)
 {
     ++g_rows_made;
     FextRowData data;
@@ -127,6 +142,7 @@ FextRowData RowData(const opreturn::RowView& row)
     data.value = row.value;
     SetTransaction(data, row.tx);
     SetMessage(data, row.script_prefix, row.script_size, row.flags);
+    SetTextHash(data, row.script_prefix, row.flags, filter);
     return data;
 }
 
@@ -137,7 +153,7 @@ FextRowData UnreadRow(FextRowData::Read read)
     return data;
 }
 
-//! The facts of an unconfirmed output as a row of the index has them, without its script, for the filter.
+//! The facts of an unconfirmed output as a row of the index has them, with the head of its script, for the filter.
 opreturn::RowView FilterView(const opreturn::MempoolEntry& entry, const opreturn::MempoolOutput& output)
 {
     opreturn::RowView view;
@@ -147,27 +163,25 @@ opreturn::RowView FilterView(const opreturn::MempoolEntry& entry, const opreturn
     view.value = output.value;
     view.script_size = output.script_size;
     view.data_size = output.data_size;
+    view.script_prefix = output.script_prefix;
     view.tx = entry.tx;
     return view;
 }
 
 /**
- * Whether an unconfirmed output's text holds the filter's search text. The list keeps the head of each script
- * (at most SCRIPT_HEAD_SIZE bytes), and that is what is searched: a longer message is searched in part. No search:
- * true. Cancelled counts as no match; the job is then stopping.
+ * The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order. The list
+ * keeps the head of each script (at most SCRIPT_HEAD_SIZE bytes), and that is what the rules that read a message's
+ * text read: a longer message is searched in part. A search that is cancelled counts as no match; the job is then
+ * stopping. `met`: the texts met, for repeated texts.
  */
-bool UnconfirmedTextMatches(const opreturn::MempoolOutput& output, const fext::RowFilter& filter, const std::atomic<bool>& cancel)
-{
-    if (!filter.text || filter.text->Empty()) return true;
-    return fext::FindFolded(fext::SearchText(output.script_prefix, output.flags), *filter.text, &cancel) == fext::MatchResult::MATCH;
-}
-
-//! The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order.
-std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel)
+std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel,
+                                         fext::MetTexts* met)
 {
     std::vector<FextRowData> rows;
     for (const opreturn::MempoolOutput& output : entry.outputs) {
-        if (!fext::PassesRules(FilterView(entry, output), filter) || !UnconfirmedTextMatches(output, filter, cancel)) continue;
+        const opreturn::RowView view{FilterView(entry, output)};
+        if (!fext::PassesRules(view, filter) || !fext::PassesHeadRules(view, filter, met)) continue;
+        if (fext::MatchesText(output.script_prefix, output.flags, filter, &cancel) != fext::MatchResult::MATCH) continue;
         FextRowData data;
         ++g_rows_made;
         data.height = -1;
@@ -179,6 +193,7 @@ std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, co
         data.confirming = entry.confirming;
         SetTransaction(data, entry.tx);
         SetMessage(data, output.script_prefix, output.script_size, output.flags);
+        SetTextHash(data, output.script_prefix, output.flags, filter);
         rows.push_back(std::move(data));
     }
     return rows;
@@ -275,6 +290,12 @@ struct FextLoader::Shared {
     uint64_t decisions_epoch{0};
     //! The model's epoch whose filter `decisions` were made with.
     uint64_t decisions_job_epoch{0};
+    //! The texts met, for "Hide repeated texts", in the order this thread decides rows (fext::MetTexts), and the
+    //! ModerationSet::repeated_epoch they were met under.
+    fext::MetTexts met;
+    uint64_t met_epoch{0};
+    //! The lists whose hidden messages `met` knows (MetTexts::SetHidden).
+    std::shared_ptr<const fext::ModerationSet> met_lists;
 };
 
 namespace {
@@ -285,6 +306,28 @@ std::atomic<size_t> g_running_threads{0};
 bool Cancelled(const FextLoader::Shared& shared)
 {
     return shared.abandon.load(std::memory_order_relaxed);
+}
+
+/**
+ * The texts met, for a filter that hides repeated texts; null for one that does not, and then the table gives its
+ * memory back. A new ModerationSet::repeated_epoch (the switch turned on again, a new key) forgets the texts met.
+ */
+fext::MetTexts* MetFor(FextLoader::Shared& shared, const fext::RowFilter& filter)
+{
+    if (!filter.hide_repeated || !filter.moderation) {
+        if (shared.met.Count() > 0) shared.met.Clear();
+        return nullptr;
+    }
+    if (shared.met_epoch != filter.moderation->repeated_epoch) {
+        shared.met.Clear();
+        shared.met_epoch = filter.moderation->repeated_epoch;
+    }
+    // The messages hidden by hand, once per change of the lists (here, not on the GUI thread).
+    if (shared.met_lists != filter.moderation) {
+        shared.met_lists = filter.moderation;
+        shared.met.SetHidden(filter.moderation->hidden, filter.moderation->key);
+    }
+    return &shared.met;
 }
 
 //! The queued job to run next: the most urgent kind first, the oldest first within a kind.
@@ -331,7 +374,7 @@ FextJobResult ReadRows(FextLoader::Shared& shared, interfaces::OpReturnRecord& r
         if (Cancelled(shared)) break;
         switch (read) {
         case ReadResult::FOUND:
-            result.rows.emplace_back(key, RowData(row));
+            result.rows.emplace_back(key, RowData(row, job.filter));
             break;
         case ReadResult::NOT_FOUND:
             result.rows.emplace_back(key, UnreadRow(FextRowData::Read::NOT_FOUND));
@@ -469,7 +512,7 @@ KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     while (true) {
         if (max_found > 0) request.max_found = max_found - out.keys.size();
         if (sliced) request.slice = std::max(std::chrono::milliseconds{1}, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
-        const fext::ScanResult scan{fext::Scan(record, request, filter, &shared.abandon)};
+        const fext::ScanResult scan{fext::Scan(record, request, filter, &shared.abandon, MetFor(shared, filter))};
         if (scan.stale) {
             out.stale = true;
             return out;
@@ -512,7 +555,8 @@ KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
 
 //! The cells of `keys`, read with `visibility`; a key whose row is not found or not read is left out.
 std::vector<std::pair<RowKey, FextRowData>> ReadCells(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
-                                                      const opreturn::VisibilityRef& visibility, const std::vector<RowKey>& keys)
+                                                      const opreturn::VisibilityRef& visibility, const std::vector<RowKey>& keys,
+                                                      const fext::RowFilter& filter)
 {
     std::vector<std::pair<RowKey, FextRowData>> rows;
     for (const RowKey& key : keys) {
@@ -520,7 +564,7 @@ std::vector<std::pair<RowKey, FextRowData>> ReadCells(FextLoader::Shared& shared
         opreturn::RowView row;
         const ReadResult read{record.readRow(key, row, visibility)};
         if (Cancelled(shared)) break;
-        if (read == ReadResult::FOUND) rows.emplace_back(key, RowData(row));
+        if (read == ReadResult::FOUND) rows.emplace_back(key, RowData(row, filter));
     }
     return rows;
 }
@@ -631,7 +675,7 @@ std::vector<FextRowData> DecideUnconfirmed(FextLoader::Shared& shared, interface
             // A failed look-up is made again by the next job (no snapshot has generation 0).
             decision.generation = found == ReadResult::FAILED ? 0 : visibility->generation;
             decision.sequence = entry->sequence;
-            decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter, shared.abandon);
+            decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter, shared.abandon, MetFor(shared, filter));
         }
         if (decision.show) shown.insert(shown.end(), decision.rows.begin(), decision.rows.end());
         decisions.emplace(txid, std::move(decision));
@@ -679,7 +723,7 @@ void ReadNewWindow(FextLoader::Shared& shared, interfaces::OpReturnRecord& recor
     result.reached_newest = true;
     if (stale || result.failed) return;
     const size_t first{result.keys.size() > fext::NEWEST_ROWS_READ ? result.keys.size() - fext::NEWEST_ROWS_READ : 0};
-    result.rows = ReadCells(shared, record, visibility, {result.keys.begin() + first, result.keys.end()});
+    result.rows = ReadCells(shared, record, visibility, {result.keys.begin() + first, result.keys.end()}, job.filter);
     // The heights the slice read: from where it stopped (all of them when it reached the oldest end) to the tip.
     result.block_hashes = NewestBlockHashes(shared, record, visibility, {{result.end ? 0 : std::max(0, result.next.height), visibility->live_tip}});
 }
@@ -770,7 +814,7 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     result.keys = std::move(found);
     // 4.
     const size_t first{newest.size() > fext::NEWEST_ROWS_READ ? newest.size() - fext::NEWEST_ROWS_READ : 0};
-    result.rows = ReadCells(shared, record, visibility, {newest.begin() + first, newest.end()});
+    result.rows = ReadCells(shared, record, visibility, {newest.begin() + first, newest.end()}, job.filter);
     result.block_hashes = NewestBlockHashes(shared, record, visibility, read);
 }
 
@@ -847,6 +891,44 @@ FextJobResult ReadNewer(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
 }
 
 /**
+ * A CHECK job: the rows of the job's keys decided again under its filter, as a scan decides them (fext::DecideRow),
+ * in the order given, for one slice of fext::SCAN_SLICE (it decides one row at least); the result holds the keys of
+ * those the filter hides now. A row that the snapshot no longer shows, or that cannot be read, is not decided here: it
+ * stays, and the refresh after the removal, or a later read, takes care of it. Costs a read of each row decided (and
+ * of the rest of a long script for the text rules), at most CHECK_KEYS.
+ */
+FextJobResult ReadCheck(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const FextJob& job)
+{
+    FextJobResult result;
+    result.visibility = record.getVisibility();
+    // Where the text rules read the rest of a long script, and their counts (not used here).
+    fext::ScanResult reads;
+    reads.visibility = result.visibility;
+    std::vector<unsigned char> script;
+    fext::MetTexts* const met{MetFor(shared, job.filter)};
+    const auto deadline{std::chrono::steady_clock::now() + fext::SCAN_SLICE};
+    for (const RowKey& key : job.keys) {
+        if (Cancelled(shared)) {
+            result.failed = true;
+            break;
+        }
+        opreturn::RowView row;
+        if (record.readRow(key, row, result.visibility) == ReadResult::FOUND) {
+            const fext::MatchResult match{fext::DecideRow(record, row, job.filter, &shared.abandon, met, script, reads)};
+            if (match == fext::MatchResult::CANCELLED) {
+                result.failed = true;
+                break;
+            }
+            if (match != fext::MatchResult::MATCH) result.keys.push_back(key);
+        }
+        ++result.checked;
+        if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    result.gave_up = Stale(record, result.visibility);
+    return result;
+}
+
+/**
  * The first row of a transaction that the filter shows, read with `visibility`: the rows of its block are read in
  * chain order up to the transaction's last row. FOUND with the row's key; NOT_FOUND when the snapshot shows none of
  * its rows (`hidden` tells whether it holds some that the filter hides); FAILED when a read failed. Costs the rows of
@@ -865,7 +947,7 @@ ReadResult FirstShownRow(FextLoader::Shared& shared, interfaces::OpReturnRecord&
         for (const opreturn::RowView& row : batch.rows) {
             if (row.txpos < tx.txpos) continue;
             if (row.txpos > tx.txpos) return ReadResult::NOT_FOUND;
-            if (fext::PassesRules(row, filter)) {
+            if (fext::PassesRules(row, filter) && fext::PassesHeadRules(row, filter, nullptr)) {
                 out = row.key;
                 return ReadResult::FOUND;
             }
@@ -889,7 +971,8 @@ FextJobResult::Found FindUnconfirmed(FextLoader::Shared& shared, const opreturn:
     if (!mempool) return FextJobResult::Found::NONE;
     for (const std::shared_ptr<const opreturn::MempoolEntry>& entry : mempool->entries) {
         if (entry->tx.txid != txid) continue;
-        return UnconfirmedRows(*entry, filter, shared.abandon).empty() ? FextJobResult::Found::HIDDEN : FextJobResult::Found::UNCONFIRMED;
+        // Without the texts met: a find does not decide which copy of a text the list shows first.
+        return UnconfirmedRows(*entry, filter, shared.abandon, nullptr).empty() ? FextJobResult::Found::HIDDEN : FextJobResult::Found::UNCONFIRMED;
     }
     return FextJobResult::Found::NONE;
 }
@@ -975,6 +1058,9 @@ FextJobResultPtr Execute(FextLoader::Shared& shared, interfaces::OpReturnRecord&
             case FextJob::Kind::FIND:
                 result = ReadFind(shared, record, job);
                 break;
+            case FextJob::Kind::CHECK:
+                result = ReadCheck(shared, record, job);
+                break;
             }
             if (!result.gave_up || Cancelled(shared)) break;
         }
@@ -986,6 +1072,7 @@ FextJobResultPtr Execute(FextLoader::Shared& shared, interfaces::OpReturnRecord&
     result.kind = job.kind;
     result.ticket = job.ticket;
     result.epoch = job.epoch;
+    result.repeats_untracked = shared.met.Untracked();
     result.update_count = job.update_count;
     result.from_newest = job.from_newest;
     result.read_newest = job.read_newest;

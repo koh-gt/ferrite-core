@@ -459,6 +459,7 @@ void FextMessageModel::afterRefresh()
         want(key);
     }
     m_keys_after_refresh.clear();
+    requestCheck();
 }
 
 bool FextMessageModel::olderThanApplied(const FextJobResult& result) const
@@ -474,6 +475,11 @@ void FextMessageModel::applyResult(const FextJobResultPtr& result)
 {
     if (m_in_flight > 0) --m_in_flight;
     if (!m_loader || !result) return;
+    // The state of the loader's table of texts met, as of this job (any kind, any epoch: it is the loader's own).
+    if (result->repeats_untracked != m_repeats_untracked) {
+        m_repeats_untracked = result->repeats_untracked;
+        Q_EMIT progressChanged();
+    }
     if (result->kind == FextJob::Kind::ROWS) {
         if (result->epoch != m_epoch || result->skipped) return;
         if (result->gave_up) {
@@ -505,6 +511,10 @@ void FextMessageModel::applyResult(const FextJobResultPtr& result)
     }
     if (result->kind == FextJob::Kind::FIND) {
         applyFind(*result);
+        return;
+    }
+    if (result->kind == FextJob::Kind::CHECK) {
+        applyCheck(*result);
         return;
     }
 
@@ -551,6 +561,11 @@ void FextMessageModel::applyResult(const FextJobResultPtr& result)
                 applyNewer(*result);
             }
         }
+    } else if (refresh) {
+        // A refresh for a filter that came to hide more, the window kept (narrowFilter): the heights it was to read
+        // again wait for the next refresh, which narrowFilter asked for. (When the window was read anew, there are
+        // none: clearWindow forgot them.)
+        addRemoved(removed);
     }
     if (m_refresh_wanted) requestRefresh();
     growIfNeeded();
@@ -868,6 +883,17 @@ FextMessageModel::RowKind FextMessageModel::kindAt(int row) const
     return RowKind::MESSAGE;
 }
 
+const FextRowData* FextMessageModel::rowDataAt(int row) const
+{
+    if (row < 0 || row >= rowCount()) return nullptr;
+    if (size_t(row) >= m_window.size()) return &m_unconfirmed[size_t(row) - m_window.size()];
+    const RowKey& entry{m_window[size_t(row)]};
+    if (!isMessage(entry)) return nullptr;
+    const auto it = m_cache.find(entry);
+    if (it == m_cache.end() || it->second.data.read != FextRowData::Read::LOADED) return nullptr;
+    return &it->second.data;
+}
+
 FextMessageModel::Anchor FextMessageModel::anchorAt(int row) const
 {
     Anchor anchor;
@@ -889,10 +915,73 @@ int FextMessageModel::rowOf(const Anchor& anchor) const
     return std::min(rows - 1, int(lowerIndex(anchor.key)));
 }
 
+int FextMessageModel::placeRow(const Anchor& anchor) const
+{
+    const int rows{rowCount()};
+    if (rows == 0 || !m_initialized) return -1;
+    // The unconfirmed rows follow the newest confirmed one: they are there once the window reaches the newest end.
+    if (anchor.unconfirmed) return m_newer_end ? std::min(rows - 1, int(m_window.size() + anchor.unconfirmed_index)) : -1;
+    // Above what the window has read, or after it while rows after it may still come (a window read anew around the
+    // anchor reads the rows after it first): not yet.
+    if (!m_older_end && anchor.key < m_older_pos) return -1;
+    const size_t at{lowerIndex(anchor.key)};
+    if (!m_newer_end && (m_newer_pos < anchor.key || at == m_window.size())) return -1;
+    return std::min(rows - 1, int(at));
+}
+
+FextItemKey FextMessageModel::itemKeyAt(int row) const
+{
+    FextItemKey item;
+    if (row < 0 || row >= rowCount()) return item;
+    if (size_t(row) < m_window.size()) {
+        const RowKey& entry{m_window[size_t(row)]};
+        item.kind = isGap(entry) ? RowKind::GAP : isFailed(entry) ? RowKind::FAILED : RowKind::MESSAGE;
+        item.key = entry;
+        return item;
+    }
+    const FextRowData& unconfirmed{m_unconfirmed[size_t(row) - m_window.size()]};
+    item.kind = RowKind::UNCONFIRMED;
+    item.txid = unconfirmed.txid;
+    item.vout = unconfirmed.vout;
+    return item;
+}
+
+int FextMessageModel::rowOfItem(const FextItemKey& item) const
+{
+    if (item.kind == RowKind::UNCONFIRMED) {
+        for (size_t i = 0; i < m_unconfirmed.size(); ++i) {
+            if (m_unconfirmed[i].txid == item.txid && m_unconfirmed[i].vout == item.vout) return int(m_window.size() + i);
+        }
+        return -1;
+    }
+    const size_t at{lowerIndex(item.key)};
+    return at < m_window.size() && m_window[at] == item.key ? int(at) : -1;
+}
+
+std::pair<int, int> FextMessageModel::rowsBetween(const FextItemKey& first, const FextItemKey& last) const
+{
+    const std::pair<int, int> none{0, -1};
+    int top{0};
+    if (first.kind == RowKind::UNCONFIRMED) {
+        top = rowOfItem(first);
+        if (top < 0) return none;
+    } else {
+        top = int(lowerIndex(first.key));
+    }
+    int bottom{0};
+    if (last.kind == RowKind::UNCONFIRMED) {
+        bottom = rowOfItem(last);
+        if (bottom < 0) bottom = int(m_window.size()) - 1;
+    } else {
+        bottom = int(std::upper_bound(m_window.begin(), m_window.end(), last.key) - m_window.begin()) - 1;
+    }
+    return {top, bottom};
+}
+
 bool FextMessageModel::settled() const
 {
     return m_in_flight == 0 && !m_window_job_out && m_wanted.empty() && !m_want_timer.isActive() && !m_retry_timer.isActive() &&
-           m_keys_after_refresh.empty() && !m_growth_after_refresh;
+           m_keys_after_refresh.empty() && !m_growth_after_refresh && !m_checking && m_check_ticket == 0;
 }
 
 void FextMessageModel::setWindowCapForTest(size_t cap, size_t drop)
@@ -1002,6 +1091,10 @@ void FextMessageModel::insertEntries(const std::vector<RowKey>& entries)
 
 void FextMessageModel::clearWindow()
 {
+    // Not read first: while the entries go, a view that asks where a place is (placeRow) is told that the window has
+    // read nothing yet, so that its place waits for the window read anew. (With unconfirmed rows after the entries the
+    // list is not empty meanwhile, and an anchor's place would be taken for the first unconfirmed row.)
+    m_initialized = false;
     // The cache first: then removing the window's entries looks up none of their cells.
     m_cache.clear();
     m_cache_use.clear();
@@ -1015,7 +1108,6 @@ void FextMessageModel::clearWindow()
     m_removed.clear();
     m_growth_waits = false;
     m_growth_after_refresh = false;
-    m_initialized = false;
     m_older_pos = m_newer_pos = RowKey{};
     m_older_end = false;
     m_newer_end = true;
@@ -1025,10 +1117,35 @@ void FextMessageModel::clearWindow()
     m_older_time = 0;
     m_searched_in_part = 0;
     m_unreadable = 0;
+    // A refresh out reads for the old window: what it was to read is not needed any more.
+    m_removed_out.clear();
+    m_checking = false;
+    m_check_ticket = 0;
+    m_check_keys.clear();
     // Cell reads asked before are ignored from now on, and those still queued are not made; the job that runs for
     // the old epoch stops at its next read.
+    beginEpoch();
+}
+
+void FextMessageModel::beginEpoch()
+{
     ++m_epoch;
     if (m_loader) m_loader->setEpoch(m_epoch);
+}
+
+void FextMessageModel::beginFilterEpoch()
+{
+    // The jobs of the old filter are dropped (a refresh's heights come back, and the caller asks for a refresh), and
+    // the cells asked are asked again, but those that wait for the retry timer or for a refresh, which stay asked.
+    beginEpoch();
+    std::vector<RowKey> again;
+    for (const RowKey& key : m_asked_keys) {
+        if (!m_retry_keys.count(key) && !m_keys_after_refresh.count(key)) again.push_back(key);
+    }
+    for (const RowKey& key : again) {
+        m_asked_keys.erase(key);
+        want(key);
+    }
 }
 
 void FextMessageModel::resetWindow()
@@ -1041,14 +1158,314 @@ void FextMessageModel::resetWindow()
 
 void FextMessageModel::setFilter(const fext::RowFilter& filter)
 {
+    // Another filter may hide the messages taken out by their ids for other reasons too: showAgain no longer knows.
+    m_taken_out.clear();
     m_filter = filter;
     if (m_loader) resetWindow();
 }
 
 void FextMessageModel::setFilter(const fext::RowFilter& filter, const RowKey& anchor)
 {
+    m_taken_out.clear();
     m_filter = filter;
     jumpTo(anchor);
+}
+
+bool FextMessageModel::narrowFilter(const fext::RowFilter& filter)
+{
+    std::vector<COutPoint> hidden;
+    const fext::FilterChange change{fext::CompareFilters(m_filter, filter, &hidden)};
+    if (change == fext::FilterChange::OTHER || change == fext::FilterChange::SHOWS_MESSAGES) return false;
+    m_filter = filter;
+    if (!m_loader || change == fext::FilterChange::SAME) return true;
+    beginFilterEpoch();
+    bool check{change == fext::FilterChange::HIDES};
+    // A rule that hides more may hide the messages taken out by their ids too: showAgain no longer knows.
+    if (check) m_taken_out.clear();
+    if (!check) {
+        // Messages hidden by their transaction and output: their rows are among the cells the model holds (the rows
+        // the user chose were read) or the unconfirmed rows. One found in neither has the loader decide the window.
+        std::set<COutPoint> ids(hidden.begin(), hidden.end());
+        std::vector<RowKey> keys;
+        std::vector<std::pair<COutPoint, TakenOut>> taken_out;
+        for (const auto& cached : m_cache) {
+            const COutPoint id(cached.second.data.txid, cached.second.data.vout);
+            if (!ids.erase(id)) continue;
+            keys.push_back(cached.first);
+            taken_out.push_back({id, {false, cached.first}});
+        }
+        std::vector<FextRowData> shown;
+        for (const FextRowData& row : m_unconfirmed) {
+            const COutPoint id(row.txid, row.vout);
+            if (!ids.erase(id)) {
+                shown.push_back(row);
+            } else {
+                taken_out.push_back({id, {true, {}}});
+            }
+        }
+        // Where they were, for showAgain: only while the window holds keys of the index's removal counter, and all
+        // under one counter and one tip (an earlier one forgets those taken out before).
+        const int32_t tip{m_newer_end ? m_newer_tip : -1};
+        if (!m_record || m_record->getRemovals() != m_handled_removals) {
+            m_taken_out.clear();
+        } else {
+            if (m_taken_out_removals != m_handled_removals || m_taken_out_tip != tip) m_taken_out.clear();
+            m_taken_out_removals = m_handled_removals;
+            m_taken_out_tip = tip;
+            m_taken_out.insert(taken_out.begin(), taken_out.end());
+        }
+        removeHidden(keys);
+        if (shown.size() < m_unconfirmed.size()) {
+            m_hiding_rows = true;
+            setUnconfirmed(std::move(shown));
+            m_hiding_rows = false;
+        }
+        check = !ids.empty();
+    }
+    if (check) {
+        m_checking = !m_window.empty();
+        m_check_screen = true;
+        m_check_below = opreturn::ROW_KEY_AFTER_ALL;
+        m_check_floor = m_window.empty() ? RowKey{} : m_window.front();
+        m_check_ticket = 0;
+        m_check_keys.clear();
+        requestCheck();
+    }
+    // The unconfirmed rows and the newest end under the new filter.
+    requestRefresh();
+    Q_EMIT progressChanged();
+    return true;
+}
+
+bool FextMessageModel::showAgain(const fext::RowFilter& filter)
+{
+    std::vector<COutPoint> shown;
+    if (fext::CompareFilters(m_filter, filter, nullptr, &shown) != fext::FilterChange::SHOWS_MESSAGES) return false;
+    if (!m_loader) {
+        m_filter = filter;
+        return true;
+    }
+    if (filter.hide_repeated && filter.moderation) return false;
+    if (!m_record || m_record->getRemovals() != m_taken_out_removals || m_handled_removals != m_taken_out_removals) return false;
+    std::vector<RowKey> keys;
+    for (const COutPoint& id : shown) {
+        const auto taken = m_taken_out.find(id);
+        if (taken == m_taken_out.end()) return false;
+        if (taken->second.unconfirmed) {
+            if (!m_newer_end || m_newer_tip != m_taken_out_tip) return false;
+        } else if (m_initialized && inside(taken->second.key)) {
+            keys.push_back(taken->second.key);
+        }
+    }
+    for (const COutPoint& id : shown) m_taken_out.erase(id);
+    m_filter = filter;
+    beginFilterEpoch();
+    std::sort(keys.begin(), keys.end());
+    insertInPlace(keys);
+    // The unconfirmed rows and the newest end under the new filter.
+    requestRefresh();
+    Q_EMIT progressChanged();
+    return true;
+}
+
+void FextMessageModel::removeHidden(const std::vector<RowKey>& keys)
+{
+    // The rows of the keys: messages the window holds, a binary search for each.
+    std::vector<int> rows;
+    for (const RowKey& key : keys) {
+        const size_t at{lowerIndex(key)};
+        if (at < m_window.size() && m_window[at] == key && isMessage(key)) rows.push_back(int(at));
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    if (rows.empty()) return;
+    m_hiding_rows = true;
+    if (rows.back() - rows.front() + 1 == int(rows.size())) {
+        // Neighbours (a Delete of one row or of a run of rows): one removal.
+        removeEntries(size_t(rows.front()), size_t(rows.back()) + 1);
+    } else {
+        // Rows in many places (a rule hides every other row): one removal per run would cost a pass over the window,
+        // in the model and in Qt's views, for each run.
+        removeInOnePass(rows);
+    }
+    m_hiding_rows = false;
+}
+
+void FextMessageModel::removeInOnePass(const std::vector<int>& rows)
+{
+    m_rows_change.removed = rows;
+    Q_EMIT layoutAboutToBeChanged(QList<QPersistentModelIndex>(), QAbstractItemModel::VerticalSortHint);
+    // Each row moves up by the rows that go before it; the persistent indexes of those that go become invalid.
+    const auto gone_before = [&](int row) { return int(std::lower_bound(rows.begin(), rows.end(), row) - rows.begin()); };
+    const QModelIndexList from{persistentIndexList()};
+    QModelIndexList to;
+    to.reserve(from.size());
+    for (const QModelIndex& moved : from) {
+        const int before{gone_before(moved.row())};
+        const bool goes{size_t(before) < rows.size() && rows[size_t(before)] == moved.row()};
+        to.append(goes ? QModelIndex() : index(moved.row() - before, moved.column()));
+    }
+    for (const int row : rows) {
+        const RowKey& entry{m_window[size_t(row)]};
+        if (isGap(entry)) {
+            m_gap_rows.erase(entry.height);
+        } else if (isFailed(entry)) {
+            m_failed_heights.erase(entry.height);
+        } else {
+            uncache(entry);
+            --m_message_entries;
+        }
+    }
+    // The window in one pass from the first row that goes: each entry that stays moves up over those that go.
+    size_t write{size_t(rows.front())};
+    size_t next{0};
+    for (size_t read = write; read < m_window.size(); ++read) {
+        if (next < rows.size() && size_t(rows[next]) == read) {
+            ++next;
+            continue;
+        }
+        m_window[write++] = m_window[read];
+    }
+    m_window.erase(m_window.begin() + write, m_window.end());
+    changePersistentIndexList(from, to);
+    // The rows of the screen the model last heard of move as the rows do (one that went: to the row after it).
+    for (int* const row : {&m_view_first, &m_view_last}) {
+        if (*row >= 0) *row -= gone_before(*row);
+    }
+    Q_EMIT layoutChanged(QList<QPersistentModelIndex>(), QAbstractItemModel::VerticalSortHint);
+    m_rows_change = RowsChange{};
+}
+
+int FextMessageModel::rowAfterHidden(int row) const
+{
+    const std::vector<int>& gone{m_rows_change.removed};
+    const auto at = std::lower_bound(gone.begin(), gone.end(), row);
+    if (at == gone.end() || *at != row) return row;
+    // The run of rows that go around it.
+    auto last = at;
+    while (last + 1 != gone.end() && *(last + 1) == *last + 1) ++last;
+    auto first = at;
+    while (first != gone.begin() && *(first - 1) == *first - 1) --first;
+    if (*last + 1 < rowCount()) return *last + 1;
+    return *first - 1;
+}
+
+void FextMessageModel::insertInPlace(const std::vector<RowKey>& entries)
+{
+    // Where each goes: before the entry of the window at its lower bound (`points`, ascending).
+    std::vector<size_t> points;
+    std::vector<RowKey> added;
+    for (const RowKey& entry : entries) {
+        const size_t point{lowerIndex(entry)};
+        if ((point < m_window.size() && m_window[point] == entry) || (!added.empty() && added.back() == entry)) continue;
+        points.push_back(point);
+        added.push_back(entry);
+    }
+    if (added.empty()) return;
+    if (points.front() == points.back()) {
+        // Between the same two entries: one insertion.
+        insertEntries(added);
+        return;
+    }
+    m_rows_change.inserted.clear();
+    for (size_t i = 0; i < added.size(); ++i) m_rows_change.inserted.push_back(int(points[i] + i));
+    Q_EMIT layoutAboutToBeChanged(QList<QPersistentModelIndex>(), QAbstractItemModel::VerticalSortHint);
+    // Each row moves down by the entries that go in before it. Its index is made with createIndex, not index(): the
+    // new numbers of the last rows are past the rows the model has until the window is made longer below, and index()
+    // would answer an invalid index for them, which would lose the current row and the selected rows there.
+    const auto added_before = [&](int row) { return int(std::upper_bound(points.begin(), points.end(), size_t(row)) - points.begin()); };
+    const QModelIndexList from{persistentIndexList()};
+    QModelIndexList to;
+    to.reserve(from.size());
+    for (const QModelIndex& moved : from) to.append(createIndex(moved.row() + added_before(moved.row()), moved.column()));
+    // The window made longer, then filled from its end: the entries that move down, each added one in its place.
+    size_t read{m_window.size()};
+    m_window.resize(m_window.size() + added.size());
+    size_t write{m_window.size()};
+    for (size_t i = added.size(); i > 0; --i) {
+        while (read > points[i - 1]) m_window[--write] = m_window[--read];
+        m_window[--write] = added[i - 1];
+    }
+    for (const RowKey& entry : added) {
+        if (isFailed(entry)) m_failed_heights.insert(entry.height);
+        if (isMessage(entry)) ++m_message_entries;
+    }
+    changePersistentIndexList(from, to);
+    // As shiftViewport does for an insertion: a screen that showed no row is told again by the page.
+    if (m_view_first < 0) m_viewport_known = false;
+    for (int* const row : {&m_view_first, &m_view_last}) {
+        if (*row >= 0) *row += added_before(*row);
+    }
+    Q_EMIT layoutChanged(QList<QPersistentModelIndex>(), QAbstractItemModel::VerticalSortHint);
+    m_rows_change = RowsChange{};
+}
+
+void FextMessageModel::requestCheck()
+{
+    if (!m_loader || !m_checking || m_check_ticket != 0) return;
+    // Rows were removed that the window has not dropped yet, so a key may name another row: the check goes on once a
+    // refresh has brought the window up to the index (afterRefresh).
+    if (!m_record || m_handled_removals != m_record->getRemovals()) {
+        requestRefresh();
+        return;
+    }
+    FextJob job{makeJob(FextJob::Kind::CHECK)};
+    m_check_out_screen = m_check_screen;
+    if (m_check_screen) {
+        // The rows of the screen and of one screen on either side first, so that the screen changes at once.
+        m_check_screen = false;
+        if (m_view_first >= 0) {
+            const size_t from{size_t(std::max(0, m_view_first - m_rows_per_screen))};
+            const size_t to{std::min(m_window.size(), size_t(std::max(0, m_view_last)) + m_rows_per_screen + 1)};
+            for (size_t i = to; i > from && job.keys.size() < fext::CHECK_KEYS; --i) {
+                if (isMessage(m_window[i - 1])) job.keys.push_back(m_window[i - 1]);
+            }
+        }
+    }
+    if (job.keys.empty()) {
+        // Then the window from the newest end down, as the list reads it (the first copy of a repeated text met is
+        // usually the newest).
+        m_check_out_screen = false;
+        for (size_t i = lowerIndex(m_check_below); i > 0 && job.keys.size() < fext::CHECK_KEYS; --i) {
+            const RowKey& entry{m_window[i - 1]};
+            if (entry < m_check_floor) break;
+            if (isMessage(entry)) job.keys.push_back(entry);
+        }
+    }
+    if (job.keys.empty()) {
+        // Every row of the window has been decided again.
+        m_checking = false;
+        return;
+    }
+    m_check_ticket = job.ticket;
+    m_check_keys = job.keys;
+    submit(std::move(job));
+}
+
+void FextMessageModel::applyCheck(const FextJobResult& result)
+{
+    // A check for an earlier filter, or for a window read anew since, counts no more.
+    if (result.ticket != m_check_ticket) return;
+    m_check_ticket = 0;
+    std::vector<RowKey> keys;
+    keys.swap(m_check_keys);
+    if (result.epoch != m_epoch || result.skipped || result.gave_up || !stillCurrent(result) || newerThanWindow(result)) {
+        // Rows were removed under it, or while it was on its way: a key may have named another row. The same rows are
+        // decided again, after the retry timer, or once a refresh has brought the window up to the index.
+        if (m_check_out_screen) m_check_screen = true;
+        if (result.gave_up) {
+            scheduleRetry();
+        } else {
+            requestCheck();
+        }
+        return;
+    }
+    std::vector<RowKey> hidden{result.keys};
+    std::sort(hidden.begin(), hidden.end());
+    removeHidden(hidden);
+    if (!m_check_out_screen && result.checked > 0) m_check_below = keys[std::min(result.checked, keys.size()) - 1];
+    if (!hidden.empty()) Q_EMIT progressChanged();
+    requestCheck();
 }
 
 void FextMessageModel::jumpTo(const RowKey& anchor)
@@ -1675,4 +2092,5 @@ void FextMessageModel::retry()
     m_growth_waits = false;
     requestRefresh();
     growIfNeeded();
+    requestCheck();
 }

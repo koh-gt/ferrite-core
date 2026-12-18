@@ -10,6 +10,7 @@
 #include <interfaces/opreturn.h>
 #include <opreturn/coverage.h>
 #include <opreturn/format.h>
+#include <primitives/transaction.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
@@ -32,6 +33,8 @@
 #include <QIcon>
 #include <QStringList>
 #include <QTimer>
+
+struct FextItemKey;
 
 /**
  * The message list of the FEXT tab: the messages written into the chain as OP_RETURN outputs, oldest at the top
@@ -96,6 +99,9 @@
  *  - `m_wanted`: cells a paint missed, asked for together when the event ends; `m_asked_keys`: exactly the keys of
  *    the ROWS jobs that are out; `m_retry_keys`: keys of ROWS jobs that gave up, asked again by the timer or the
  *    next notification; `m_in_flight`: the jobs out, of every kind.
+ *  - `m_checking`: rows of the window are still to be decided again under a filter that hides more; `m_check_ticket`:
+ *    the one CHECK out (0: none). At most one is out; the next is asked when it returns, and only while the window has
+ *    caught up with the index's removal counter (a key may name another row until then).
  *
  * Cells. data() looks a row's key up in a cache of the rows used last: at most CACHE_ROWS rows, the least recently
  * used out first. A paint touches every row of the screen, so the cache always keeps the rows of the screen (and the
@@ -106,7 +112,7 @@
  * Costs, with n entries in the window, all on the GUI thread. Memory: 8 bytes per entry, the cache (at most 8,192
  * rows of about 1 KiB) and the unconfirmed rows (as many as the list's outputs, which the interface bounds); Qt's
  * views keep about 18 bytes per row of their own. data(): a map look-up. Applying a result:
- *  - k entries that go (heights removed or hidden, the cap, the window emptied): a binary search of the window to
+ *  - k entries that go (heights removed, the cap, the window emptied): a binary search of the window to
  *    find them, then O(k): a test of each, and their cells, a look-up of each while fewer go than the cache holds,
  *    else one pass over the cache. Qt's views then do work that grows with the rows that stay too. Measured with
  *    the test double and a million entries: the older half removed, one pass of the event loop of about 9 ms
@@ -123,6 +129,18 @@
  *    nearer end of the deque).
  *  - the gap rows of a snapshot: compared in one pass over its gaps within the window (at most MAX_GAP_RANGES),
  *    about two milliseconds at the most.
+ *  - k rows a filter that hides more takes out (a CHECK result, at most fext::CHECK_KEYS of them; a hide by ids,
+ *    at most the thousand messages one hide takes): a binary search of the window for each, then, for neighbours,
+ *    one removal as above, and for rows in many places one pass (RowsChange): the window rebuilt from the first of
+ *    them, the persistent indexes moved (Qt's selection model keeps one per selected row), the view's spans made
+ *    anew (a pass over the window) and one layout, in which Qt's header renumbers its rows: O(n) for each result.
+ *    Measured (FextModerationTests::largeWindowHides, offscreen, a 2.1 GHz Xeon running other builds at a load of 0.1
+ *    to 3), the longest pass of the event loop while a mute hides every third row and then a rule every second row
+ *    of the rest, the screen in the middle: 4 to 11 ms with 100,000 entries (thirteen runs), 19 to 35 ms with
+ *    2,000,000 (WINDOW_CAP; three runs).
+ *    The whole window is decided in about n / CHECK_KEYS results, each a pass of the event loop of its own between
+ *    which the view paints: the mute at 2,000,000 entries took 490 passes and settled after 13 s. Rows put back in
+ *    place (showAgain) go in the same way: one insert for neighbours, else one pass.
  *  - rows the cache lets go: a binary search of the window for each, at most the rows the result brought, and one
  *    dataChanged per run of neighbouring rows.
  * The retry timer takes the heights of the failed rows from a set kept with the window (a look-up for each failed
@@ -140,12 +158,20 @@
  *
  * Which rows, and where. The rows are those the filter (fext::RowFilter: the rules of the view and the search)
  * passes; setFilter() changes it and reads the window anew, in a new epoch: the jobs of the old one are dropped, and
- * the one that runs stops at its next read. A window is read from the newest end, or around an anchor (jumpTo: a
- * transaction, a block, a date of the search, or the row the user was at): it then starts empty at the anchor and
- * grows towards the newest end first and towards the oldest end as the screen needs, as a window grows whose newest
- * end was dropped. Each growth reads one slice (fextloader.h), so a search for a rare text grows the window slice by
- * slice, as long as the screen is near its top and the growth is not stopped (stopGrowing); progress() tells how far
- * back it has read and what it found. find() asks the loader where a jump goes (the answer: findFinished).
+ * the one that runs stops at its next read. A filter that only hides more (narrowFilter: a hide, a mute, a stricter
+ * rule) begins a new epoch too, but keeps the window: the rows it hides go where they are, those of messages hidden
+ * by their ids at once (the model finds them among its cells and the unconfirmed rows), the others as CHECK jobs
+ * decide the window's rows again (the rows of the screen first, then from the newest end down, a slice at a time;
+ * each result takes the rows it hides out in one pass over the window: see the costs below). So the screen keeps its
+ * place and the rows that stay keep their cells. The counterpart, a filter that only shows again messages hidden by
+ * their ids that the model took out itself (showAgain: an Undo of a Delete, Show again), puts their rows back where
+ * they were; any other filter that may show rows reads the window anew. A window is read from the newest end, or
+ * around an anchor (jumpTo: a transaction, a block, a date of the search, or the row the user was at): it then starts
+ * empty at the anchor and grows towards the newest end first and towards the oldest end as the screen needs, as a
+ * window grows whose newest end was dropped. Each growth reads one slice (fextloader.h), so a search for a rare text
+ * grows the window slice by slice, as long as the screen is near its top and the growth is not stopped
+ * (stopGrowing); progress() tells how far back it has read and what it found. find() asks the loader where a jump
+ * goes (the answer: findFinished).
  *
  * Threads: the GUI thread only. Results come from the loader through the page as queued calls.
  */
@@ -293,6 +319,12 @@ public:
     std::vector<int> spanRowNumbers() const;
 
     RowKind kindAt(int row) const;
+    /**
+     * The facts the list has read of a message's row (a confirmed or an unconfirmed message), or null while it has
+     * not read them (or they could not be read). For the page's actions on the rows the user chose: rows on the
+     * screen have been read. Leaves the cache's order alone.
+     */
+    const FextRowData* rowDataAt(int row) const;
     //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.
     bool reachesNewestEnd() const { return m_newer_end; }
     //! The identity of a row, and the row with that identity, or the first row after where it was.
@@ -303,6 +335,26 @@ public:
     };
     Anchor anchorAt(int row) const;
     int rowOf(const Anchor& anchor) const;
+    /**
+     * The row of an anchor's place once the window has read it: the anchor's row, or the first row after it, or the
+     * last row when no row follows it in a window that reaches the newest end; -1 while the window has not read up to
+     * the anchor (a window read anew around it, or from the newest end), and while the list is empty.
+     */
+    int placeRow(const Anchor& anchor) const;
+    //! The identity of a row, as KeyRole gives it, without reading anything: a confirmed row (a message, gap row or
+    //! failed row) by its key, an unconfirmed row by its transaction and output. A default one for no row.
+    FextItemKey itemKeyAt(int row) const;
+    //! The row with this identity, or -1 while the list does not hold it. A binary search of the window, or a pass
+    //! over the unconfirmed rows (which the interface bounds).
+    int rowOfItem(const FextItemKey& item) const;
+    /**
+     * The rows the list holds now from `first` to `last` (identities, `first` not after `last` in the list's order), as
+     * [top, bottom] (top > bottom: none): from the row of `first`, or the first row after where it would be, to the row
+     * of `last`, or the last row before where it would be. An unconfirmed `first` the list no longer holds gives none,
+     * an unconfirmed `last` it no longer holds ends the rows at the window's last: where such a row stood among the
+     * unconfirmed rows is not known. Costs as much as two rowOfItem.
+     */
+    std::pair<int, int> rowsBetween(const FextItemKey& first, const FextItemKey& last) const;
 
     //! The filter the rows pass now.
     const fext::RowFilter& filter() const { return m_filter; }
@@ -312,6 +364,48 @@ public:
      */
     void setFilter(const fext::RowFilter& filter);
     void setFilter(const fext::RowFilter& filter, const opreturn::RowKey& anchor);
+    /**
+     * Shows the rows `filter` passes without reading the window anew, when it passes no row the list's filter hides
+     * (fext::CompareFilters: a hide, a mute, a stricter rule): the rows it hides go where they are (see the class
+     * comment), and the list keeps its place. False, changing nothing, when it may pass such a row: the caller reads
+     * the list anew (setFilter). Before start(), it only takes the filter.
+     */
+    bool narrowFilter(const fext::RowFilter& filter);
+    /**
+     * Shows the rows `filter` passes without reading the window anew, when it differs from the list's filter only in
+     * messages it no longer hides by their transaction and output (fext::CompareFilters: an Undo of a Delete, Show
+     * again in Hidden and muted), each of them a message narrowFilter took out where it was: their rows go back in
+     * where they were (those that lie within the window's ends; the window reads the others when it grows there), and
+     * the unconfirmed ones come back with the refresh it asks for. False, changing nothing, when it cannot be sure
+     * where all of them go, and the caller reads the list anew (setFilter): a message the loader found (it was not
+     * among the rows read), one taken out before the filter last changed otherwise or under another removal counter of
+     * the index (a key may name another row now), an unconfirmed one after a block came (it may be in the block, read
+     * while hidden), and every one while repeated texts are hidden (a copy read meanwhile may have taken its text over,
+     * which the loader decides). Costs a look-up of each message shown again and the insertion of their rows.
+     */
+    bool showAgain(const fext::RowFilter& filter);
+    //! Whether the rows being removed now are rows a filter that hides more has hidden (the view then makes the row
+    //! after them current).
+    bool hidingRows() const { return m_hiding_rows; }
+    /**
+     * Rows that go or come in several places at once (rows a hide takes out, rows shown again in place) change in one
+     * pass: one layoutAboutToBeChanged, the window rebuilt, the persistent indexes moved (changePersistentIndexList:
+     * those of rows that go become invalid), one layoutChanged, both with QAbstractItemModel::VerticalSortHint. While
+     * the views are told, this says what the change does: the rows that go, as numbered before it, and the rows that
+     * come, as numbered after it (each sorted; both empty at other times). Rows that go or come in one place change
+     * with one removal or insertion as usual.
+     */
+    struct RowsChange {
+        std::vector<int> removed;
+        std::vector<int> inserted;
+    };
+    const RowsChange& rowsChange() const { return m_rows_change; }
+    /**
+     * While a layout change removes hidden rows (hidingRows), where a current row at `row` goes: the row itself if it
+     * stays, else the row after its run of rows that go, or the row before it at the end of the list (as numbered
+     * before the change); -1 when no row stays. A binary search of the rows that go and a walk over the run.
+     */
+    int rowAfterHidden(int row) const;
     //! Reads the window anew around `anchor`: the row at that key or the first one after it, and the rows on
     //! either side as the screen needs them. Before start(), nothing.
     void jumpTo(const opreturn::RowKey& anchor);
@@ -355,6 +449,9 @@ public:
         uint64_t unreadable{0};     //!< messages whose script could not be read for the search
     };
     Progress progress() const;
+    //! Whether "Hide repeated texts" left texts untracked, its table being full (FextJobResult::repeats_untracked, as
+    //! the result applied last says); progressChanged signals a change.
+    bool repeatsUntracked() const { return m_repeats_untracked; }
     //! Stops growing the window at its oldest end (the search's Stop): the job out still returns, no other is asked.
     //! Undone by the next setFilter, jumpTo or reading anew.
     void stopGrowing();
@@ -408,7 +505,22 @@ private:
     //! Empties the window and forgets what was read and asked for it, in a new epoch: the jobs of the old one are
     //! dropped. The unconfirmed rows stay.
     void clearWindow();
+    //! A new epoch: the loader drops the jobs of the old one and stops the one that runs.
+    void beginEpoch();
+    //! A new epoch for a new filter that keeps the window (narrowFilter, showAgain): the cells asked are asked again.
+    void beginFilterEpoch();
     void applyFind(const FextJobResult& result);
+    //! Asks for the next CHECK while rows are still to be decided again (see `m_checking`).
+    void requestCheck();
+    void applyCheck(const FextJobResult& result);
+    //! Removes the window's rows of `keys` (sorted), as rows a filter that hides more has hidden: one removal when they
+    //! are neighbours, else one pass (removeInOnePass).
+    void removeHidden(const std::vector<opreturn::RowKey>& keys);
+    //! Removes the window's entries at `rows` (sorted, more than one run of neighbours) in one pass (RowsChange).
+    void removeInOnePass(const std::vector<int>& rows);
+    //! Inserts sorted entries that are not in the window yet: one insertion when they all go between the same two
+    //! entries of the window, else one pass (RowsChange), with as many layouts of the views as one insertion.
+    void insertInPlace(const std::vector<opreturn::RowKey>& entries);
     //! Takes a result that read the window towards its oldest end: how far back, and the counts of its search.
     void noteSearched(const FextJobResult& result);
     //! Removes the entries of [first, last) that are not gap rows (messages and failed rows), run by run.
@@ -540,6 +652,36 @@ private:
     int64_t m_older_time{0};
     uint64_t m_searched_in_part{0};
     uint64_t m_unreadable{0};
+    //! The rows still to be decided again under a filter that hides more (narrowFilter): first those of the screen
+    //! (`m_check_screen`), then the window's keys from below `m_check_below` down to `m_check_floor` (the window's
+    //! first key when the filter changed: older rows came with the filter), the newest first. The CHECK out
+    //! (`m_check_ticket`, 0: none) and its keys.
+    bool m_checking{false};
+    bool m_check_screen{false};
+    opreturn::RowKey m_check_below;
+    opreturn::RowKey m_check_floor;
+    uint64_t m_check_ticket{0};
+    bool m_check_out_screen{false};
+    std::vector<opreturn::RowKey> m_check_keys;
+    //! Rows that a filter that hides more has hidden are being removed (hidingRows).
+    bool m_hiding_rows{false};
+    //! What the layout change being told does (rowsChange).
+    RowsChange m_rows_change;
+    /**
+     * The messages narrowFilter took out by their transaction and output, where they were (a confirmed one by its key;
+     * an unconfirmed one comes back with the refresh), for showAgain. Kept while the filter changes only by messages
+     * hidden or shown again by their ids, all taken out under the index's removal counter `m_taken_out_removals` and,
+     * for the unconfirmed ones, while the window's newest end stays at the tip `m_taken_out_tip`. At most as many as
+     * the list of hidden messages holds (fext::MAX_HIDDEN_MESSAGES).
+     */
+    struct TakenOut {
+        bool unconfirmed{false};
+        opreturn::RowKey key;
+    };
+    std::map<COutPoint, TakenOut> m_taken_out;
+    uint64_t m_taken_out_removals{0};
+    int32_t m_taken_out_tip{-1};
+    bool m_repeats_untracked{false};
     //! The find asked last (its ticket; 0: none out), and what the last one found.
     uint64_t m_find_ticket{0};
     FextJob::Find m_find;

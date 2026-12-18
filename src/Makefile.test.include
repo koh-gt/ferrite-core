@@ -247,6 +247,7 @@ BITCOIN_TESTS =\
   test/descriptor_tests.cpp \
   test/fext_log_tests.cpp \
   test/fext_matcher_tests.cpp \
+  test/fext_moderation_tests.cpp \
   test/fext_query_tests.cpp \
   test/fext_text_tests.cpp \
   test/flatfile_tests.cpp \

@@ -138,6 +138,7 @@ FextPage::FextPage(QWidget* parent)
     for (FextTableView* const list : {ui->tableView, ui->cardView}) list->setFollowNewest(m_settings.follow_newest);
     setUpIntroCard(m_settings.intro_shown);
     setUpSearch();
+    setUpModeration();
     fext::SafeConnect(m_model, &FextMessageModel::unreadChanged, this, GuardPlace::PAGE, [this] { emitUnread(); });
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
@@ -149,6 +150,7 @@ FextPage::~FextPage()
     // The dialogs go first, while the page they signal is still whole.
     delete m_history.data();
     delete m_settings_dialog.data();
+    delete m_moderation_dialog.data();
     // QWidget's destructor runs after this one and makes the page's widgets signal: it hides a page shown as a window
     // before it deletes them, and the table then lays out its header again (a column just shown or hidden is resized,
     // and its header sends sectionResized). Nothing of theirs may reach the page once its members are gone.
@@ -214,9 +216,13 @@ void FextPage::setUpTable()
     fext::SafeConnect(header, &QHeaderView::customContextMenuRequested, this, GuardPlace::PAGE,
                       [this](const QPoint& position) { showColumnMenu(position); });
     fext::SafeConnect(header, &QHeaderView::sectionResized, this, GuardPlace::PAGE,
-                      [this, header](int column, int, int) {
+                      [this, header](int column, int old_width, int new_width) {
                           // The user widened or narrowed a column. The message column follows the page's width and
-                          // the state column the font, by themselves.
+                          // the state column the font, by themselves. A width that comes from 0 or goes to it is a
+                          // column shown or hidden (by the column menu, which says so itself, by the page for room, or
+                          // by the header as it lays its hidden columns out again after the list's rows moved), never
+                          // a drag, which stops at the header's minimum.
+                          if (old_width == 0 || new_width == 0) return;
                           if (!m_applying_columns && header->sectionResizeMode(column) == QHeaderView::Interactive) m_table_changed = true;
                       });
 
@@ -307,6 +313,9 @@ void FextPage::showView(fext::ListView view)
     const QItemSelection selection{from->selectionModel()->selection()};
     const int current_row{from->currentIndex().row()};
     const bool had_focus{from->hasFocus()};
+    // A choice that waits for rows of a list read anew goes on waiting in the other view.
+    const bool choice_waits{from->choiceWaits()};
+    FextTableView::Choice choice{from->choice()};
     if (m_view == fext::ListView::TABLE) {
         saveTableState();
         m_table_columns = ui->tableView->horizontalHeader()->saveState();
@@ -323,6 +332,10 @@ void FextPage::showView(fext::ListView view)
         to->setAutoScroll(false);
         to->selectionModel()->setCurrentIndex(m_model->index(current_row, current_column), QItemSelectionModel::NoUpdate);
         to->setAutoScroll(true);
+    }
+    if (choice_waits) {
+        choice.current_column = current_column;
+        to->restoreChoice(choice);
     }
     ui->listStack->setCurrentWidget(to);
     if (had_focus) to->setFocus();
@@ -375,6 +388,9 @@ void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
         }
         // Listening first and looking second, so that no change between the two goes unnoticed.
         m_status = m_record->getStatus();
+        // The hidden and muted lists before the first read, so that nothing hidden shows for a moment: the model's
+        // filter follows them (applyRules, through FextModeration::changed).
+        m_moderation->load(m_list_directory);
         m_model->start(m_loader.get(), m_record.get());
         m_had_record = true;
     } catch (...) {
@@ -440,6 +456,9 @@ void FextPage::openSettings()
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::mempoolSwitched, this, GuardPlace::PAGE, [this](bool show) { switchMempool(show); });
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::followNewestChosen, this, GuardPlace::PAGE, [this](bool follow) { chooseFollowNewest(follow); });
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::searchWholeChosen, this, GuardPlace::PAGE, [this](bool whole) { chooseSearchWhole(whole); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::hideRepeatedChosen, this, GuardPlace::PAGE, [this](bool hide) { chooseHideRepeated(hide); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::asciiOnlyChosen, this, GuardPlace::PAGE, [this](bool only) { chooseAsciiOnly(only); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::minFeeRateChosen, this, GuardPlace::PAGE, [this](qint64 rate) { chooseMinFeeRate(rate); });
     }
     if (m_record && !m_shut_down) m_status = m_record->getStatus();
     showSettingsFacts();
@@ -724,6 +743,25 @@ void FextPage::updateBanners()
     facts.attached = bool(m_record);
     facts.status = m_status;
     facts.options = m_start_options;
+    if (m_moderation) {
+        using Why = FextModeration::SetAside::Why;
+        for (const FextModeration::SetAside& aside : m_moderation->setAside()) {
+            switch (aside.why) {
+            case Why::SET_ASIDE:
+                facts.lists_set_aside << aside.name;
+                break;
+            case Why::NOT_RENAMED:
+                facts.lists_left << aside.name;
+                break;
+            case Why::NEWER:
+                facts.lists_newer << aside.name;
+                break;
+            case Why::NOT_REGULAR:
+                facts.lists_not_regular << aside.name;
+                break;
+            }
+        }
+    }
     if (m_record) {
         // Cheap calls, pointer copies of the current snapshots; then one pass over the snapshot's gaps (at most
         // MAX_GAP_RANGES), at most at each notification. The status is asked with the snapshot, so that the facts
@@ -1102,6 +1140,10 @@ fext::RowFilter FextPage::rulesFilter() const
 {
     fext::RowFilter filter;
     filter.whole_messages = m_settings.search_whole;
+    filter.min_fee_rate = m_settings.min_fee_rate;
+    filter.ascii_only = m_settings.ascii_only;
+    filter.hide_repeated = m_settings.hide_repeated;
+    if (m_moderation) filter.moderation = m_moderation->set();
     return filter;
 }
 
@@ -1186,8 +1228,10 @@ void FextPage::startSearch(const fext::RowFilter& filter)
 {
     m_searching = true;
     m_select_found = false;
-    // The newest messages found are at the bottom, as in the list without a search.
+    // The newest messages found are at the bottom, as in the list without a search; nothing chosen before is chosen
+    // again among them.
     shownView()->restorePlace(FextTableView::Place{});
+    shownView()->forgetChoice();
     m_model->setFilter(filter);
     showSearchProgress();
 }
@@ -1199,6 +1243,7 @@ void FextPage::endSearch()
     m_status_line->clear();
     // The message selected among those found keeps its place: the list is read around it.
     FextTableView* const view{shownView()};
+    view->forgetChoice();
     const QModelIndex current{view->currentIndex()};
     if (current.isValid() && m_model->kindAt(current.row()) == FextMessageModel::RowKind::MESSAGE) {
         const FextMessageModel::Anchor anchor{m_model->anchorAt(current.row())};
@@ -1230,6 +1275,8 @@ void FextPage::onFindFinished()
     using Found = FextJobResult::Found;
     const FextMessageModel::FindOutcome& outcome{m_model->lastFind()};
     const bool transaction{m_run_mode == FextSearchBar::Mode::TRANSACTION};
+    // The list went where the jump goes: the row found is chosen, not what was chosen before.
+    shownView()->forgetChoice();
     if (outcome.failed) {
         m_status_line->showProblem(FextStatusLine::Problem::READ_FAILED);
         return;
@@ -1286,9 +1333,294 @@ void FextPage::selectFoundRow()
 
 void FextPage::showSearchProgress()
 {
-    if (!m_searching || m_status_line->showsProblem()) return;
+    // A problem stays until the next search; a notice for its ten seconds.
+    if (!m_searching || m_status_line->showsProblem() || m_status_line->showsNotice()) return;
     // Older history missing on this computer (pruned before the index read it, or removed for the size limit):
     // a search that reached the oldest end says from which block on it could look.
     const bool missing{m_banner_facts.pruned_below_oldest.lo <= m_banner_facts.pruned_below_oldest.hi || m_status.floor > 0};
     m_status_line->showProgress(m_model->progress(), missing ? m_status.oldest_visible : -1);
+}
+
+// ---- local moderation ----
+
+namespace {
+//! Hiding more messages than this at once asks first.
+constexpr size_t HIDE_WITHOUT_ASKING{10};
+//! The most selected rows one hiding takes: a selection of a whole history is not a list of messages to hide.
+constexpr size_t MAX_HIDDEN_AT_ONCE{1000};
+} // namespace
+
+void FextPage::setUpModeration()
+{
+    m_moderation = new FextModeration(this);
+    fext::SafeConnect(m_moderation, &FextModeration::changed, this, GuardPlace::PAGE, [this] {
+        applyRules();
+        updateBanners();
+    });
+    m_hide_action = new QAction(tr("Hide this message"), this);
+    m_hide_action->setObjectName(QStringLiteral("hideAction"));
+    // Delete in the list, not in the search box: the list views take the shortcut.
+    m_hide_action->setShortcut(QKeySequence(QKeySequence::Delete));
+    m_hide_action->setShortcutContext(Qt::WidgetShortcut);
+    for (FextTableView* const list : {ui->tableView, ui->cardView}) list->addAction(m_hide_action);
+    m_hide_text_action = new QAction(tr("Hide messages with this text"), this);
+    m_hide_text_action->setObjectName(QStringLiteral("hideTextAction"));
+    m_mute_action = new QAction(tr("Mute this payer…"), this);
+    m_mute_action->setObjectName(QStringLiteral("muteAction"));
+    m_paid_by_action = new QAction(tr("Messages paid by this payer"), this);
+    m_paid_by_action->setObjectName(QStringLiteral("paidByAction"));
+    QAction* const lists{new QAction(tr("Hidden and muted…"), this)};
+    lists->setObjectName(QStringLiteral("moderationAction"));
+    // At the top of the More menu, apart from the entries of the whole tab.
+    QAction* const first{m_page_menu->actions().value(0)};
+    m_page_menu->insertActions(first, {m_hide_action, m_hide_text_action, m_mute_action, m_paid_by_action});
+    m_page_menu->insertSeparator(first);
+    m_page_menu->insertAction(first, lists);
+    m_page_menu->insertSeparator(first);
+    fext::SafeConnect(m_hide_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideChosen(); });
+    fext::SafeConnect(m_hide_text_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { hideCurrentText(); });
+    fext::SafeConnect(m_mute_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { muteCurrentPayer(); });
+    fext::SafeConnect(m_paid_by_action, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { searchCurrentPayer(); });
+    fext::SafeConnect(lists, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) { openModeration(); });
+    // The entries say what they can do for the current row while the menu shows; otherwise they stay enabled, so
+    // that Delete always reaches its handler, which looks at the rows itself.
+    fext::SafeConnect(m_page_menu, &QMenu::aboutToShow, this, GuardPlace::PAGE, [this] { updateModerationActions(); });
+    fext::SafeConnect(m_page_menu, &QMenu::aboutToHide, this, GuardPlace::PAGE, [this] {
+        for (QAction* const action : {m_hide_action, m_hide_text_action, m_mute_action, m_paid_by_action}) action->setEnabled(true);
+    });
+    fext::SafeConnect(m_status_line, &FextStatusLine::undoClicked, this, GuardPlace::PAGE, [this] { undoModeration(); });
+    fext::SafeConnect(m_status_line, &FextStatusLine::noticeEnded, this, GuardPlace::PAGE, [this] {
+        m_undo = Undo{};
+        showSearchProgress();
+    });
+    fext::SafeConnect(m_model, &FextMessageModel::progressChanged, this, GuardPlace::PAGE, [this] {
+        m_status_line->setRepeatsUntracked(m_model->repeatsUntracked());
+    });
+    // Undo from the keyboard: Ctrl+Z while the notice shows (the search box keeps Ctrl+Z for its own text), and Tab
+    // reaches Undo right after Stop, before the list.
+    QShortcut* const undo{new QShortcut(QKeySequence::Undo, this)};
+    undo->setContext(Qt::WidgetWithChildrenShortcut);
+    fext::SafeConnect(undo, &QShortcut::activated, this, GuardPlace::PAGE, [this] {
+        if (m_status_line->undoButton()->isVisible()) m_status_line->undoButton()->click();
+    });
+    QWidget::setTabOrder(m_status_line->stopButton(), m_status_line->undoButton());
+    QWidget::setTabOrder(m_status_line->undoButton(), ui->viewTableButton);
+    // The settings read at the start may hide messages already.
+    m_status_line->setRulesHide(rulesHide());
+}
+
+bool FextPage::rulesHide() const
+{
+    const bool lists{m_moderation && (!m_moderation->messages().empty() || !m_moderation->payers().empty() || !m_moderation->texts().empty())};
+    return lists || m_settings.min_fee_rate > 0 || m_settings.ascii_only || m_settings.hide_repeated;
+}
+
+void FextPage::applyRules()
+{
+    // Every change of the lists or of the settings that hide comes here.
+    m_status_line->setRulesHide(rulesHide());
+    fext::RowFilter filter{rulesFilter()};
+    // A search that runs goes on, with the new rules.
+    if (m_searching) {
+        filter.text = m_model->filter().text;
+        filter.paid_by = m_model->filter().paid_by;
+    }
+    // A change that only hides (a hide, a mute, a stricter rule) takes the hidden rows out where they are: the screen
+    // keeps its place, and a current row that goes hands over to the row after it (the model and the view see to it).
+    // A choice that waits for the rows of an earlier change gives way to that.
+    FextTableView* const view{shownView()};
+    if (m_model->narrowFilter(filter)) {
+        view->forgetChoice();
+        return;
+    }
+    // Rows hidden before show again. What was current stays current and what was selected stays selected, by the rows'
+    // identities: the view chooses them again as the list brings their rows, and selects a row shown again between the
+    // first and the last row of a selected range too.
+    view->restoreChoice(view->choice());
+    // Messages shown again by their ids go back in where they were: nothing is read anew.
+    if (m_model->showAgain(filter)) return;
+    // Otherwise the list is read anew around the first row on the screen, which keeps its place once it is read again.
+    const FextTableView::Place place{view->place()};
+    if (!m_record || m_shut_down || place.at_newest_end || place.anchor.unconfirmed || m_model->rowCount() == 0) {
+        view->restorePlace(place);
+        m_model->setFilter(filter);
+        return;
+    }
+    view->restorePlace(place);
+    m_model->setFilter(filter, place.anchor.key);
+}
+
+std::vector<const FextRowData*> FextPage::chosenRows() const
+{
+    std::vector<const FextRowData*> rows;
+    FextTableView* const view{shownView()};
+    if (!view->selectionModel()) return rows;
+    const QItemSelection selection{view->selectionModel()->selection()};
+    for (const QItemSelectionRange& range : selection) {
+        for (int row = range.top(); row <= range.bottom() && rows.size() < MAX_HIDDEN_AT_ONCE; ++row) {
+            if (const FextRowData* const data{m_model->rowDataAt(row)}) rows.push_back(data);
+        }
+    }
+    if (selection.isEmpty()) {
+        if (const FextRowData* const data{currentRowData()}) rows.push_back(data);
+    }
+    return rows;
+}
+
+const FextRowData* FextPage::currentRowData() const
+{
+    const QModelIndex current{shownView()->currentIndex()};
+    return current.isValid() ? m_model->rowDataAt(current.row()) : nullptr;
+}
+
+void FextPage::updateModerationActions()
+{
+    const std::vector<const FextRowData*> rows{chosenRows()};
+    if (rows.size() > 1) {
+        m_hide_action->setText(tr("Hide the selected messages"));
+    } else {
+        m_hide_action->setText(tr("Hide this message"));
+    }
+    m_hide_action->setEnabled(!rows.empty());
+    const FextRowData* const current{currentRowData()};
+    m_hide_text_action->setEnabled(current && current->has_text_hash);
+    m_mute_action->setEnabled(current && !current->payer_script.empty());
+    m_paid_by_action->setEnabled(current && !current->paid_by_address.isEmpty());
+}
+
+bool FextPage::reportChange(FextModeration::Change change, FextStatusLine::Problem full)
+{
+    if (change == FextModeration::Change::FULL) {
+        m_status_line->showProblem(full);
+        return false;
+    }
+    if (change == FextModeration::Change::ALREADY) return false;
+    if (m_moderation->saveFailed()) {
+        m_status_line->showProblem(FextStatusLine::Problem::NOT_SAVED);
+        return false;
+    }
+    return true;
+}
+
+void FextPage::hideChosen()
+{
+    // What the rows name is copied first: the list may change while the user is asked.
+    std::vector<fext::HiddenMessage> messages;
+    for (const FextRowData* const row : chosenRows()) messages.push_back({row->txid, row->vout, row->height, 0});
+    if (messages.empty()) return;
+    if (messages.size() > HIDE_WITHOUT_ASKING &&
+        !fext::AskToConfirm(this, tr("Hide %1 messages? They are only not shown, on this computer: Hidden and muted shows them again.")
+                                      .arg(fext::NumberText(int64_t(messages.size()))),
+                            tr("Hide"))) {
+        return;
+    }
+    if (!reportChange(m_moderation->hideMessages(messages), FextStatusLine::Problem::MESSAGES_FULL)) return;
+    m_undo = Undo{};
+    m_undo.kind = Undo::Kind::MESSAGES;
+    for (const fext::HiddenMessage& message : messages) m_undo.messages.emplace_back(message.txid, message.vout);
+    m_status_line->showNotice(FextStatusLine::Notice::HIDDEN, int(messages.size()));
+}
+
+void FextPage::hideCurrentText()
+{
+    const FextRowData* const row{currentRowData()};
+    if (!row || !row->has_text_hash) return;
+    const uint64_t hash{row->text_hash};
+    // The list shows the user which text it is by the start of the row's line, as the list showed it.
+    const std::string sample{row->preview.text().toStdString()};
+    if (!reportChange(m_moderation->hideText(hash, sample), FextStatusLine::Problem::TEXTS_FULL)) return;
+    m_undo = Undo{};
+    m_undo.kind = Undo::Kind::TEXT;
+    m_undo.text = hash;
+    m_status_line->showNotice(FextStatusLine::Notice::TEXT_HIDDEN);
+}
+
+void FextPage::muteCurrentPayer()
+{
+    const FextRowData* const row{currentRowData()};
+    if (!row || row->payer_script.empty()) return;
+    const CScript script{row->payer_script};
+    const QString address{row->paid_by_address};
+    FextMuteDialog dialog(address, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    if (!reportChange(m_moderation->mutePayer(script), FextStatusLine::Problem::PAYERS_FULL)) return;
+    m_undo = Undo{};
+    m_undo.kind = Undo::Kind::PAYER;
+    m_undo.payer = script;
+    m_status_line->showNotice(FextStatusLine::Notice::MUTED);
+}
+
+void FextPage::searchCurrentPayer()
+{
+    const FextRowData* const row{currentRowData()};
+    if (!row || row->paid_by_address.isEmpty()) return;
+    const bool same_mode{m_search_bar->mode() == FextSearchBar::Mode::PAID_BY};
+    m_search_bar->typeText(row->paid_by_address);
+    m_search_bar->setMode(FextSearchBar::Mode::PAID_BY);
+    // A new mode runs the search by itself.
+    if (same_mode) runSearch(true);
+}
+
+void FextPage::undoModeration()
+{
+    const Undo undo{std::move(m_undo)};
+    m_undo = Undo{};
+    switch (undo.kind) {
+    case Undo::Kind::MESSAGES:
+        m_moderation->unhideMessages(undo.messages);
+        break;
+    case Undo::Kind::TEXT:
+        m_moderation->unhideTexts({undo.text});
+        break;
+    case Undo::Kind::PAYER:
+        m_moderation->unmutePayers({undo.payer});
+        break;
+    case Undo::Kind::NONE:
+        break;
+    }
+    showSearchProgress();
+}
+
+void FextPage::openModeration()
+{
+    if (!m_moderation_dialog) {
+        // A child of the page, as the other dialogs: it changes the lists, and the page follows them.
+        m_moderation_dialog = new FextModerationDialog(*m_moderation, this);
+        m_moderation_dialog->setAttribute(Qt::WA_DeleteOnClose);
+    }
+    if (m_moderation_dialog->isVisible()) m_moderation_dialog->raise();
+    m_moderation_dialog->show();
+    m_moderation_dialog->activateWindow();
+}
+
+void FextPage::chooseHideRepeated(bool hide)
+{
+    m_settings.hide_repeated = hide;
+    QSettings settings;
+    fext::WriteHideRepeated(settings, hide);
+    showSettingsFacts();
+    // Switched on, the loader forgets the texts it met before: the first copy it meets from now on is shown.
+    if (hide) {
+        m_moderation->restartRepeated();
+    } else {
+        applyRules();
+    }
+}
+
+void FextPage::chooseAsciiOnly(bool only)
+{
+    m_settings.ascii_only = only;
+    QSettings settings;
+    fext::WriteAsciiOnly(settings, only);
+    showSettingsFacts();
+    applyRules();
+}
+
+void FextPage::chooseMinFeeRate(qint64 rate)
+{
+    m_settings.min_fee_rate = std::max<int64_t>(0, std::min<int64_t>(rate, fext::MAX_MIN_FEE_RATE));
+    QSettings settings;
+    fext::WriteMinFeeRate(settings, m_settings.min_fee_rate);
+    showSettingsFacts();
+    applyRules();
 }

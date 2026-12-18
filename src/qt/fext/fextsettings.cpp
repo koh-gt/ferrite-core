@@ -4,6 +4,8 @@
 
 #include <qt/fext/fextsettings.h>
 
+#include <fext/query.h>
+
 #include <net.h>
 #include <opreturn/names.h>
 #include <opreturn/node.h>
@@ -28,6 +30,9 @@ QString IntroShownKey() { return QStringLiteral("fext/introShown"); }
 QString ShowUnreadKey() { return QStringLiteral("fext/showUnread"); }
 QString FollowNewestKey() { return QStringLiteral("fext/followNewest"); }
 QString SearchWholeKey() { return QStringLiteral("fext/searchWhole"); }
+QString HideRepeatedKey() { return QStringLiteral("fext/hideRepeated"); }
+QString AsciiOnlyKey() { return QStringLiteral("fext/asciiOnly"); }
+QString MinFeeRateKey() { return QStringLiteral("fext/minFeeRate"); }
 QString RecordKey() { return QStringLiteral("fext/record"); }
 QString MempoolKey() { return QStringLiteral("fext/mempool"); }
 QString MaxSizeKey() { return QStringLiteral("fext/maxSize"); }
@@ -139,6 +144,17 @@ TabSettings ReadTabSettings(QSettings& settings)
     read.show_unread = ReadBoolKey(settings, ShowUnreadKey(), true);
     read.follow_newest = ReadBoolKey(settings, FollowNewestKey(), true);
     read.search_whole = ReadBoolKey(settings, SearchWholeKey(), false);
+    read.hide_repeated = ReadBoolKey(settings, HideRepeatedKey(), false);
+    read.ascii_only = ReadBoolKey(settings, AsciiOnlyKey(), false);
+    // fext/minFeeRate: a whole number from 0 to MAX_MIN_FEE_RATE; anything else is the default, and replaces it.
+    if (settings.contains(MinFeeRateKey())) {
+        const Optional<int64_t> rate{ReadInt64(settings.value(MinFeeRateKey()))};
+        if (rate && *rate >= 0 && *rate <= MAX_MIN_FEE_RATE) {
+            read.min_fee_rate = *rate;
+        } else {
+            WriteMinFeeRate(settings, read.min_fee_rate);
+        }
+    }
     return read;
 }
 
@@ -165,6 +181,21 @@ void WriteFollowNewest(QSettings& settings, bool follow)
 void WriteSearchWhole(QSettings& settings, bool whole)
 {
     settings.setValue(SearchWholeKey(), whole);
+}
+
+void WriteHideRepeated(QSettings& settings, bool hide)
+{
+    settings.setValue(HideRepeatedKey(), hide);
+}
+
+void WriteAsciiOnly(QSettings& settings, bool only)
+{
+    settings.setValue(AsciiOnlyKey(), only);
+}
+
+void WriteMinFeeRate(QSettings& settings, int64_t rate)
+{
+    settings.setValue(MinFeeRateKey(), qlonglong(rate));
 }
 
 opreturn::StoredChoices ReadStoredChoices(const QSettings& settings)

@@ -68,6 +68,7 @@ endif
 
 TEST_QT_FEXT_MOC_CPP = \
   qt/test/moc_fexthooktests.cpp \
+  qt/test/moc_fextmoderationtests.cpp \
   qt/test/moc_fextpagetests.cpp \
   qt/test/moc_fextsafetytests.cpp \
   qt/test/moc_fextsearchtests.cpp \
@@ -75,6 +76,7 @@ TEST_QT_FEXT_MOC_CPP = \
 
 TEST_QT_FEXT_H = \
   qt/test/fexthooktests.h \
+  qt/test/fextmoderationtests.h \
   qt/test/fextpagetests.h \
   qt/test/fextsafetytests.h \
   qt/test/fextsearchtests.h \
@@ -88,6 +90,7 @@ qt_test_test_ferrite_qt_fext_CPPFLAGS = $(qt_test_test_ferrite_qt_CPPFLAGS) -DQT
 qt_test_test_ferrite_qt_fext_SOURCES = \
   qt/test/fext_test_main.cpp \
   qt/test/fexthooktests.cpp \
+  qt/test/fextmoderationtests.cpp \
   qt/test/fextpagetests.cpp \
   qt/test/fextsafetytests.cpp \
   qt/test/fextsearchtests.cpp \

@@ -285,6 +285,23 @@ ModelMirror::ModelMirror(FextMessageModel& model) : m_model(model)
     m_connections << QObject::connect(&m_model, &QAbstractItemModel::dataChanged, [this](const QModelIndex& top_left, const QModelIndex& bottom_right) {
         for (int row = top_left.row(); row <= bottom_right.row() && row < int(m_rows.size()); ++row) m_rows[row] = rowTexts(row);
     });
+    // Rows that went or came in many places at once, as the model says (one pass over the mirror, so that a measurement
+    // with a mirror sees the model's cost).
+    m_connections << QObject::connect(&m_model, &QAbstractItemModel::layoutChanged, [this] {
+        const FextMessageModel::RowsChange& change{m_model.rowsChange()};
+        std::vector<QStringList> rows;
+        rows.reserve(m_rows.size() + change.inserted.size());
+        size_t removed{0};
+        for (size_t row = 0; row < m_rows.size(); ++row) {
+            if (removed < change.removed.size() && change.removed[removed] == int(row)) {
+                ++removed;
+                continue;
+            }
+            rows.push_back(std::move(m_rows[row]));
+        }
+        for (const int row : change.inserted) rows.insert(rows.begin() + row, rowTexts(row));
+        m_rows = std::move(rows);
+    });
 }
 
 ModelMirror::~ModelMirror()

@@ -11,6 +11,8 @@
 
 #include <QEvent>
 #include <QHeaderView>
+#include <QItemSelection>
+#include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QPainter>
@@ -25,24 +27,60 @@ void FextTableView::setMessageModel(FextMessageModel* model)
     for (const QMetaObject::Connection& connection : m_connections) disconnect(connection);
     m_connections.clear();
     m_message_model = model;
+    // A choice that waits is for the model it was made with (the page gives it to the view it shows next).
+    m_choice_waits = false;
+    // Before setModel: these run before the slots of the view's own selection model, which moves a current row that
+    // goes to the row above it (and scrolls there), so that the place is noted as the user saw it and a hidden current
+    // row hands over to the row after it first. From here to the end of the removal, what the selection model says is
+    // the model's doing, not the user's.
+    if (model) {
+        m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsAboutToBeInserted, this, fext::GuardPlace::LIST_VIEW,
+                                           [this](const QModelIndex&, int, int) { noteAnchor(); });
+        m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsAboutToBeRemoved, this, fext::GuardPlace::LIST_VIEW,
+                                           [this](const QModelIndex&, int first, int last) {
+                                               m_model_changing = true;
+                                               noteAnchor();
+                                               if (m_message_model->hidingRows()) moveCurrentPast(first, last);
+                                           });
+        // Rows that go or come in many places at once (FextMessageModel::RowsChange): the same, before Qt's selection
+        // model keeps the selection through the change.
+        m_connections << fext::SafeConnect(model, &QAbstractItemModel::layoutAboutToBeChanged, this, fext::GuardPlace::LIST_VIEW,
+                                           [this](const QList<QPersistentModelIndex>&, QAbstractItemModel::LayoutChangeHint) {
+                                               m_model_changing = true;
+                                               noteAnchor();
+                                               if (m_message_model->hidingRows()) moveCurrentPastHidden();
+                                               m_all_selected = allRowsSelected();
+                                           });
+    }
     setModel(model);
     // Qt keeps spans by row number, also while the view has no model and its rows change unseen: they are made anew
     // from the model below.
     clearSpans();
     if (!model) return;
-    const auto note = [this](const QModelIndex&, int, int) { noteAnchor(); };
-    m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsAboutToBeInserted, this, fext::GuardPlace::LIST_VIEW, note);
-    m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsAboutToBeRemoved, this, fext::GuardPlace::LIST_VIEW, note);
     // The rows are laid out at once after a change, so that the view has kept its place (the newest end, at first)
     // before anything paints: a paint at the old place would ask the model for the cells of rows that are not on the
     // screen. (Qt lays them out later, when its timer fires, and some platforms paint before that.)
     m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsInserted, this, fext::GuardPlace::LIST_VIEW,
                                        [this](const QModelIndex&, int first, int last) {
                                            updateSpans(first, last);
+                                           applyChoice(first, last);
                                            layOutNow();
                                        });
     m_connections << fext::SafeConnect(model, &QAbstractItemModel::rowsRemoved, this, fext::GuardPlace::LIST_VIEW,
-                                       [this](const QModelIndex&, int, int) { layOutNow(); });
+                                       [this](const QModelIndex&, int, int) {
+                                           layOutNow();
+                                           m_model_changing = false;
+                                       });
+    m_connections << fext::SafeConnect(model, &QAbstractItemModel::layoutChanged, this, fext::GuardPlace::LIST_VIEW,
+                                       [this](const QList<QPersistentModelIndex>&, QAbstractItemModel::LayoutChangeHint) { takeRowsChange(); });
+    // The user chose rows: a choice that waits for rows gives way. (The selection model is made by setModel.)
+    const auto chosen = [this] {
+        if (!m_model_changing && !m_applying_choice) m_choice_waits = false;
+    };
+    m_connections << fext::SafeConnect(selectionModel(), &QItemSelectionModel::selectionChanged, this, fext::GuardPlace::LIST_VIEW,
+                                       [chosen](const QItemSelection&, const QItemSelection&) { chosen(); });
+    m_connections << fext::SafeConnect(selectionModel(), &QItemSelectionModel::currentChanged, this, fext::GuardPlace::LIST_VIEW,
+                                       [chosen](const QModelIndex&, const QModelIndex&) { chosen(); });
     m_connections << fext::SafeConnect(model, &QAbstractItemModel::dataChanged, this, fext::GuardPlace::LIST_VIEW,
                                        [this](const QModelIndex& top_left, const QModelIndex& bottom_right) { updateSpans(top_left.row(), bottom_right.row()); });
     if (m_span_rows) {
@@ -59,6 +97,12 @@ FextTableView::Place FextTableView::place() const
 {
     Place place;
     if (!m_message_model) return place;
+    // A place still to be shown is where the list is.
+    if (m_anchor_pending) {
+        place.anchor = m_anchor;
+        place.at_newest_end = m_follow_newest;
+        return place;
+    }
     const QScrollBar* const bar{verticalScrollBar()};
     place.at_newest_end = m_message_model->reachesNewestEnd() && bar->value() >= bar->maximum();
     place.anchor = m_message_model->anchorAt(rowAt(0));
@@ -74,8 +118,72 @@ void FextTableView::restorePlace(const Place& place)
     m_anchor_pending = true;
 }
 
+FextTableView::Choice FextTableView::choice() const
+{
+    if (m_choice_waits) return m_choice;
+    Choice choice;
+    if (!m_message_model || !selectionModel()) return choice;
+    const QModelIndex current{currentIndex()};
+    if (current.isValid()) {
+        choice.has_current = true;
+        choice.current = m_message_model->itemKeyAt(current.row());
+        choice.current_column = current.column();
+    }
+    // The selected rows as runs of neighbouring rows, in the list's order (a selection's ranges may overlap, touch,
+    // and come in any order).
+    std::vector<std::pair<int, int>> rows;
+    for (const QItemSelectionRange& range : selectionModel()->selection()) rows.emplace_back(range.top(), range.bottom());
+    std::sort(rows.begin(), rows.end());
+    std::vector<std::pair<int, int>> runs;
+    for (const std::pair<int, int>& range : rows) {
+        if (!runs.empty() && range.first <= runs.back().second + 1) {
+            runs.back().second = std::max(runs.back().second, range.second);
+        } else {
+            runs.push_back(range);
+        }
+    }
+    for (size_t i = 0; i < runs.size() && i < MAX_CHOICE_RANGES; ++i) {
+        choice.ranges.emplace_back(m_message_model->itemKeyAt(runs[i].first), m_message_model->itemKeyAt(runs[i].second));
+    }
+    return choice;
+}
+
+void FextTableView::restoreChoice(Choice choice)
+{
+    m_choice = std::move(choice);
+    m_choice_waits = true;
+    if (m_message_model) applyChoice(0, m_message_model->rowCount() - 1);
+}
+
+void FextTableView::applyChoice(int first, int last)
+{
+    if (!m_choice_waits || !m_message_model || !selectionModel() || first > last) return;
+    QItemSelection selection;
+    const int right{m_message_model->columnCount() - 1};
+    for (const std::pair<FextItemKey, FextItemKey>& range : m_choice.ranges) {
+        const std::pair<int, int> rows{m_message_model->rowsBetween(range.first, range.second)};
+        const int top{std::max(rows.first, first)};
+        const int bottom{std::min(rows.second, last)};
+        if (top <= bottom) selection.append(QItemSelectionRange(m_message_model->index(top, 0), m_message_model->index(bottom, right)));
+    }
+    m_applying_choice = true;
+    if (!selection.isEmpty()) selectionModel()->select(selection, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    const int row{m_choice.has_current ? m_message_model->rowOfItem(m_choice.current) : -1};
+    if (row >= first && row <= last && currentIndex().row() != row) {
+        // Made current without scrolling to it: the place on the screen is restorePlace's.
+        const bool scrolls{hasAutoScroll()};
+        setAutoScroll(false);
+        const int column{std::max(0, std::min(m_choice.current_column, right))};
+        selectionModel()->setCurrentIndex(m_message_model->index(row, column), QItemSelectionModel::NoUpdate);
+        setAutoScroll(scrolls);
+    }
+    m_applying_choice = false;
+}
+
 void FextTableView::noteAnchor()
 {
+    // A place that waits for its row is kept: so an empty list (its rows went, and noted the place as they went) is
+    // never taken for one that shows its newest end.
     if (m_anchor_pending || !m_message_model) return;
     m_anchor_pending = true;
     const QScrollBar* const bar{verticalScrollBar()};
@@ -96,15 +204,73 @@ void FextTableView::updateGeometries()
         QTableView::updateGeometries();
         if (!m_anchor_pending && at_newest_end) scroll->setValue(scroll->maximum());
         if (!m_anchor_pending || !m_message_model) return;
-        m_anchor_pending = false;
+        // The place waits for its row: the list may be read anew (emptied first) and grow back in slices.
         QScrollBar* const bar{verticalScrollBar()};
         if (m_follow_newest) {
+            if (m_message_model->rowCount() == 0) return;
+            m_anchor_pending = false;
             bar->setValue(bar->maximum());
             return;
         }
-        const int row{m_message_model->rowOf(m_anchor)};
-        if (row >= 0) bar->setValue(verticalHeader()->sectionPosition(row) - m_anchor_offset);
+        const int row{m_message_model->placeRow(m_anchor)};
+        if (row < 0) return;
+        m_anchor_pending = false;
+        bar->setValue(verticalHeader()->sectionPosition(row) - m_anchor_offset);
     });
+}
+
+void FextTableView::moveCurrentPast(int first, int last)
+{
+    const QModelIndex current{currentIndex()};
+    if (!current.isValid() || current.row() < first || current.row() > last) return;
+    // The row after the hidden ones, or the one before them at the end of the list, so that Delete, Delete hides a
+    // run of messages. It is made current before the rows go: the selection model then leaves it as it is.
+    const int next{last + 1 < model()->rowCount() ? last + 1 : first - 1};
+    if (next < 0) return;
+    selectionModel()->setCurrentIndex(model()->index(next, current.column()), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+}
+
+void FextTableView::moveCurrentPastHidden()
+{
+    const QModelIndex current{currentIndex()};
+    if (!current.isValid()) return;
+    const int next{m_message_model->rowAfterHidden(current.row())};
+    if (next == current.row() || next < 0) return;
+    selectionModel()->setCurrentIndex(model()->index(next, current.column()), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+}
+
+bool FextTableView::allRowsSelected() const
+{
+    const QItemSelection selection{selectionModel() ? selectionModel()->selection() : QItemSelection{}};
+    const int rows{model() ? model()->rowCount() : 0};
+    return rows > 0 && selection.size() == 1 && selection[0].top() == 0 && selection[0].bottom() == rows - 1;
+}
+
+void FextTableView::takeRowsChange()
+{
+    // Qt keeps spans by row number, and the rows moved: they are made anew (a pass over the model's window).
+    if (m_span_rows) {
+        clearSpans();
+        for (const int row : m_message_model->spanRowNumbers()) updateSpans(row, row);
+    }
+    // Qt keeps a selection of every row (of more than a thousand cells) by its first and last row only, which a
+    // change that takes either out loses: the rows that stay are all selected again.
+    const int rows{m_message_model->rowCount()};
+    if (m_all_selected && rows > 0) {
+        selectionModel()->select(QItemSelection(m_message_model->index(0, 0), m_message_model->index(rows - 1, m_message_model->columnCount() - 1)),
+                                 QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
+    m_all_selected = false;
+    // Rows shown again in place: chosen as the choice that waits says (a row within a selected range).
+    const std::vector<int>& inserted{m_message_model->rowsChange().inserted};
+    for (size_t i = 0; i < inserted.size();) {
+        size_t j{i + 1};
+        while (j < inserted.size() && inserted[j] == inserted[j - 1] + 1) ++j;
+        applyChoice(inserted[i], inserted[j - 1]);
+        i = j;
+    }
+    layOutNow();
+    m_model_changing = false;
 }
 
 void FextTableView::keyboardSearch(const QString& search)
@@ -146,6 +312,12 @@ void FextTableView::keyPressEvent(QKeyEvent* event)
 {
     fext::Guard(fext::GuardPlace::LIST_VIEW, [&] {
         const QModelIndex current{currentIndex()};
+        // Esc lets go of the selected rows; the current row stays.
+        if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && selectionModel() && selectionModel()->hasSelection()) {
+            clearSelection();
+            event->accept();
+            return;
+        }
         if (event == QKeySequence::Copy && current.isValid() && current.column() == FextMessageModel::PAID_BY_COLUMN) {
             // The whole address (or the payer's kind), as plain text.
             fext::CopyToClipboard(current.data(FextMessageModel::PaidByRole).toString());

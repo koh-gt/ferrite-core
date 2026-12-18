@@ -129,6 +129,31 @@ public:
             .arg(QLatin1String(opreturn::OptionName(opreturn::Option::REINDEX)));
     }
 
+    static QString ListsSetAside(const QStringList& names)
+    {
+        if (names.size() == 1) return tr("A list of hidden or muted messages could not be read and was set aside as %1. FEXT started without it.").arg(names.front());
+        return tr("%1 lists of hidden or muted messages could not be read and were set aside as %2. FEXT started without them.")
+            .arg(NumberText(names.size()), names.join(QStringLiteral(", ")));
+    }
+
+    static QString ListsLeft(const QStringList& names)
+    {
+        return tr("Hidden or muted lists could not be read, and could not be renamed (%1): FEXT started without them and does not change these files.")
+            .arg(names.join(QStringLiteral(", ")));
+    }
+
+    static QString ListsNewer(const QStringList& names)
+    {
+        return tr("Hidden or muted lists made by a newer version are not used (%1): FEXT started without them and does not change these files.")
+            .arg(names.join(QStringLiteral(", ")));
+    }
+
+    static QString ListsNotRegular(const QStringList& names)
+    {
+        return tr("Hidden or muted lists that are not regular files are not used (%1): FEXT started without them and does not change these files.")
+            .arg(names.join(QStringLiteral(", ")));
+    }
+
     static QString WhyHistoryMissing(const QString& prune_gb, const QString& lo, const QString& hi, const QString& chain_gb)
     {
         return tr("This node keeps only the newest blocks (pruning, %1 GB). FEXT can only read messages from blocks that are on this computer. "
@@ -198,6 +223,14 @@ std::vector<BannerContent> DecideBanners(const BannerFacts& facts)
     }
     if (facts.options.blocks_only) banners.push_back({BannerId::BLOCKS_ONLY, FextBanners::BlocksOnly()});
     if (facts.options.reindex && (status.explicit_options & opreturn::EXPLICIT_REINDEX)) banners.push_back({BannerId::REINDEX_SET, FextBanners::ReindexSet()});
+    // The names are the program's own (a list's file name and the time it was set aside), never a message's. Every
+    // list not used is named, each in the sentence of why.
+    QStringList lists;
+    if (!facts.lists_set_aside.isEmpty()) lists << FextBanners::ListsSetAside(facts.lists_set_aside);
+    if (!facts.lists_left.isEmpty()) lists << FextBanners::ListsLeft(facts.lists_left);
+    if (!facts.lists_newer.isEmpty()) lists << FextBanners::ListsNewer(facts.lists_newer);
+    if (!facts.lists_not_regular.isEmpty()) lists << FextBanners::ListsNotRegular(facts.lists_not_regular);
+    if (!lists.isEmpty()) banners.push_back({BannerId::LISTS_SET_ASIDE, lists.join(QLatin1Char(' '))});
     return banners;
 }
 
@@ -252,8 +285,9 @@ FextBannerArea::FextBannerArea(QWidget* parent) : QWidget(parent), m_layout(new 
     makeBanner(BannerId::UNCONFIRMED_DROPPED)->setAccessibleName(tr("Unconfirmed messages left out"));
     makeBanner(BannerId::BLOCKS_ONLY)->setAccessibleName(tr("Unconfirmed transactions not received"));
     makeBanner(BannerId::REINDEX_SET)->setAccessibleName(tr("The FEXT record is rebuilt at every start"));
+    makeBanner(BannerId::LISTS_SET_ASIDE)->setAccessibleName(tr("Hidden and muted lists not used"));
     for (const BannerId id : {BannerId::GUARD_CAUGHT, BannerId::PRUNED_HISTORY, BannerId::TRIMMED, BannerId::UNCONFIRMED_DROPPED, BannerId::BLOCKS_ONLY,
-                              BannerId::REINDEX_SET}) {
+                              BannerId::REINDEX_SET, BannerId::LISTS_SET_ASIDE}) {
         addCloseButton(id);
     }
 }

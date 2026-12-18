@@ -120,24 +120,60 @@ public:
         DATE_NOT_FOUND,  //!< no message is from that date or later
         READ_FAILED,     //!< a read of the index failed
         NO_RECORD,       //!< the page has no index (yet)
+        MESSAGES_FULL,   //!< the list of hidden messages holds its bound
+        PAYERS_FULL,     //!< the list of muted payers holds its bound
+        TEXTS_FULL,      //!< the list of hidden texts holds its bound
+        NOT_SAVED,       //!< a list could not be written
     };
     void showProblem(Problem problem, int32_t height = -1);
+    /**
+     * Says what a hiding or muting did, with Undo, for NOTICE_MS; then the line has nothing to say (noticeEnded),
+     * and the page shows the search's progress again. `count`: the messages hidden, for HIDDEN.
+     */
+    enum class Notice {
+        HIDDEN,      //!< messages hidden
+        TEXT_HIDDEN, //!< the messages with a text hidden
+        MUTED,       //!< a payer muted
+    };
+    static constexpr int NOTICE_MS{10000};
+    void showNotice(Notice notice, int count = 1);
+    bool showsNotice() const { return m_notice.isActive(); }
+    /**
+     * Whether the user's lists or settings hide messages (any hidden message, muted payer or hidden text, a minimum fee
+     * rate, ASCII only, repeated texts hidden): then a line that has nothing else to say says so, and a search that
+     * read everything says it read every message shown.
+     */
+    void setRulesHide(bool hide);
+    //! Whether "Hide repeated texts" cannot remember more texts (FextMessageModel::repeatsUntracked): then a line that
+    //! has nothing else to say says that copies of texts read from now on show.
+    void setRepeatsUntracked(bool untracked);
+    //! Says nothing more: the line is hidden, or says that messages are hidden (setRulesHide).
     void clear();
 
     //! For tests: the text shown (empty while hidden), and whether it says a problem, and the Stop button.
     QString text() const;
     bool showsProblem() const { return m_problem; }
     QToolButton* stopButton() const { return m_stop; }
+    QToolButton* undoButton() const { return m_undo; }
 
 Q_SIGNALS:
     void stopClicked();
+    void undoClicked();
+    //! A notice's time ran out.
+    void noticeEnded();
 
 private:
     void setProblemColour(bool problem);
 
     QLabel* const m_label;
     QToolButton* const m_stop;
+    QToolButton* const m_undo;
     bool m_problem{false};
+    QTimer m_notice;
+    bool m_rules_hide{false};
+    bool m_repeats_untracked{false};
+    //! The line shows nothing but what clear() shows.
+    bool m_cleared{true};
 };
 
 namespace fext {

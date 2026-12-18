@@ -301,7 +301,8 @@ void FextSearchBar::updateGoTo()
     m_go_to->setVisible(mode() == Mode::TEXT && fext::ParseTxid(m_edit->text(), txid));
 }
 
-FextStatusLine::FextStatusLine(QWidget* parent) : QWidget(parent), m_label(new QLabel(this)), m_stop(new QToolButton(this))
+FextStatusLine::FextStatusLine(QWidget* parent)
+    : QWidget(parent), m_label(new QLabel(this)), m_stop(new QToolButton(this)), m_undo(new QToolButton(this))
 {
     QHBoxLayout* const layout{new QHBoxLayout(this)};
     layout->setContentsMargins(4, 0, 4, 0);
@@ -314,9 +315,23 @@ FextStatusLine::FextStatusLine(QWidget* parent) : QWidget(parent), m_label(new Q
     m_stop->setText(tr("Stop"));
     m_stop->setAccessibleName(tr("Stop the search"));
     m_stop->setFocusPolicy(Qt::TabFocus);
+    m_undo->setText(tr("Undo"));
+    m_undo->setAccessibleName(tr("Undo the hiding or muting"));
+    m_undo->setFocusPolicy(Qt::TabFocus);
     layout->addWidget(m_label, 1);
     layout->addWidget(m_stop);
+    layout->addWidget(m_undo);
+    m_notice.setSingleShot(true);
+    m_notice.setInterval(NOTICE_MS);
     fext::SafeConnect(m_stop, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) { Q_EMIT stopClicked(); });
+    fext::SafeConnect(m_undo, &QToolButton::clicked, this, GuardPlace::PAGE, [this](bool) {
+        clear();
+        Q_EMIT undoClicked();
+    });
+    fext::SafeConnect(&m_notice, &QTimer::timeout, this, GuardPlace::PAGE, [this] {
+        clear();
+        Q_EMIT noticeEnded();
+    });
     clear();
 }
 
@@ -328,12 +343,64 @@ void FextStatusLine::setProblemColour(bool problem)
     m_label->setPalette(palette);
 }
 
+void FextStatusLine::setRulesHide(bool hide)
+{
+    m_rules_hide = hide;
+    if (m_cleared) clear();
+}
+
+void FextStatusLine::setRepeatsUntracked(bool untracked)
+{
+    m_repeats_untracked = untracked;
+    if (m_cleared) clear();
+}
+
 void FextStatusLine::clear()
 {
-    m_label->clear();
     setProblemColour(false);
     m_stop->hide();
+    m_undo->hide();
+    m_notice.stop();
+    m_cleared = true;
+    // Else the repeated copies that show again would show without a word.
+    if (m_repeats_untracked) {
+        m_label->setText(tr("Hide repeated texts cannot remember more texts, so copies of texts read from now on are shown."));
+        show();
+        return;
+    }
+    // Nothing on the page says otherwise that the list is not every message (a rule set long ago and forgotten).
+    if (m_rules_hide) {
+        m_label->setText(tr("Some messages are hidden on this computer: see Hidden and muted, and FEXT settings, in More."));
+        show();
+        return;
+    }
+    m_label->clear();
     hide();
+}
+
+void FextStatusLine::showNotice(Notice notice, int count)
+{
+    m_cleared = false;
+    setProblemColour(false);
+    m_stop->hide();
+    switch (notice) {
+    case Notice::HIDDEN:
+        if (count == 1) {
+            m_label->setText(tr("The message is hidden on this computer."));
+        } else {
+            m_label->setText(tr("%1 messages are hidden on this computer.").arg(fext::NumberText(count)));
+        }
+        break;
+    case Notice::TEXT_HIDDEN:
+        m_label->setText(tr("Messages with this text are hidden on this computer."));
+        break;
+    case Notice::MUTED:
+        m_label->setText(tr("The payer is muted on this computer."));
+        break;
+    }
+    m_undo->show();
+    m_notice.start();
+    show();
 }
 
 QString FextStatusLine::text() const
@@ -343,7 +410,10 @@ QString FextStatusLine::text() const
 
 void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, int32_t missing_before)
 {
+    m_cleared = false;
     setProblemColour(false);
+    m_undo->hide();
+    m_notice.stop();
     const QString found{fext::NumberText(int64_t(progress.found))};
     // The messages the search could not look at in full, in sentences of their own after the main one.
     QString counts;
@@ -356,6 +426,8 @@ void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, in
     const bool dated{progress.oldest_time > 0};
     if (progress.oldest_end && missing_before > 0) {
         m_label->setText(tr("%1 found. No more messages on this computer before block %2.").arg(found, fext::NumberText(missing_before)) + counts);
+    } else if (progress.oldest_end && m_rules_hide) {
+        m_label->setText(tr("Searched every message shown on this computer: %1 found.").arg(found) + counts);
     } else if (progress.oldest_end) {
         m_label->setText(tr("Searched every message on this computer: %1 found.").arg(found) + counts);
     } else if (progress.oldest_height < 0) {
@@ -375,8 +447,11 @@ void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, in
 
 void FextStatusLine::showProblem(Problem problem, int32_t height)
 {
+    m_cleared = false;
     setProblemColour(true);
     m_stop->hide();
+    m_undo->hide();
+    m_notice.stop();
     switch (problem) {
     case Problem::TXID_FORMAT:
         m_label->setText(tr("A transaction ID has 64 hexadecimal digits."));
@@ -407,6 +482,21 @@ void FextStatusLine::showProblem(Problem problem, int32_t height)
         break;
     case Problem::NO_RECORD:
         m_label->setText(tr("The FEXT record is not open yet."));
+        break;
+    case Problem::MESSAGES_FULL:
+        m_label->setText(tr("The list of hidden messages is full: show some again in Hidden and muted, or hide such messages by their "
+                            "text, their payer or a rule of FEXT settings."));
+        break;
+    case Problem::PAYERS_FULL:
+        m_label->setText(tr("The list of muted payers is full: unmute some in Hidden and muted, or hide such messages by their text or "
+                            "a rule of FEXT settings."));
+        break;
+    case Problem::TEXTS_FULL:
+        m_label->setText(tr("The list of hidden texts is full: show some again in Hidden and muted, or hide such messages by their "
+                            "payer or a rule of FEXT settings."));
+        break;
+    case Problem::NOT_SAVED:
+        m_label->setText(tr("The hidden and muted lists could not be saved on this computer; the change holds until FEXT closes."));
         break;
     }
     show();

@@ -6,6 +6,7 @@
 
 #include <fext/text.h>
 #include <key_io.h>
+#include <qt/fext/fextstyle.h>
 #include <uint256.h>
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 
@@ -99,6 +101,16 @@ QString AddressText(const CTxDestination& destination)
 void CopyToClipboard(const QString& text)
 {
     QApplication::clipboard()->setText(text, QClipboard::Clipboard);
+}
+
+QLabel* AddressLabel(const QString& address, QWidget* parent)
+{
+    QLabel* const label{new QLabel(parent)};
+    label->setTextFormat(Qt::PlainText);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setFont(FixedPitchFont());
+    label->setText(address);
+    return label;
 }
 
 bool AskToConfirm(QWidget* parent, const QString& question, const QString& accept)

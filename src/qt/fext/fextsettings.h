@@ -57,6 +57,13 @@ struct TabSettings {
     bool follow_newest{true};
     //! A text search looks at the whole of a long message, not only at its first 64 KiB (fext/searchWhole).
     bool search_whole{false};
+    //! Of messages with the same text, only the first one read is shown (fext/hideRepeated).
+    bool hide_repeated{false};
+    //! Only messages of plain ASCII text are shown (fext/asciiOnly).
+    bool ascii_only{false};
+    //! Messages whose transaction paid less are hidden, in atoms per 1,000 virtual bytes, 0 (none) to
+    //! fext::MAX_MIN_FEE_RATE (fext/minFeeRate).
+    int64_t min_fee_rate{0};
 };
 
 /**
@@ -73,6 +80,9 @@ void WriteIntroShown(QSettings& settings);
 void WriteShowUnread(QSettings& settings, bool show);
 void WriteFollowNewest(QSettings& settings, bool follow);
 void WriteSearchWhole(QSettings& settings, bool whole);
+void WriteHideRepeated(QSettings& settings, bool hide);
+void WriteAsciiOnly(QSettings& settings, bool only);
+void WriteMinFeeRate(QSettings& settings, int64_t rate);
 
 /**
  * The choices for the index, each read in the form QSettings stores it in: fext/record and fext/mempool when a
