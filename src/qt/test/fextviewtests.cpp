@@ -1124,7 +1124,7 @@ void FextViewTests::indexFailsWhileItRemovesRows()
         return f.settle() && f.kinds().count('U') == 1;
     }));
     const QStringList messages{f.messages()};
-    QCOMPARE(messages.mid(messages.size() - 2), (QStringList{"message 2999", "while failed"}));
+    QCOMPARE(QStringList(messages.mid(messages.size() - 2)), (QStringList{"message 2999", "while failed"}));
 }
 
 //! Switching the index off, on, and rebuilding it send no range of removed rows: the list follows the snapshots.
@@ -3056,10 +3056,10 @@ void FextViewTests::cacheDropsTheRowsUsedLeastRecently()
     // The rows used last: every page but the oldest of the cache's (its rows and the screen's rows of the page below
     // it were used at about the same time). The rows used first: the two newest pages.
     const int kept{(cache_pages - 1) * page};
-    QCOMPARE(held.mid(0, kept), MessageTexts(0, kept - 1));
+    QCOMPARE(QStringList(held.mid(0, kept)), MessageTexts(0, kept - 1));
     QStringList gone;
     for (int row = rows - 2 * page; row < rows; ++row) gone << placeholder;
-    QCOMPARE(held.mid(rows - 2 * page), gone);
+    QCOMPARE(QStringList(held.mid(rows - 2 * page)), gone);
 }
 
 /**

@@ -36,6 +36,9 @@ int LimitMib(uint64_t bytes)
 
 } // namespace
 
+// The definition of the constant member, which may be used by reference (C++14 needs it).
+constexpr int FextHistoryDialog::MAX_LISTED_RANGES;
+
 FextHistoryDialog::FextHistoryDialog(QWidget* parent) : QDialog(parent), ui(new Ui::FextHistoryDialog)
 {
     ui->setupUi(this);
