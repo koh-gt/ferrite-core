@@ -78,6 +78,7 @@ The Ferrite repo's [root README](/README.md) contains relevant information on th
 - [Init Scripts (systemd/upstart/openrc)](init.md)
 - [ZMQ](zmq.md)
 - [PSBT support](psbt.md)
+- [P2MR outputs (BIP 360)](p2mr.md)
 
 License
 ---------------------
