@@ -1,0 +1,1043 @@
+### This is a major release of Ferrite Core after v3.3.0: soft forks, new features, security and stability fixes.
+v4.0.0 is the release that follows v3.3.0; v3.3.0 and its pre-release v3.3.0r1 do not contain its fixes. Every node
+should upgrade: wallets, miners, pools and exchanges included.
+* **Two soft forks, switched on by miners.** From block 1,250,000, blocks signal for `coinbasematurity`: a coinbase
+  output created under its rule can be spent only 100 blocks after its block, instead of 10. From block 1,300,000,
+  blocks signal for `p2mr`, the rules of P2MR outputs. A soft fork locks in when 39 of the 40 blocks of a window
+  signal, and its rules apply two weeks later: from block 1,270,200 and from block 1,320,200 at the earliest. A third
+  soft fork, with rules that tighten the block timestamps the difficulty calculation uses, is not scheduled on any
+  network in this release.
+* **P2MR outputs (BIP 360)**, with addresses that start with `fec1z`. A P2MR output holds only a hash of its scripts,
+  so no public key is on the chain while it is unspent: someone who could one day derive a private key from a public
+  key, as a large quantum computer might, has nothing to work on until the output is spent, provided its keys are
+  published nowhere else. This is a first step. It does not protect a spend while it waits for confirmation, v4.0.0
+  contains no post-quantum signature scheme, and the wallet does not create P2MR addresses, so the coins in your
+  wallet are exactly as exposed as before. Until `p2mr` is active anyone can spend a P2MR output: do not pay to a
+  `fec1z` address before then.
+* **The OP_RETURN index**: an index of every OP_RETURN output of the chain, for block explorers, messengers and
+  indexers of tokens, read through six new RPC calls (`getopreturninfo`, `listopreturns`, `searchopreturns`,
+  `getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`), experimental in this release. ferrited and
+  ferrite-qt keep it only with `-opreturnindex`.
+* **ferrite-qt-fext**, a second wallet program: ferrite-qt with a FEXT tab that shows the messages written into the
+  chain, read from the OP_RETURN index, which it keeps by default.
+* **Security and stability fixes** in the network code, the handling of MWEB blocks and addresses, signing, PSBTs and
+  the wallet. They take effect as soon as a node runs v4.0.0.
+
+**Who must upgrade by when.** Every node now, for the fixes. Miners and pools before block 1,250,000, so that their
+blocks signal and their pay-outs wait for the new coinbase maturity. Exchanges and services before block 1,250,000,
+for the nodes that check deposits. The expected dates of these blocks are under "Soft forks".
+
+## v4.0.0 wallets
+| <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/ce12f90e-286d-4229-b5db-db4c462e6256 height=32> <br> `-        Windows        -` | SHA256 Hash |
+|-|-|
+| [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-4.0.0-win64-setup.exe) | `<SHA256>` <br> **New install** _ferrite-4.0.0-win64-setup.exe_ |
+| [<img alt=download-2 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt.exe) |  `<SHA256>` <br> **Wallet Update** _ferrite-qt.exe_ |
+| [<img alt=download-3 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-win-4.0.0.zip) | `<SHA256>` <br> **Server** |
+
+| <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/1c13b30a-95de-43bc-82c7-864a86e4658c height=32> <br> `-         Linux         -` | SHA256 Hash |
+|-|-|
+|  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt)           | `<SHA256>` <br> **Wallet** _ferrite-qt_   |
+|  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-unix-4.0.0.zip)               | `<SHA256>` <br> **Server**  |
+
+## v3.1.3 wallets
+| <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/c07963c6-718e-4ee3-a9d5-a9a96010f99a height=32> <br> `-         MacOS         -` | SHA256 Hash |
+|-|-|
+|  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v3.1.3/Ferrite-Qt.dmg)               | `e076cfd1515066708fc2b9417d13311ea1cbcf16102962b6b8bf9dfadcda6003` <br> **Wallet (v3.1.3)** _Ferrite-Qt.dmg_      |
+|  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v3.1.3/Ferrite-Mac.7z)               | `335a9d3f41682f67ac2ac82f5832b4ea26ad0e8c215eb10db3b9f1f66cb918d6` <br> **Server (v3.1.3)**  |
+
+The macOS downloads are still v3.1.3. They lack the security updates of v3.2.0, v3.3.0 and v4.0.0 and do not signal for
+the MWEB soft fork or for the soft forks of v4.0.0.
+
+## Changes in v4.0.0
+v4.0.0 is v3.3.0 with the changes below. What the v3.3.0 release notes describe still applies unless a change below
+says otherwise, the MWEB soft fork included; they are in `doc/ferrite-release-notes/release-notes-3.3.0.md`. The
+consensus rules are those of v3.3.0 until one of the soft forks below becomes active; the new checkpoint is described
+under Checkpoints.
+
+### How to upgrade
+Shut down the version you are running and wait until it has stopped completely. Then replace its programs with those of
+v4.0.0 and start again. v4.0.0 uses the data directory, the wallets and the `ferrite.conf` of v3.3.0 as they are and
+needs no `-reindex`. There are two exceptions: a node that holds an MWEB block it cannot read back (see the note under
+Security Updates), and a data directory on which an earlier version ran after one of the soft forks of v4.0.0 had
+become active (see "Upgrading after a soft fork has become active"). Your `ferrite.conf` is not changed: "New
+ferrite.conf in new data directories" below lists the lines worth removing from a file that an earlier version wrote.
+If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
+
+Most wallets need nothing more. One `rescanblockchain` with v4.0.0 corrects a wallet with MWEB coins that an earlier
+version restored from its seed, or that shares its seed with another wallet, and a transaction that an earlier version
+made but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
+transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances
+in a second column unless you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index,
+when it is switched on, keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
+> Downgrading: v3.3.0 reads what v4.0.0 writes (block files, chain state, wallets, `peers.dat` and a `ferrite.conf`
+written by v4.0.0), so going back to v3.3.0 needs no `-reindex`. v3.3.0 then has the problems listed under Security
+Updates again, and it does not check the rules of the soft forks of v4.0.0: if one of them was active while v3.3.0
+ran, v4.0.0 shows the warning described under "Upgrading after a soft fork has become active" when it is started on
+that data directory again. Under v3.3.0 a wallet can again show a spent MWEB coin as unspent, or hide an unspent one;
+see "A wallet restored from its seed" and "An MWEB coin hidden after a reorganisation". Going back to a version older
+than v3.3.0 needs `-reindex`, because of the block undo files, as the v3.3.0 release notes describe.
+
+### Soft forks
+v4.0.0 contains three soft forks. Miners switch each of them on by signalling with a version bit, as for the
+`mwebkernel` soft fork of v3.3.0. Until a soft fork is active, none of its rules apply. Once it is active, its rules
+only refuse what was valid before.
+
+| Soft fork | What it does | Version bit | Signalling from block (mainnet) | First block under the rules, at the earliest |
+|-|-|-|-|-|
+| `coinbasematurity` | a coinbase output created under the rule can be spent only 100 blocks after its block, instead of 10 | 7 | 1,250,000 | 1,270,200 |
+| `p2mr` | Pay to Merkle Root outputs (BIP 360): witness version 2 outputs that commit to a tree of scripts and have no key path | 6 | 1,300,000 | 1,320,200 |
+| `timewarp` | a block time rule, not scheduled in this release (see below) | 8 | not scheduled | |
+
+<!-- Release candidate: the four dates, from the block spacing observed then. -->
+At the block spacing observed when this release was made, block 1,250,000 is expected around `<date>`, block
+1,270,200 around `<date>`, block 1,300,000 around `<date>` and block 1,320,200 around `<date>`.
+
+How activation works on mainnet:
+* Blocks signal in windows of 40 blocks. A window in which 39 or more blocks set the bit locks the soft fork in; a
+  window with two or more blocks that do not set it does not.
+* A soft fork that is locked in stays locked in for 504 windows (20,160 blocks, two weeks of 60-second blocks)
+  before its rules apply, so that nodes and miners have time to upgrade between lock-in and the first block under
+  the new rules. If all 40 blocks from block 1,250,000 to 1,250,039 signal for `coinbasematurity`, it is locked in
+  from block 1,250,040 and its rule applies from block 1,270,200; the same for `p2mr` gives block 1,320,200.
+* Signalling has no deadline in practice: without signalling, a soft fork would lock in only at its timeout height,
+  about two centuries away, as for the earlier soft forks.
+* `getblockchaininfo` lists `coinbasematurity` and `p2mr` under `softforks`. While a soft fork is locked in, it shows
+  `activation_height`, the height of the first block under its rules.
+
+v4.0.0 keeps signalling for the `mwebkernel` soft fork of v3.3.0 (bit 5, from block 1,250,000, one locked-in
+window), unchanged.
+
+#### Miners and pools
+The coinbase maturity rule is the one most likely to cost a pool that has not upgraded its blocks. Check these
+points before block 1,250,000:
+* **Upgrade before block 1,250,000.** From that block templates signal for `coinbasematurity`, next to
+  `mwebkernel`.
+* **Take `version` from `getblocktemplate`.** From block 1,250,000 templates set bit 7, from block 1,300,000 also
+  bit 6, while the soft fork is started or locked in, also for clients that do not name the new rules; the names are
+  listed under `vbavailable` meanwhile and under `rules` once active. A pool that sets its own block version does not
+  signal, and a window locks in only if at most one of its 40 blocks does not signal. Bits 5 to 8 lie outside bits
+  13 to 28, which BIP 320 leaves to version rolling, so mining hardware that rolls the version does not touch them.
+* **Pay-outs from coinbase rewards wait for 100 blocks.** Once `coinbasematurity` is active, a coinbase output
+  created at or above the activation height can be spent only in a block at least 100 blocks after its own; the
+  wallet counts it as mature at 101 confirmations. Coinbase outputs created below the activation height keep the
+  maturity of 10, also when they are spent later. An earlier spend is refused with
+  `bad-txns-premature-spend-of-coinbase`. Pay-out software that takes maturity from a v4.0.0 node (`listunspent`, or
+  the `category` of `listtransactions` and `gettransaction` turning from `immature` to `generate`) needs no change.
+  Software with its own confirmation count must wait until a coinbase created at or above the activation height has
+  100 confirmations; the wallet waits for 101.
+* **What not upgrading costs.** A pool on an older version does not signal, which delays lock-in for everyone. Once the
+  maturity rule applies, the wallet of an older version still counts a new coinbase as spendable at 11 confirmations.
+  When the pool pays from it, with an ordinary payment, upgraded nodes refuse that payment and every block of the pool
+  that contains it. The payment stays in the old node's mempool and goes into each of its next block templates, so the
+  pool loses every block it finds until the coinbase is 100 blocks deep, and upgraded nodes disconnect it when it builds
+  on such a block. More generally, a miner that has not upgraded accepts and mines payments that spend new coinbases too
+  early, its own or ones relayed by other nodes that have not upgraded, and upgraded nodes refuse every block that holds
+  one. An older node also neither relays nor mines spends of P2MR outputs, so it collects none of their fees, and it
+  cannot check either new rule.
+* **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 6
+  for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the warning in the
+  `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks) later.
+  Older versions do not know about the 504 locked-in windows: the warning appears about two weeks before the rule
+  applies, while v4.0.0 shows the soft fork as `locked_in` with its `activation_height`. Upgrade when you see it.
+* **Monitoring.** `ferrite-cli getblockchaininfo` shows, under `softforks`, `coinbasematurity` and `p2mr` with the
+  status `defined`, then `started` with `statistics` (the number of signalling blocks of the current window in
+  `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
+* **Block times.** Nothing to do in this release: the block time rule is not scheduled (see below).
+
+#### Exchanges and services
+* Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
+  (`"active": true` under `softforks`, `p2mr` of `getblockchaininfo`): anyone can spend such outputs until then. The
+  wallet of v4.0.0 refuses to pay to them; wallets of earlier versions and other software pay to them without a
+  warning.
+* Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it
+  reveals, also when the tree has a single leaf: such a tree is as safe as its leaf. Use a new P2MR address for every
+  payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
+  `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
+* If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
+  `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
+  a payment that spends it earlier is refused.
+* Upgrade the nodes that check deposits before block 1,250,000. An older node cannot check the new rules and can,
+  for a few blocks, follow a block that upgraded nodes refuse.
+
+#### Wallet users
+* Until `p2mr` is active, the wallet refuses to pay to a `fec1z` address (witness version 2), to use one as the
+  change address, or to peg out to one from MWEB, with the message "Witness version 2 outputs can be spent by anyone
+  until the p2mr soft fork is active". The send dialog of ferrite-qt shows it. Once `p2mr` is active, the wallet
+  pays to such addresses; it does not create them.
+* Once `coinbasematurity` is active, coinbase rewards created under the rule show as immature until they have 101
+  confirmations (11 before), in the balances, the transaction list, `listunspent` and coin selection.
+* Nothing else changes for wallets. The wallet creates the same address types as before, none of them a P2MR
+  address, so the coins in your wallet are exactly as exposed as they were. This release does not make them safe
+  against computers that could derive a private key from a public key.
+
+#### Node operators
+* Upgrade before block 1,250,000. A node that is upgraded before a soft fork becomes active needs nothing else for
+  it.
+* Older versions keep following the chain, but they do not check the new rules. They show the warning described
+  under "Miners and pools".
+* A node that is upgraded after a soft fork has become active: see the next section.
+* A node in prune mode (`-prune` other than 0) now refuses to start with `-reindex-chainstate`, with "Error: Prune mode
+  is incompatible with -reindex-chainstate. Use full -reindex instead." (Bitcoin Core #24626). Before, that option
+  wiped the chain state of a pruned node, and the node never finished starting. Such a node uses `-reindex`.
+
+#### Upgrading after a soft fork has become active
+Ferrite Core 4.0.0 checks every block it connects against the new rules. It does not go back over blocks
+that an earlier version connected. If an earlier version was still running on your data directory after
+the p2mr or the coinbasematurity soft fork became active, the blocks it connected from then on were never
+checked against the new rules. Ferrite Core 4.0.0 notices this each time it starts, and says:
+
+    Warning: an older version was used on this data directory after a soft fork became active (p2mr).
+    The blocks it accepted were not checked against the new rules, so this node may be on a chain that
+    other nodes reject, and blocks mined on such a chain are lost. Restart once with -reindex.
+
+The warning is written to debug.log, appears in the "warnings" field of getnetworkinfo, getblockchaininfo
+and getmininginfo, and is shown in the alert label at the top of the Overview page of ferrite-qt and in its
+node window; while no wallet is loaded, the main window of ferrite-qt has no Overview page and shows nothing.
+The "warnings" field shows one warning at a time: while this warning stands, it is the one shown, unless a
+warning about a fork of the chain is set. debug.log also names the heights of the blocks concerned.
+
+What to do: restart once with -reindex:
+
+    ferrited -reindex        (or: ferrite-qt -reindex)
+
+-reindex rebuilds the block index and the chain state from the block files on disk and checks every block
+again. It takes about as long as a first synchronisation without the download. Wallets and settings are
+not changed; until it has finished, balances and confirmations reflect only the part of the chain
+processed so far. On a pruned node -reindex deletes the block files and downloads the whole chain again.
+A -reindex that is stopped continues at the next start; after a crash or a power loss it may have to be
+started again. For these two soft forks -reindex-chainstate is enough as well and is faster, but a pruned
+node must use -reindex: a node in prune mode refuses to start with -reindex-chainstate.
+
+If Ferrite Core 4.0.0 shows no such warning, there is nothing to do. A node that was upgraded before the
+soft fork became active never shows it.
+
+What the warning does not do:
+- It does not check the blocks again and it does not change the chain. Until you restart with `-reindex`, the
+  node keeps the chain it has.
+- It does not say that a block is invalid. It says that some blocks were never checked against the new rules by
+  this node. Usually they are all valid, and `-reindex` ends on the same chain.
+- It does not stop the node, the wallet or mining. A miner should not mine on a node that shows it.
+- It is worked out when the node starts. It does not go away while the node runs, and it comes back at every
+  start until the blocks have been checked.
+- It covers the soft forks that are new in 4.0.0, `p2mr` and `coinbasematurity`. It does not cover the
+  `mwebkernel` soft fork of 3.3.0: a data directory that a version older than 3.3.0 used after that soft fork
+  became active gets no warning.
+- If an older version is started on the data directory again later, the blocks it connects are not checked
+  either, and 4.0.0 warns again.
+
+#### P2MR outputs (BIP 360)
+`p2mr` implements
+[BIP 360](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki),
+version 0.13.0. A P2MR output is a native SegWit output of witness version 2 whose 32-byte program is the Merkle root
+of a tree of scripts, built as in Taproot but with no key path: every spend reveals one leaf script and its Merkle
+path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses
+start with `fec1z` (testnet `tfec1z`, regtest `rfec1z`), and RPC results show such outputs with the new type
+`witness_v2_p2mr`. Versions 0.12.0 and 0.12.1 of the BIP let a spend of a tree whose only leaf is its root (depth
+zero) succeed without running that leaf; version 0.13.0, and this release, run it like any other.
+
+BIP 360 was called P2QRH in its earlier versions, and the v3.3 release notes announced it as "post-quantum (P2QRH)
+outputs". What v4.0.0 brings is the first step that BIP 360 describes: P2MR outputs, which resist long-exposure attacks
+(explained below) and which later soft forks can extend with post-quantum signatures. v4.0.0 contains no post-quantum
+signature scheme, and P2MR does not protect a spend while it waits for confirmation.
+* **What it protects, and what it does not.** BIP 360 is about someone who can derive a private key from its public key,
+  as a large quantum computer might one day, and names two attacks. A *long-exposure attack* works on a public key that
+  is on the chain, for as long as coins can still be spent with it. A *short-exposure attack* works on a key while the
+  spend that published it waits for confirmation. A P2MR output holds only a hash of its scripts, so no public key is on
+  the chain while the output is unspent: P2MR outputs resist long-exposure attacks. They do not resist short-exposure
+  attacks.
+  * A spend is authorised by the same Schnorr signatures as a Taproot spend and publishes the key of the leaf it
+    uses. That key is public from the moment the spend is sent to the network, whether or not the spend confirms.
+  * The protection holds only for a key that is published nowhere else. Use each P2MR address for one payment: once
+    one output of an address has been spent, the key of the leaf it used is public, and every other output paid to
+    that address is exposed for as long as it stays unspent.
+  * Coins in other outputs are not changed. v4.0.0 moves no coins, and the wallet creates the same address types as
+    before. An address of those types that has never been spent from (`fec1q`, P2PKH, P2SH) also shows only a hash
+    of its key or script; an address that has been spent from, and every Taproot output, shows the key.
+  * Further script rules, such as new signature schemes, would be separate soft forks, and none is scheduled. The
+    leaves of a P2MR output are fixed when it is created: coins in a P2MR output made today would have to be moved
+    again to use such a rule.
+
+  `doc/p2mr.md` has the details and a worked example.
+* **Which outputs.** Once `p2mr` is active, its rules apply to every output `OP_2 <32 bytes>` (witness version 2 with
+  a 32-byte program), also to outputs created before activation: such an output can then be spent only by a valid
+  P2MR spend. Until then anyone can spend these outputs.
+  <!-- Release candidate: the result of the census, or "found none". -->
+  On mainnet, `contrib/devtools/p2mr_census.py` found `<number>` such unspent outputs at block `<height>`.
+* **Relay.** Until `p2mr` is active for the next block, spends of P2MR outputs are not relayed
+  (`bad-txns-nonstandard-inputs`), as before; payments to P2MR outputs are. Once it is active, nodes relay and mine
+  valid spends through a leaf of version 0xc0 at any depth, also of a tree whose only leaf is its root. They do not
+  relay, though blocks may contain, spends with an annex or with an initial stack element of more than 80 bytes in a
+  leaf of version 0xc0, spends through a leaf of another version at any depth, and spends that run an `OP_SUCCESSx`
+  opcode or use a public key of unknown type. Nodes that do not require standard transactions (testnet) relay valid
+  spends through a leaf of version 0xc0 before activation too, and refuse invalid ones.
+* **libbitcoinconsensus does not verify P2MR spends.** `bitcoinconsensus_verify_script` has no flag for the P2MR rules
+  and treats a spend of a P2MR output as valid whatever its witness, as before.
+* **Older versions** show P2MR outputs as `witness_unknown`, do not relay or mine spends of them, and accept such
+  spends in blocks without checking them.
+
+#### Coinbase maturity 100
+Once `coinbasematurity` is active, a coinbase output created in a block at or above the activation height can be
+spent only in a block at least 100 blocks after its own. The height at which a coinbase was created decides:
+coinbase outputs created below the activation height keep the maturity of 10, also when they are spent after it.
+Peg-out outputs of MWEB keep their maturity of 6. With the earliest activation height, 1,270,200:
+
+| Coinbase created in block | First block that may spend it | The wallet shows it as mature at |
+|-|-|-|
+| 1,270,190 | 1,270,200 | 11 confirmations |
+| 1,270,199 | 1,270,209 | 11 confirmations |
+| 1,270,200 | 1,270,300 | 101 confirmations |
+| 1,270,201 | 1,270,301 | 101 confirmations |
+
+The wallet keeps its extra block of margin: it counts a coinbase as mature one block after the node accepts its
+spend. A spend that is too early is refused with `bad-txns-premature-spend-of-coinbase`. After a reorganisation onto a
+chain on which the rule applies from an earlier height, the mempool drops the spends of coinbase outputs that are not
+mature on that chain.
+
+#### Block time rule (not scheduled)
+v4.0.0 also contains a block time rule, the deployment `timewarp` (bit 8): once it is active for a block at height 24
+or more, the block's time must be at least 480 seconds after the time of the block 23 below it. The rule tightens the
+block timestamps the difficulty calculation uses; the limit of two hours into the future is unchanged. It is built
+and tested, but it is scheduled on no network in this release: it is never active on mainnet or testnet, templates
+do not set its bit and `getblockchaininfo` does not list it. Regtest can switch it on with `-vbparams`. Scheduling
+it would need a later release; in this release there is nothing to do for it.
+
+#### Testnet and regtest
+<!-- Release candidate: replace by the testnet start heights if they are set. -->
+The soft forks are not scheduled on testnet yet.
+
+On regtest the three soft forks are inactive unless `-vbparams` sets them, with the names `p2mr`,
+`coinbasematurity` and `timewarp`. The option now takes the number of windows a soft fork stays locked in as an
+optional sixth field: `-vbparams=deployment:start:end[:start_height:end_height[:locked_in_periods]]`.
+* `-vbparams=p2mr:-1:0` makes the soft fork active from the first block.
+* `-vbparams=p2mr:0:0:144:99999999:3` lets blocks signal from block 144 (regtest windows have 144 blocks, of which
+  108 must signal) and keeps the soft fork locked in for three windows. With a tip at block 287:
+  ```
+  $ ferrite-cli -regtest getblockchaininfo
+  ```
+  shows under `softforks`:
+  ```
+      "p2mr": {
+        "type": "bip8",
+        "bip8": {
+          "status": "locked_in",
+          "start_height": 144,
+          "timeout_height": 99999999,
+          "since": 288,
+          "activation_height": 720
+        },
+        "active": false
+      }
+  ```
+* To mine past block 431 with the generate RPCs, also give `-vbparams=mweb:-2:0`, which switches MWEB off: the
+  block that starts MWEB on regtest needs a peg-in, which these RPCs do not make.
+* A start or timeout height left out of `-vbparams` is now 0; before, it could take an arbitrary value.
+* A malformed sixth field stops the node at start:
+  ```
+  $ ferrited -regtest -vbparams=p2mr:0:0:144:99999999:0
+  Error: Invalid nLockedInPeriods (0), expecting a whole number of at least 1
+  ```
+
+#### Scripts that count what the soft forks touch
+Two read-only scripts in `contrib/devtools` read the chain from a node and count what the new rules touch:
+* `p2mr_census.py` lists every output of witness version 2: the unspent ones with a 32-byte program, by value, and
+  every spend of one, with the result of the structure check of BIP 360. It counts the spends of coinbase outputs 10
+  to 99 blocks after their block, by miner tag and by address, and the blocks that signal bits 6, 7 and 8 in each
+  window.
+* `timewarp_count.py` counts the blocks whose time the block time rule would refuse.
+
+They need Python 3.8 or later and nothing else. They send only `getblockchaininfo`, `getblockhash`, `getblock` and
+`getblockheader`, connect only to the host and port of `--rpcurl` (no proxy, no redirect), accept only
+`http://HOST:PORT/`, and read the RPC cookie or the `rpcuser` and `rpcpassword` lines of `ferrite.conf` only for a node
+on the same computer. Run them on the computer that runs the node, from the root of the source tree:
+```
+python3 contrib/devtools/p2mr_census.py > census.txt
+python3 contrib/devtools/timewarp_count.py > timewarp.txt
+```
+`--datadir`, `--rpcuser`, `--rpcpassword`, `--testnet` and `--start` adjust them; `contrib/devtools/README.md` has the
+details. The report ends with `RESULT:` lines.
+
+`mweb_history_check.py` now also connects only to the host and port of `--rpcurl`, with no proxy and no redirect.
+It refuses an `--rpcurl` without a port, with a path, a query, a fragment or user information, and `https://` (the
+node serves no TLS); a redirect is reported instead of followed, and a connection that keeps failing ends with one
+line instead of a traceback. It now reads the RPC cookie, which is the password of the node on the computer it
+runs on, only when `--rpcurl` names that computer (`localhost`, `127.0.0.1` or `::1`); for a node on another
+computer it stops and asks for that node's `--rpcuser` and `--rpcpassword` instead of sending the cookie there.
+Its checks and output are unchanged.
+
+#### RPC and command-line changes of the soft forks
+No RPC is added or removed, and no RPC gains or loses an argument.
+* `getblockchaininfo` (and REST `/rest/chaininfo.json`): `softforks` lists `p2mr` and `coinbasematurity` after
+  `mwebkernel`; `timewarp` appears only where it is scheduled (on regtest with `-vbparams`). Every soft fork that is
+  locked in, `mwebkernel` included, shows `activation_height`; the help text describes it: "height of the first
+  block at which the rules are enforced (only for "locked_in" status)".
+* `getblocktemplate`: while `coinbasematurity` or `p2mr` is started or locked in, `version` has bit 7 (0x80) or bit 6
+  (0x40) set and `vbavailable` lists `"coinbasematurity": 7` or `"p2mr": 6`, also for clients that request only
+  `segwit`; once active, the name is listed under `rules`, without `!`, so clients need not know the rules. The help
+  texts of `mintime` and `curtime` gain a sentence: "Once the timewarp rules are active, also at least 480 seconds
+  after the time of the block 23 below the next block." and "Once the timewarp rules are active, at least mintime, so
+  it can be ahead of the node's clock."
+* Output type `witness_v2_p2mr` for `OP_2 <32 bytes>`, in place of `witness_unknown`, in every result that describes
+  a script: `decodescript`, `decoderawtransaction`, `getrawtransaction`, `getblock`, `gettxout`, `gettransaction`,
+  `decodepsbt`, the REST interface and `ferrite-tx -json`; and in the `script` field of `getaddressinfo` for a P2SH or
+  P2WSH address whose known script is such an output. Other witness version 2 programs keep `witness_unknown`. The
+  help of `decodescript` lists the new type after `witness_v1_taproot`.
+* `testmempoolaccept`, `sendrawtransaction`: spends of P2MR outputs are refused with `bad-txns-nonstandard-inputs`
+  until `p2mr` is active for the next block. Once it is, valid spends are accepted within the relay limits above;
+  spends with an annex or with an initial stack element of more than 80 bytes in a leaf of version 0xc0 are refused with
+  `bad-witness-nonstandard`, another leaf version with `non-mandatory-script-verify-flag (Taproot version reserved for
+  soft-fork upgrades)`, and invalid spends with `non-mandatory-script-verify-flag (<error>)` or
+  `bad-witness-nonstandard`. Three script errors are new: "P2MR witness must contain a script and a control block",
+  "Invalid P2MR control block size" and "P2MR control block must have its lowest bit set". On nodes that do not require
+  standard transactions (testnet), valid spends through a leaf of version 0xc0 are accepted before activation too,
+  and an invalid one is refused with its P2MR error instead of "Witness version reserved for soft-fork upgrades".
+  Once `coinbasematurity` is active, an early spend of a coinbase created under the rule is refused as an early spend
+  is today: `bad-txns-premature-spend-of-coinbase`, and from `sendrawtransaction` error -26
+  "bad-txns-premature-spend-of-coinbase, tried to spend coinbase at depth N".
+* `submitblock`, block proposals (`getblocktemplate` with `mode` `proposal`) and `generateblock`, once the rule is
+  active for the block: a block that breaks the P2MR rules is refused with `block-validation-failed`, or with
+  `non-mandatory-script-verify-flag (<error>)` when scripts are checked without the script check threads
+  (`-par=1`); a block with an early coinbase spend with `bad-txns-premature-spend-of-coinbase`. `generateblock`
+  reports error -25 "TestBlockValidity failed: " followed by the reason.
+* Wallet: until `p2mr` is active, the wallet refuses to create an output of witness version 2, with "Witness version
+  2 outputs can be spent by anyone until the p2mr soft fork is active": `sendtoaddress` and `sendmany` with error -6;
+  `send`, `fundrawtransaction` and `walletcreatefundedpsbt` with error -4, also when such an address is given as
+  `change_address` (or `changeAddress` for the last two) and no change output is needed; `bumpfee` and `psbtbumpfee`
+  with error -4, after "Unable to create transaction. ". `createrawtransaction`, `createpsbt`,
+  `sendrawtransaction`, the signing RPCs, `generatetoaddress` and `ferrite-tx` are not affected.
+* Wallet: once `coinbasematurity` is active, a coinbase created under the rule is immature until 101 confirmations in
+  `getbalance`, `getbalances` (`immature`), `getwalletinfo` (`immature_balance`), `listunspent`, coin selection and
+  the categories of `listtransactions`, `listwallettransactions`, `listsinceblock` and `gettransaction`, whose help
+  now reads: "generate" means "Coinbase transactions received with more than 10 confirmations, or more than 100 for a
+  coinbase at or above the activation height of the coinbasematurity deployment." and "immature" "Coinbase
+  transactions received with fewer confirmations." (before: more than 100, and 100 or fewer).
+* Signing (Bitcoin Core #21365): `signrawtransactionwithkey`, `signrawtransactionwithwallet` and `ferrite-tx sign` keep
+  the witness of a native Taproot or P2MR input, which they cannot sign, byte for byte, and check it: the input is
+  complete when the witness is valid. A signature can be checked only when every output the transaction spends is known
+  with its amount: when another output that the transaction spends is not known, the input reports "unknown error". When
+  such an input with a witness has no amount, the call fails with error -3 "Missing amount for CTxOut(...)", as for any
+  input with a witness. `combinerawtransaction` keeps, for a native Taproot or P2MR input, the first witness that one of
+  the given transactions has. `walletprocesspsbt` and `finalizepsbt` add the `witness_utxo` of a native Taproot or P2MR
+  input that comes with its previous transaction only.
+* With `timewarp` active, which in this release is possible only on regtest: the miner, the `curtime` of
+  `getblocktemplate` and the generate RPCs use the later of the earliest valid time and the node's clock, and
+  `mintime` is the earliest valid time; `submitblock`, `submitheader` (error -25) and block proposals refuse an
+  earlier block with `time-timewarp-span`, without penalty for the peer that sends it; while no time is valid yet,
+  templates and the generate RPCs fail with error -1 "CreateNewBlock: TestBlockValidity failed: time-too-new, block
+  timestamp too far in the future".
+* `-vbparams` (regtest only): the sixth field and the default heights described under "Testnet and regtest"; its help
+  text now reads "Use given start/end times, start/end block heights and number of locked-in periods (default: 1) for
+  specified version bits deployment (regtest-only)".
+* `-reindex-chainstate` together with `-prune` (Bitcoin Core #24626): refused at start, as described under "Node
+  operators"; the option's help text is unchanged.
+* `warnings` of `getblockchaininfo`, `getnetworkinfo` and `getmininginfo`: can show the warning described under
+  "Upgrading after a soft fork has become active".
+* Older versions (not v4.0.0) show "Warning: unknown new rules activated (versionbit N)" for bits 6 and 7, as
+  described under "Miners and pools".
+
+### Security Updates
+v3.3.0 and v3.3.0r1 do not have these fixes; most of the problems also affect v3.2.x. None of the fixes changes which
+blocks are valid.
+* MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
+  back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
+  IDs, kernel roots and block hashes are computed exactly as before.
+* MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
+  wallet's address book, could stop the node. It is now rejected like any other invalid address. Valid MWEB addresses
+  are not affected.
+* Signing (Bitcoin Core #21330 and part of #21365): a transaction that spends a Taproot output could stop the node in
+  `signrawtransactionwithkey`, `signrawtransactionwithwallet` or `combinerawtransaction`, and could stop `ferrite-tx`.
+  They no longer stop, and they keep the witness of such an input, as "Signing" under "RPC and command-line changes of
+  the soft forks" describes. The signing code also no longer makes or accepts a witness v0 signature for an input
+  whose amount is negative, which stands for a missing amount.
+* Wallet (from Bitcoin Core #23304): a legacy wallet that has been moved to a new HD seed with `sethdseed` could stop
+  the node when it received a payment to some keys of its earlier seed. Such payments are now recorded normally. The
+  wallet also derives the next keys of an earlier seed when an encrypted wallet is unlocked or its key pool is refilled,
+  so later payments to them are no longer missed, and keys it derives for an earlier seed after the wallet is loaded
+  again get the right derivation path. It no longer records MWEB keys of its current seed under an earlier seed.
+* PSBT (Bitcoin Core #29855): a malformed PSBT could stop the node in one of the PSBT RPCs. Such a PSBT is now
+  rejected when it is decoded.
+* Block index (Bitcoin Core #35070): a block waiting for the data of an earlier block could be recorded twice as
+  waiting. When that data arrived, the block was processed twice, which could leave the node's set of candidate chain
+  tips inconsistent. Each waiting block is now recorded only once.
+* Network, builds other than Linux, such as the Windows release (CVE-2026-117350, Bitcoin Core #36665): the node
+  watched every peer connection for exceptional conditions, also while it had paused receiving from that peer, and a
+  peer could use this to keep the node reading from it. Connections are now watched for these conditions only while the
+  node reads from them. Linux builds wait for sockets with `poll()` instead of `select()` and were not affected.
+* Network (CVE-2026-117349, Bitcoin Core #36667): a peer whose send buffer stays full for more than 20 minutes is now
+  disconnected. Before, a peer that read too slowly to drain its send buffer could keep its connection slot for much
+  longer, in some cases indefinitely.
+* Network (Ferrite fix): incoming messages are limited to 4 MB again, apart from blocks; see "Network message sizes"
+  below.
+
+> An upgrade does not repair an MWEB block of the kind above that an earlier version already stored. A node holding
+one may refuse to start, or stop later when it reads that block. Start it once with `-reindex` after upgrading: it then
+downloads that block again from a peer that runs v4.0.0. `-reindex` rebuilds the block index and the chain state from
+the block files, which can take hours; a pruned node downloads the chain again.
+
+### New features
+#### The OP_RETURN index
+ferrited and ferrite-qt can now keep an index of every OP_RETURN output of the chain, so that programs can read the
+messages, token inscriptions and other data written into OP_RETURN outputs without scanning blocks. Block explorers,
+the relay server of a messenger and indexers of tokens read it through six new RPC calls, and the FEXT tab of
+ferrite-qt-fext shows it. The index stores and returns the bytes and facts about the transactions that carry them; it
+interprets no convention, and nothing about tokens is built into the node.
+
+The index is off by default in ferrited and ferrite-qt; `-opreturnindex` (or `opreturnindex=1` in `ferrite.conf`)
+turns it on. ferrite-qt-fext keeps it by default, except with `-disablewallet`. While it is off, nothing changes: the
+node writes no file of the index, starts no thread for it and offers none of its calls, and with none of its options
+set it writes no line about it to its log. Its options:
+
+* `-opreturnindex`: keep the index, in `indexes/opreturn` in the data directory.
+* `-opreturnmaxsize=<n>`: keep it under `<n>` MiB by removing its oldest outputs (0 for no limit, or 100 to 4194304;
+  default: on a pruned node the larger of the prune target and 1024, and 1024 with manual pruning; otherwise 0).
+* `-opreturnmempool`: also keep the unconfirmed OP_RETURN outputs of the mempool in a list in memory, at most 1356
+  transactions and 12 MiB of their scripts, which `getmempoolopreturns` returns (default: 1).
+* `-opreturnreindex`: delete the index at start and build it again from the blocks on disk.
+
+Each option also works under a second name, `-fextindex`, `-fextmaxsize`, `-fextmempool` and `-fextreindex`. Switched
+on for the first time on a node that has the chain, the index records new blocks at once and reads the older ones from
+disk, newest first, in the background. `-reindex` and `-reindex-chainstate` keep it. The index fails alone: if it
+cannot read or write its files, it stops, the node and its wallet go on, and the node shows the warning "The OP_RETURN
+index has failed and is no longer updated. See getopreturninfo." Restarting the node opens it again; if it fails
+again, `-opreturnindex` together with `-opreturnreindex` for one start rebuilds it.
+
+#### Pruned nodes
+The index works on pruned nodes and keeps the outputs it has recorded after their blocks are deleted, up to its size
+limit, which is on by default there. Blocks that were deleted before the index read them, for example because it was
+switched on after the node had pruned, stay gaps in its history until `-reindex` downloads them again, and so do the
+outputs removed for the size limit until `-opreturnreindex` while the blocks are still on disk; the calls report every
+such gap. On a pruned node the payer of a transaction can also be unknown, when the block's undo data was deleted
+before the index looked it up. A service that needs the complete history of OP_RETURN outputs, such as an indexer of
+tokens, runs a node that does not prune.
+
+#### ferrite-qt-fext, the wallet with a FEXT tab
+This release adds a second GUI program, ferrite-qt-fext: the wallet of ferrite-qt with one more tab, FEXT, which shows
+the messages written into the chain, the data of its OP_RETURN outputs, read from the node's OP_RETURN index.
+Everything else is ferrite-qt's: the wallet and its tabs, the options, `ferrite.conf` and the data directory. The
+window's title begins with "Ferrite Core FEXT", and the tab's button is the fifth of the toolbar (Alt+5). ferrite-qt
+itself has no FEXT tab and is unchanged by it.
+
+* **Where it is.** The archives that a build makes for Linux and Windows hold `ferrite-qt-fext` (on Windows
+  `ferrite-qt-fext.exe`) beside `ferrite-qt`, and its manual page is `ferrite-qt-fext.1`. The Windows installer puts
+  it beside `ferrite-qt.exe` with its own Start menu entry, "Ferrite Core FEXT (64-bit)"; `ferrite:` links still open
+  ferrite-qt. The disk image of a macOS build holds Ferrite-Qt.app only.
+* **One data directory, one program at a time.** ferrite-qt-fext uses the data directory, `ferrite.conf`, wallets and
+  settings of ferrite-qt. Only one of ferrite-qt-fext, ferrite-qt and ferrited can use a data directory at a time; the
+  programs can be used one after the other.
+* **The tab.** The messages, as a table or as chat cards: the confirmed ones in the order of the chain, then the
+  unconfirmed ones of the node's mempool. A count of new messages on the tab's button while the tab is not shown.
+  Search by text, by transaction, by the address that paid, and by block or date. Hiding messages, texts and payers on
+  this computer only. A details window for each message and a view of the transaction behind it, copy actions, and an
+  export of up to 100,000 messages to a CSV file. Messages are written by strangers, so the tab shows them as plain
+  text only: never as a link or as formatted text, with every character that could hide text or turn its direction
+  replaced by a visible mark, and never inside the program's own texts. "Paid by" names the coin that paid for a
+  message, not a person.
+* **The index.** ferrite-qt-fext keeps the OP_RETURN index by default, except with `-disablewallet`, which also
+  removes the tab. The index takes about 700 bytes of disk for each short message. Its options are the index's:
+  `-opreturnindex`, `-opreturnmaxsize`, `-opreturnmempool` and `-opreturnreindex`, or `-fextindex`, `-fextmaxsize`,
+  `-fextmempool` and `-fextreindex`. The tab calls the index "the FEXT record", and its dialog "History on this
+  computer" switches the index and its list of unconfirmed messages on and off, sets the size limit (and asks before a
+  lower limit removes messages) and rebuilds the index. The program remembers these choices for its next start, unless
+  an option set in `ferrite.conf` or on the command line says otherwise.
+* **Files it adds**, in the data directory (for testnet and regtest, in their folders of it): `indexes/opreturn`, the
+  index; and `fext`, which holds the user's lists of hidden messages, muted payers and hidden texts with the key of
+  their hashes (`hidden-messages`, `muted-payers`, `hidden-texts`, `text-key`), made when the user first hides or
+  mutes something. A list that cannot be read is set aside as `<name>.bad-<time>`, never deleted, and a list made by a
+  newer version is left as it is. The tab's settings are kept with ferrite-qt's.
+* **Known limits.** The tab's own texts are in English in this release. The list of unconfirmed messages holds at most
+  1,000 transactions, and 356 more while their coins are looked up; when it is full, the transactions that pay the
+  lowest fee rates are left out until they are mined. The hidden and muted lists hold at most 20,000 messages, 10,000
+  payers and 10,000 texts. Hiding by text counts texts that differ only in letter case, white space, marks such as
+  accents and vowel signs, or invisible, control, direction and private-use characters as the same, so in writing
+  systems whose letters carry such marks two different words can count as the same text, and hiding one hides the
+  other. A text search reads the first 64 KiB of a long message, unless the settings ask for whole messages. With
+  millions of messages on a slow disk, a fast scroll can show rows that are not read yet for a while; and when the
+  whole list must be read again, after a reorganisation deeper than about 128 blocks with messages and in rarer
+  cases, the window does not answer for about a fifth to a quarter of a second per million messages in the list.
+* **Not in this release:** publishing a message from the tab, and saved filters.
+
+### Changed defaults and settings
+Two of these changes affect block templates: the node now mines data carrier (OP_RETURN) transactions with a script of
+up to 100,000 bytes, and the time of a new template follows the time offset of outbound peers only.
+
+#### New ferrite.conf in new data directories
+When Ferrite Core starts on a data directory that has no `ferrite.conf`, it still writes one, but the file now holds
+only comments and the `addnode` lines: the main network's under `[main]` and the test network's under `[test]`. The
+`addnode` lines name only the project's own nodes; the file that earlier versions wrote also named nodes run by others,
+three of them in the file of v3.3.0, and those lines can be removed from an existing file. Every other setting comes
+from the built-in defaults. Compared with the file that v3.3.0 and earlier versions wrote, a new install:
+* uses cookie authentication for RPC: no RPC user name or password is written, and `ferrite-cli` on the same computer
+  logs in through the `.cookie` file, also during the first run;
+* runs ferrite-qt without an RPC server unless you add `server=1` (`ferrited` always runs one);
+* does not run `ferrited` in the background (add `daemon=1` on Linux or macOS if you want that; Windows does not
+  support it);
+* keeps no transaction index (add `txindex=1` if you need one);
+* follows the pruning, incoming-connection and UPnP choices made in ferrite-qt;
+* uses the default limits: 125 connections, 4 RPC threads, a wallet fee limit (`-maxtxfee`) of 500 FEC and the default
+  OP_RETURN relay size (`-datacarriersize`);
+* starts on regtest and signet with the file in place.
+
+> Existing installs: the file is written only when none exists, so your `ferrite.conf` is not changed.
+> * Files written by earlier versions (since v2.1.1) contain an `rpcuser` and an `rpcpassword` line with the same
+>   values on every install. Remove both lines (`ferrite-cli` then uses the cookie file), or replace them with your own
+>   `rpcauth` line.
+> * Depending on the version that wrote them, these files also set `daemon=1`, `server=1`, `txindex=1`, `listen=1`,
+>   `upnp=1`, `rpcallowip=127.0.0.1`, `rpcthreads=32` and `maxconnections=500` (since v2.1.1), `prune=0` (since
+>   v2.1.2), `blockfilterindex=basic` and `maxtxfee=1000` (since v3.1.2), and `datacarriersize=10000` (v3.2.0 and
+>   v3.3.0). These lines override the defaults and the ferrite-qt options; remove any you did not choose. On Windows,
+>   remove every `daemon=1` line, the one in the `[test]` section included.
+> * Removing `prune=0` lets the pruning option of ferrite-qt take effect, if it is on. A pruning node does not start
+>   with `txindex=1` or `blockfilterindex=basic`; without them it deletes old block files, and a wallet can then no
+>   longer be rescanned over the deleted blocks.
+> * Files written by v2.1.1 to v3.1.0 also contain `rpcconnect=500`, with which `ferrite-cli` cannot reach the node
+>   ("Could not connect to the server 500:9573"). Remove it.
+> * Files written since v3.0.1 end with a `[test]` section, so a line added at the end of the file applies only to the
+>   test network. Put such lines near the top instead.
+
+#### Unrecognized ferrite.conf sections
+A section header that names no known network, such as `[testnet]` instead of `[test]`, stopped the node at start-up
+with an internal error. The node now prints the warning `<file>:<line> Section [<name>] is not recognized.` and starts,
+as Bitcoin Core does.
+
+#### Data carrier (OP_RETURN) size: `-datacarriersize`
+The node now relays and mines transactions with a data carrier (OP_RETURN) script of up to 100,000 bytes by default, up
+from 83 bytes, as Bitcoin Core does since v30. The limit counts the whole script, not just the data in it, as before,
+and the `-datacarriersize` help text now says so. It applies both to OP_RETURN outputs and to the script of an MWEB
+peg-out. With the new default, the standard transaction weight limit is what limits such a script, to just under
+100,000 bytes. A standard transaction may still carry only one OP_RETURN script among its outputs and peg-outs. A
+`ferrite.conf` written by v3.2.0 or v3.3.0 contains `datacarriersize=10000`, which keeps a 10,000-byte limit; remove
+the line to use the new default. Use `-datacarriersize=83` to keep the old limit, or `-datacarrier=0` to relay and mine
+no data carrier transactions. This changes relay and mining policy only, not which blocks are valid.
+
+#### Network time
+The time offset that the node applies to its own clock (`getnetworkinfo` "timeoffset", also shown by
+`ferrite-cli -getinfo`) is now taken only from outbound peers, the connections the node opens itself, as in Bitcoin Core
+23.0 and later (Bitcoin Core #23631). Inbound peers no longer change it and no longer count toward the warning to check the
+computer's date and time. Everything that uses the node's adjusted time, such as the time of new block templates,
+follows the same offset. `getpeerinfo` still shows each peer's own time offset. The help text of `-maxtimeadjustment`
+now says that only outbound peers influence the node's time (Bitcoin Core #24609).
+
+#### Network message sizes
+The node again limits incoming network messages to 4 MB, as Bitcoin Core does; v3.3.0 accepted every message of up to
+32 MB. The exception is a block or compact block message from a peer that has completed the version handshake: it may
+be up to 32 MB, because a block with MWEB data can be larger than 4 MB. The large messages that inbound peers are still
+sending also share a total of 128 MB, described in the next section; messages from outbound peers do not count toward
+it. A peer whose message exceeds one of these limits is disconnected. Relay of large MWEB blocks is unchanged.
+
+#### Large block messages from inbound peers
+The block and compact block messages over 4 MB that inbound peers are still sending share a total of
+128 MB. Such a message counts toward the total with the bytes the node has received of it so far, not with the
+whole length that its header announces. A peer therefore holds only as much of the total as it has sent: peers that
+send their messages slowly, or stop in the middle of one, take no more room from other inbound peers than
+that. A peer whose next bytes would take the total over 128 MB is disconnected at that point, in the middle of its
+message. It is not banned and may reconnect, and messages of up to 4 MB and messages from outbound peers do not
+count.
+
+A peer is now also disconnected when its message that counts toward the total stays unfinished for longer than 20
+minutes, whatever the peer's protocol version; until now only the ping timeout ended such a message, and only for
+peers recent enough to answer the node's pings.
+
+Inbound peers with the `noban` permission do not count toward the total either, so it never disconnects them;
+each of them can make the node hold one unfinished message of up to 32 MB outside the total. `noban` is among the
+default permissions of `-whitelist` and `-whitebind`: every entry without a permission list grants it. Do not
+whitelist an address through which peers you do not know connect, such as a proxy's or the local address of an onion
+service: every peer that connects through it gets the permission.
+
+#### Built-in peer list
+The fixed seeds, the addresses a node falls back to when it knows no peer addresses a minute after starting, still held
+Litecoin's nodes. They now hold the project's nodes on mainnet (see `contrib/seeds/nodes_main.txt`). Testnet has no
+fixed seeds: a testnet node finds peers through the DNS seeds, `-addnode` or `-seednode`. The DNS seeds are unchanged.
+
+#### Watch-only balances on the Overview tab
+The Overview tab no longer shows the balances of watch-only addresses in a second column beside a wallet's own
+balances, unless the new option "Show watch-only balances separately" (Settings > Options > Wallet; on macOS:
+Preferences > Wallet) is ticked. The option is off by default, also after an upgrade, and Reset Options turns it off
+again. While it is off, a wallet that has private keys and watch-only addresses with funds shows a line under Total
+that says the watch-only balances are hidden (not in privacy mode). A wallet without private keys still shows its
+watch-only balances; the Transactions tab and the RPCs are unchanged. ferrite-qt and ferrite-qt-fext share the option.
+
+#### Updated settings
+* `-changetype=mweb`: payments use the change type that the wallet uses without `-changetype`, and bech32
+  where that would be "mweb" (was: every payment, from `sendtoaddress`, `sendmany`, `fundrawtransaction`,
+  `walletcreatefundedpsbt` or `send`, ended in error -1 "Internal bug detected"). A node with this setting
+  starts as before, and each wallet that it loads writes one line to the debug log that says that "mweb" is
+  not a type of transparent change. `getrawchangeaddress` without an address type fails with error -5 under
+  this setting, as before. The help of `-changetype` says what "mweb" does.
+* `-addresstype=mweb`: the transparent change of a payment is bech32 unless `-changetype` sets another type
+  (was: error -1 "Internal bug detected" for every payment that paid no bech32 address). `getnewaddress`
+  gives MWEB addresses as before.
+* `-bind`: the listener for inbound Tor connections that the node adds when no `-bind=...=onion` is given,
+  and a `-bind=<addr>=onion` without a port, use the P2P port plus one: 9575, testnet 19575, regtest 19445;
+  signet 39574 as before (was: the P2P port, which the ordinary listener holds by default, so that this
+  listener was not bound). The help of `-bind` shows the new defaults.
+
+### Wallet and raw transactions
+The problem that "Restoring a wallet that holds MWEB coins" in the v3.3.0 release notes describes is fixed; see
+"A wallet restored from its seed" below.
+
+In these notes a transparent coin, input or address is one that is not in the MWEB.
+* Sending (Ferrite fix): a transaction that spends MWEB coins together with transparent coins pays the fee of
+  its transparent part from the transparent coins. Where those coins were worth less than that share of the
+  fee, creating the transaction stopped the node. This could happen in `sendtoaddress`, `sendmany` and the
+  send dialog of ferrite-qt when the fee is subtracted from the amount or the coins are chosen by hand, in
+  `bumpfee` and `psbtbumpfee`, and in `fundrawtransaction`, `walletcreatefundedpsbt` and `send` with such a
+  coin as a given input. Creating such a transaction now fails with an error that says to send a smaller
+  amount or to use a lower fee rate (`psbtbumpfee` and the three funding calls give the error of the next
+  item); nothing is added to the wallet.
+* Funding (Ferrite fix): `fundrawtransaction`, `walletcreatefundedpsbt`, `send` and `psbtbumpfee` keep only
+  the transparent part of the transaction they create, and a PSBT cannot hold an MWEB part. Where the wallet's
+  transparent coins did not pay the outputs, they selected MWEB coins all the same and dropped the MWEB part:
+  the result had no inputs, or paid less than the amount asked for. `send` stored such a transaction without
+  inputs in the wallet, and with given inputs it could broadcast a payment of less than the amount asked
+  for. These calls now add transparent coins only and otherwise fail with error -4. To spend MWEB coins use
+  `sendtoaddress` or `sendmany`, or first send MWEB coins to a transparent address of the wallet.
+* Outputs (Ferrite fix): `createrawtransaction`, `createpsbt`, `walletcreatefundedpsbt`, `send` and
+  `ferrite-tx` (`outaddr`) accepted an MWEB address and built an output with an empty script. Nodes do not
+  relay such a transaction, but anyone could spend that output once a block held it. These calls now refuse
+  an MWEB address (RPC error -5; `ferrite-tx` exits with an error). Pay an MWEB address with `sendtoaddress`
+  or `sendmany`.
+* Fee bumps (Ferrite fix): `bumpfee` and `psbtbumpfee` stopped the node when they were given a transaction
+  with an MWEB part (a peg-in, or a peg-out that also spends a transparent coin) or a transaction with an
+  output that has no address, such as an OP_RETURN output. Both now fail with an error, and ferrite-qt no
+  longer offers "Increase transaction fee" for a transaction with an MWEB part. The fee of a transaction
+  with an MWEB part cannot be raised after it was sent; in this version neither can the fee of a payment
+  with an OP_RETURN output. A node with the default `-mempoolreplacement=0` does not take the replacement
+  that `bumpfee` makes into its memory pool: the wallet keeps it, and it is conflicted once the original
+  transaction is mined.
+* Peg-in below the dust threshold (Ferrite fix): a transaction that spends MWEB coins together with
+  transparent coins moves what the transparent coins leave, after their share of the fee, into the MWEB.
+  Where that was less than the dust threshold, the wallet made a transaction that nodes do not relay: it
+  returned a txid, the transaction was never sent, and its inputs counted as spent until
+  `abandontransaction`. This could happen in `sendtoaddress`, `sendmany`, `bumpfee` and the send dialog of
+  ferrite-qt when a very small transparent coin was spent together with MWEB coins, for example when the
+  whole balance was sent with the fee subtracted from the amount. Creating such a transaction now fails
+  with an error that says to send a smaller amount or to use a lower fee rate; nothing is added to the
+  wallet.
+* MWEB spends in blocks (Ferrite fix): where a block spends an MWEB coin of the wallet and a transaction of
+  the wallet that the block does not hold spends the same coin, the wallet now records the block's spend
+  and marks that transaction, and the wallet's transactions that spend its outputs, as conflicted, as it
+  does for a transparent coin. It does so when the block arrives and in every rescan (`rescanblockchain`,
+  `-rescan`, an import call that rescans, or the catch-up when a wallet is loaded), also for a transaction
+  that was abandoned or that the rescan of an earlier version had marked as confirmed. The other inputs of
+  such a transaction count as unspent again. Before, a rescan marked such a transaction as confirmed in that
+  block, and the wallet counted its change, which does not exist, and its other inputs as spent; a wallet
+  that followed the chain left it unconfirmed with its inputs counted as spent, and after
+  `abandontransaction` showed the coin that the block spent as unspent. A wallet restored from its seed with
+  an earlier version that then tried to send holds such a transaction, and so can a wallet that shares its
+  seed with another wallet. When such a block is disconnected, every transaction of the wallet that it
+  confirmed or marked as conflicted for that spend, and the record of the spend, become unconfirmed, and the
+  block that takes its place marks them again (the MWEB part of Bitcoin Core #27145). Before, only the first
+  did: after a reorganisation to another block with the same spend and a restart, a second transaction of the
+  wallet on the coin showed as unconfirmed, with its other inputs counted as spent, until `rescanblockchain`.
+  This version does not include Bitcoin Core #27145 for transparent coins: after a reorganisation and a
+  restart, a transaction of the wallet that conflicted with a replaced block can show as unconfirmed, with
+  its inputs counted as spent, until `rescanblockchain` is run.
+* Two transactions on one output (Ferrite fix): where two transactions of the wallet spend the same output,
+  as a payment and its replacement, or an abandoned transaction and the one sent after it, the wallet now
+  marks both as conflicted when a block conflicts with the transaction that created the output, and abandons
+  both when that transaction is abandoned. Before, it marked only the first: the other stayed unconfirmed,
+  or not abandoned, and its inputs counted as spent.
+* `removeprunedfunds` (Bitcoin Core #34358): removing a transaction made the wallet forget, until it was
+  loaded again, that other transactions spend the same coins: a transaction that conflicts with the
+  removed one, or a spend of an MWEB coin that the wallet knows from a block. It showed those coins as
+  unspent and could try to spend them again. It now forgets only the spends of the transaction that is
+  removed.
+* `removeprunedfunds` and MWEB coins (Ferrite fix): after `removeprunedfunds` removed a transaction that
+  created an MWEB coin of the wallet, a later payment that spent that coin could stop the node. The payment
+  is now made.
+* ferrite-qt and removed wallet entries (Ferrite fix, also in 3.3.0): where the wallet removed an entry that
+  the transaction list of ferrite-qt showed, as `removeprunedfunds` does, or as the wallet now does with its
+  entry for an MWEB coin (next item), ferrite-qt read the removed entry and could stop. It no longer reads it.
+* An MWEB coin counted twice (Ferrite fix, also in 3.3.0): a wallet that found one of its MWEB coins in a
+  block without the transaction that created it, and later learned that transaction, for example from its
+  node's memory pool after a reorganisation, counted the coin twice in `getbalance`, `getbalances`,
+  `listunspent` and `listaddressgroupings`, also after a rescan and a restart, and a payment could fail with
+  "MWEB change calculation failed". The transaction now takes the place of the wallet's entry for the coin:
+  `gettransaction` of that entry's ID answers error -5, and `listwallettransactions` and the wallet's
+  transaction count (`txcount` of `getwalletinfo`) show one entry fewer; `listtransactions` is unchanged.
+  The entry stays until the transaction is confirmed; until then the change of a payment from the coin can
+  count as `untrusted_pending` in `getbalances`. Loading a wallet repairs a wallet file that holds both with
+  the transaction confirmed. Not changed: `listtransactions` does not list a coin that the wallet knows
+  only from a block, without the transaction that created it (`listwallettransactions` does); and where the
+  transaction is a payment of another wallet with the same seed, the record of its spend that the wallet made
+  at the block stays beside it, so that `listwallettransactions` and `txcount` show that spend twice, once as
+  conflicted. Balances are not affected. Known issue, not changed in this release: in rare cases an MWEB coin
+  of the wallet can be listed under a transaction that is never confirmed.
+* An MWEB coin hidden after a reorganisation (Ferrite fix, also in 3.3.0): where a block spent one of the
+  wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
+  the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
+  `getbalance`, `getbalances`, `listunspent`, `listaddressgroupings`, coin selection and the coin control of
+  ferrite-qt. Such a spend now counts only while a block holds it, or while the wallet has the transaction
+  that makes it, for example from its node's memory pool. So the coin is shown again, and can be spent, as
+  soon as the block is disconnected, unless that transaction returns to the memory pool. If a block holds the
+  spend again, the coin is spent again, and a payment that the wallet made from the coin in the meantime is
+  marked as conflicted; no coin is lost. A wallet that shares its seed with another should not pay from such
+  a coin until the other wallet's payment is settled. While no block spends the coin, the wallet's record of
+  the dropped spend stays with 0 confirmations in `gettransaction`, `listwallettransactions` and the
+  transaction list of ferrite-qt, which shows it as unconfirmed, or as abandoned after `abandontransaction`
+  with the record's ID. Version 3.3.0 counts such a record as a spend unless it is abandoned, so a wallet that
+  goes back to 3.3.0 can hide the coin again.
+* ferrite-qt, wallets without private keys (Ferrite fix): "Create Unsigned" could prepare a payment to an
+  MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
+  was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to
+  pay an MWEB address from such a wallet.
+* Many MWEB coins (Ferrite fix): nodes do not relay a transaction with more than 1,000 MWEB inputs, and the
+  wallet did not know that limit. A wallet with many small MWEB coins could make such a transaction for a
+  large payment in `sendtoaddress`, `sendmany`, `bumpfee` or the send dialog of ferrite-qt: it returned a
+  txid, the transaction was never sent, and its inputs counted as spent until `abandontransaction`. The
+  wallet now pays such an amount from its 1,000 largest MWEB coins and its transparent coins where they are
+  enough. Otherwise, and where some inputs are fixed, as with coin control or in `bumpfee`, the payment fails
+  with an error that says to send a smaller amount, or first to combine coins by sending part of the balance
+  to an MWEB address of the wallet; nothing is added to the wallet.
+* A wallet restored from its seed (Ferrite fix): a wallet that knows one of its MWEB coins and the spend of
+  that coin only from blocks, as a wallet restored from its seed does after its rescan, did not record the
+  spend. It showed the coin in `getbalance`, `getbalances` and `listunspent`, and a payment could choose it;
+  nodes refused such a payment, while the wallet counted its inputs as spent until `abandontransaction`.
+  The wallet now records such a spend as an entry of its own: `listwallettransactions` and `gettransaction`
+  show it under an ID of its own, `txcount` of `getwalletinfo` counts it, and the wallet file keeps it in a
+  record of a new type. Where a wallet that follows the chain saw such a spend in a block, `getbalance`
+  counted the coin until the wallet was loaded again; it no longer does. A wallet restored with an earlier
+  version gets the spends that it lacks with one `rescanblockchain` with this version. Earlier versions skip
+  the new records, so there the wallet shows such coins as unspent again; back in this version it knows the
+  spends again.
+* Change into the MWEB in the funding calls (Ferrite fix): `fundrawtransaction`, `walletcreatefundedpsbt`
+  and `send` with the option `change_type` "mweb" ended in an internal error ("Internal bug detected").
+  Their change is transparent, so they now refuse that change type with error -5. Use "legacy",
+  "p2sh-segwit" or "bech32", or `sendtoaddress` or `sendmany`, which put the change into the MWEB when the
+  payment has an MWEB part. A wallet started with `-changetype=mweb` failed every payment with the same
+  internal error, and a wallet started with `-addresstype=mweb` failed the same way for every payment that
+  paid no bech32 address, such as a payment to a legacy or to an MWEB address. Payments now work with both
+  settings. The change of a payment with an MWEB part, one that pays an MWEB address or spends MWEB coins,
+  goes into the MWEB to the wallet's MWEB change address, as without these settings. The change of any other
+  payment is transparent: `-changetype=mweb` counts as not given, and where the change type would be "mweb",
+  from `-addresstype=mweb`, it is bech32.
+* Mining to an MWEB address (Ferrite fix): `generateblock` and `generatetodescriptor` took an MWEB address, or
+  a descriptor of one, for the block reward. The reward is paid by the coinbase, which has only transparent
+  outputs: before MWEB was active, `generateblock` mined a block that paid the reward to an empty script,
+  which anyone can spend, and once MWEB was active both calls ended in an internal error. These two calls and
+  `generatetoaddress` now refuse an MWEB address with error -5; use a transparent address. Known issue, not
+  changed in this release: once MWEB is active, `generateblock` ends in an internal error for every address;
+  use `generatetoaddress` or `generatetodescriptor`.
+
+A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
+broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
+counted as spent until `abandontransaction` is called for it.
+
+A wallet can also hold transactions of these kinds from an earlier version:
+* A transaction that was never sent because its peg-in was below the dust threshold, or because it had
+  more than 1,000 MWEB inputs, has 0 confirmations and is not in the memory pool. Call `abandontransaction`
+  for it; its inputs then count as unspent again. If `bumpfee` made it, the transaction that it was to
+  replace stays marked as replaced and cannot be bumped again.
+* A transaction that spends an MWEB coin which another transaction spent in a block is marked as
+  conflicted by one `rescanblockchain` with this version, also where the rescan of an earlier version had
+  marked it as confirmed, which an earlier version also does when it loads a wallet that this version has
+  used, as loading rescans the blocks that the wallet has not seen. Nothing else is needed: the wallet then
+  shows the coins that are unspent. The conflicted transaction can stay in the wallet or be removed with
+  `removeprunedfunds`; `abandontransaction` does not apply to it.
+
+### GUI
+#### OP_RETURN outputs in the Transactions list
+The Transactions list and its tooltips, the recent transactions on the Overview tab and the notification of a sent
+transaction show an OP_RETURN output as "OP_RETURN data (N bytes)", N being the size of its script, instead of the hex
+of the whole script, which for a large output ran to many thousands of characters. "Copy address", the search box and
+the exported CSV file still give the hex. The change is in both ferrite-qt and ferrite-qt-fext.
+
+### Network
+* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
+  connections that come through Tor, so that it can tell them from local connections, and the onion service
+  that `-listenonion` creates forwards to that port. That port was the P2P port, which the node binds first,
+  so this listener was never bound: every start with the default settings logged "Unable to bind to
+  127.0.0.1:9574 on this computer. Ferrite Core is probably already running.", and connections through Tor
+  arrived at the ordinary listener, where the node could not tell them from local connections. The port is
+  now the P2P port plus one: 127.0.0.1:9575 on the main network, 19575 on testnet and 19445 on regtest
+  (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
+  shows peers that come through Tor with the network "onion". If another program uses that port, choose
+  another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
+  peers connect to (the P2P port). A torrc written by hand that forwards to 127.0.0.1:9574, as `doc/tor.md`
+  said before, keeps working as before, through the ordinary listener; for the node to know these peers as
+  Tor peers, forward to 127.0.0.1:9575 (testnet: 19575), as `doc/tor.md` now says.
+
+### RPC
+The RPC and command-line changes of the soft forks are under "RPC and command-line changes of the soft forks" above.
+
+#### Six new calls for the OP_RETURN index (experimental)
+`getopreturninfo`, `listopreturns`, `searchopreturns`, `getblockopreturns`, `gettxopreturns` and
+`getmempoolopreturns` read the OP_RETURN index; they are in the `blockchain` category and exist only while the node
+keeps the index. They are marked EXPERIMENTAL in this release: their shapes may change once their first users have
+tried them. They change nothing, return every byte written by others in hex only, and bound what each call reads,
+returns and waits for.
+
+* `getopreturninfo` returns the state of the index, its gaps and the counters of the list of unconfirmed outputs.
+* `listopreturns` returns the outputs a page at a time, newest first for people or oldest first for following the
+  chain with a cursor: a follower gets every output once, and a reorganisation is reported by an error, never passed
+  over.
+* `searchopreturns` returns the outputs whose data, payer, size or flags match a filter. It compares bytes exactly:
+  there is no case folding and no pattern language over RPC in this release.
+* `getblockopreturns` returns the outputs of one block, with a proof in the format of `gettxoutproof`.
+* `gettxopreturns` returns one transaction with OP_RETURN outputs, the coins it spends and its hex, also from a pruned
+  block and without `-txindex`.
+* `getmempoolopreturns` returns the unconfirmed outputs as a list of changes that a client can copy exactly: a read
+  from 0 returns the whole list in one answer, and later reads return what changed.
+
+No user restricted by `-rpcwhitelist` may call them until an operator adds them to the user's list.
+
+#### Updated RPCs
+* Every RPC call (Ferrite fix): a character beyond U+FFFF that a JSON string escapes as a UTF-16 surrogate
+  pair (`\uXXXX\uXXXX`), for example in a label or a comment, is now read as that character; for half of
+  these characters the server read the character 0x10000 lower, such as U+14B62 for U+24B62.
+* `sendtoaddress`, `sendmany`: new error -6 "The transparent (non-MWEB) inputs are worth less than their share
+  of the fee. ..." (was: the node stopped). `bumpfee`: the same text after "Unable to create transaction. ",
+  code -4.
+* `fundrawtransaction`, `walletcreatefundedpsbt`, `send`: new error -4 "This call cannot spend MWEB coins, and
+  the wallet's available transparent (non-MWEB) coins are not enough. ..." (was: a result without inputs or
+  with a wrong amount, or the node stopped). `psbtbumpfee`: the same text after "Unable to create
+  transaction. ", code -4 (was: a PSBT without the payment, or the node stopped).
+* `createrawtransaction`, `createpsbt`, `walletcreatefundedpsbt`, `send`: new error -5 "This call cannot pay
+  an MWEB address. Use sendtoaddress or sendmany to pay one." (was: an output with an empty script).
+* `ferrite-tx`: `outaddr` with an MWEB address now fails with "error: cannot pay an MWEB address in a raw
+  transaction; a wallet pays one with sendtoaddress or sendmany" and exit code 1.
+* `bumpfee`, `psbtbumpfee`: new errors -4 "Transaction has an MWEB part, so its fee cannot be bumped" and
+  -5 "Transaction has an output whose address the wallet cannot determine, such as an OP_RETURN output"
+  (was: the node stopped). The help of both says that a transaction with an MWEB part cannot be bumped.
+* `sendtoaddress`, `sendmany`: new error -6 "The transparent (non-MWEB) inputs leave less than the dust
+  threshold to move into MWEB, so nodes would not relay the transaction. ..." (was: the txid of a
+  transaction that was never sent). `bumpfee`: the same text after "Unable to create transaction. ", code
+  -4.
+* `rescanblockchain`, every other rescan and every block that arrives: a wallet transaction that conflicts
+  with a block's spend of an MWEB coin now has negative `confirmations`, no `blockhash` and `trusted` false
+  in `gettransaction`, `listtransactions` and `listsinceblock`, and its `walletconflicts` name the wallet's
+  record of that spend (was: positive confirmations in that block after a rescan, and 0 confirmations while
+  the wallet followed the chain). `getbalances` and `listunspent` no longer count its outputs and count its
+  other inputs again. The record adds one to `txcount` in `getwalletinfo`. `abandontransaction` of such a
+  transaction fails with -5 "Transaction not eligible for abandonment" (was: accepted while the wallet
+  followed the chain, after which the coin that the block spent was shown as unspent).
+* `removeprunedfunds`: coins that another transaction of the wallet spends stay spent in `listunspent` and
+  `getbalances` (was: unspent until the wallet was loaded again). After the removal of the transaction
+  that created an MWEB coin, `sendtoaddress` and `sendmany` spend that coin (was: the node could stop).
+* A block that spends an MWEB coin of the wallet, when it is disconnected: the wallet's transactions that it
+  confirmed or marked as conflicted for that spend, and the record of the spend, have 0 `confirmations` (was:
+  only the first; a record kept positive `confirmations` for a block no longer in the chain). After another
+  block with the same spend takes its place and a restart, the wallet's transactions that conflict with that
+  spend keep negative `confirmations`, and `getbalances` and `listunspent` count their other inputs (was: a
+  second such transaction could show 0 confirmations and hide its other inputs until `rescanblockchain`).
+* `gettransaction`, `listtransactions`, `listsinceblock`, `getbalances`, `listunspent`: the second wallet
+  transaction on an output of a transaction that is conflicted or abandoned now has negative `confirmations`,
+  or `abandoned` true, and its inputs count as unspent again (was: 0 confirmations, not abandoned, its inputs
+  counted as spent).
+* `sendtoaddress`, `sendmany`: new error -6 "Transaction would have more than 1000 MWEB inputs, the most that
+  nodes relay. Send a smaller amount, or first combine coins by sending part of the balance to an MWEB
+  address of this wallet." (was: the txid of a transaction that was never sent). `bumpfee`: the same text
+  after "Unable to create transaction. ", code -4.
+* `getbalance`, `getbalances`, `listunspent` of a wallet that knows an MWEB coin and its spend only from
+  blocks, such as a wallet restored from its seed: the coin no longer counts and is not listed (was: shown
+  as unspent). `listwallettransactions` and `gettransaction` show the spend as an entry with an ID of its
+  own, and `txcount` in `getwalletinfo` counts it.
+* `fundrawtransaction`, `walletcreatefundedpsbt`, `send`: `change_type` "mweb" now gives error -5 "This call
+  cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32"." (was:
+  error -1, "Internal bug detected"). The help of `change_type` says so.
+* `generatetoaddress`, `generatetodescriptor`, `generateblock`: an MWEB address, an `addr()` descriptor of one
+  or an `mweb()` descriptor now gives error -5 "The block reward cannot be paid to an MWEB address. Use a
+  transparent (non-MWEB) address." (was: -5 "Error: Invalid address" from `generatetoaddress`; error -1 from
+  the other two, or from `generateblock` before MWEB was active a block that paid the reward to an empty
+  script). The help of each says so.
+* The help of every RPC call: the `curl` example now uses `http://127.0.0.1:9573/`, the RPC port of
+  Ferrite's main network (was: port 8332, which is Bitcoin's). The help of `-rpcwallet` in `ferrite-cli`
+  names the same port in its example (was: 0573).
+* `getpeerinfo`: `network` is "onion" for a peer that comes through the listener for inbound Tor connections
+  (was: "unroutable", as such peers came through the ordinary listener), and `ferrite-cli -netinfo` counts
+  such peers in its "onion" column (was: not counted).
+
+#### Other RPC changes
+* Every PSBT RPC (`decodepsbt`, `analyzepsbt`, `combinepsbt`, `finalizepsbt`, `joinpsbts`, `utxoupdatepsbt`,
+  `walletprocesspsbt`) now returns error -22 "TX decode failed Input specifies output index that does not exist:
+  iostream error" for a PSBT input that refers to an output its non-witness UTXO does not have.
+* For a block or transaction that holds one of the unusual MWEB kernels described under Security Updates, the hex now
+  includes the kernel's empty field and `size` grows by one byte per such field; hashes, kernel IDs, `strippedsize`,
+  `vsize` and `weight` do not change.
+* Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
+  these keys are not counted in `getwalletinfo` "keypoolsize".
+
+### Checkpoints
+Added a checkpoint at height 1,089,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node has a checkpoint
+block, it rejects any chain that forks from the known chain below that block's height.
+Assumed-valid block and minimum chain work updated to block 1,089,000 (v3.3.0: block 1,046,922). To check these values
+on a synced node, run `ferrite-cli getblockhash 1089000`, which should print
+`849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a`, and `ferrite-cli getblockheader` with that hash,
+whose `chainwork` should be `0000000000000000000000000000000000000000000000006b03e4a31762f086`.
+
+### Building
+ferrite-qt-fext is built by default wherever the GUI and the wallet are built; `--disable-fext-gui` builds without it.
+The other programs are built the same way with or without it, and the Windows installer of a build without it holds
+them alone, as before. The installer of a build with it is compressed with a dictionary of 64 MiB instead of 8 MiB:
+the second GUI program shares most of its code with the first, and so adds only a part of its size. Making that
+installer takes about ten times as much memory as the dictionary.
+
+### Documentation
+`doc/p2mr.md` is a guide to P2MR outputs for developers: what they protect and what they do not, the rules of a
+spend, and how to build and spend P2MR outputs with the RPCs and programs of this release, with a worked example on
+regtest.
+
+`doc/opreturn-index.md` describes the index, its options, states and gaps, each call, cursors and reorganisations, a
+complete client that follows the chain and the mempool, the safe handling of the bytes, service accounts and what an
+operator does when the index fails. `doc/fec-20.md` tells the authors of indexers of FEC-20 tokens how to read the
+operations through the node, and sets out the FEC-20 rules, a draft in the convention's repository at the time of this
+release, point by point: what the draft decides, what it leaves open, and what the reference reader does.
+`contrib/opreturn/fec20_reader.py` is that reader, an example to read and to test against: it follows the rules that
+the draft decides and names its own choice for each point that the draft leaves open.
+
+`doc/fext.md` describes ferrite-qt-fext for the people who use it and for those who run it for others: the program and
+its data directory, why messages are shown as they are, the index and its switches, pruned nodes and gaps, each banner,
+the unconfirmed messages, the list, the count of new messages, search, hiding and muting with their files, the details
+window and the transaction view, copying, the CSV export, the keyboard and screen readers, and the known limits.
+
+### Miscellaneous
+Version increment
+New unit and functional tests for the changes above; GitHub Actions CI runs them
+P2P: with `-debug=net` the node logs `send buffer full for <n>s, disconnecting peer=<id>` when it disconnects a peer
+for that reason, and `HEADER ERROR - SIZE` also for messages over 4 MB that may not be that large
+
+P2P: with `-debug=net` the node logs `LARGE MESSAGES TOTAL (<type>, <length> bytes, <received> received), peer=<id>`
+when it disconnects a peer because of the total, and
+`large message unfinished for <n>s, disconnecting peer=<id>` when it disconnects a peer because of the time limit.
+
+P2P: a look-up of a peer's state could race with the removal of a disconnecting peer's state on another thread and
+stop the node. Every look-up of a peer's state now holds the lock that guards these states.
+
+## Future changes
+The block time rule (`timewarp`) is scheduled on no network in this release; scheduling it would need a later
+release.
+Post-quantum signature schemes, which according to BIP 360 may be needed to protect a spend against short-exposure
+attacks, are not part of v4.0.0, and none is scheduled. Each would need a separate soft fork; P2MR leaves room for
+such rules in new leaf versions and in the `OP_SUCCESSx` opcodes of tapscript.
+Litecoin Core updates
+
+## Mining
+[**List of pools and settings**](https://github.com/koh-gt/ferrite-core/wiki/Mining-Pools-List)
+Ferrite runs on Scrypt algorithm -compatible with Litecoin/Dogecoin miners
+**Scrypt is not an ASIC-resistant algorithm.**
+Scrypt ASIC mining is recommended. You can opt to [rent an Scrypt ASIC](https://github.com/koh-gt/ferrite-core/wiki/Rent-an-ASIC-miner).
+**Pools should run v4.0.0 before block 1,250,000.** Mine with the block version from `getblocktemplate`, so that
+blocks signal for `coinbasematurity` from block 1,250,000 and for `p2mr` from block 1,300,000. Once
+`coinbasematurity` is active, pay-out software must let a new coinbase reach 100 confirmations before it spends it.
+`getblocktemplate` still accepts `{"rules": ["segwit"]}`; as before, the template always carries the MWEB block,
+and pools must include it in the blocks they mine.
+
+## Other notes (on v1, v2 wallets before _13 Apr 2022_).
+### All versions of Ferrite Core **wallets** will maintain backwards compatibility
+> At height 250,000 all Ferrite will be split into 1 Ferrite (FEC) and 1 Ferrite Classic (FECC). v1.x.x and v2.x.x will only be able to spend the FECC portion, while v3+ will only be able to spend the FEC portion.
+Do not be alarmed if coins sent through v1.x.x and v2.x.x (Ferrite Classic) do not appear in your v3+ (Ferrite) balance - your Ferrite balance is unchanged.
+Coins sent to Ferrite Classic through Ferrite will not show up, but are not lost. Ferrite Classic users need to copy their wallet to a v3+ Ferrite Core client to be able to access the coins.
+One can attempt to run both Ferrite Classic and Ferrite after Ferrite Classic is launched. Ferrite Classic may encounter hashrate instability.
+
+
+* Windows and Linux builds compiled on Ubuntu Linux by kohgt
+Uploaded on <date>.
+
+## What's Changed
+* security and stability fixes for v3.3.0 in https://github.com/koh-gt/ferrite-core/pull/67
+* v4.0.0 in https://github.com/koh-gt/ferrite-core/pull/68
+* soft forks in https://github.com/koh-gt/ferrite-core/pull/69
+* network changes in https://github.com/koh-gt/ferrite-core/pull/70
+* wallet, RPC and network fixes in https://github.com/koh-gt/ferrite-core/pull/71
+* the OP_RETURN index and ferrite-qt-fext in https://github.com/koh-gt/ferrite-core/pull/72
+
+**Full Changelog**: https://github.com/koh-gt/ferrite-core/compare/v3.3.0...v4.0.0

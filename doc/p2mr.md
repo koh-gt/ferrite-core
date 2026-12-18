@@ -9,8 +9,7 @@ spend P2MR outputs with the RPCs and programs of this release. A worked example 
 real values.
 
 What the soft fork means for miners, pools, exchanges and node operators is in the release notes:
-<!-- When the release notes are joined: link to ferrite-release-notes/release-notes-4.0.0.md. -->
-[release-notes-4.0.0-softforks.md](release-notes-4.0.0-softforks.md).
+[release-notes-4.0.0.md](ferrite-release-notes/release-notes-4.0.0.md).
 
 ## In short
 
@@ -818,8 +817,8 @@ other transaction IDs, and so the transactions, the message hash and the signatu
   [BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki) (Taproot: script trees and the
   signature message), [BIP 342](https://github.com/bitcoin/bips/blob/master/bip-0342.mediawiki) (tapscript),
   [BIP 350](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki) (Bech32m addresses).
-- The release notes of the soft forks: [release-notes-4.0.0-softforks.md](release-notes-4.0.0-softforks.md).
-  <!-- When the release notes are joined: link to ferrite-release-notes/release-notes-4.0.0.md. -->
+- The release notes of v4.0.0, whose "Soft forks" section is about the soft forks:
+  [release-notes-4.0.0.md](ferrite-release-notes/release-notes-4.0.0.md).
 - [BIPs implemented by Ferrite Core](bips.md).
 - Tests: [feature_p2mr_guide.py](../test/functional/feature_p2mr_guide.py) (this example),
   [feature_p2mr.py](../test/functional/feature_p2mr.py), [wallet_p2mr.py](../test/functional/wallet_p2mr.py) and the
