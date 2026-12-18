@@ -12,6 +12,7 @@
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextpendingswitch.h>
+#include <qt/fext/fextsearchbar.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextsettingsdialog.h>
 
@@ -73,6 +74,13 @@ QT_END_NAMESPACE
  * offered only while the index acts on it (RecordStatus::node_known, and the index has not stopped); the page does
  * not assume its effect, but shows what the index then reports (fextpendingswitch.h).
  *
+ * The search (fextsearchbar.h) above the list: a text or a payer to search for becomes part of the model's filter,
+ * and the list shows only what it finds, read anew from the newest end; the line under the box says how far back
+ * the search has read, and Stop stops it. A transaction, a block or a date is a jump: the loader finds where it goes
+ * (FextMessageModel::find), the list is read anew around it and its row is selected. Ending a search (an empty box,
+ * Esc) shows every message again, read around the row that was selected, if any, so that a message found keeps its
+ * place among the others. Ctrl+F goes to the box.
+ *
  * The tab's settings (fextsettings.h) are read once, when the page is made, and apply at once when the settings
  * dialog (fextsettingsdialog.h, More > FEXT settings…) changes them. While the page is not seen (another tab is
  * shown, or the window is minimised), the model counts the new messages (fextunread.h) and the page tells the FEXT
@@ -122,6 +130,11 @@ public:
     //! For tests: the chat cards' view, and the view shown now.
     FextTableView* cardView() const;
     FextTableView* shownView() const { return listView(m_view); }
+    //! For tests: the search box and the line under it.
+    FextSearchBar* searchBar() const { return m_search_bar; }
+    FextStatusLine* statusLine() const { return m_status_line; }
+    //! Whether a search (of a text or a payer) decides which messages the list shows.
+    bool searching() const { return m_searching; }
 
     //! Shows the list as a table or as chat cards; see the class comment. The choice is stored.
     void showView(fext::ListView view);
@@ -206,6 +219,26 @@ private:
     void showSettingsFacts();
     void chooseShowUnread(bool show);
     void chooseFollowNewest(bool follow);
+    void chooseSearchWhole(bool whole);
+
+    // ---- the search (see the class comment) ----
+    void setUpSearch();
+    //! Runs what the search box asks for; `asked`: the user asked for it (it runs even when nothing changed, and a
+    //! text that cannot be read is said to be so).
+    void runSearch(bool asked);
+    //! The filter of the tab's rules, without a search.
+    fext::RowFilter rulesFilter() const;
+    //! Shows the messages `filter` passes (it holds a search), from the newest end.
+    void startSearch(const fext::RowFilter& filter);
+    //! Shows every message again, around the row selected, if any.
+    void endSearch();
+    //! Asks where a jump goes; the answer comes as the model's findFinished.
+    void findAndJump(const FextJob::Find& find);
+    void onFindFinished();
+    //! Selects the row of the last jump once the list holds it.
+    void selectFoundRow();
+    //! The line under the box: the search's progress while a search runs.
+    void showSearchProgress();
     //! Counts new messages exactly while the page is not seen and the setting asks for it.
     void updateUnreadCounting();
     void emitUnread();
@@ -267,6 +300,15 @@ private:
     const uint64_t m_guard_catches_at_start;
     uint64_t m_guard_catches_seen;
     QTimer m_guard_timer;
+
+    FextSearchBar* m_search_bar{nullptr};
+    FextStatusLine* m_status_line{nullptr};
+    //! A search of a text or a payer is the view; the mode and the text it was last run with.
+    bool m_searching{false};
+    FextSearchBar::Mode m_run_mode{FextSearchBar::Mode::TEXT};
+    QString m_run_text;
+    //! The row of the last jump is to be selected once the list holds it.
+    bool m_select_found{false};
 
     //! The columns the user hid, and whether the table's widths are the user's (changed since the page was made, or
     //! restored from what an earlier page stored).

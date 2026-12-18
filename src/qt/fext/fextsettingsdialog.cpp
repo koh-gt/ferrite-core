@@ -25,6 +25,7 @@ FextSettingsDialog::FextSettingsDialog(QWidget* parent) : QDialog(parent), ui(ne
     fext::SafeConnect(ui->showUnread, &QCheckBox::clicked, this, GuardPlace::PAGE, [this](bool checked) { Q_EMIT showUnreadChosen(checked); });
     fext::SafeConnect(ui->mempoolSwitch, &QCheckBox::clicked, this, GuardPlace::PAGE, [this](bool checked) { Q_EMIT mempoolSwitched(checked); });
     fext::SafeConnect(ui->followNewest, &QCheckBox::clicked, this, GuardPlace::PAGE, [this](bool checked) { Q_EMIT followNewestChosen(checked); });
+    fext::SafeConnect(ui->searchWhole, &QCheckBox::clicked, this, GuardPlace::PAGE, [this](bool checked) { Q_EMIT searchWholeChosen(checked); });
     fext::SafeConnect(ui->closeButton, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { close(); });
     showSettings(Facts{});
 }
@@ -40,6 +41,7 @@ void FextSettingsDialog::showSettings(const Facts& facts)
     ui->viewCards->setChecked(facts.settings.view == fext::ListView::CARDS);
     ui->showUnread->setChecked(facts.settings.show_unread);
     ui->followNewest->setChecked(facts.settings.follow_newest);
+    ui->searchWhole->setChecked(facts.settings.search_whole);
     ui->mempoolSwitch->setChecked(facts.mempool_on);
     ui->mempoolSwitch->setEnabled(facts.mempool_switchable);
     ui->mempoolNote->setVisible(facts.mempool_explicit);

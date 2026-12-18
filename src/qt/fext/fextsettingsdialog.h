@@ -16,7 +16,8 @@ class FextSettingsDialog;
 /**
  * "FEXT settings": the tab's settings, each of which applies at once (fextsettings.h): the view (table or chat
  * cards), the number of new messages on the FEXT button, unconfirmed messages (the index's switch, also in the
- * history dialog), and scrolling to new messages at the bottom of the list.
+ * history dialog), scrolling to new messages at the bottom of the list, and whether a text search reads whole
+ * messages.
  *
  * Like the history dialog it knows nothing of the index or of the stored keys: the page shows it the settings and
  * the facts of the switch (showSettings) and carries out and stores what the user chooses, which the dialog
@@ -51,6 +52,7 @@ Q_SIGNALS:
     void showUnreadChosen(bool show);
     void mempoolSwitched(bool show);
     void followNewestChosen(bool follow);
+    void searchWholeChosen(bool whole);
 
 private:
     Ui::FextSettingsDialog* const ui;

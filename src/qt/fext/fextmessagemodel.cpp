@@ -503,6 +503,10 @@ void FextMessageModel::applyResult(const FextJobResultPtr& result)
         emitChanged(result->keys);
         return;
     }
+    if (result->kind == FextJob::Kind::FIND) {
+        applyFind(*result);
+        return;
+    }
 
     // A window job: none is out now.
     m_window_job_out = false;
@@ -550,6 +554,7 @@ void FextMessageModel::applyResult(const FextJobResultPtr& result)
     }
     if (m_refresh_wanted) requestRefresh();
     growIfNeeded();
+    Q_EMIT progressChanged();
 }
 
 void FextMessageModel::applyNewWindow(const FextJobResult& result)
@@ -566,6 +571,7 @@ void FextMessageModel::applyNewWindow(const FextJobResult& result)
     }
     m_older_pos = result.next;
     m_older_end = result.end;
+    noteSearched(result);
     m_newer_pos = After(visibility->live_tip);
     m_newer_tip = visibility->live_tip;
     m_newer_end = true;
@@ -696,6 +702,7 @@ void FextMessageModel::applyOlder(const FextJobResult& result)
     const int32_t old_lo{m_older_pos.height};
     m_older_pos = result.next;
     m_older_end = result.end;
+    noteSearched(result);
     if (result.failed) {
         m_growth_waits = true;
         scheduleRetry();
@@ -718,6 +725,10 @@ void FextMessageModel::applyOlder(const FextJobResult& result)
 void FextMessageModel::applyNewer(const FextJobResult& result)
 {
     if (!m_initialized || m_newer_end || result.from != m_newer_pos) return;
+    // The rows at and after a jump's anchor came: the window may grow at its oldest end now.
+    m_newer_first = false;
+    m_searched_in_part += result.searched_in_part;
+    m_unreadable += result.unreadable;
     const int32_t old_hi{m_newer_pos.height};
     m_newer_pos = result.next;
     if (result.failed) {
@@ -762,10 +773,13 @@ bool FextMessageModel::inside(const RowKey& key) const
 
 void FextMessageModel::setViewport(int first_row, int last_row, int rows_per_screen)
 {
+    // Whether the search goes on depends on the screen (progress()): the line under the box follows it.
+    const bool growing{progress().growing};
     m_view_first = first_row;
     m_view_last = last_row;
     m_rows_per_screen = std::max(1, rows_per_screen);
     m_viewport_known = true;
+    if (progress().growing != growing) Q_EMIT progressChanged();
     if (!m_loader) return;
     wantScreenCells();
     growIfNeeded();
@@ -786,7 +800,9 @@ void FextMessageModel::growIfNeeded()
 {
     if (!m_viewport_known || m_growth_waits || m_growth_after_refresh) return;
     const int ahead{SCREENS_AHEAD * m_rows_per_screen};
-    if (m_view_first < ahead) requestOlder();
+    // After a jump the rows at and after the anchor come first, so that its row shows at once.
+    if (m_newer_first) requestNewer();
+    if (m_view_first < ahead && !m_growth_stopped) requestOlder();
     // Back at the bottom of a window that dropped its newest end: it grows towards the newest end again.
     if (m_initialized && !m_newer_end && (m_view_last < 0 || m_view_last >= rowCount() - ahead)) requestNewer();
 }
@@ -915,8 +931,9 @@ void FextMessageModel::removeEntries(size_t first, size_t last)
             m_gap_rows.erase(entry.height);
         } else if (isFailed(entry)) {
             m_failed_heights.erase(entry.height);
-        } else if (!many) {
-            uncache(entry);
+        } else {
+            if (!many) uncache(entry);
+            --m_message_entries;
         }
     }
     m_window.erase(m_window.begin() + first, m_window.begin() + last);
@@ -976,13 +993,14 @@ void FextMessageModel::insertEntries(const std::vector<RowKey>& entries)
         for (size_t k = i; k < j; ++k) {
             if (isFailed(entries[k])) m_failed_heights.insert(entries[k].height);
         }
+        m_message_entries += size_t(std::count_if(entries.begin() + i, entries.begin() + j, isMessage));
         endInsertRows();
         shiftViewport(at, int(j - i));
         i = j;
     }
 }
 
-void FextMessageModel::resetWindow()
+void FextMessageModel::clearWindow()
 {
     // The cache first: then removing the window's entries looks up none of their cells.
     m_cache.clear();
@@ -1002,11 +1020,180 @@ void FextMessageModel::resetWindow()
     m_older_end = false;
     m_newer_end = true;
     m_newer_tip = -1;
-    // Cell reads asked before are ignored from now on, and those still queued are not made.
+    m_newer_first = false;
+    m_growth_stopped = false;
+    m_older_time = 0;
+    m_searched_in_part = 0;
+    m_unreadable = 0;
+    // Cell reads asked before are ignored from now on, and those still queued are not made; the job that runs for
+    // the old epoch stops at its next read.
     ++m_epoch;
     if (m_loader) m_loader->setEpoch(m_epoch);
+}
+
+void FextMessageModel::resetWindow()
+{
+    clearWindow();
     Q_EMIT windowChanged();
     requestRefresh();
+    Q_EMIT progressChanged();
+}
+
+void FextMessageModel::setFilter(const fext::RowFilter& filter)
+{
+    m_filter = filter;
+    if (m_loader) resetWindow();
+}
+
+void FextMessageModel::setFilter(const fext::RowFilter& filter, const RowKey& anchor)
+{
+    m_filter = filter;
+    jumpTo(anchor);
+}
+
+void FextMessageModel::jumpTo(const RowKey& anchor)
+{
+    if (!m_loader) return;
+    clearWindow();
+    // An empty window at the anchor: it has read nothing, and grows from there in both directions (OLDER reads
+    // before m_older_pos, NEWER after m_newer_pos).
+    m_initialized = true;
+    m_older_pos = anchor;
+    m_newer_pos = PositionBefore(anchor);
+    setNewerEnd(false);
+    m_newer_first = true;
+    // Until the window reaches the newest end again, it was last brought up to the snapshot the model knows.
+    m_newer_tip = m_visibility ? m_visibility->live_tip : -1;
+    if (m_visibility) m_handled_removals = m_visibility->removals;
+    Q_EMIT windowChanged();
+    growIfNeeded();
+    Q_EMIT progressChanged();
+}
+
+void FextMessageModel::find(const FextJob::Find& find)
+{
+    if (!m_loader) return;
+    m_find = find;
+    m_find_retried = false;
+    FextJob job{makeJob(FextJob::Kind::FIND)};
+    job.find = find;
+    m_find_ticket = job.ticket;
+    submit(std::move(job));
+}
+
+void FextMessageModel::applyFind(const FextJobResult& result)
+{
+    // Only the find asked last counts.
+    if (result.ticket != m_find_ticket) return;
+    // A find that did not run (a new epoch began before it ran, or while it ran), that rows were removed under at
+    // every try, or that was read before rows were removed (while it was on its way: what it found may be gone) is
+    // asked once more.
+    const bool not_run{result.skipped || result.epoch != m_epoch || result.gave_up || !stillCurrent(result)};
+    if (not_run && !m_find_retried) {
+        m_find_retried = true;
+        FextJob job{makeJob(FextJob::Kind::FIND)};
+        job.find = m_find;
+        m_find_ticket = job.ticket;
+        submit(std::move(job));
+        return;
+    }
+    m_find_ticket = 0;
+    FindOutcome outcome;
+    outcome.found = not_run ? FextJobResult::Found::NONE : result.found;
+    outcome.failed = not_run || result.failed;
+    outcome.anchor = result.anchor;
+    outcome.height = result.found_height;
+    if (m_find.what == FextJob::Find::What::TRANSACTION) outcome.txid = m_find.txid;
+    m_last_find = outcome;
+    if (!outcome.failed) {
+        if (outcome.found == FextJobResult::Found::ROW || outcome.found == FextJobResult::Found::POSITION) {
+            if (result.visibility && (!m_visibility || result.visibility->generation >= m_visibility->generation)) m_visibility = result.visibility;
+            jumpTo(outcome.anchor);
+        } else if (outcome.found == FextJobResult::Found::UNCONFIRMED && !(m_initialized && m_newer_end)) {
+            // The unconfirmed rows follow the newest confirmed one: the window is read from the newest end.
+            resetWindow();
+        }
+    }
+    Q_EMIT findFinished();
+}
+
+int FextMessageModel::rowOfFind() const
+{
+    switch (m_last_find.found) {
+    case FextJobResult::Found::ROW: {
+        const size_t at{lowerIndex(m_last_find.anchor)};
+        if (at == m_window.size() || m_window[at] != m_last_find.anchor) return -1;
+        // A transaction's row once its cell says it is that transaction's: a block replaced since the find may hold
+        // another one under the same key. Its cell is asked for until then.
+        if (!m_last_find.txid.IsNull()) {
+            const FextRowData* const row{cached(m_last_find.anchor)};
+            if (!row || row->read != FextRowData::Read::LOADED) {
+                want(m_last_find.anchor);
+                return -1;
+            }
+            if (row->txid != m_last_find.txid) return -1;
+        }
+        return int(at);
+    }
+    case FextJobResult::Found::POSITION: {
+        // The first row at or after the block's first position, once the window holds rows there.
+        const size_t at{lowerIndex(m_last_find.anchor)};
+        return at < m_window.size() ? int(at) : -1;
+    }
+    case FextJobResult::Found::UNCONFIRMED:
+        for (size_t i = 0; i < m_unconfirmed.size(); ++i) {
+            if (m_unconfirmed[i].txid == m_last_find.txid) return int(m_window.size() + i);
+        }
+        return -1;
+    case FextJobResult::Found::NONE:
+    case FextJobResult::Found::HIDDEN:
+    case FextJobResult::Found::BEYOND_TIP:
+        break;
+    }
+    return -1;
+}
+
+void FextMessageModel::setJumpTarget(const RowKey& key)
+{
+    m_last_find = FindOutcome{};
+    m_last_find.found = FextJobResult::Found::ROW;
+    m_last_find.anchor = key;
+}
+
+void FextMessageModel::forgetFind()
+{
+    m_find_ticket = 0;
+    m_last_find = FindOutcome{};
+}
+
+FextMessageModel::Progress FextMessageModel::progress() const
+{
+    Progress progress;
+    progress.found = m_message_entries + m_unconfirmed.size();
+    progress.oldest_end = m_initialized && m_older_end;
+    progress.oldest_height = m_initialized && m_older_pos.height >= 0 && m_older_pos.height < MAX_HEIGHT ? m_older_pos.height : -1;
+    progress.oldest_time = m_older_time;
+    // The search goes on whatever job is out (a refresh after a notification comes between two of its slices), until
+    // it is stopped or reaches the oldest end, while the screen is near the window's top; else it waits for the user
+    // to scroll up.
+    progress.growing = !progress.oldest_end && !m_growth_stopped && (!m_viewport_known || m_view_first < SCREENS_AHEAD * m_rows_per_screen);
+    progress.stopped = m_growth_stopped;
+    progress.searched_in_part = m_searched_in_part;
+    progress.unreadable = m_unreadable;
+    return progress;
+}
+
+void FextMessageModel::stopGrowing()
+{
+    m_growth_stopped = true;
+    Q_EMIT progressChanged();
+}
+
+void FextMessageModel::noteSearched(const FextJobResult& result)
+{
+    if (result.next_time > 0) m_older_time = result.next_time;
+    m_searched_in_part += result.searched_in_part;
+    m_unreadable += result.unreadable;
 }
 
 void FextMessageModel::dropNotShown(const VisibilityRef& visibility)
@@ -1409,7 +1596,9 @@ void FextMessageModel::requestRefresh()
         m_removed.clear();
     }
     m_window_job_out = true;
+    const bool from_newest{job.from_newest};
     submit(std::move(job));
+    if (from_newest) Q_EMIT progressChanged();
 }
 
 void FextMessageModel::requestOlder()
@@ -1421,6 +1610,7 @@ void FextMessageModel::requestOlder()
     job.older_pos = m_older_pos;
     m_window_job_out = true;
     submit(std::move(job));
+    Q_EMIT progressChanged();
 }
 
 void FextMessageModel::requestNewer()
@@ -1430,6 +1620,7 @@ void FextMessageModel::requestNewer()
     job.newer_pos = m_newer_pos;
     m_window_job_out = true;
     submit(std::move(job));
+    Q_EMIT progressChanged();
 }
 
 void FextMessageModel::want(const RowKey& key) const

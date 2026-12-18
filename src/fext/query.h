@@ -143,6 +143,9 @@ struct ScanResult {
     std::vector<opreturn::RowKey> found;
     //! Where the next slice begins: the last row this one decided, or the request's position.
     opreturn::RowKey next;
+    //! The block time of the last row this one decided (TxBrief::block_time), so that a caller can say how far back
+    //! a search has read; 0 when it decided none.
+    int64_t next_time{0};
     //! No visible row is left in this direction, within the heights asked for.
     bool end{false};
     //! The cancel flag was set: the slice stopped after `next`. A cancelled slice is checked for removals too, so it

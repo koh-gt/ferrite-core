@@ -105,6 +105,19 @@
     </widget>
    </item>
    <item>
+    <widget class="QCheckBox" name="searchWhole">
+     <property name="accessibleName">
+      <string>Search whole messages</string>
+     </property>
+     <property name="toolTip">
+      <string>Without it, a text search looks at the first 64 KiB of a long message</string>
+     </property>
+     <property name="text">
+      <string>Search whole messages (slower for very long messages)</string>
+     </property>
+    </widget>
+   </item>
+   <item>
     <spacer name="dialogSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
@@ -143,6 +156,7 @@
   <tabstop>showUnread</tabstop>
   <tabstop>mempoolSwitch</tabstop>
   <tabstop>followNewest</tabstop>
+  <tabstop>searchWhole</tabstop>
   <tabstop>closeButton</tabstop>
  </tabstops>
  <resources/>

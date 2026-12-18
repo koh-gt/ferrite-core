@@ -64,9 +64,10 @@
  * changed: the heights the index said it removed rows of (cut to the window's heights), the heights of the
  * window's gap rows that the snapshot shows now, the rows after the window's newest one, and the unconfirmed rows.
  * When the snapshot's removal counter is new (a switch off, a stop, a rebuild, or a removal whose notification is
- * still on its way), the job also checks the block hashes of the window's newest heights with rows (the model keeps
- * them, at most BLOCK_HASHES) and reads again every height above the highest block that still stands, and the
- * whole window when none stands. Applying a result is one update of the model: the removed heights' keys go, and
+ * still on its way), the job also checks the block hashes of the newest heights with rows of the window's range (the
+ * model keeps them, at most BLOCK_HASHES, whatever the filter shows: so under a search too a block near the tip is
+ * found standing) and reads again every height above the highest block that still stands, and the whole window when
+ * none stands. Applying a result is one update of the model: the removed heights' keys go, and
  * with a new counter every key at a height the snapshot does not show and every key it read again; the keys read
  * come in, with the gap rows made again from the snapshot, in one insert per run of neighbouring rows; the
  * unconfirmed rows are replaced. Results are applied in the order their jobs took their snapshots: one older than
@@ -136,6 +137,15 @@
  * The count of new messages (fextunread.h). While the page is not seen it counts the messages the window receives
  * at its newest end and the unconfirmed rows that come, from what each result brings: it reads nothing of its own,
  * so its cost per result is one look-up per new row (at most the rows of the result).
+ *
+ * Which rows, and where. The rows are those the filter (fext::RowFilter: the rules of the view and the search)
+ * passes; setFilter() changes it and reads the window anew, in a new epoch: the jobs of the old one are dropped, and
+ * the one that runs stops at its next read. A window is read from the newest end, or around an anchor (jumpTo: a
+ * transaction, a block, a date of the search, or the row the user was at): it then starts empty at the anchor and
+ * grows towards the newest end first and towards the oldest end as the screen needs, as a window grows whose newest
+ * end was dropped. Each growth reads one slice (fextloader.h), so a search for a rare text grows the window slice by
+ * slice, as long as the screen is near its top and the growth is not stopped (stopGrowing); progress() tells how far
+ * back it has read and what it found. find() asks the loader where a jump goes (the answer: findFinished).
  *
  * Threads: the GUI thread only. Results come from the loader through the page as queued calls.
  */
@@ -294,6 +304,61 @@ public:
     Anchor anchorAt(int row) const;
     int rowOf(const Anchor& anchor) const;
 
+    //! The filter the rows pass now.
+    const fext::RowFilter& filter() const { return m_filter; }
+    /**
+     * Shows the rows `filter` passes: the window is read anew, from the newest end, or around `anchor` (the row at
+     * or after it) when one is given (jumpTo). The unconfirmed rows are read again too.
+     */
+    void setFilter(const fext::RowFilter& filter);
+    void setFilter(const fext::RowFilter& filter, const opreturn::RowKey& anchor);
+    //! Reads the window anew around `anchor`: the row at that key or the first one after it, and the rows on
+    //! either side as the screen needs them. Before start(), nothing.
+    void jumpTo(const opreturn::RowKey& anchor);
+    /**
+     * Asks the loader where a jump goes (FextJob::Find); a find asked before is forgotten. When the answer comes the
+     * model jumps there (a row or a block that the list shows), or reads the window anew from the newest end (a
+     * transaction that is unconfirmed), and then signals findFinished with the answer (lastFind).
+     */
+    void find(const FextJob::Find& find);
+    //! What the last find found, and where the list went.
+    struct FindOutcome {
+        FextJobResult::Found found{FextJobResult::Found::NONE};
+        bool failed{false};            //!< a read of the index failed
+        opreturn::RowKey anchor;       //!< ROW, POSITION: where the list went
+        int32_t height{-1};            //!< a find of a block: the block asked for; of a date: the block found
+        uint256 txid;                  //!< a find of a transaction: its id
+    };
+    const FindOutcome& lastFind() const { return m_last_find; }
+    /**
+     * Whether the anchor of a jump, or a row of the found transaction, is in the list now; the row, or -1. A row of a
+     * transaction counts once its cell is read and names that transaction (the cell is asked for until then).
+     */
+    int rowOfFind() const;
+    //! Makes `key` the row rowOfFind() looks for, as if a find had found it (the row a search ended on).
+    void setJumpTarget(const opreturn::RowKey& key);
+    //! Forgets the find that is out and what the last one found: the answer that comes moves the list no more (the
+    //! user typed a new search meanwhile). A change of the rules keeps it.
+    void forgetFind();
+
+    //! How far the window has read towards the oldest end, and what the list holds: the search's progress.
+    struct Progress {
+        uint64_t found{0};          //!< the messages the list holds (confirmed and unconfirmed)
+        bool oldest_end{false};     //!< the window reaches the oldest end: nothing older is visible
+        int32_t oldest_height{-1};  //!< the oldest height the window has read, -1 before it read any
+        int64_t oldest_time{0};     //!< the block time of the oldest row it decided; 0: not known
+        //! the search goes on: the window has not reached its oldest end, is not stopped, and the screen is near its
+        //! top (else the search waits for the user to scroll up)
+        bool growing{false};
+        bool stopped{false};        //!< stopGrowing() was called for this window
+        uint64_t searched_in_part{0}; //!< long messages whose text the search looked at only in part
+        uint64_t unreadable{0};     //!< messages whose script could not be read for the search
+    };
+    Progress progress() const;
+    //! Stops growing the window at its oldest end (the search's Stop): the job out still returns, no other is asked.
+    //! Undone by the next setFilter, jumpTo or reading anew.
+    void stopGrowing();
+
     /**
      * Starts counting new messages (fextunread.h), with what the list shows now as seen, and every height up to
      * `seen_tip` (-1: none) too; or stops and forgets the count. Before the window has been read, what the first
@@ -325,6 +390,10 @@ Q_SIGNALS:
     void windowChanged();
     //! The count of new messages, or its mark of being cut short, changed.
     void unreadChanged();
+    //! What progress() returns may have changed: a window job went out or came back.
+    void progressChanged();
+    //! A find came back (lastFind), and the list went where it found.
+    void findFinished();
 
 private:
     // ---- the window ----
@@ -336,6 +405,12 @@ private:
     //! The entries of the window with heights in [lo, hi]: [first, last).
     std::pair<size_t, size_t> entriesAt(int32_t lo, int32_t hi) const;
     void removeEntries(size_t first, size_t last);
+    //! Empties the window and forgets what was read and asked for it, in a new epoch: the jobs of the old one are
+    //! dropped. The unconfirmed rows stay.
+    void clearWindow();
+    void applyFind(const FextJobResult& result);
+    //! Takes a result that read the window towards its oldest end: how far back, and the counts of its search.
+    void noteSearched(const FextJobResult& result);
     //! Removes the entries of [first, last) that are not gap rows (messages and failed rows), run by run.
     void removeRows(size_t first, size_t last);
     //! Removes the entries of [first, last) for which `drop` is true, run by run.
@@ -380,8 +455,8 @@ private:
     void growIfNeeded();
     //! Moves the rows of the screen that the model last heard of by `delta` rows inserted (or removed) at `at`.
     void shiftViewport(size_t at, int delta);
-    //! Keeps the block hashes of the window's newest heights with rows: drops those of heights [lo, hi], adds the
-    //! result's, and keeps the newest BLOCK_HASHES.
+    //! Keeps the block hashes of the newest heights with rows of the window's range: drops those of heights [lo, hi],
+    //! adds the result's, and keeps the newest BLOCK_HASHES.
     void forgetBlockHashes(int32_t lo, int32_t hi);
     void rememberBlockHashes(const std::vector<std::pair<int32_t, uint256>>& hashes);
     //! Heights to drop and read again by the next REFRESH, joined with those already waiting.
@@ -455,6 +530,21 @@ private:
     bool m_short_payers{false};
 
     std::deque<opreturn::RowKey> m_window;
+    //! The message rows of the window (the entries that are neither gap rows nor failed rows).
+    size_t m_message_entries{0};
+    //! The window was read around an anchor and grows towards the newest end before it grows towards the oldest.
+    bool m_newer_first{false};
+    //! The growth at the oldest end was stopped (stopGrowing).
+    bool m_growth_stopped{false};
+    //! The block time of the oldest row the window decided (0: not known), and the counts of its search.
+    int64_t m_older_time{0};
+    uint64_t m_searched_in_part{0};
+    uint64_t m_unreadable{0};
+    //! The find asked last (its ticket; 0: none out), and what the last one found.
+    uint64_t m_find_ticket{0};
+    FextJob::Find m_find;
+    bool m_find_retried{false};
+    FindOutcome m_last_find;
     struct GapRow {
         int32_t hi{0};
         GapKind kind{GapKind::PENDING};
@@ -481,7 +571,7 @@ private:
     //! The snapshot of the index the window was last brought up to, and the removal counter it dropped keys for.
     opreturn::VisibilityRef m_visibility;
     uint64_t m_handled_removals{0};
-    //! The block hashes of the window's newest heights with rows, at most BLOCK_HASHES.
+    //! The block hashes of the newest heights with rows of the window's range, at most BLOCK_HASHES.
     std::map<int32_t, uint256> m_block_hashes;
     //! The order of the window results applied: the generation of the newest snapshot applied, and the epoch
     //! and sequence of the newest snapshot of the unconfirmed list applied.

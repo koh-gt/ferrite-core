@@ -65,6 +65,13 @@ QT_END_NAMESPACE
  * shows its block, so a message mined meanwhile is in the confirmed rows, in the unconfirmed list, or in both; the
  * look-up keeps it from showing twice.
  *
+ * Slices. A job that grows the window (OLDER, NEWER, and a REFRESH that reads a new window) reads for one slice of
+ * fext::SCAN_SLICE at most, and then returns what it found and where it stopped, also when it found nothing: a
+ * search for a rare text goes through the history slice by slice, the model asks for the next slice while the
+ * screen needs more rows, and the cells of the screen (ROWS jobs, more urgent) are read between two slices. A new
+ * search starts a new epoch, which stops the job of the old one at its next read (setEpoch). Every job and every
+ * slice is one operation of the index (below).
+ *
  * Lifetime. The page owns the loader (this handle), and the loader thread owns what it works with (the queue, the
  * relay, the record) through a shared state of its own. stop() withdraws the queued jobs, asks the running one to
  * stop at its next read, lets go of the loader's reference to the index and leaves the thread to end by itself:
@@ -116,16 +123,33 @@ struct FextJob {
         REFRESH, //!< bring the window up to the index's current snapshot, and read its newest end
         OLDER,   //!< read the keys of older rows, before `older_pos`
         NEWER,   //!< read the keys of newer rows, after `newer_pos`, in a window that does not reach the newest end
+        FIND,    //!< find where a jump of the search goes: a transaction, a block or a date (`find`)
     };
     Kind kind{Kind::ROWS};
     //! The model's number for the request, returned with the result.
     uint64_t ticket{0};
-    //! The model's window epoch: a job of an earlier epoch is answered at once, without reading.
+    //! The model's window epoch: a job of an earlier epoch is answered at once, without reading, and a job that runs
+    //! when the model starts a new epoch stops at its next read (FextLoader::setEpoch).
     uint64_t epoch{0};
     //! The model's count of the index's ROWS_UPDATED notifications when it asked (FextJobResult::rows may be older).
     uint64_t update_count{0};
-    //! Which rows the list shows. The same for every job of a loader.
+    //! Which rows the list shows: the same for every job of one epoch (a search or a change of the rules starts a
+    //! new epoch).
     fext::RowFilter filter;
+
+    //! FIND: what to find.
+    struct Find {
+        enum class What : uint8_t {
+            TRANSACTION, //!< the first row of the transaction `txid` that the list shows, or its unconfirmed rows
+            HEIGHT,      //!< the position before the rows of block `height`
+            TIME,        //!< the first block with messages whose time is at least `time` (seconds since 1970)
+        };
+        What what{What::TRANSACTION};
+        uint256 txid;
+        int32_t height{0};
+        int64_t time{0};
+    };
+    Find find;
 
     //! ROWS: the keys, at most ROWS_PER_JOB.
     std::vector<opreturn::RowKey> keys;
@@ -180,7 +204,8 @@ struct FextJobResult {
     //! keys the job found there.
     bool reread{false};
     opreturn::RowKey reread_from;
-    //! REFRESH, NEWER: the hashes of the blocks of the newest heights the job found rows at, newest first.
+    //! REFRESH, NEWER: the hashes of the blocks of the newest heights with rows among those the job read (whatever the
+    //! filter shows), newest first.
     std::vector<std::pair<int32_t, uint256>> block_hashes;
 
     //! The job's own inputs, so that the model applies the result to what it asked for.
@@ -197,6 +222,27 @@ struct FextJobResult {
     //! for OLDER and for a REFRESH read newest first, the newer direction for NEWER and any other REFRESH.
     opreturn::RowKey next;
     bool end{false};
+    //! OLDER, NEWER and a REFRESH read newest first: the block time of the row at `next` (0 when the job decided
+    //! none), for the search's progress; and of the rows it decided, the long messages whose text it searched only in
+    //! part and those whose script it could not read for the search (fext::ScanResult).
+    int64_t next_time{0};
+    uint64_t searched_in_part{0};
+    uint64_t unreadable{0};
+
+    //! FIND: what the job found. `anchor` is the position the list jumps to: the row of the transaction, or the
+    //! first position of the block.
+    enum class Found : uint8_t {
+        NONE,        //!< no visible block or transaction matches
+        ROW,         //!< `anchor` is a row of the transaction that the list shows
+        POSITION,    //!< `anchor` is the first position of a block the snapshot shows
+        UNCONFIRMED, //!< the transaction is in the list of unconfirmed outputs, and the list shows a row of it
+        HIDDEN,      //!< the transaction's messages are there, but the list's rules hide every one of them
+        BEYOND_TIP,  //!< the block is above the newest block the index shows
+    };
+    Found found{Found::NONE};
+    opreturn::RowKey anchor;
+    //! FIND of a block or a date: the height found.
+    int32_t found_height{-1};
     //! ROWS: each key's row. REFRESH: the rows of its newest new keys (at most NEWEST_ROWS_READ).
     std::vector<std::pair<opreturn::RowKey, FextRowData>> rows;
     //! REFRESH: the job read up to the newest row, so `unconfirmed` is the list of unconfirmed rows to show (empty
@@ -218,9 +264,9 @@ static constexpr size_t GROW_KEYS{SCAN_MAX_FOUND};
 //! The newest rows whose cells a REFRESH job reads with their keys, so that new messages at the bottom show at
 //! once, without a placeholder: about four screens.
 static constexpr size_t NEWEST_ROWS_READ{256};
-//! The window's newest heights with rows whose block hashes the model keeps, to find the newest block that still
-//! stands after a removal without a range: a removal deeper than this
-//! many heights with messages makes the whole window be read again.
+//! The newest heights with rows of the window's range (whatever the filter shows) whose block hashes the model keeps,
+//! to find the newest block that still stands after a removal without a range: a removal deeper than this many
+//! heights with messages makes the whole window be read again.
 static constexpr size_t BLOCK_HASHES{128};
 //! The heights a job reads, one at a time, to find the height whose rows could not be read.
 static constexpr int FAILED_PROBES{64};
@@ -282,7 +328,8 @@ public:
 
     //! Queues a job. Its result is posted through the relay, unless the loader stops first. GUI thread.
     void submit(FextJob job);
-    //! Jobs of an earlier epoch are answered at once, as skipped, without reading. GUI thread.
+    //! Jobs of an earlier epoch are answered at once, as skipped, without reading; a job of an earlier epoch that
+    //! runs stops at its next read, or within CANCEL_INTERVAL code points of a text search. GUI thread.
     void setEpoch(uint64_t epoch);
     //! Withdraws the queued jobs, asks the running one to stop at its next read and lets the thread end by itself,
     //! without waiting for it. Idempotent. GUI thread.

@@ -55,6 +55,8 @@ struct TabSettings {
     bool show_unread{true};
     //! A list scrolled to its bottom follows new messages (fext/followNewest).
     bool follow_newest{true};
+    //! A text search looks at the whole of a long message, not only at its first 64 KiB (fext/searchWhole).
+    bool search_whole{false};
 };
 
 /**
@@ -70,6 +72,7 @@ void WriteIntroShown(QSettings& settings);
 //! Store the choices of the settings dialog.
 void WriteShowUnread(QSettings& settings, bool show);
 void WriteFollowNewest(QSettings& settings, bool follow);
+void WriteSearchWhole(QSettings& settings, bool whole);
 
 /**
  * The choices for the index, each read in the form QSettings stores it in: fext/record and fext/mempool when a

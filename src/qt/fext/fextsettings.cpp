@@ -27,6 +27,7 @@ QString ViewKey() { return QStringLiteral("fext/view"); }
 QString IntroShownKey() { return QStringLiteral("fext/introShown"); }
 QString ShowUnreadKey() { return QStringLiteral("fext/showUnread"); }
 QString FollowNewestKey() { return QStringLiteral("fext/followNewest"); }
+QString SearchWholeKey() { return QStringLiteral("fext/searchWhole"); }
 QString RecordKey() { return QStringLiteral("fext/record"); }
 QString MempoolKey() { return QStringLiteral("fext/mempool"); }
 QString MaxSizeKey() { return QStringLiteral("fext/maxSize"); }
@@ -137,6 +138,7 @@ TabSettings ReadTabSettings(QSettings& settings)
     read.intro_shown = ReadBoolKey(settings, IntroShownKey(), false);
     read.show_unread = ReadBoolKey(settings, ShowUnreadKey(), true);
     read.follow_newest = ReadBoolKey(settings, FollowNewestKey(), true);
+    read.search_whole = ReadBoolKey(settings, SearchWholeKey(), false);
     return read;
 }
 
@@ -158,6 +160,11 @@ void WriteShowUnread(QSettings& settings, bool show)
 void WriteFollowNewest(QSettings& settings, bool follow)
 {
     settings.setValue(FollowNewestKey(), follow);
+}
+
+void WriteSearchWhole(QSettings& settings, bool whole)
+{
+    settings.setValue(SearchWholeKey(), whole);
 }
 
 opreturn::StoredChoices ReadStoredChoices(const QSettings& settings)

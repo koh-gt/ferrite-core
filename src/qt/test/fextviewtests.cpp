@@ -34,10 +34,12 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHeaderView>
 #include <QImage>
+#include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
@@ -2944,15 +2946,17 @@ void FextViewTests::tabOrderFollowsThePage()
         if (button->accessibleName() == "Details of the FEXT record") details = button;
     }
     QVERIFY(details);
-    // Entering the page, Tab reaches the banner's buttons, then the buttons that switch the view and the More menu,
-    // then the table, then its header (for the column menu), as they lie from top to bottom, and then leaves the
-    // page.
+    // Entering the page, Tab reaches the banner's buttons, then the search (its mode and its box), the buttons that
+    // switch the view and the More menu, then the table, then its header (for the column menu), as they lie from top
+    // to bottom, and then leaves the page.
     FextTableView* const view{f.page->tableView()};
     const QWidget* const table_button{f.page->findChild<QWidget*>(QStringLiteral("viewTableButton"))};
     const QWidget* const chat_button{f.page->findChild<QWidget*>(QStringLiteral("viewCardsButton"))};
     const QWidget* const more_button{f.page->findChild<QWidget*>(QStringLiteral("pageMenuButton"))};
     QVERIFY(table_button && chat_button && more_button);
     const auto name = [&](const QWidget* widget) {
+        if (widget == f.page->searchBar()->modeBox()) return QString{"Search by"};
+        if (widget == f.page->searchBar()->edit()) return QString{"Search box"};
         if (widget == table_button) return QString{"Table"};
         if (widget == chat_button) return QString{"Chat"};
         if (widget == more_button) return QString{"More"};
@@ -2967,8 +2971,8 @@ void FextViewTests::tabOrderFollowsThePage()
     }
     // The buttons are an exclusive group: once one of them had the focus, Qt lets Tab reach only the checked one
     // (Table), and whether one had it depends on the platform's window activation.
-    QStringList expected{"Rebuild", "Details", "Table", "More", "table", "header"};
-    if (chat_button->focusPolicy() & Qt::TabFocus) expected.insert(3, "Chat");
+    QStringList expected{"Rebuild", "Details", "Search by", "Search box", "Table", "More", "table", "header"};
+    if (chat_button->focusPolicy() & Qt::TabFocus) expected.insert(5, "Chat");
     QCOMPARE(stops, expected);
 }
 

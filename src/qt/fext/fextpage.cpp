@@ -27,6 +27,7 @@
 
 #include <QAction>
 #include <QButtonGroup>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFontMetrics>
@@ -34,6 +35,7 @@
 #include <QItemSelectionModel>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
 #include <QPointer>
@@ -135,6 +137,7 @@ FextPage::FextPage(QWidget* parent)
     if (m_settings.view != m_view) showView(m_settings.view);
     for (FextTableView* const list : {ui->tableView, ui->cardView}) list->setFollowNewest(m_settings.follow_newest);
     setUpIntroCard(m_settings.intro_shown);
+    setUpSearch();
     fext::SafeConnect(m_model, &FextMessageModel::unreadChanged, this, GuardPlace::PAGE, [this] { emitUnread(); });
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
@@ -436,6 +439,7 @@ void FextPage::openSettings()
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::showUnreadChosen, this, GuardPlace::PAGE, [this](bool show) { chooseShowUnread(show); });
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::mempoolSwitched, this, GuardPlace::PAGE, [this](bool show) { switchMempool(show); });
         fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::followNewestChosen, this, GuardPlace::PAGE, [this](bool follow) { chooseFollowNewest(follow); });
+        fext::SafeConnect(m_settings_dialog.data(), &FextSettingsDialog::searchWholeChosen, this, GuardPlace::PAGE, [this](bool whole) { chooseSearchWhole(whole); });
     }
     if (m_record && !m_shut_down) m_status = m_record->getStatus();
     showSettingsFacts();
@@ -473,6 +477,20 @@ void FextPage::chooseFollowNewest(bool follow)
     fext::WriteFollowNewest(settings, follow);
     for (FextTableView* const list : {ui->tableView, ui->cardView}) list->setFollowNewest(follow);
     showSettingsFacts();
+}
+
+void FextPage::chooseSearchWhole(bool whole)
+{
+    m_settings.search_whole = whole;
+    QSettings settings;
+    fext::WriteSearchWhole(settings, whole);
+    showSettingsFacts();
+    // A text search that runs reads the messages again with the new limit.
+    if (m_searching && m_model->filter().text) {
+        fext::RowFilter filter{m_model->filter()};
+        filter.whole_messages = whole;
+        startSearch(filter);
+    }
 }
 
 void FextPage::updateUnreadCounting()
@@ -1044,4 +1062,233 @@ void FextPage::saveTableState()
     QSettings().setValue(TableStateKey(), header->saveState());
     m_applying_columns = false;
     applyColumns();
+}
+
+// ---- the search ----
+
+void FextPage::setUpSearch()
+{
+    m_search_bar = new FextSearchBar(this);
+    m_status_line = new FextStatusLine(this);
+    // The box at the left of the row of the view switch, the line under that row, above the list.
+    ui->toolRow->insertWidget(0, m_search_bar, 1);
+    ui->pageLayout->insertWidget(ui->pageLayout->indexOf(ui->listStack), m_status_line);
+    // Tab reaches the search from the top of the page, before the view switch.
+    QWidget::setTabOrder(ui->introDoneButton, m_search_bar->modeBox());
+    QWidget::setTabOrder(m_search_bar->modeBox(), m_search_bar->edit());
+    QWidget::setTabOrder(m_search_bar->edit(), m_search_bar->goToTransactionButton());
+    QWidget::setTabOrder(m_search_bar->goToTransactionButton(), m_status_line->stopButton());
+    QWidget::setTabOrder(m_status_line->stopButton(), ui->viewTableButton);
+    m_model->setFilter(rulesFilter());
+
+    fext::SafeConnect(m_search_bar, &FextSearchBar::searchChanged, this, GuardPlace::PAGE, [this](bool asked) { runSearch(asked); });
+    fext::SafeConnect(m_status_line, &FextStatusLine::stopClicked, this, GuardPlace::PAGE, [this] { m_model->stopGrowing(); });
+    fext::SafeConnect(m_model, &FextMessageModel::progressChanged, this, GuardPlace::PAGE, [this] { showSearchProgress(); });
+    fext::SafeConnect(m_model, &FextMessageModel::findFinished, this, GuardPlace::PAGE, [this] { onFindFinished(); });
+    // The row of a jump is selected as soon as the list holds it, and its cell says it is the transaction found.
+    fext::SafeConnect(m_model, &QAbstractItemModel::rowsInserted, this, GuardPlace::PAGE, [this](const QModelIndex&, int, int) { selectFoundRow(); });
+    fext::SafeConnect(m_model, &QAbstractItemModel::dataChanged, this, GuardPlace::PAGE, [this](const QModelIndex&, const QModelIndex&) { selectFoundRow(); });
+    // A search's list, or a list read anew around a jump, can stay shorter than the screen, so that no change of the
+    // scroll bar tells the model its screen again (which it needs, to grow): every change of the rows does.
+    fext::SafeConnect(m_model, &QAbstractItemModel::rowsInserted, this, GuardPlace::PAGE, [this](const QModelIndex&, int, int) { m_viewport_timer.start(); });
+    fext::SafeConnect(m_model, &QAbstractItemModel::rowsRemoved, this, GuardPlace::PAGE, [this](const QModelIndex&, int, int) { m_viewport_timer.start(); });
+    fext::SafeConnect(m_model, &FextMessageModel::windowChanged, this, GuardPlace::PAGE, [this] { m_viewport_timer.start(); });
+    QShortcut* const find{new QShortcut(QKeySequence::Find, this)};
+    find->setContext(Qt::WidgetWithChildrenShortcut);
+    fext::SafeConnect(find, &QShortcut::activated, this, GuardPlace::PAGE, [this] { m_search_bar->focusSearch(); });
+}
+
+fext::RowFilter FextPage::rulesFilter() const
+{
+    fext::RowFilter filter;
+    filter.whole_messages = m_settings.search_whole;
+    return filter;
+}
+
+void FextPage::runSearch(bool asked)
+{
+    const FextSearchBar::Mode mode{m_search_bar->mode()};
+    const QString text{m_search_bar->text()};
+    // Typing that leaves the search as it was (a space added and removed) runs nothing.
+    if (!asked && mode == m_run_mode && text == m_run_text) return;
+    m_run_mode = mode;
+    m_run_text = text;
+    m_select_found = false;
+    // A jump still on its way belongs to the search typed before: it moves the list no more.
+    m_model->forgetFind();
+    m_status_line->clear();
+    const bool empty{text.trimmed().isEmpty()};
+    switch (mode) {
+    case FextSearchBar::Mode::TEXT: {
+        // The typed text in UTF-8, folded as the messages are; a text of nothing but invisible characters searches
+        // for nothing.
+        const auto needle{std::make_shared<const fext::TextNeedle>(text.toStdString())};
+        if (needle->Empty()) {
+            endSearch();
+            return;
+        }
+        fext::RowFilter filter{rulesFilter()};
+        filter.text = needle;
+        startSearch(filter);
+        return;
+    }
+    case FextSearchBar::Mode::PAID_BY: {
+        CScript script;
+        const fext::PayerText payer{empty ? fext::PayerText::NONE : fext::ParsePayer(text, script)};
+        // A script typed in hexadecimal is searched for with Enter only: the first characters of many addresses are
+        // hexadecimal digits too, and would search for a script of a byte or two while the address is typed.
+        if (payer != fext::PayerText::ADDRESS && !(payer == fext::PayerText::SCRIPT && asked)) {
+            endSearch();
+            // While the user types, a part of an address is not yet a mistake.
+            if (asked && !empty) {
+                m_status_line->showProblem(payer == fext::PayerText::MWEB ? FextStatusLine::Problem::PAYER_MWEB : FextStatusLine::Problem::PAYER_FORMAT);
+            }
+            return;
+        }
+        fext::RowFilter filter{rulesFilter()};
+        filter.paid_by = script;
+        startSearch(filter);
+        return;
+    }
+    case FextSearchBar::Mode::TRANSACTION: {
+        // A jump shows every message.
+        endSearch();
+        FextJob::Find find;
+        find.what = FextJob::Find::What::TRANSACTION;
+        if (empty) return;
+        if (!fext::ParseTxid(text, find.txid)) {
+            if (asked) m_status_line->showProblem(FextStatusLine::Problem::TXID_FORMAT);
+            return;
+        }
+        findAndJump(find);
+        return;
+    }
+    case FextSearchBar::Mode::BLOCK_OR_DATE: {
+        endSearch();
+        if (empty) return;
+        int32_t height{-1};
+        int64_t time{-1};
+        if (!fext::ParseHeightOrDate(text, height, time)) {
+            if (asked) m_status_line->showProblem(FextStatusLine::Problem::BLOCK_FORMAT);
+            return;
+        }
+        FextJob::Find find;
+        find.what = height >= 0 ? FextJob::Find::What::HEIGHT : FextJob::Find::What::TIME;
+        find.height = height;
+        find.time = time;
+        findAndJump(find);
+        return;
+    }
+    }
+}
+
+void FextPage::startSearch(const fext::RowFilter& filter)
+{
+    m_searching = true;
+    m_select_found = false;
+    // The newest messages found are at the bottom, as in the list without a search.
+    shownView()->restorePlace(FextTableView::Place{});
+    m_model->setFilter(filter);
+    showSearchProgress();
+}
+
+void FextPage::endSearch()
+{
+    if (!m_searching) return;
+    m_searching = false;
+    m_status_line->clear();
+    // The message selected among those found keeps its place: the list is read around it.
+    FextTableView* const view{shownView()};
+    const QModelIndex current{view->currentIndex()};
+    if (current.isValid() && m_model->kindAt(current.row()) == FextMessageModel::RowKind::MESSAGE) {
+        const FextMessageModel::Anchor anchor{m_model->anchorAt(current.row())};
+        FextTableView::Place place;
+        place.anchor = anchor;
+        place.at_newest_end = false;
+        view->restorePlace(place);
+        m_model->setFilter(rulesFilter(), anchor.key);
+        // Selected again once it is read (rowOfFind of a row found).
+        m_model->setJumpTarget(anchor.key);
+        m_select_found = true;
+        return;
+    }
+    view->restorePlace(FextTableView::Place{});
+    m_model->setFilter(rulesFilter());
+}
+
+void FextPage::findAndJump(const FextJob::Find& find)
+{
+    if (!m_loader) {
+        m_status_line->showProblem(FextStatusLine::Problem::NO_RECORD);
+        return;
+    }
+    m_model->find(find);
+}
+
+void FextPage::onFindFinished()
+{
+    using Found = FextJobResult::Found;
+    const FextMessageModel::FindOutcome& outcome{m_model->lastFind()};
+    const bool transaction{m_run_mode == FextSearchBar::Mode::TRANSACTION};
+    if (outcome.failed) {
+        m_status_line->showProblem(FextStatusLine::Problem::READ_FAILED);
+        return;
+    }
+    switch (outcome.found) {
+    case Found::ROW:
+    case Found::POSITION: {
+        m_status_line->clear();
+        FextTableView::Place place;
+        place.anchor.key = outcome.anchor;
+        place.at_newest_end = false;
+        shownView()->restorePlace(place);
+        m_select_found = true;
+        selectFoundRow();
+        return;
+    }
+    case Found::UNCONFIRMED:
+        m_status_line->clear();
+        shownView()->restorePlace(FextTableView::Place{});
+        m_select_found = true;
+        selectFoundRow();
+        return;
+    case Found::HIDDEN:
+        m_status_line->showProblem(FextStatusLine::Problem::TXID_HIDDEN);
+        return;
+    case Found::BEYOND_TIP:
+        m_status_line->showProblem(FextStatusLine::Problem::BLOCK_BEYOND, outcome.height);
+        return;
+    case Found::NONE:
+        if (transaction) {
+            m_status_line->showProblem(FextStatusLine::Problem::TXID_NOT_FOUND);
+        } else if (outcome.height >= 0) {
+            // A block, while the index shows no block at all.
+            m_status_line->showProblem(FextStatusLine::Problem::BLOCK_BEYOND, outcome.height);
+        } else {
+            m_status_line->showProblem(FextStatusLine::Problem::DATE_NOT_FOUND);
+        }
+        return;
+    }
+}
+
+void FextPage::selectFoundRow()
+{
+    if (!m_select_found) return;
+    const int row{m_model->rowOfFind()};
+    if (row < 0) return;
+    m_select_found = false;
+    FextTableView* const view{shownView()};
+    const int column{m_view == fext::ListView::CARDS ? FextMessageModel::CARD_COLUMN : FextMessageModel::MESSAGE_COLUMN};
+    const QModelIndex index{m_model->index(row, column)};
+    view->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    view->scrollTo(index);
+}
+
+void FextPage::showSearchProgress()
+{
+    if (!m_searching || m_status_line->showsProblem()) return;
+    // Older history missing on this computer (pruned before the index read it, or removed for the size limit):
+    // a search that reached the oldest end says from which block on it could look.
+    const bool missing{m_banner_facts.pruned_below_oldest.lo <= m_banner_facts.pruned_below_oldest.hi || m_status.floor > 0};
+    m_status_line->showProgress(m_model->progress(), missing ? m_status.oldest_visible : -1);
 }

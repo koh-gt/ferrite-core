@@ -695,6 +695,44 @@ BOOST_AUTO_TEST_CASE(scan_cancel)
     BOOST_CHECK(result.found.empty());
 }
 
+BOOST_AUTO_TEST_CASE(scan_tells_how_far)
+{
+    // The block time of the last row a slice decided, for the search's "searched back to": rows newest first, two
+    // a slice.
+    FakeRecord record;
+    for (int32_t h = 1; h <= 3; ++h) {
+        TxBrief tx;
+        tx.block_time = uint32_t(1000 + h);
+        tx.n_rows = 1;
+        record.AddRow({h, 0}, TextScript("news"), tx);
+    }
+    record.Show({{1, 3}});
+    RowFilter all;
+    ScanRequest request;
+    request.max_found = 2;
+    ScanResult result = Scan(record, request, all);
+    BOOST_CHECK(result.next == (RowKey{2, 0}));
+    BOOST_CHECK_EQUAL(result.next_time, 1002);
+    request.from = result.next;
+    result = Scan(record, request, all);
+    BOOST_CHECK_EQUAL(result.next_time, 1001);
+    // A slice that decides no row tells no time.
+    request.from = result.next;
+    result = Scan(record, request, all);
+    BOOST_CHECK(result.end && result.rows == 0);
+    BOOST_CHECK_EQUAL(result.next_time, 0);
+
+    // A slice cancelled while it read says so, also when its time ran out too: a caller tells a stopped job from a
+    // slice that only ended.
+    std::atomic<bool> cancel{false};
+    record.BeforeRead([&](const VisibilityRef&) { cancel = true; });
+    ScanRequest instant;
+    instant.slice = std::chrono::milliseconds{0};
+    result = Scan(record, instant, all, &cancel);
+    BOOST_CHECK(result.cancelled);
+    BOOST_CHECK_EQUAL(result.rows, 1U);
+}
+
 BOOST_FIXTURE_TEST_CASE(real_record, TestChain100Setup)
 {
     // The scan over a record the node keeps: the rows it finds are those the fake record finds when it holds the same

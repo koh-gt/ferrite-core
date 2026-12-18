@@ -14,6 +14,7 @@
 #include <qt/fext/fextmessagemodel.h>
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextpendingswitch.h>
+#include <qt/fext/fextsearchbar.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextsettingsdialog.h>
 #include <qt/fext/fextstyle.h>
@@ -53,6 +54,7 @@
 #include <QImage>
 #include <QItemSelectionModel>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
@@ -635,6 +637,11 @@ void FextPageTests::cardHeaderNotFromText()
         narrow.page->attachRecord(narrow.record);
         QVERIFY(narrow.settle());
         FextTableView& view{*narrow.page->cardView()};
+        // The search box is at least as wide as an address (its minimum width), which keeps the page, a window of its
+        // own, wider than such a card: hidden here, as this part is about the card alone. The layout gives the window
+        // its new minimum width when it is done again, before the resize.
+        narrow.page->searchBar()->hide();
+        narrow.page->layout()->activate();
         narrow.page->resize(240, 680);
         QVERIFY(WaitFor([&] { return view.viewport()->width() < 300; }));
         QVERIFY(narrow.settle());

@@ -181,13 +181,15 @@ ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, 
             }
             if (match) out.found.push_back(row.key);
             out.next = row.key;
+            out.next_time = row.tx.block_time;
             ++out.rows;
-            if (out.found.size() >= max_found || Clock::now() >= deadline) {
+            // The flag first: a slice that was cancelled says so, also when its time was up as well.
+            if (Cancelled(cancel)) {
+                out.cancelled = true;
                 stop = true;
                 break;
             }
-            if (Cancelled(cancel)) {
-                out.cancelled = true;
+            if (out.found.size() >= max_found || Clock::now() >= deadline) {
                 stop = true;
                 break;
             }
@@ -210,6 +212,7 @@ ScanResult Scan(interfaces::OpReturnRecord& record, const ScanRequest& request, 
     if (record.getRemovals() != out.visibility->removals) {
         out.found.clear();
         out.next = request.from;
+        out.next_time = 0;
         out.end = false;
         out.failed = false;
         out.stale = true;

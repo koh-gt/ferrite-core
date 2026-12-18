@@ -31,14 +31,15 @@ const char* const RECORD_CHANGE_TYPE{"opreturn::RecordChange"};
 const char* const RESULT_TYPE{"FextJobResultPtr"};
 
 //! How urgent a kind of job is: the cells on the screen first, then the window brought up to the index (new
-//! messages, the hand-over of the unconfirmed ones), then the reads that grow the list at its top. Lower is more
-//! urgent.
+//! messages, the hand-over of the unconfirmed ones) and the jumps the user asked for, then the reads that grow the
+//! list at its ends, slice by slice. Lower is more urgent.
 int Urgency(FextJob::Kind kind)
 {
     switch (kind) {
     case FextJob::Kind::ROWS:
         return 0;
     case FextJob::Kind::REFRESH:
+    case FextJob::Kind::FIND:
         return 1;
     case FextJob::Kind::OLDER:
     case FextJob::Kind::NEWER:
@@ -150,12 +151,23 @@ opreturn::RowView FilterView(const opreturn::MempoolEntry& entry, const opreturn
     return view;
 }
 
+/**
+ * Whether an unconfirmed output's text holds the filter's search text. The list keeps the head of each script
+ * (at most SCRIPT_HEAD_SIZE bytes), and that is what is searched: a longer message is searched in part. No search:
+ * true. Cancelled counts as no match; the job is then stopping.
+ */
+bool UnconfirmedTextMatches(const opreturn::MempoolOutput& output, const fext::RowFilter& filter, const std::atomic<bool>& cancel)
+{
+    if (!filter.text || filter.text->Empty()) return true;
+    return fext::FindFolded(fext::SearchText(output.script_prefix, output.flags), *filter.text, &cancel) == fext::MatchResult::MATCH;
+}
+
 //! The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order.
-std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter)
+std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel)
 {
     std::vector<FextRowData> rows;
     for (const opreturn::MempoolOutput& output : entry.outputs) {
-        if (!fext::PassesRules(FilterView(entry, output), filter)) continue;
+        if (!fext::PassesRules(FilterView(entry, output), filter) || !UnconfirmedTextMatches(output, filter, cancel)) continue;
         FextRowData data;
         ++g_rows_made;
         data.height = -1;
@@ -232,14 +244,25 @@ struct FextLoader::Shared {
     //! Null once stopped: the thread takes its own copy for each job.
     std::shared_ptr<interfaces::OpReturnRecord> record GUARDED_BY(mutex);
     const std::shared_ptr<FextRelay> relay;
+    //! The loader was stopped: the thread ends after the job it is in.
     std::atomic<bool> cancel{false};
+    /**
+     * The job that runs is to stop at its next read: the loader was stopped, or the model began a newer epoch than
+     * the job's (setEpoch). Every read of a job, and the text search of fext::Scan, look at this flag; it is set
+     * and cleared under `mutex`, and cleared only when the thread takes its next job.
+     */
+    std::atomic<bool> abandon{false};
     std::atomic<uint64_t> epoch{0};
+    //! The epoch of the job that runs; none runs while `running` is false.
+    bool running GUARDED_BY(mutex){false};
+    uint64_t running_epoch GUARDED_BY(mutex){0};
 
     /**
      * The loader thread's memory of the unconfirmed list: for each transaction, whether it is shown and its rows,
      * with the sequence number of its entry and the generation of the snapshot of the index they were decided
      * with. A transaction is looked up again only when one of the two changed. At most one entry per transaction
-     * of the list's last snapshot. The filter is the same for every job, so the rows stay right.
+     * of the list's last snapshot. The rows depend on the filter, which is the same within a model's epoch: the
+     * memory is of one epoch (`decisions_job_epoch`) and forgotten in the next.
      */
     struct Decision {
         uint64_t sequence{0};
@@ -250,15 +273,18 @@ struct FextLoader::Shared {
     std::map<uint256, Decision> decisions;
     //! The epoch of the list that `decisions` are of.
     uint64_t decisions_epoch{0};
+    //! The model's epoch whose filter `decisions` were made with.
+    uint64_t decisions_job_epoch{0};
 };
 
 namespace {
 
 std::atomic<size_t> g_running_threads{0};
 
+//! Whether the job that runs is to stop: the loader was stopped, or the model began a newer epoch.
 bool Cancelled(const FextLoader::Shared& shared)
 {
-    return shared.cancel.load(std::memory_order_relaxed);
+    return shared.abandon.load(std::memory_order_relaxed);
 }
 
 //! The queued job to run next: the most urgent kind first, the oldest first within a kind.
@@ -403,16 +429,32 @@ struct KeyRead {
     //! A read failed where no height could be found to step past, or the job was cancelled: `keys` holds what was
     //! read before.
     bool failed{false};
+    //! The block time of the row at `next` (0: no row was decided), and the counts of fext::ScanResult.
+    int64_t next_time{0};
+    uint64_t searched_in_part{0};
+    uint64_t unreadable{0};
 };
+
+//! The first height a read after `from` reads: the height after it when `from` is after every row of its height.
+int32_t FirstHeightAfter(const RowKey& from)
+{
+    return from.n == std::numeric_limits<uint32_t>::max() ? from.height + 1 : from.height;
+}
+
+//! No limit of time for ReadKeys: it reads until it has its keys or reaches the end.
+constexpr std::chrono::milliseconds NO_SLICE{std::chrono::milliseconds::max()};
 
 /**
  * The keys of the rows the filter shows from `from` on (exclusive) in one direction, within `heights`, read with
- * `visibility` in slices of fext::Scan, until `max_found` keys (0: no bound) or the end. A height whose rows cannot
- * be read is stepped past and named in `failed_heights` (at most FAILED_HEIGHTS_PER_JOB of them; one more failure
- * ends the read as failed). Costs the rows it reads, and FindFailedHeight's reads for each failure.
+ * `visibility` in slices of fext::Scan, until `max_found` keys (0: no bound), the end, or the end of `slice` (it
+ * then returns what it found and where it stopped, and decides one row at least). A height whose rows cannot be read
+ * is stepped past and named in `failed_heights` (at most FAILED_HEIGHTS_PER_JOB of them; one more failure ends the
+ * read as failed). Costs the rows it reads, at most what a slice reads when it has one, and FindFailedHeight's reads
+ * for each failure.
  */
 KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility, RowKey from,
-                 bool older, opreturn::HeightRange heights, size_t max_found, const fext::RowFilter& filter)
+                 bool older, opreturn::HeightRange heights, size_t max_found, const fext::RowFilter& filter,
+                 std::chrono::milliseconds slice = NO_SLICE)
 {
     KeyRead out;
     out.next = from;
@@ -421,16 +463,22 @@ KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     request.older = older;
     request.heights = heights;
     request.visibility = visibility;
+    const bool sliced{slice != NO_SLICE};
+    const auto deadline{std::chrono::steady_clock::now() + (sliced ? slice : std::chrono::milliseconds{0})};
     int failures{0};
     while (true) {
         if (max_found > 0) request.max_found = max_found - out.keys.size();
-        const fext::ScanResult scan{fext::Scan(record, request, filter, &shared.cancel)};
+        if (sliced) request.slice = std::max(std::chrono::milliseconds{1}, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+        const fext::ScanResult scan{fext::Scan(record, request, filter, &shared.abandon)};
         if (scan.stale) {
             out.stale = true;
             return out;
         }
         out.keys.insert(out.keys.end(), scan.found.begin(), scan.found.end());
         out.next = scan.next;
+        if (scan.rows > 0) out.next_time = scan.next_time;
+        out.searched_in_part += scan.searched_in_part;
+        out.unreadable += scan.unreadable;
         if (scan.cancelled) {
             out.failed = true;
             return out;
@@ -456,6 +504,8 @@ KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
             return out;
         }
         if (max_found > 0 && out.keys.size() >= max_found) return out;
+        // The slice is over: what was found goes back, and the model asks for the next slice if it still needs it.
+        if (sliced && std::chrono::steady_clock::now() >= deadline) return out;
         request.from = scan.next;
     }
 }
@@ -476,17 +526,44 @@ std::vector<std::pair<RowKey, FextRowData>> ReadCells(FextLoader::Shared& shared
 }
 
 /**
- * The hashes of the blocks at the newest heights of `keys` (at most BLOCK_HASHES heights, the newest first), read
- * with `visibility`: the next REFRESH after a removal without a range checks them.
+ * The hashes of the blocks of the newest heights with rows within `ranges` (at most BLOCK_HASHES heights, the newest
+ * first), read with `visibility`, whatever the filter shows: the next REFRESH after a removal without a range checks
+ * them. Heights with rows the list does not show count too, so that the newest block that stands is found near the
+ * tip also under a search that shows few rows there (else the refresh would read the search's whole range again). One
+ * read of a single row for each height found, starting below the height found last (so a block with many rows costs
+ * no more), and one read of its block.
  */
-std::vector<std::pair<int32_t, uint256>> ReadBlockHashes(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
-                                                        const opreturn::VisibilityRef& visibility, const std::vector<RowKey>& keys)
+std::vector<std::pair<int32_t, uint256>> NewestBlockHashes(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
+                                                          const opreturn::VisibilityRef& visibility, std::vector<opreturn::HeightRange> ranges)
 {
+    // The ranges joined, the highest first: the heights are then found newest first.
+    std::sort(ranges.begin(), ranges.end(), [](const opreturn::HeightRange& a, const opreturn::HeightRange& b) { return a.lo < b.lo; });
+    std::vector<opreturn::HeightRange> joined;
+    for (const opreturn::HeightRange& range : ranges) {
+        if (range.lo > range.hi) continue;
+        if (!joined.empty() && range.lo <= joined.back().hi + 1) {
+            joined.back().hi = std::max(joined.back().hi, range.hi);
+        } else {
+            joined.push_back(range);
+        }
+    }
     std::vector<std::pair<int32_t, uint256>> hashes;
-    for (auto key = keys.rbegin(); key != keys.rend() && hashes.size() < fext::BLOCK_HASHES && !Cancelled(shared); ++key) {
-        if (!hashes.empty() && hashes.back().first == key->height) continue;
-        opreturn::BlockView block;
-        if (record.readBlock(key->height, block, visibility) == ReadResult::FOUND) hashes.emplace_back(key->height, block.hash);
+    for (auto range = joined.rbegin(); range != joined.rend() && hashes.size() < fext::BLOCK_HASHES; ++range) {
+        opreturn::RowRequest request;
+        request.from = After(range->hi);
+        request.older = true;
+        request.heights = *range;
+        request.max_rows = 1;
+        request.max_script = 0;
+        request.visibility = visibility;
+        while (hashes.size() < fext::BLOCK_HASHES && !Cancelled(shared)) {
+            const opreturn::RowBatch batch{record.readRows(request)};
+            if (batch.rows.empty()) break;
+            const int32_t height{batch.rows.front().key.height};
+            opreturn::BlockView block;
+            if (record.readBlock(height, block, visibility) == ReadResult::FOUND) hashes.emplace_back(height, block.hash);
+            request.from = RowKey{height, 0};
+        }
     }
     return hashes;
 }
@@ -520,17 +597,20 @@ bool FindStandingHeight(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
  */
 std::vector<FextRowData> DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
                                            const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility,
-                                           const fext::RowFilter& filter)
+                                           const FextJob& job)
 {
+    const fext::RowFilter& filter{job.filter};
     std::vector<FextRowData> shown;
     if (!mempool) {
         shared.decisions.clear();
         return shown;
     }
-    // Sequence numbers of another epoch (the list was switched off and on) say nothing of these entries.
-    if (mempool->epoch != shared.decisions_epoch) {
+    // Sequence numbers of another epoch (the list was switched off and on) say nothing of these entries, and rows
+    // decided under the filter of another of the model's epochs (another search, other rules) may not pass this one.
+    if (mempool->epoch != shared.decisions_epoch || job.epoch != shared.decisions_job_epoch) {
         shared.decisions.clear();
         shared.decisions_epoch = mempool->epoch;
+        shared.decisions_job_epoch = job.epoch;
     }
     std::map<uint256, FextLoader::Shared::Decision> decisions;
     for (const std::shared_ptr<const opreturn::MempoolEntry>& entry : mempool->entries) {
@@ -551,7 +631,7 @@ std::vector<FextRowData> DecideUnconfirmed(FextLoader::Shared& shared, interface
             // A failed look-up is made again by the next job (no snapshot has generation 0).
             decision.generation = found == ReadResult::FAILED ? 0 : visibility->generation;
             decision.sequence = entry->sequence;
-            decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter);
+            decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter, shared.abandon);
         }
         if (decision.show) shown.insert(shown.end(), decision.rows.begin(), decision.rows.end());
         decisions.emplace(txid, std::move(decision));
@@ -569,24 +649,39 @@ void ReadNothing(const FextJob& job, FextJobResult& result)
     result.reached_newest = job.from_newest || job.read_newest;
 }
 
-//! A REFRESH of a new window: its newest rows, newest first from the index's newest row (older ones as the screen
-//! needs them), the cells of the newest of them and the hashes of their newest blocks.
+//! What a read of keys brings to a result of a window job: the keys (in chain order), the failed heights, where it
+//! stopped and the counts of its search.
+void TakeKeys(KeyRead& read, bool older, FextJobResult& result)
+{
+    if (older) {
+        result.keys.assign(read.keys.rbegin(), read.keys.rend());
+    } else {
+        result.keys = std::move(read.keys);
+    }
+    result.failed_heights = std::move(read.failed_heights);
+    result.next = read.next;
+    result.end = read.end;
+    result.failed = read.failed;
+    result.next_time = read.next_time;
+    result.searched_in_part = read.searched_in_part;
+    result.unreadable = read.unreadable;
+}
+
+//! A REFRESH of a new window: its newest rows, newest first from the index's newest row, for one slice (older ones
+//! as the screen needs them), the cells of the newest of them and the hashes of their newest blocks.
 void ReadNewWindow(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const FextJob& job,
                    const opreturn::VisibilityRef& visibility, FextJobResult& result, bool& stale)
 {
     KeyRead read{ReadKeys(shared, record, visibility, opreturn::ROW_KEY_AFTER_ALL, /*older=*/true, {0, std::numeric_limits<int32_t>::max()},
-                          fext::GROW_KEYS, job.filter)};
+                          fext::GROW_KEYS, job.filter, fext::SCAN_SLICE)};
     stale = read.stale;
-    result.failed = read.failed;
-    result.keys.assign(read.keys.rbegin(), read.keys.rend());
-    result.failed_heights = std::move(read.failed_heights);
-    result.next = read.next;
-    result.end = read.end;
+    TakeKeys(read, /*older=*/true, result);
     result.reached_newest = true;
     if (stale || result.failed) return;
     const size_t first{result.keys.size() > fext::NEWEST_ROWS_READ ? result.keys.size() - fext::NEWEST_ROWS_READ : 0};
     result.rows = ReadCells(shared, record, visibility, {result.keys.begin() + first, result.keys.end()});
-    result.block_hashes = ReadBlockHashes(shared, record, visibility, result.keys);
+    // The heights the slice read: from where it stopped (all of them when it reached the oldest end) to the tip.
+    result.block_hashes = NewestBlockHashes(shared, record, visibility, {{result.end ? 0 : std::max(0, result.next.height), visibility->live_tip}});
 }
 
 /**
@@ -598,16 +693,18 @@ void ReadNewWindow(FextLoader::Shared& shared, interfaces::OpReturnRecord& recor
  *     snapshot shows now, below what step 1 reads anyway.
  *  3. The rows after the window's newest one, up to the snapshot's tip, when the window reaches the newest end.
  *  4. The cells of the newest rows of step 3 (in a window without its newest end, of those read again), and the
- *     hashes of the blocks of the newest heights of every row found: also of the heights read again, so that a
- *     removed range that spans the window leaves the blocks the next removal finds standing (else it would read the
- *     whole window).
+ *     hashes of the blocks of the newest heights with rows among all it read (NewestBlockHashes, whatever the
+ *     filter shows): also of the heights read again, so that a removed range that spans the window leaves the blocks
+ *     the next removal finds standing (else it would read the whole window).
  * Costs the rows it reads: those of the heights of steps 1 and 2 and the new rows of step 3, and at most
- * BLOCK_HASHES reads of a block.
+ * BLOCK_HASHES reads of a row and of a block.
  */
 void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const FextJob& job,
                  const opreturn::VisibilityRef& visibility, FextJobResult& result, bool& stale)
 {
     std::vector<RowKey> found;
+    // The heights read, for the block hashes of step 4.
+    std::vector<opreturn::HeightRange> read;
     // 1.
     RowKey newest_from{std::min(job.newer_pos, After(visibility->live_tip))};
     int32_t read_below{std::numeric_limits<int32_t>::max()};
@@ -619,12 +716,13 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
         read_below = result.reread_from.height;
         if (!job.read_newest) {
             // A window without its newest end reads again up to its newest read position only.
-            KeyRead read{ReadKeys(shared, record, visibility, result.reread_from, false, {0, job.newer_pos.height}, 0, job.filter)};
-            stale = read.stale;
-            result.failed = read.failed;
-            found = std::move(read.keys);
-            result.failed_heights = std::move(read.failed_heights);
+            KeyRead keys{ReadKeys(shared, record, visibility, result.reread_from, false, {0, job.newer_pos.height}, 0, job.filter)};
+            stale = keys.stale;
+            result.failed = keys.failed;
+            found = std::move(keys.keys);
+            result.failed_heights = std::move(keys.failed_heights);
             if (stale || result.failed) return;
+            read.push_back({FirstHeightAfter(result.reread_from), job.newer_pos.height});
         }
     }
     // 2.
@@ -633,27 +731,30 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     for (opreturn::HeightRange range : again) {
         range.hi = std::min(range.hi, read_below);
         for (const opreturn::HeightRange& shown : Shown(visibility, range)) {
-            KeyRead read{ReadKeys(shared, record, visibility, shown.lo > 0 ? After(shown.lo - 1) : opreturn::ROW_KEY_BEFORE_ALL, false, shown, 0, job.filter)};
-            stale = read.stale;
-            result.failed = read.failed;
-            found.insert(found.end(), read.keys.begin(), read.keys.end());
-            result.failed_heights.insert(result.failed_heights.end(), read.failed_heights.begin(), read.failed_heights.end());
+            KeyRead keys{ReadKeys(shared, record, visibility, shown.lo > 0 ? After(shown.lo - 1) : opreturn::ROW_KEY_BEFORE_ALL, false, shown, 0, job.filter)};
+            stale = keys.stale;
+            result.failed = keys.failed;
+            found.insert(found.end(), keys.keys.begin(), keys.keys.end());
+            result.failed_heights.insert(result.failed_heights.end(), keys.failed_heights.begin(), keys.failed_heights.end());
             if (stale || result.failed) return;
+            read.push_back(shown);
         }
     }
     // 3.
     std::vector<RowKey> newest;
     if (job.read_newest) {
         result.from = newest_from;
-        KeyRead read{ReadKeys(shared, record, visibility, newest_from, false, {0, std::numeric_limits<int32_t>::max()}, 0, job.filter)};
-        stale = read.stale;
-        result.failed = read.failed;
-        result.next = read.next;
-        result.end = read.end && !read.failed;
+        KeyRead keys{ReadKeys(shared, record, visibility, newest_from, false, {0, std::numeric_limits<int32_t>::max()}, 0, job.filter)};
+        stale = keys.stale;
+        result.failed = keys.failed;
+        result.next = keys.next;
+        result.end = keys.end && !keys.failed;
         result.reached_newest = result.end;
-        newest = std::move(read.keys);
-        result.failed_heights.insert(result.failed_heights.end(), read.failed_heights.begin(), read.failed_heights.end());
+        newest = std::move(keys.keys);
+        result.failed_heights.insert(result.failed_heights.end(), keys.failed_heights.begin(), keys.failed_heights.end());
         if (stale || result.failed) return;
+        // Nothing when no block came (a notification of the unconfirmed list only).
+        read.push_back({FirstHeightAfter(newest_from), visibility->live_tip});
     } else if (result.reread) {
         // The rows read again in step 1 are followed in `found` by the lower ones of step 2: in chain order first, so
         // that the newest are at its end.
@@ -670,13 +771,21 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     // 4.
     const size_t first{newest.size() > fext::NEWEST_ROWS_READ ? newest.size() - fext::NEWEST_ROWS_READ : 0};
     result.rows = ReadCells(shared, record, visibility, {newest.begin() + first, newest.end()});
-    result.block_hashes = ReadBlockHashes(shared, record, visibility, result.keys);
+    result.block_hashes = NewestBlockHashes(shared, record, visibility, read);
 }
 
 /**
  * A REFRESH job: the window brought up to the index's current snapshot, and its newest end. The order of the
  * looks matters: the unconfirmed list first, the index second (see the top of fextloader.h). The check of the
  * removal counter comes after the last read, the look-ups of the unconfirmed transactions included.
+ *
+ * The first result of a new search (a REFRESH of a new window) carries the unconfirmed rows decided under its filter,
+ * so it waits for the decisions of the whole unconfirmed list (a new epoch decides every transaction again): a look-up
+ * of each transaction and the filter on each output's script head. Measured with the test double on a 2.1 GHz Xeon
+ * beside other builds, a list of 1,000 transactions of two outputs with 4 KiB heads each (8 MiB, MEMPOOL_MAX_BYTES):
+ * 105 to 118 ms when few outputs match, 435 to 439 ms when all 2,000 match (each is made into a row); 1 to 3 ms with an
+ * empty list. At the list's whole bound (MEMPOOL_MAX_NEW_BYTES more) about half as much again. On the loader thread:
+ * the GUI does not wait, but the search's first rows do.
  */
 FextJobResult ReadRefresh(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const FextJob& job)
 {
@@ -696,7 +805,7 @@ FextJobResult ReadRefresh(FextLoader::Shared& shared, interfaces::OpReturnRecord
     } else {
         ReadChanges(shared, record, job, visibility, result, stale);
     }
-    if (result.reached_newest && !result.failed && !stale) result.unconfirmed = DecideUnconfirmed(shared, record, mempool, visibility, job.filter);
+    if (result.reached_newest && !result.failed && !stale) result.unconfirmed = DecideUnconfirmed(shared, record, mempool, visibility, job);
     // After the last read and the last look-up: the whole job counts only if no row was removed meanwhile.
     result.gave_up = stale || Stale(record, visibility);
     return result;
@@ -708,16 +817,13 @@ FextJobResult ReadOlder(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
     FextJobResult result;
     result.visibility = record.getVisibility();
     result.from = job.older_pos;
-    KeyRead read{ReadKeys(shared, record, result.visibility, job.older_pos, true, {0, std::numeric_limits<int32_t>::max()}, fext::GROW_KEYS, job.filter)};
+    KeyRead read{ReadKeys(shared, record, result.visibility, job.older_pos, true, {0, std::numeric_limits<int32_t>::max()}, fext::GROW_KEYS,
+                          job.filter, fext::SCAN_SLICE)};
     if (read.stale) {
         result.gave_up = true;
         return result;
     }
-    result.keys.assign(read.keys.rbegin(), read.keys.rend());
-    result.failed_heights = std::move(read.failed_heights);
-    result.next = read.next;
-    result.end = read.end;
-    result.failed = read.failed;
+    TakeKeys(read, /*older=*/true, result);
     result.gave_up = Stale(record, result.visibility);
     return result;
 }
@@ -728,18 +834,120 @@ FextJobResult ReadNewer(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
     FextJobResult result;
     result.visibility = record.getVisibility();
     result.from = job.newer_pos;
-    KeyRead read{ReadKeys(shared, record, result.visibility, job.newer_pos, false, {0, std::numeric_limits<int32_t>::max()}, fext::GROW_KEYS, job.filter)};
+    KeyRead read{ReadKeys(shared, record, result.visibility, job.newer_pos, false, {0, std::numeric_limits<int32_t>::max()}, fext::GROW_KEYS,
+                          job.filter, fext::SCAN_SLICE)};
     if (read.stale) {
         result.gave_up = true;
         return result;
     }
-    result.keys = std::move(read.keys);
-    result.failed_heights = std::move(read.failed_heights);
-    result.next = read.next;
-    result.end = read.end;
-    result.failed = read.failed;
-    if (result.end && !result.failed) result.block_hashes = ReadBlockHashes(shared, record, result.visibility, result.keys);
+    TakeKeys(read, /*older=*/false, result);
+    if (result.end && !result.failed) result.block_hashes = NewestBlockHashes(shared, record, result.visibility, {{FirstHeightAfter(job.newer_pos), result.visibility->live_tip}});
     result.gave_up = Stale(record, result.visibility);
+    return result;
+}
+
+/**
+ * The first row of a transaction that the filter shows, read with `visibility`: the rows of its block are read in
+ * chain order up to the transaction's last row. FOUND with the row's key; NOT_FOUND when the snapshot shows none of
+ * its rows (`hidden` tells whether it holds some that the filter hides); FAILED when a read failed. Costs the rows of
+ * the block up to the transaction's.
+ */
+ReadResult FirstShownRow(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility,
+                         const opreturn::TxKey& tx, const fext::RowFilter& filter, RowKey& out, bool& hidden)
+{
+    hidden = false;
+    opreturn::RowRequest request;
+    request.from = After(tx.height - 1);
+    request.heights = {tx.height, tx.height};
+    request.visibility = visibility;
+    while (!Cancelled(shared)) {
+        const opreturn::RowBatch batch{record.readRows(request)};
+        for (const opreturn::RowView& row : batch.rows) {
+            if (row.txpos < tx.txpos) continue;
+            if (row.txpos > tx.txpos) return ReadResult::NOT_FOUND;
+            if (fext::PassesRules(row, filter)) {
+                out = row.key;
+                return ReadResult::FOUND;
+            }
+            hidden = true;
+        }
+        if (batch.failed) return ReadResult::FAILED;
+        if (batch.end || batch.rows.empty()) break;
+        request.from = batch.next;
+    }
+    return Cancelled(shared) ? ReadResult::FAILED : ReadResult::NOT_FOUND;
+}
+
+/**
+ * Whether the list of unconfirmed outputs holds the transaction, and whether the filter shows a row of it: the
+ * unconfirmed rows are those the list shows at its newest end. Costs one pass over the snapshot's entries (at most
+ * the list's bound of transactions) and the search of the transaction's outputs.
+ */
+FextJobResult::Found FindUnconfirmed(FextLoader::Shared& shared, const opreturn::MempoolSnapshotRef& mempool, const uint256& txid,
+                                     const fext::RowFilter& filter)
+{
+    if (!mempool) return FextJobResult::Found::NONE;
+    for (const std::shared_ptr<const opreturn::MempoolEntry>& entry : mempool->entries) {
+        if (entry->tx.txid != txid) continue;
+        return UnconfirmedRows(*entry, filter, shared.abandon).empty() ? FextJobResult::Found::HIDDEN : FextJobResult::Found::UNCONFIRMED;
+    }
+    return FextJobResult::Found::NONE;
+}
+
+/**
+ * A FIND job: where a jump of the search goes, read with one snapshot of the index (and, for a transaction, one of
+ * the list of unconfirmed outputs, taken first: see the top of fextloader.h). A transaction: findTransaction and the
+ * rows of its block, else the unconfirmed list. A block: its first position, when the snapshot shows heights up to
+ * it. A date: findHeightForTime, a binary search over the index's block entries.
+ */
+FextJobResult ReadFind(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const FextJob& job)
+{
+    using Found = FextJobResult::Found;
+    FextJobResult result;
+    const FextJob::Find& find{job.find};
+    const opreturn::MempoolSnapshotRef mempool{find.what == FextJob::Find::What::TRANSACTION ? record.getMempoolSnapshot() : nullptr};
+    result.visibility = record.getVisibility();
+    const opreturn::VisibilityRef& visibility{result.visibility};
+    switch (find.what) {
+    case FextJob::Find::What::TRANSACTION: {
+        opreturn::TxKey tx;
+        ReadResult read{record.findTransaction(find.txid, tx, visibility)};
+        bool hidden{false};
+        if (read == ReadResult::FOUND) read = FirstShownRow(shared, record, visibility, tx, job.filter, result.anchor, hidden);
+        if (read == ReadResult::FAILED) {
+            result.failed = true;
+        } else if (read == ReadResult::FOUND) {
+            result.found = Found::ROW;
+        } else if (hidden) {
+            result.found = Found::HIDDEN;
+        } else {
+            result.found = FindUnconfirmed(shared, mempool, find.txid, job.filter);
+        }
+        break;
+    }
+    case FextJob::Find::What::HEIGHT:
+        result.found_height = find.height;
+        if (visibility->live_tip >= 0 && find.height > visibility->live_tip) {
+            result.found = Found::BEYOND_TIP;
+        } else if (visibility->live_tip >= 0 && find.height >= 0) {
+            result.found = Found::POSITION;
+            result.anchor = {find.height, 0};
+        }
+        break;
+    case FextJob::Find::What::TIME: {
+        int32_t height{-1};
+        const ReadResult read{record.findHeightForTime(find.time, height, visibility)};
+        if (read == ReadResult::FAILED) {
+            result.failed = true;
+        } else if (read == ReadResult::FOUND) {
+            result.found = Found::POSITION;
+            result.found_height = height;
+            result.anchor = {height, 0};
+        }
+        break;
+    }
+    }
+    result.gave_up = Stale(record, visibility);
     return result;
 }
 
@@ -763,6 +971,9 @@ FextJobResultPtr Execute(FextLoader::Shared& shared, interfaces::OpReturnRecord&
                 break;
             case FextJob::Kind::NEWER:
                 result = ReadNewer(shared, record, job);
+                break;
+            case FextJob::Kind::FIND:
+                result = ReadFind(shared, record, job);
                 break;
             }
             if (!result.gave_up || Cancelled(shared)) break;
@@ -795,6 +1006,10 @@ void Run(std::shared_ptr<FextLoader::Shared> shared)
             if (shared->stopping) break;
             job = PopNext(shared->queue);
             record = shared->record;
+            // A new job begins: only a later setEpoch or stop() stops it (both set the flag under this mutex).
+            shared->abandon = false;
+            shared->running = true;
+            shared->running_epoch = job.epoch;
         }
         // An exception in a job (none is expected: the index's members never throw) must not end the program; the
         // job is then answered as one that gave up, so that the model asks again later.
@@ -810,7 +1025,13 @@ void Run(std::shared_ptr<FextLoader::Shared> shared)
         }
         // The job's own reference goes before the thread waits again, or ends.
         record.reset();
-        if (Cancelled(*shared)) break;
+        {
+            LOCK(shared->mutex);
+            shared->running = false;
+        }
+        // A stopped loader posts nothing more; the result of a job stopped by a newer epoch is posted, and the model
+        // drops it (it still learns that the job is no longer out).
+        if (shared->cancel.load()) break;
         shared->relay->postResult(result);
     }
     // Counted out last, once it holds nothing: WaitForThreads promises that the thread has ended, and its queue,
@@ -853,7 +1074,10 @@ void FextLoader::submit(FextJob job)
 
 void FextLoader::setEpoch(uint64_t epoch)
 {
+    LOCK(m_shared->mutex);
     m_shared->epoch.store(epoch);
+    // The job that runs for an older epoch reads nothing the model would use: it stops at its next read.
+    if (m_shared->running && m_shared->running_epoch < epoch) m_shared->abandon = true;
 }
 
 void FextLoader::stop()
@@ -864,6 +1088,7 @@ void FextLoader::stop()
         m_shared->stopping = true;
         m_shared->queue.clear();
         m_shared->record.reset();
+        m_shared->abandon = true;
     }
     m_shared->cancel.store(true);
     m_shared->wake.notify_all();

@@ -12,6 +12,7 @@
 #include <qt/test/fexthooktests.h>
 #include <qt/test/fextpagetests.h>
 #include <qt/test/fextsafetytests.h>
+#include <qt/test/fextsearchtests.h>
 #include <qt/test/fextviewtests.h>
 #include <test/util/setup_common.h>
 
@@ -100,6 +101,8 @@ int main(int argc, char* argv[])
     run(page_tests);
     FextSafetyTests safety_tests;
     run(safety_tests);
+    FextSearchTests search_tests;
+    run(search_tests);
     FextHookTests hook_tests(app.node());
     run(hook_tests);
 
