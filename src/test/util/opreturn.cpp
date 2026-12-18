@@ -261,7 +261,18 @@ void FakeRecord::AddView(RowView row, const std::vector<unsigned char>& script)
     row.script_prefix = script;
     LOCK(m_mutex);
     const RowKey key = row.key;
+    const auto old = m_rows.find(key);
+    if (old != m_rows.end()) ForgetTxRow(old->second.row.tx.txid, key);
+    m_tx_rows[row.tx.txid].insert(key);
     m_rows[key] = Entry{std::move(row), script};
+}
+
+void FakeRecord::ForgetTxRow(const uint256& txid, const RowKey& key)
+{
+    const auto rows = m_tx_rows.find(txid);
+    if (rows == m_tx_rows.end()) return;
+    rows->second.erase(key);
+    if (rows->second.empty()) m_tx_rows.erase(rows);
 }
 
 void FakeRecord::Show(std::vector<HeightRange> coverage, int32_t floor, int32_t live_tip)
@@ -352,8 +363,10 @@ void FakeRecord::EraseRows(HeightRange heights)
     LOCK(m_mutex);
     if (heights.lo > heights.hi) return;
     // Rows and transaction views go, as the record's batch erases them; the block facts are the chain's and stay.
-    m_rows.erase(m_rows.lower_bound({heights.lo, 0}),
-                 m_rows.upper_bound({heights.hi, std::numeric_limits<uint32_t>::max()}));
+    const auto first = m_rows.lower_bound({heights.lo, 0});
+    const auto last = m_rows.upper_bound({heights.hi, std::numeric_limits<uint32_t>::max()});
+    for (auto it = first; it != last; ++it) ForgetTxRow(it->second.row.tx.txid, it->first);
+    m_rows.erase(first, last);
     m_txs.erase(m_txs.lower_bound({heights.lo, 0}),
                 m_txs.upper_bound({heights.hi, std::numeric_limits<uint32_t>::max()}));
 }
@@ -794,9 +807,10 @@ void FakeRecord::List(Request request)
 
 bool FakeRecord::ShowsInBlock(const uint256& txid, const uint256& block_hash) const
 {
-    for (const auto& row : m_rows) {
-        const int32_t height = row.first.height;
-        if (row.second.row.tx.txid == txid && m_visibility->IsVisible(height) && BlockAt(height).hash == block_hash) {
+    const auto rows = m_tx_rows.find(txid);
+    if (rows == m_tx_rows.end()) return false;
+    for (const RowKey& key : rows->second) {
+        if (m_visibility->IsVisible(key.height) && BlockAt(key.height).hash == block_hash) {
             return true;
         }
     }
@@ -1018,9 +1032,12 @@ ReadResult FakeRecord::findTransaction(const uint256& txid, TxKey& out, const Vi
     if (Closed()) return ReadResult::NOT_FOUND;
     if (TakeFailure(Read::FIND_TRANSACTION)) return ReadResult::FAILED;
     if (!v) return ReadResult::NOT_FOUND;
-    for (const auto& row : m_rows) {
-        if (row.second.row.tx.txid == txid && v->IsVisible(row.first.height)) {
-            out = TxKey{row.first.height, row.second.row.txpos};
+    // The transaction's rows in key order: the first the snapshot shows.
+    const auto rows = m_tx_rows.find(txid);
+    if (rows == m_tx_rows.end()) return ReadResult::NOT_FOUND;
+    for (const RowKey& key : rows->second) {
+        if (v->IsVisible(key.height)) {
+            out = TxKey{key.height, m_rows.at(key).row.txpos};
             return ReadResult::FOUND;
         }
     }

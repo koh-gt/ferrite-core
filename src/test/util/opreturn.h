@@ -173,8 +173,10 @@ public:
 
     // readBlock answers for a visible height that has rows: the hash and time of SetBlock, the number of rows,
     // and the number of different transactions among them. findTransaction finds a txid among the rows'
-    // TxBrief::txid (the first row's height, and its `txpos`). findHeightForTime keeps the contract of the
-    // interface over the visible heights that have rows, with the times of SetBlock.
+    // TxBrief::txid (the first row's height, and its `txpos`), from the keys kept for each transaction: a look-up
+    // costs no walk over every row, so that a test can hold many rows beside a list of unconfirmed transactions.
+    // findHeightForTime keeps the contract of the interface over the visible heights that have rows, with the
+    // times of SetBlock.
 
     // ---- reads that fail ----
 
@@ -329,6 +331,8 @@ private:
     void List(Request request) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Whether the current snapshot shows a row of this transaction at a height whose block has this hash.
     bool ShowsInBlock(const uint256& txid, const uint256& block_hash) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Takes a row's key out of its transaction's keys in m_tx_rows.
+    void ForgetTxRow(const uint256& txid, const RowKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! A snapshot of the list as it stands.
     MempoolSnapshotRef MakeMempoolSnapshot() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! One call of a set: a listener's or a request's `done`, and whether its handle still wants it.
@@ -348,6 +352,9 @@ private:
 
     mutable Mutex m_mutex;
     std::map<RowKey, Entry> m_rows GUARDED_BY(m_mutex);
+    //! The keys of the rows of each transaction (TxBrief::txid), kept with m_rows, so that findTransaction and the
+    //! hand-over check look one transaction up without walking every row.
+    std::map<uint256, std::set<RowKey>> m_tx_rows GUARDED_BY(m_mutex);
     std::set<std::pair<int32_t, uint32_t>> m_fail_rows GUARDED_BY(m_mutex);
     std::set<std::pair<int32_t, uint32_t>> m_fail_scripts GUARDED_BY(m_mutex);
     VisibilityRef m_visibility GUARDED_BY(m_mutex);

@@ -1824,6 +1824,53 @@ BOOST_AUTO_TEST_CASE(reads_of_transactions_blocks_and_times)
     BOOST_CHECK(record.getVisibility()->live_tip_hash == FakeRecord::BlockHash(0));
 }
 
+BOOST_AUTO_TEST_CASE(transactions_found_by_their_rows_as_they_are)
+{
+    // findTransaction, and the check of a CONFIRMED removal of the list, find a transaction by the rows that name it
+    // now: a row written again with another transaction names only that one, an erased row none, and of rows of one
+    // transaction at two heights (a block and the one that replaced it) the lowest the snapshot shows is found.
+    FakeRecord record;
+    Chain chain;
+    WriteBlock(record, chain, 1, {Txid(1), Txid(2)});
+    WriteBlock(record, chain, 2, {Txid(3)});
+    record.Show({{1, 2}});
+    TxKey key;
+    BOOST_REQUIRE(record.findTransaction(Txid(2), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(key == TxKey({1, 2}));
+
+    RowView again;
+    again.key = {1, 1};
+    again.txpos = 2;
+    again.tx.txid = Txid(4);
+    again.tx.n_rows = 1;
+    record.AddView(again, TextScript("block 1 row 1, written again"));
+    BOOST_CHECK(record.findTransaction(Txid(2), key, nullptr) == ReadResult::NOT_FOUND);
+    BOOST_REQUIRE(record.findTransaction(Txid(4), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(key == TxKey({1, 2}));
+    record.SetMempool(true);
+    record.PutUnconfirmed(Unconfirmed(Txid(2), 1));
+    record.PutUnconfirmed(Unconfirmed(Txid(4), 1));
+    BOOST_CHECK_THROW(record.RemoveUnconfirmed(Txid(2), MempoolRemovalReason::CONFIRMED, BlockId(1)), std::logic_error);
+    record.RemoveUnconfirmed(Txid(4), MempoolRemovalReason::CONFIRMED, BlockId(1));
+
+    WriteBlock(record, chain, 3, {Txid(3)});
+    record.Show({{1, 3}});
+    BOOST_REQUIRE(record.findTransaction(Txid(3), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(key == TxKey({2, 1}));
+    record.Show({{1, 1}, {3, 3}});
+    BOOST_REQUIRE(record.findTransaction(Txid(3), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(key == TxKey({3, 1}));
+    record.RaiseRemovals();
+    record.EraseRows({2, 2});
+    record.Show({{1, 3}});
+    BOOST_REQUIRE(record.findTransaction(Txid(3), key, nullptr) == ReadResult::FOUND);
+    BOOST_CHECK(key == TxKey({3, 1}));
+    record.RaiseRemovals();
+    record.EraseRows({3, 3});
+    record.Show({{1, 3}});
+    BOOST_CHECK(record.findTransaction(Txid(3), key, nullptr) == ReadResult::NOT_FOUND);
+}
+
 BOOST_AUTO_TEST_CASE(listeners_may_call_back)
 {
     // A listener and a request's `done` are called without a lock of the fake held, so they may call its cheap
