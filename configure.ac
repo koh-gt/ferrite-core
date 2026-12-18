@@ -22,6 +22,7 @@ fi
 
 BITCOIN_DAEMON_NAME=ferrited
 BITCOIN_GUI_NAME=ferrite-qt
+BITCOIN_FEXT_GUI_NAME=ferrite-qt-fext
 BITCOIN_CLI_NAME=ferrite-cli
 BITCOIN_TX_NAME=ferrite-tx
 BITCOIN_WALLET_TOOL_NAME=ferrite-wallet
@@ -1611,6 +1612,17 @@ else
 fi
 AC_MSG_RESULT([$build_fext_gui])
 
+dnl The lines of the Windows installer for ferrite-qt-fext begin with @FEXT_NSIS@ in share/setup.nsi.in. When the
+dnl program is built, the mark is empty. Otherwise it makes them NSIS comments, which config.status then deletes
+dnl (AC_CONFIG_FILES of share/setup.nsi below), so that the installer script is exactly the plain programs' one.
+if test "x$build_fext_gui" = xyes; then
+  FEXT_NSIS=
+else
+  FEXT_NSIS=";fext; "
+fi
+AC_SUBST(FEXT_NSIS)
+AM_SUBST_NOTMAKE(FEXT_NSIS)
+
 AM_CONDITIONAL([ENABLE_ZMQ], [test "x$use_zmq" = "xyes"])
 
 AC_MSG_CHECKING([whether to build test_ferrite])
@@ -1690,6 +1702,7 @@ AC_SUBST(COPYRIGHT_HOLDERS_SUBSTITUTION, "_COPYRIGHT_HOLDERS_SUBSTITUTION")
 AC_SUBST(COPYRIGHT_HOLDERS_FINAL, "_COPYRIGHT_HOLDERS_FINAL")
 AC_SUBST(BITCOIN_DAEMON_NAME)
 AC_SUBST(BITCOIN_GUI_NAME)
+AC_SUBST(BITCOIN_FEXT_GUI_NAME)
 AC_SUBST(BITCOIN_CLI_NAME)
 AC_SUBST(BITCOIN_TX_NAME)
 AC_SUBST(BITCOIN_WALLET_TOOL_NAME)
@@ -1738,7 +1751,13 @@ AC_SUBST(HAVE_BUILTIN_PREFETCH)
 AC_SUBST(HAVE_MM_PREFETCH)
 AC_SUBST(HAVE_STRONG_GETAUXVAL)
 AC_SUBST(HAVE_WEAK_GETAUXVAL)
-AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile share/setup.nsi share/qt/Info.plist test/config.ini])
+AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile share/qt/Info.plist test/config.ini])
+dnl Without ferrite-qt-fext, the installer script's lines for it (FEXT_NSIS above) are deleted. The commands run also
+dnl when make has config.status make the script again.
+AC_CONFIG_FILES([share/setup.nsi], [
+  if test "x$build_fext_gui" != xyes; then
+    sed -e '/^;fext; /d' share/setup.nsi > share/setup.nsi.tmp && mv -f share/setup.nsi.tmp share/setup.nsi
+  fi], [build_fext_gui=$build_fext_gui])
 AC_CONFIG_FILES([contrib/devtools/split-debug.sh],[chmod +x contrib/devtools/split-debug.sh])
 AM_COND_IF([HAVE_DOXYGEN], [AC_CONFIG_FILES([doc/Doxyfile])])
 AC_CONFIG_LINKS([contrib/devtools/security-check.py:contrib/devtools/security-check.py])

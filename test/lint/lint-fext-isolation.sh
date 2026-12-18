@@ -26,6 +26,10 @@
 #    contains "fext"), in the lists of programs, libraries, tests and files to clean, and in conditions; the one
 #    exception is the FEXT letter icon, which the plain GUI holds among its icons. So no file of the FEXT GUI goes
 #    into a plain program or library.
+#  - A build without the FEXT GUI makes the plain programs' Windows installer: share/setup.nsi.in without its lines
+#    for the FEXT GUI, which begin with @FEXT_NSIS@ and which configure deletes in such a build, and the installer's
+#    rule in Makefile.am without its one line for it, a variable set only under the condition of the FEXT GUI, are
+#    the plain template and rule, whose git blobs this lint records.
 #
 # The include and name checks read the C++ sources and headers and the Objective-C++ sources (*.mm) of the macOS GUI.
 #
@@ -403,7 +407,38 @@ if [ -n "${OUTPUT}" ]; then
     EXIT_CODE=1
 fi
 
-# 10. With a commit range: the files it adds and changes, and the lines of src/init.cpp and of the files with the
+# 10. A build without the FEXT GUI makes the plain programs' Windows installer. The lines of the installer script for
+#     ferrite-qt-fext begin with @FEXT_NSIS@ (configure deletes them in such a build): without them the template is the
+#     plain one. The installer's rule holds one line for the program, a variable that only the condition of the FEXT
+#     GUI sets (make skips the line while it is empty): without that line the rule is the plain one. A change of the
+#     plain installer records its new blob here on purpose.
+PLAIN_NSIS_BLOB=f7fa0b1862b87e52e912b70c729cf922c4b953c2
+PLAIN_INSTALLER_RULE_BLOB=26fc41e30248f3bc4acb77bd8d98bec4d5e06b96
+FEXT_RECIPE_LINE=$'\t$(FEXT_INSTALLER_COPY)'
+blob=$(grep -v '^@FEXT_NSIS@' share/setup.nsi.in | git hash-object --stdin)
+if [ "${blob}" != "${PLAIN_NSIS_BLOB}" ]; then
+    echo "share/setup.nsi.in without its lines that begin with @FEXT_NSIS@ is not the plain installer script (its git blob is ${blob}, not ${PLAIN_NSIS_BLOB}): every line for the FEXT GUI must begin with that mark"
+    EXIT_CODE=1
+fi
+# The installer's rule: its target line and the recipe lines that follow it.
+blob=$(awk '/^\$\(BITCOIN_WIN_INSTALLER\):/ { rule = 1; print; next } rule && /^\t/ { print; next } { rule = 0 }' Makefile.am |
+       grep -v -x -F -e "${FEXT_RECIPE_LINE}" | git hash-object --stdin)
+if [ "${blob}" != "${PLAIN_INSTALLER_RULE_BLOB}" ]; then
+    echo "Makefile.am: the installer's rule without its line for the FEXT GUI is not the plain rule (its git blob is ${blob}, not ${PLAIN_INSTALLER_RULE_BLOB})"
+    EXIT_CODE=1
+fi
+OUTPUT=$(awk '
+    /^if BUILD_FEXT_GUI[ \t]*$/ { inside = 1; next }
+    /^(else|endif)([ \t]|$)/ { inside = 0 }
+    /^[ \t]*FEXT_INSTALLER_COPY[ \t]*(\+=|:=|\?=|=)/ && !inside { print FILENAME ":" FNR ": " $0 }' Makefile.am)
+if [ -n "${OUTPUT}" ]; then
+    echo "Makefile.am may set the installer's command for the FEXT GUI only under \"if BUILD_FEXT_GUI\", so that it is empty in a build without it:"
+    echo "${OUTPUT}"
+    echo
+    EXIT_CODE=1
+fi
+
+# 11. With a commit range: the files it adds and changes, and the lines of src/init.cpp and of the files with the
 #     GUI's calls.
 RANGE=${FEXT_ISOLATION_RANGE:-}
 if [ -z "${RANGE}" ] && [ -n "${1:-}" ]; then
