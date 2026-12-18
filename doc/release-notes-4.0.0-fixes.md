@@ -159,6 +159,21 @@ A wallet can also hold transactions of these kinds from an earlier version:
   shows the coins that are unspent. The conflicted transaction can stay in the wallet or be removed with
   `removeprunedfunds`; `abandontransaction` does not apply to it.
 
+### Network
+* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
+  connections that come through Tor, so that it can tell them from local connections, and the onion service
+  that `-listenonion` creates forwards to that port. That port was the P2P port, which the node binds first,
+  so this listener was never bound: every start with the default settings logged "Unable to bind to
+  127.0.0.1:9574 on this computer. Ferrite Core is probably already running.", and connections through Tor
+  arrived at the ordinary listener, where the node could not tell them from local connections. The port is
+  now the P2P port plus one: 127.0.0.1:9575 on the main network, 19575 on testnet and 19445 on regtest
+  (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
+  shows peers that come through Tor with the network "onion". If another program uses that port, choose
+  another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
+  peers connect to (the P2P port). A torrc written by hand that forwards to 127.0.0.1:9574, as `doc/tor.md`
+  said before, keeps working as before, through the ordinary listener; for the node to know these peers as
+  Tor peers, forward to 127.0.0.1:9575 (testnet: 19575), as `doc/tor.md` now says.
+
 ### Updated RPCs
 * Every RPC call (Ferrite fix): a character beyond U+FFFF that a JSON string escapes as a UTF-16 surrogate
   pair (`\uXXXX\uXXXX`), for example in a label or a comment, is now read as that character; for half of
@@ -221,6 +236,9 @@ A wallet can also hold transactions of these kinds from an earlier version:
 * The help of every RPC call: the `curl` example now uses `http://127.0.0.1:9573/`, the RPC port of
   Ferrite's main network (was: port 8332, which is Bitcoin's). The help of `-rpcwallet` in `ferrite-cli`
   names the same port in its example (was: 0573).
+* `getpeerinfo`: `network` is "onion" for a peer that comes through the listener for inbound Tor connections
+  (was: "unroutable", as such peers came through the ordinary listener), and `ferrite-cli -netinfo` counts
+  such peers in its "onion" column (was: not counted).
 
 ### Updated settings
 * `-changetype=mweb`: payments use the change type that the wallet uses without `-changetype`, and bech32
@@ -232,3 +250,7 @@ A wallet can also hold transactions of these kinds from an earlier version:
 * `-addresstype=mweb`: the transparent change of a payment is bech32 unless `-changetype` sets another type
   (was: error -1 "Internal bug detected" for every payment that paid no bech32 address). `getnewaddress`
   gives MWEB addresses as before.
+* `-bind`: the listener for inbound Tor connections that the node adds when no `-bind=...=onion` is given,
+  and a `-bind=<addr>=onion` without a port, use the P2P port plus one: 9575, testnet 19575, regtest 19445;
+  signet 39574 as before (was: the P2P port, which the ordinary listener holds by default, so that this
+  listener was not bound). The help of `-bind` shows the new defaults.
