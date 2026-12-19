@@ -360,6 +360,27 @@
               </property>
              </widget>
             </item>
+            <item row="6" column="0" colspan="4">
+             <widget class="QLabel" name="labelWatchHidden">
+              <property name="visible">
+               <bool>false</bool>
+              </property>
+              <property name="font">
+               <font>
+                <italic>true</italic>
+               </font>
+              </property>
+              <property name="toolTip">
+               <string extracomment="The quoted text is the label of the check box on the Wallet tab of the Options dialog; translate it as that label is translated.">Tick "Show watch-only balances separately" on the Wallet tab of the Options dialog.</string>
+              </property>
+              <property name="text">
+               <string extracomment="Options is the title of the Options dialog and Wallet the name of its tab: translate them as those are translated. Keep the line short: it should fit on one line under the balances.">Watch-only balances are hidden: Options &gt; Wallet.</string>
+              </property>
+              <property name="wordWrap">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
            </layout>
           </item>
          </layout>

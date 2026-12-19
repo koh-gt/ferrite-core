@@ -1,0 +1,23 @@
+// Known-bad sample of check 18 of test/lint/lint-fext-safety.sh: helpers that repeat their argument, messages made in place.
+uint256 hash = ParseHashV(request.params[0], "blockhash");
+uint256 hash = ParseHashO(options, "blockhash");
+std::vector<unsigned char> data = ParseHexV(request.params[0], "data");
+std::vector<unsigned char> data = ParseHexO(options, "data");
+RPCTypeCheck(request.params, {UniValue::VSTR, UniValue::VNUM});
+RPCTypeCheckObj(options, {{"count", UniValueType(UniValue::VNUM)}});
+RPCTypeCheckArgument(request.params[0], UniValue::VSTR);
+const int count = request.params[2].get_int();
+const int64_t height = request.params[3].get_int64();
+const double share = request.params[4].get_real();
+throw JSONRPCError(RPC_INVALID_PARAMETER, "count must be a whole number from 1 to 1000");
+throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("unknown order %s", order));
+throw JSONRPCError(RPC_INVALID_PARAMETER, "unknown order " + order);
+throw JSONRPCError(code, message + order);
+throw JSONRPCError(RPC_MISC_ERROR,
+                   strprintf("%s is off", noun));
+throw JSONRPCError(text.code, text.message + order);
+throw std::runtime_error("unknown order " + order);
+throw std::runtime_error(strprintf("unknown order %s", order));
+throw std::invalid_argument(order);
+throw UniValue(order);
+throw;

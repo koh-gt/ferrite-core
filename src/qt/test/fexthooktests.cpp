@@ -1,0 +1,1893 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <qt/test/fexthooktests.h>
+
+#include <fext/log.h>
+
+#include <chainparamsbase.h>
+#include <consensus/consensus.h>
+#include <interfaces/chain.h>
+#include <interfaces/node.h>
+#include <interfaces/opreturn.h>
+#include <interfaces/wallet.h>
+#include <key.h>
+#include <key_io.h>
+#include <logging.h>
+#include <node/context.h>
+#include <opreturn/names.h>
+#include <opreturn/node.h>
+#include <opreturn/options.h>
+#include <opreturn/registry.h>
+#include <opreturn/script.h>
+#include <qt/bitcoin.h>
+#include <qt/bitcoinamountfield.h>
+#include <qt/bitcoinunits.h>
+#include <qt/bitcoingui.h>
+#include <qt/clientmodel.h>
+#include <qt/coincontroldialog.h>
+#include <qt/fext/fextbanner.h>
+#include <qt/fext/fextbannerarea.h>
+#include <qt/fext/fextextension.h>
+#include <qt/fext/fexthistorydialog.h>
+#include <qt/fext/fextloader.h>
+#include <qt/fext/fextmessagemodel.h>
+#include <qt/fext/fextpage.h>
+#include <qt/fext/fextsettings.h>
+#include <qt/fext/fexttableview.h>
+#include <qt/fext/fextunits.h>
+#include <qt/fext/fextunread.h>
+#include <qt/fext/safeconnect.h>
+#include <qt/guiconstants.h>
+#include <qt/guiextension.h>
+#include <qt/modaloverlay.h>
+#include <qt/networkstyle.h>
+#include <qt/optionsmodel.h>
+#include <qt/overviewpage.h>
+#include <qt/platformstyle.h>
+#include <qt/qvalidatedlineedit.h>
+#include <qt/rpcconsole.h>
+#include <qt/sendcoinsdialog.h>
+#include <qt/sendcoinsentry.h>
+#include <qt/utilitydialog.h>
+#include <qt/walletframe.h>
+#include <qt/walletmodel.h>
+#include <qt/walletmodeltransaction.h>
+#include <scheduler.h>
+#include <script/standard.h>
+#include <test/util/opreturn.h>
+#include <test/util/setup_common.h>
+#include <util/system.h>
+#include <util/translation.h>
+#include <validation.h>
+#include <validationinterface.h>
+#include <wallet/coincontrol.h>
+#include <wallet/wallet.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <QAbstractButton>
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QLayout>
+#include <QMessageBox>
+#include <QProcess>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QScopedPointer>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTextEdit>
+#include <QThread>
+#include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
+#include <QVariant>
+#include <QWidgetAction>
+
+namespace {
+using Hook = FextExtension::Hook;
+
+//! The plain main window, as Describe() gives it: the wallet frame in the middle, the four tab actions in their
+//! exclusive group and on the toolbar.
+const QString PLAIN_WINDOW{"central widget: WalletFrame; exclusive group: &Overview, &Send, &Receive, &Transactions; "
+                           "toolbar: &Overview, &Send, &Receive, &Transactions"};
+
+//! The main window of ferrite-qt-fext, as Describe() gives it: the FEXT container in the middle, the FEXT tab action
+//! fifth in the exclusive group and on the toolbar, right of Transactions.
+const QString FEXT_WINDOW{"central widget: QWidget; exclusive group: &Overview, &Send, &Receive, &Transactions, FEXT; "
+                          "toolbar: &Overview, &Send, &Receive, &Transactions, FEXT"};
+
+//! The items of the plain Send page's top-level layout, as LayoutItems() gives them.
+const QStringList PLAIN_SEND_PAGE{"frameCoinControl", "frameMWEBFeatures", "scrollArea", "frameFee", "horizontalLayout"};
+
+//! Makes a GUI extension the program's for as long as it lives, and then none again.
+class ExtensionScope
+{
+public:
+    explicit ExtensionScope(GuiExtension* extension) { g_gui_extension = extension; }
+    ~ExtensionScope() { g_gui_extension = nullptr; }
+};
+
+//! What a hook of ThrowingExtension throws: not a std::exception, so that only a guard that catches everything
+//! stops it.
+struct HookTestFailure {
+};
+
+//! The extension of ferrite-qt-fext, with one hook armed to throw once from inside its guard.
+class ThrowingExtension : public FextExtension
+{
+public:
+    void arm(Hook hook)
+    {
+        m_armed = true;
+        m_hook = hook;
+    }
+    //! Whether the armed hook has not been called yet.
+    bool armed() const { return m_armed; }
+    int thrown() const { return m_thrown; }
+
+protected:
+    void enterHook(Hook hook) override
+    {
+        if (m_armed && hook == m_hook) {
+            m_armed = false;
+            ++m_thrown;
+            throw HookTestFailure{};
+        }
+    }
+
+private:
+    bool m_armed{false};
+    Hook m_hook{Hook::ATTACH_NODE};
+    int m_thrown{0};
+};
+
+//! The extension of ferrite-qt-fext, with an attachNode that writes to stdout where GuiMain calls it, the stored
+//! choice for the index that it reads there, and whether init has made the index and its chain client by then, and
+//! then ends the program at once, so that the node is never started.
+class AttachNodeReporter : public FextExtension
+{
+public:
+    void attachNode(NodeContext& node) override
+    {
+        const bool gui_thread{QThread::currentThread() == QCoreApplication::instance()->thread()};
+        // The base initialization ends by making the node's interfaces for its chain clients; starting the node
+        // makes its scheduler, mempool, connection manager and chainstate manager.
+        const bool base_initialized{node.args == &gArgs && node.chain && node.wallet_client};
+        const bool not_started{!node.scheduler && !node.mempool && !node.connman && !node.chainman};
+        const opreturn::StoredChoices stored{ReadStoredChoices(QSettings{})};
+        // Two chain clients: the wallet's first, then the index's.
+        const bool index_made{opreturn::GetRecord() && node.chain_clients.size() == 2 &&
+                              node.chain_clients.front().get() == node.wallet_client};
+        std::printf("attachNode: %s, %s, %s\nthe stored choice for the record: %s\nthe index: %s\n", gui_thread ? "on the GUI thread" : "NOT on the GUI thread",
+            base_initialized ? "after the base initialization" : "NOT after the base initialization",
+            not_started ? "before the node starts" : "NOT before the node starts",
+            !stored.record ? "none" : *stored.record ? "on" : "off",
+            index_made ? "made by init, with its client after the wallet's" : "NOT made by init");
+        std::fflush(stdout);
+        std::_Exit(EXIT_SUCCESS);
+    }
+};
+
+//! Runs a function when it goes, however the scope is left (a failed check returns from the case at once): what a
+//! case lent the window it made (a wallet, a client model, the record) is taken back before the fixture goes, since
+//! the window stays until the last case.
+class AtExit
+{
+public:
+    explicit AtExit(std::function<void()> function) : m_function(std::move(function)) {}
+    ~AtExit() { m_function(); }
+
+private:
+    std::function<void()> m_function;
+};
+
+//! Sets -disablewallet while it lives and unsets it after, however the scope is left.
+class WalletDisabled
+{
+public:
+    WalletDisabled() { gArgs.ForceSetArg("-disablewallet", "1"); }
+    ~WalletDisabled() { gArgs.ForceSetArg("-disablewallet", "0"); }
+};
+
+//! Keeps the lines written to the log while it lives.
+class LogCapture
+{
+public:
+    LogCapture() : m_callback{LogInstance().PushBackCallback([this](const std::string& line) { add(line); })} {}
+    ~LogCapture() { LogInstance().DeleteCallback(m_callback); }
+    //! How many of the lines contain text.
+    int count(const std::string& text)
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        return std::count_if(m_lines.begin(), m_lines.end(), [&text](const std::string& line) { return line.find(text) != std::string::npos; });
+    }
+
+private:
+    void add(const std::string& line)
+    {
+        std::lock_guard<std::mutex> lock{m_mutex};
+        m_lines.push_back(line);
+    }
+    std::mutex m_mutex;
+    std::vector<std::string> m_lines;
+    std::list<std::function<void(const std::string&)>>::iterator m_callback;
+};
+
+//! While it lives, answers every message box that shows: a send confirmation with Yes, or with Cancel when cancel is
+//! true, any other with its default button. The texts of the boxes are kept in the order they showed.
+class BoxAnswerer
+{
+public:
+    explicit BoxAnswerer(bool cancel = false)
+    {
+        QObject::connect(&m_timer, &QTimer::timeout, [this, cancel] {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                QMessageBox* box = qobject_cast<QMessageBox*>(widget);
+                if (!box || !box->isVisible()) continue;
+                texts << box->text();
+                QAbstractButton* button{nullptr};
+                if (qobject_cast<SendConfirmationDialog*>(box)) {
+                    button = box->button(cancel ? QMessageBox::Cancel : QMessageBox::Yes);
+                    button->setEnabled(true);
+                } else {
+                    button = box->defaultButton() ? box->defaultButton() : box->escapeButton();
+                }
+                button->click();
+            }
+        });
+        m_timer.start(10);
+    }
+    QStringList texts;
+
+private:
+    QTimer m_timer;
+};
+
+//! The tests that make windows do not run on macOS with the "minimal" platform, as in the other GUI tests.
+bool SkipOnMacMinimal()
+{
+#ifdef Q_OS_MAC
+    if (QApplication::platformName() == "minimal") {
+        QWARN("Skipping FextHookTests on mac build with 'minimal' platform set due to Qt bugs (QTBUG-49686).");
+        return true;
+    }
+#endif
+    return false;
+}
+
+//! A legacy wallet that holds the key the test chain's coinbases pay and watches the given scripts, scanned up to the
+//! tip.
+std::shared_ptr<CWallet> MakeWallet(TestChain100Setup& test, const std::string& name, const std::vector<CScript>& watched = {})
+{
+    const int tip_height{::ChainActive().Height()};
+    const uint256 tip_hash{::ChainActive().Tip()->GetBlockHash()};
+    auto wallet = std::make_shared<CWallet>(test.m_node.chain.get(), name, CreateMockWalletDatabase());
+    bool first_run;
+    wallet->LoadWallet(first_run);
+    {
+        auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        wallet->SetAddressBook(GetDestinationForKey(test.coinbaseKey.GetPubKey(), wallet->m_default_address_type, spk_man->GetScanSecret()), "", "receive");
+        spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+        for (const CScript& script : watched) {
+            const bool added{spk_man->AddWatchOnly(script, 1 /* creation time: unknown */)};
+            assert(added);
+        }
+        wallet->SetLastBlockProcessed(tip_height, tip_hash);
+    }
+    WalletRescanReserver reserver(*wallet);
+    reserver.reserve();
+    const CWallet::ScanResult result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+    assert(result.status == CWallet::ScanResult::SUCCESS);
+    wallet->SetBroadcastTransactions(true);
+    return wallet;
+}
+
+//! A regtest chain of COINBASE_MATURITY + 5 blocks, all paying the coinbase key, so that a wallet with that key can
+//! spend the coinbases of the first five blocks; wallets of that key with the given names, a ClientModel, and a
+//! WalletModel for each wallet.
+struct WalletFixture {
+    TestChain100Setup test;
+    OptionsModel options_model;
+    std::unique_ptr<ClientModel> client_model;
+    std::vector<std::shared_ptr<CWallet>> wallets;
+    std::vector<std::unique_ptr<WalletModel>> wallet_models;
+
+    WalletFixture(FextHookTests& tests, const std::vector<std::string>& names)
+    {
+        for (int i = 0; i < 5; ++i) {
+            test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        }
+        interfaces::Node& node{tests.node()};
+        node.setContext(&test.m_node);
+        client_model = std::make_unique<ClientModel>(node, &options_model);
+        for (const std::string& name : names) {
+            wallets.push_back(MakeWallet(test, name));
+            AddWallet(wallets.back());
+            wallet_models.push_back(std::make_unique<WalletModel>(interfaces::MakeWallet(wallets.back()), *client_model, tests.platformStyle()));
+            RemoveWallet(wallets.back(), nullopt);
+        }
+    }
+};
+
+//! A main window's title on regtest: program, then the current wallet's name if it has one, then the network.
+QString Title(const QString& program, const QString& wallet = {})
+{
+    return program + (wallet.isEmpty() ? QString{} : " - " + wallet) + " - [regtest]";
+}
+
+//! What makes a main window ferrite-qt's: its central widget, the actions of its action groups and those on its
+//! toolbars (not counting the widgets there), as text.
+QString Describe(const BitcoinGUI& window)
+{
+    QStringList parts{QString{"central widget: "} + (window.centralWidget() ? window.centralWidget()->metaObject()->className() : "none")};
+    for (const QActionGroup* group : window.findChildren<QActionGroup*>()) {
+        QStringList actions;
+        for (const QAction* action : group->actions()) actions << action->text();
+        parts << QString{group->isExclusive() ? "exclusive group: " : "group: "} + actions.join(", ");
+    }
+    for (const QToolBar* toolbar : window.findChildren<QToolBar*>()) {
+        QStringList actions;
+        for (const QAction* action : toolbar->actions()) {
+            if (!qobject_cast<const QWidgetAction*>(action)) actions << action->text();
+        }
+        parts << "toolbar: " + actions.join(", ");
+    }
+    return parts.join("; ");
+}
+
+//! A main window's title and its make-up (Describe) as made, with the first wallet, after switching to the second,
+//! after closing the second and after closing the first.
+QStringList WindowStates(FextHookTests& tests, WalletFixture& fixture)
+{
+    BitcoinGUI& window{tests.makeWindow()};
+    QStringList states{window.windowTitle() + " | " + Describe(window)};
+    // The ClientModel the window would get when the node has started, as far as the wallet frame needs it.
+    WalletFrame* frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(fixture.client_model.get());
+    window.addWallet(fixture.wallet_models[0].get());
+    states << window.windowTitle() + " | " + Describe(window);
+    window.addWallet(fixture.wallet_models[1].get());
+    window.setCurrentWallet(fixture.wallet_models[1].get());
+    states << window.windowTitle() + " | " + Describe(window);
+    window.removeWallet(fixture.wallet_models[1].get());
+    states << window.windowTitle() + " | " + Describe(window);
+    window.removeWallet(fixture.wallet_models[0].get());
+    states << window.windowTitle() + " | " + Describe(window);
+    // The window outlives the fixture.
+    frame->setClientModel(nullptr);
+    return states;
+}
+
+//! The command-line help's text, as its dialog shows it.
+QString HelpText()
+{
+    HelpMessageDialog help(nullptr, false);
+    return help.findChild<QTextEdit*>("helpMessage")->toPlainText();
+}
+
+//! The About box's text.
+QString AboutText()
+{
+    HelpMessageDialog about(nullptr, true);
+    return about.findChild<QLabel*>("aboutMessage")->text();
+}
+
+//! The object names of the items of the Send page's top-level layout.
+QStringList LayoutItems(const SendCoinsDialog& page)
+{
+    QStringList items;
+    for (int i = 0; i < page.layout()->count(); ++i) {
+        QLayoutItem* item = page.layout()->itemAt(i);
+        items << (item->widget() ? item->widget()->objectName() : item->layout() ? item->layout()->objectName() : QString{"spacer"});
+    }
+    return items;
+}
+
+//! The Send page's entries.
+std::vector<SendCoinsEntry*> Entries(const SendCoinsDialog& page)
+{
+    std::vector<SendCoinsEntry*> entries;
+    const QVBoxLayout* layout = page.findChild<QVBoxLayout*>("entries");
+    for (int i = 0; i < layout->count(); ++i) {
+        if (SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(layout->itemAt(i)->widget())) entries.push_back(entry);
+    }
+    return entries;
+}
+
+//! Types a payment into the Send page's first entry.
+void FillPayment(SendCoinsDialog& page, const CTxDestination& address, CAmount amount)
+{
+    SendCoinsEntry* entry = Entries(page).at(0);
+    entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(address)));
+    entry->findChild<BitcoinAmountField*>("payAmount")->setValue(amount);
+}
+
+//! Sets a custom change address in the Send page's coin control section.
+void SetChangeAddress(SendCoinsDialog& page, const CTxDestination& address)
+{
+    page.findChild<QValidatedLineEdit*>("lineEditCoinControlChange")->setText(QString::fromStdString(EncodeDestination(address)));
+    page.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
+}
+
+//! Sets the Send page's fee section to the recommended fee for a confirmation within target blocks, whatever
+//! earlier runs left in the settings.
+void UseRecommendedFee(SendCoinsDialog& page, unsigned int target)
+{
+    page.findChild<QRadioButton*>("radioSmartFee")->setChecked(true);
+    QComboBox* targets{page.findChild<QComboBox*>("confTargetSelector")};
+    const int index{targets->findText(QString{"(%1 blocks)"}.arg(target), Qt::MatchEndsWith)};
+    assert(index >= 0);
+    targets->setCurrentIndex(index);
+}
+
+//! Opens the Send page's coin control dialog, ticks the coin outpoint there (the first coin if outpoint is null) and
+//! closes the dialog with OK. Returns the coin ticked, null if none was.
+COutPoint SelectCoin(SendCoinsDialog& page, const COutPoint& outpoint)
+{
+    COutPoint ticked;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&outpoint, &ticked] {
+        for (QWidget* widget : QApplication::topLevelWidgets()) {
+            CoinControlDialog* dialog = qobject_cast<CoinControlDialog*>(widget);
+            if (!dialog || !dialog->isVisible()) continue;
+            // An item of a coin holds the coin's txid and output index in the address column (CoinControlDialog's
+            // TxHashRole and VOutRole of COLUMN_ADDRESS); its check box is the first column.
+            for (QTreeWidgetItemIterator it(dialog->findChild<QTreeWidget*>("treeWidget")); *it && ticked.IsNull(); ++it) {
+                const QString txid{(*it)->data(3, Qt::UserRole).toString()};
+                if (txid.isEmpty()) continue;
+                const COutPoint coin{uint256S(txid.toStdString()), (*it)->data(3, Qt::UserRole + 1).toUInt()};
+                if (!outpoint.IsNull() && coin != outpoint) continue;
+                (*it)->setCheckState(0, Qt::Checked);
+                ticked = coin;
+            }
+            dialog->findChild<QDialogButtonBox*>("buttonBox")->button(QDialogButtonBox::Ok)->click();
+        }
+    });
+    timer.start(0);
+    const bool invoked{QMetaObject::invokeMethod(&page, "coinControlButtonClicked")};
+    assert(invoked);
+    return ticked;
+}
+
+//! Presses Send on the page and answers its boxes as a BoxAnswerer does. Returns the boxes' texts; txid is set to
+//! the transaction the wallet took in, null if none.
+QStringList PressSend(CWallet& wallet, SendCoinsDialog& page, bool cancel, uint256& txid)
+{
+    txid.SetNull();
+    boost::signals2::scoped_connection connection(wallet.NotifyTransactionChanged.connect([&txid](CWallet*, const uint256& hash, ChangeType status) {
+        if (status == CT_NEW) txid = hash;
+    }));
+    BoxAnswerer answerer{cancel};
+    const bool invoked{QMetaObject::invokeMethod(&page, "on_sendButton_clicked")};
+    assert(invoked);
+    return answerer.texts;
+}
+
+//! A transaction's outputs as (script, value) pairs, sorted, so that the place of the change, which the wallet
+//! chooses at random, does not count.
+std::vector<std::pair<CScript, CAmount>> SortedOutputs(const CTransaction& tx)
+{
+    std::vector<std::pair<CScript, CAmount>> outputs;
+    for (const CTxOut& out : tx.vout) outputs.emplace_back(out.scriptPubKey, out.nValue);
+    std::sort(outputs.begin(), outputs.end());
+    return outputs;
+}
+
+//! A send confirmation's text without the size of the transaction, which differs by a byte between two signings
+//! when one signature comes out a byte shorter. The fee does not depend on it.
+QString WithoutSize(QString text)
+{
+    const QString start{"</b> ("};
+    const int from{text.indexOf(start)};
+    const int to{text.indexOf(" kB): ", from)};
+    if (from >= 0 && to > from) text.remove(from + start.size(), to - from - start.size());
+    return text;
+}
+
+//! The transaction of txid in the wallet, or null.
+CTransactionRef WalletTx(CWallet& wallet, const uint256& txid)
+{
+    LOCK(wallet.cs_wallet);
+    const CWalletTx* wtx = wallet.GetWalletTx(txid);
+    return wtx ? wtx->tx : nullptr;
+}
+
+//! Sets the program up as its main does while it lives: the program is the index's GUI host. It is no longer the GUI
+//! host after. Made before a testing setup, so that SetupServerArgs registers the index's options with this program's
+//! help texts.
+class ProgramScope
+{
+public:
+    ProgramScope() { opreturn::SetGuiHost(); }
+    ~ProgramScope() { opreturn::SetGuiHost(false); }
+};
+
+//! The FEXT tab's choices for the record in the GUI settings while it lives (an invalid QVariant stores none), and
+//! none after.
+class StoredChoicesScope
+{
+public:
+    StoredChoicesScope(const QVariant& record, const QVariant& max_size)
+    {
+        QSettings settings;
+        Store(settings, "fext/record", record);
+        Store(settings, "fext/maxSize", max_size);
+    }
+    ~StoredChoicesScope()
+    {
+        QSettings settings;
+        settings.remove("fext/record");
+        settings.remove("fext/maxSize");
+    }
+
+private:
+    static void Store(QSettings& settings, const QString& key, const QVariant& value)
+    {
+        if (value.isValid()) {
+            settings.setValue(key, value);
+        } else {
+            settings.remove(key);
+        }
+    }
+};
+
+/**
+ * A node as GuiMain gives it to the extension's attachNode, with arguments of its own: the index's options, registered
+ * as SetupServerArgs registers them, and this command line, in the index's GUI host (or, with gui_host false, in a
+ * program that is not). As the node's base initialization does, it has made the index's chain client
+ * (opreturn::Construct) before the hook. The chain clients are driven as init drives them, and are flushed, stopped
+ * and let go of when it ends, as Shutdown does.
+ */
+class HookNode
+{
+    ArgsManager m_args;
+    CScheduler m_scheduler;
+
+public:
+    NodeContext node;
+
+    explicit HookNode(const std::vector<std::string>& command_line, bool gui_host = true, bool disable_wallet = false)
+    {
+        opreturn::SetGuiHost(gui_host);
+        opreturn::AddArgs(m_args);
+        std::vector<const char*> argv{"ferrite-qt-fext"};
+        for (const std::string& arg : command_line) argv.push_back(arg.c_str());
+        std::string error;
+        const bool parsed{m_args.ParseParameters(int(argv.size()), argv.data(), error)};
+        assert(parsed);
+        if (disable_wallet) m_args.ForceSetArg("-disablewallet", "1");
+        node.args = &m_args;
+        const bool constructed{opreturn::Construct(node)};
+        assert(constructed);
+    }
+    ~HookNode()
+    {
+        Stop();
+        opreturn::SetGuiHost(false);
+    }
+    //! As init: verify() of every client, and when each verifies, load() and start() of each.
+    bool Start()
+    {
+        for (const auto& client : node.chain_clients) {
+            if (!client->verify()) return false;
+        }
+        for (const auto& client : node.chain_clients) {
+            client->load();
+            client->start(m_scheduler);
+        }
+        return true;
+    }
+    //! As Shutdown: flush() and stop() of every client, then let go of them.
+    void Stop()
+    {
+        for (const auto& client : node.chain_clients) {
+            client->flush();
+            client->stop();
+        }
+        node.chain_clients.clear();
+    }
+};
+
+//! Whether the record is kept. It reads only the blocks connected after its start, so it is BACKFILLING then.
+bool Kept(const std::shared_ptr<interfaces::OpReturnRecord>& record)
+{
+    if (!record) return false;
+    const opreturn::State state{record->getStatus().state};
+    return state == opreturn::State::RUNNING || state == opreturn::State::BACKFILLING;
+}
+
+//! Waits until the condition holds, at most 20 seconds; whether it holds.
+template <typename Condition>
+bool WaitFor(Condition condition)
+{
+    for (int i = 0; i < 20000 && !condition(); ++i) QThread::msleep(1);
+    return condition();
+}
+
+//! The lines of the command-line help as the help dialog shows them, without the spaces around them. The dialog shows
+//! each option's name on a line and its text on the next.
+QStringList HelpLines()
+{
+    QStringList lines;
+    for (const QString& line : HelpText().split('\n')) lines << line.trimmed();
+    return lines;
+}
+} // namespace
+
+FextHookTests::FextHookTests(interfaces::Node& node)
+    : m_node(node),
+      m_platform_style(PlatformStyle::instantiate("other")),
+      m_network_style(NetworkStyle::instantiate(CBaseChainParams::REGTEST))
+{
+}
+
+FextHookTests::~FextHookTests() = default;
+
+BitcoinGUI& FextHookTests::makeWindow()
+{
+    m_windows.push_back(std::make_unique<BitcoinGUI>(m_node, m_platform_style.get(), m_network_style.get()));
+    // So that no message of the node reaches a window a test has done with.
+    m_windows.back()->unsubscribeFromCoreSignals();
+    return *m_windows.back();
+}
+
+//! The tests read, write and remove GUI settings, which the test program keeps in a temporary directory of its own and
+//! not with the user's settings.
+void FextHookTests::initTestCase()
+{
+    const QSettings settings;
+    QCOMPARE(settings.format(), QSettings::IniFormat);
+    QVERIFY2(settings.fileName().startsWith(QDir::tempPath() + "/test_ferrite-qt-fext-settings-"), qPrintable(settings.fileName()));
+}
+
+void FextHookTests::init()
+{
+    // Each case starts with no Qt message recorded and every place of the log free to write its lines.
+    m_recorder = std::make_unique<fexttest::QtMessageRecorder>();
+    fext::ResetLogCountsForTest();
+}
+
+void FextHookTests::cleanup()
+{
+    const QStringList messages{m_recorder->unexpected()};
+    m_recorder.reset();
+    QVERIFY2(messages.isEmpty(), qPrintable("Qt complained: " + messages.join(" | ")));
+}
+
+void FextHookTests::cleanupTestCase()
+{
+    m_windows.clear();
+}
+
+//! The window title starts "Ferrite Core FEXT" and the usage line of the command-line help names ferrite-qt-fext,
+//! with any wallet current and with none. Both programs' help holds the index's options; it differs only in the usage
+//! line, in the default that the help of -opreturnindex states and in the sentence of -opreturnmempool that is true in
+//! each program (the tab keeps the list of unconfirmed outputs also while the index is off). Nothing else of the
+//! window, the help or the About box changes.
+void FextHookTests::titleAndUsage()
+{
+    if (SkipOnMacMinimal()) return;
+    // The help as each program shows it. SetupServerArgs registers the node's options in gArgs, inside a testing
+    // setup, which clears gArgs as it ends; in ferrite-qt-fext the program's main has made it the index's GUI host
+    // before.
+    QStringList plain_help;
+    {
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        plain_help = HelpLines();
+    }
+    QStringList fext_help;
+    {
+        const ProgramScope program;
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        FextExtension extension;
+        ExtensionScope scope{&extension};
+        fext_help = HelpLines();
+    }
+    QCOMPARE(fext_help.size(), plain_help.size());
+    int usage{0};
+    int index_default{0};
+    int mempool_sentence{0};
+    for (int i = 0; i < plain_help.size(); ++i) {
+        if (fext_help[i] == plain_help[i]) continue;
+        if (plain_help[i] == "Usage:  ferrite-qt [command-line options]") {
+            QCOMPARE(fext_help[i], QString{"Usage:  ferrite-qt-fext [command-line options]"});
+            ++usage;
+            continue;
+        }
+        // The text of -opreturnindex or of -opreturnmempool, which follows its name.
+        QVERIFY(i > 0);
+        if (plain_help[i - 1] == "-opreturnmempool") {
+            QString expected{plain_help[i]};
+            expected.replace(". It has an effect only while the OP_RETURN index is kept (default: 1).",
+                             ", also while the OP_RETURN index is off; with -disablewallet only while it is kept (default: 1).");
+            QVERIFY2(expected != plain_help[i], qPrintable(plain_help[i]));
+            QCOMPARE(fext_help[i], expected);
+            ++mempool_sentence;
+            continue;
+        }
+        QCOMPARE(plain_help[i - 1], QString{"-opreturnindex"});
+        const QString plain_end{" (default: 0). -fextindex is another name for it"};
+        QVERIFY2(plain_help[i].endsWith(plain_end), qPrintable(plain_help[i]));
+        QCOMPARE(fext_help[i], plain_help[i].left(plain_help[i].size() - plain_end.size()) +
+                                   " (default: 1; 0 with -disablewallet). -fextindex is another name for it");
+        ++index_default;
+    }
+    QCOMPARE(usage, 1);
+    QCOMPARE(index_default, 1);
+    QCOMPARE(mempool_sentence, 1);
+    // Each of the index's options is in the help once, under its first name only.
+    for (const QString& name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnmempool", "-opreturnreindex"}) {
+        QCOMPARE(int(plain_help.count(name)), 1);
+    }
+    for (const QString& line : plain_help) QVERIFY2(!line.startsWith("-fext"), qPrintable(line));
+
+    WalletFixture fixture(*this, {"w1", "w2"});
+
+    // As ferrite-qt shows them.
+    const QString plain_about{AboutText()};
+    const QStringList plain_windows{WindowStates(*this, fixture)};
+    const QString plain{PACKAGE_NAME};
+    QCOMPARE(plain_windows, (QStringList{
+        Title(plain) + " | " + PLAIN_WINDOW,
+        Title(plain, "w1") + " | " + PLAIN_WINDOW,
+        Title(plain, "w2") + " | " + PLAIN_WINDOW,
+        Title(plain, "w1") + " | " + PLAIN_WINDOW,
+        Title(plain) + " | " + PLAIN_WINDOW,
+    }));
+
+    FextExtension extension;
+    ExtensionScope scope{&extension};
+    QCOMPARE(AboutText(), plain_about);
+
+    // Each title is ferrite-qt's with "FEXT" after the program's name, and the window has the FEXT tab besides.
+    const QString fext{"Ferrite Core FEXT"};
+    QCOMPARE(WindowStates(*this, fixture), (QStringList{
+        Title(fext) + " | " + FEXT_WINDOW,
+        Title(fext, "w1") + " | " + FEXT_WINDOW,
+        Title(fext, "w2") + " | " + FEXT_WINDOW,
+        Title(fext, "w1") + " | " + FEXT_WINDOW,
+        Title(fext) + " | " + FEXT_WINDOW,
+    }));
+
+    // Under -disablewallet the window has no wallet frame and no toolbar, as ferrite-qt's has not, so no FEXT tab
+    // either, and the title still names the program. The later tests have the wallet again whether or not these checks pass.
+    {
+        const WalletDisabled disabled;
+        BitcoinGUI& window{makeWindow()};
+        QCOMPARE(window.windowTitle(), Title(fext));
+        QCOMPARE(Describe(window), QString{"central widget: RPCConsole; exclusive group: &Overview, &Send, &Receive, &Transactions"});
+    }
+}
+
+//! With the extension, the Send page is ferrite-qt's: the same form, the same confirmation, and the transaction
+//! that WalletModel::prepareTransaction builds, with the coin and the change address chosen in coin control; it is
+//! cleared after sending as before, and fee bumping works as before.
+void FextHookTests::sendPageHooksInert()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {""});
+    WalletModel& wallet_model = *fixture.wallet_models[0];
+    CWallet& wallet = *fixture.wallets[0];
+    CKey payee_key;
+    payee_key.MakeNewKey(true);
+    const CTxDestination payee{PKHash(payee_key.GetPubKey())};
+    const CTxDestination change{PKHash(fixture.test.coinbaseKey.GetPubKey())};
+    const unsigned int target{wallet_model.wallet().getConfirmTarget()};
+
+    // The payment as ferrite-qt prepares it: 10 FEC from one coin ticked in coin control, the change to an
+    // address of the wallet set there; the confirmation is cancelled.
+    SendCoinsDialog plain_page(platformStyle());
+    plain_page.setModel(&wallet_model);
+    QCOMPARE(LayoutItems(plain_page), PLAIN_SEND_PAGE);
+    FillPayment(plain_page, payee, 10 * COIN);
+    SetChangeAddress(plain_page, change);
+    UseRecommendedFee(plain_page, target);
+    const COutPoint coin{SelectCoin(plain_page, {})};
+    QVERIFY(!coin.IsNull());
+    uint256 txid;
+    const QStringList plain_boxes{PressSend(wallet, plain_page, true /* cancel */, txid)};
+    QCOMPARE(plain_boxes.size(), 1);
+    QVERIFY(txid.IsNull());
+
+    FextExtension extension;
+    ExtensionScope scope{&extension};
+    SendCoinsDialog page(platformStyle());
+    page.setModel(&wallet_model);
+    QCOMPARE(LayoutItems(page), PLAIN_SEND_PAGE);
+    FillPayment(page, payee, 10 * COIN);
+    SetChangeAddress(page, change);
+    UseRecommendedFee(page, target);
+    QCOMPARE(SelectCoin(page, coin), coin);
+
+    // What WalletModel::prepareTransaction builds for the same payment and the same coin control.
+    SendCoinsRecipient recipient{QString::fromStdString(EncodeDestination(payee)), "", 10 * COIN, ""};
+    recipient.type = SendCoinsRecipient::REGULAR;
+    WalletModelTransaction expected({recipient});
+    CCoinControl coin_control;
+    coin_control.Select(coin);
+    coin_control.destChange = change;
+    coin_control.m_confirm_target = target;
+    QCOMPARE(wallet_model.prepareTransaction(expected, coin_control).status, WalletModel::OK);
+
+    // The page with the extension shows the same confirmation and sends exactly that transaction.
+    const QStringList boxes{PressSend(wallet, page, false /* cancel */, txid)};
+    QCOMPARE(boxes.size(), 1);
+    QVERIFY(boxes[0].contains("Transaction fee"));
+    QCOMPARE(WithoutSize(boxes[0]), WithoutSize(plain_boxes[0]));
+    QVERIFY(!txid.IsNull());
+    const CTransactionRef sent{WalletTx(wallet, txid)};
+    QVERIFY(sent);
+    QCOMPARE(int(sent->vin.size()), 1);
+    QVERIFY(sent->vin[0].prevout == coin);
+    QVERIFY(SortedOutputs(*sent) == SortedOutputs(*expected.getWtx()));
+    QCOMPARE(int(expected.getWtx()->vout.size()), 2);
+    CAmount sent_out{0};
+    for (const CTxOut& out : sent->vout) sent_out += out.nValue;
+    QCOMPARE(WalletTx(wallet, coin.hash)->vout[coin.n].nValue - sent_out, expected.getTransactionFee());
+
+    // After sending, the page is cleared as before: one empty entry, no coin control choices.
+    QCOMPARE(int(Entries(page).size()), 1);
+    QVERIFY(Entries(page)[0]->findChild<QValidatedLineEdit*>("payTo")->text().isEmpty());
+    QVERIFY(!page.findChild<QCheckBox*>("checkBoxCoinControlChange")->isChecked());
+    QVERIFY(page.findChild<QValidatedLineEdit*>("lineEditCoinControlChange")->text().isEmpty());
+
+    // Fee bumping goes through no hook: a transaction that signals replaceability is bumped as without the
+    // extension.
+    CCoinControl replaceable;
+    replaceable.m_signal_bip125_rbf = true;
+    int change_pos{-1};
+    CAmount fee{0};
+    bilingual_str error;
+    const CTransactionRef original{wallet_model.wallet().createTransaction({CRecipient{payee, 3 * COIN, false}}, replaceable, true /* sign */, change_pos, fee, error)};
+    QVERIFY(original);
+    wallet_model.wallet().commitTransaction(original, {} /* value_map */, {} /* order_form */, {} /* reserved_keys */);
+    QVERIFY(wallet_model.wallet().transactionCanBeBumped(original->GetHash()));
+    uint256 bumped;
+    {
+        BoxAnswerer answerer;
+        QVERIFY(wallet_model.bumpFee(original->GetHash(), bumped));
+        QCOMPARE(answerer.texts.size(), 1);
+        QVERIFY(answerer.texts[0].startsWith("Do you want to increase the fee?"));
+    }
+    const CTransactionRef replacement{WalletTx(wallet, bumped)};
+    QVERIFY(replacement);
+    QVERIFY(bumped != original->GetHash());
+    QVERIFY(replacement->vin.size() == original->vin.size());
+    for (size_t i = 0; i < original->vin.size(); ++i) QVERIFY(replacement->vin[i].prevout == original->vin[i].prevout);
+}
+
+//! A hook that throws lets nothing out into the plain program: the window, the help, the Send page and its
+//! clearing work as in ferrite-qt, and the Send page's transaction fails and nothing is sent. Each such error
+//! writes one line to the log.
+void FextHookTests::throwingHooks()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {""});
+    WalletModel& wallet_model = *fixture.wallet_models[0];
+    CWallet& wallet = *fixture.wallets[0];
+    LogCapture log;
+    ThrowingExtension extension;
+    ExtensionScope scope{&extension};
+
+    extension.arm(Hook::ATTACH_NODE);
+    extension.attachNode(fixture.test.m_node);
+    QVERIFY(!extension.armed());
+
+    // A window made while one of its hooks throws works, with nothing of a half-made FEXT tab: the bare wallet frame
+    // in the middle and no FEXT tab when the container's hook threw; no FEXT action when its hook threw; the action
+    // only in the tab group when the toolbar's hook threw; ferrite-qt's title when the title hook threw.
+    const QString plain_actions{"&Overview, &Send, &Receive, &Transactions"};
+    const std::vector<std::pair<Hook, QString>> windows{
+        {Hook::WRAP_CENTRAL_WIDGET, PLAIN_WINDOW},
+        {Hook::ADD_TAB_ACTIONS, "central widget: QWidget; exclusive group: " + plain_actions + "; toolbar: " + plain_actions},
+        {Hook::ADD_TOOL_BAR_ACTIONS, "central widget: QWidget; exclusive group: " + plain_actions + ", FEXT; toolbar: " + plain_actions},
+        {Hook::WINDOW_TITLE, FEXT_WINDOW},
+    };
+    for (const auto& w : windows) {
+        extension.arm(w.first);
+        BitcoinGUI& window{makeWindow()};
+        QVERIFY(!extension.armed());
+        QCOMPARE(Describe(window), w.second);
+        QCOMPARE(window.windowTitle(), Title(w.first == Hook::WINDOW_TITLE ? PACKAGE_NAME : "Ferrite Core FEXT"));
+        // The wallet frame is in the window either way, and no FEXT page is left without a container.
+        QVERIFY(window.findChild<WalletFrame*>());
+        QCOMPARE(int(window.findChildren<FextPage*>().size()), w.first == Hook::WRAP_CENTRAL_WIDGET ? 0 : 1);
+    }
+
+    // The help shows ferrite-qt's usage line.
+    extension.arm(Hook::USAGE_HEADER);
+    QVERIFY(HelpText().contains("\nUsage:  ferrite-qt [command-line options] "));
+    QVERIFY(!extension.armed());
+
+    // A Send page made while its hook throws is ferrite-qt's.
+    extension.arm(Hook::EXTEND_SEND_PAGE);
+    SendCoinsDialog page(platformStyle());
+    QVERIFY(!extension.armed());
+    page.setModel(&wallet_model);
+    QCOMPARE(LayoutItems(page), PLAIN_SEND_PAGE);
+    QStringList messages;
+    QObject::connect(&page, &SendCoinsDialog::message, [&messages](const QString&, const QString& message, unsigned int) { messages << message; });
+    CKey payee_key;
+    payee_key.MakeNewKey(true);
+    const CTxDestination payee{PKHash(payee_key.GetPubKey())};
+
+    // When the transaction cannot be made because the hook threw, the page says so, asks nothing and sends nothing.
+    FillPayment(page, payee, 5 * COIN);
+    extension.arm(Hook::PREPARE_SEND);
+    uint256 txid;
+    QCOMPARE(PressSend(wallet, page, false, txid), QStringList{});
+    QVERIFY(!extension.armed());
+    QVERIFY(txid.IsNull());
+    QCOMPARE(messages, QStringList{"Transaction creation failed!"});
+    QCOMPARE(int(Entries(page).size()), 1);
+
+    // When the confirmation's hook throws, the confirmation shows what ferrite-qt's does, and the payment is sent.
+    extension.arm(Hook::DESCRIBE_SEND);
+    const QStringList boxes{PressSend(wallet, page, false, txid)};
+    QVERIFY(!extension.armed());
+    QCOMPARE(boxes.size(), 1);
+    QVERIFY(boxes[0].startsWith("Are you sure you want to send?"));
+    QVERIFY(!txid.IsNull());
+    QVERIFY(WalletTx(wallet, txid));
+    QCOMPARE(messages.size(), 1);
+
+    // When the clearing hook throws, the page is cleared all the same.
+    FillPayment(page, payee, 7 * COIN);
+    page.addEntry();
+    QCOMPARE(int(Entries(page).size()), 2);
+    extension.arm(Hook::CLEAR_SEND_PAGE);
+    page.clear();
+    QVERIFY(!extension.armed());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCOMPARE(int(Entries(page).size()), 1);
+    QVERIFY(Entries(page)[0]->findChild<QValidatedLineEdit*>("payTo")->text().isEmpty());
+
+    // One line in the log for each hook that threw.
+    QCOMPARE(extension.thrown(), 10);
+    for (const char* name : {"attachNode", "wrapCentralWidget", "addTabActions", "addToolBarActions", "windowTitle",
+             "usageHeader", "extendSendPage", "prepareSend", "describeSend", "clearSendPage"}) {
+        QCOMPARE(log.count(strprintf("FEXT: an unexpected error in the %s hook was caught\n", name)), 1);
+    }
+}
+
+//! GuiMain, run as a program of its own with a data directory of its own and as the index's GUI host, calls the
+//! extension's attachNode on the GUI thread once the node's base initialization has succeeded and before it starts the
+//! node. By then init has made the index and its chain client, after the wallet's, and GuiMain has made the options
+//! model, so with -resetguisettings the choice that the FEXT tab stored is gone when attachNode reads it.
+void FextHookTests::attachNodeCall()
+{
+    if (SkipOnMacMinimal()) return;
+    struct Case {
+        QStringList args;
+        QVariant stored_record; //!< the tab's stored choice for the record in the GUI settings; invalid: none
+        QString read;           //!< the stored choice that attachNode reads
+    };
+    for (const Case& c : std::vector<Case>{
+             {{}, QVariant{}, "none"},
+             {{}, QVariant{false}, "off"},
+             {{"-resetguisettings"}, QVariant{false}, "none"},
+         }) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        if (c.stored_record.isValid()) {
+            // Where GuiMain keeps its settings on regtest: under its organization, in a file named after the network.
+            QSettings settings{dir.filePath("settings/" QAPP_ORG_NAME "/" QAPP_APP_NAME_REGTEST ".ini"), QSettings::IniFormat};
+            settings.setValue("fext/record", c.stored_record);
+            settings.sync();
+            QCOMPARE(settings.status(), QSettings::NoError);
+        }
+        QProcess program;
+        QProcessEnvironment environment{QProcessEnvironment::systemEnvironment()};
+        environment.insert(GUI_MAIN_SETTINGS_VARIABLE, dir.filePath("settings"));
+        program.setProcessEnvironment(environment);
+        // Were attachNode not called, the node would start, listening nowhere, and stop again after loading its chain.
+        program.start(QCoreApplication::applicationFilePath(), QStringList{"-regtest", "-datadir=" + dir.path(), "-splash=0", "-listen=0", "-stopafterblockimport"} + c.args);
+        QVERIFY(program.waitForStarted());
+        const bool finished{program.waitForFinished(60 * 1000)};
+        if (!finished) {
+            program.kill();
+            program.waitForFinished();
+        }
+        const QString output{QString::fromLocal8Bit(program.readAllStandardOutput()).trimmed()};
+        QVERIFY2(finished, qPrintable("the program did not end; it wrote: " + output));
+        QCOMPARE(program.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(output, "attachNode: on the GUI thread, after the base initialization, before the node starts\nthe stored choice for the record: " + c.read +
+                             "\nthe index: made by init, with its client after the wallet's");
+        QCOMPARE(program.exitCode(), EXIT_SUCCESS);
+    }
+}
+
+//! SetupServerArgs registers the index's options in every program; in ferrite-qt-fext, whose main makes it the index's
+//! GUI host first, the help of -opreturnindex states that program's default. The help lists the options under their
+//! first names only, each text naming the second name, which works as the first. As the GUI host the program gets the
+//! index's client from init also while the index is off.
+void FextHookTests::optionsRegistered()
+{
+    for (const bool gui_host : {false, true}) {
+        // ferrite-qt-fext's main makes the program the GUI host before GuiMain; ferrite-qt's does not.
+        std::unique_ptr<const ProgramScope> program;
+        if (gui_host) program = std::make_unique<const ProgramScope>();
+        // SetupServerArgs registers the node's options in gArgs, and the setup gives the index a data directory of
+        // the test's own.
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        const std::string help{gArgs.GetHelpMessage()};
+        for (const char* name : {"-opreturnindex", "-opreturnmaxsize=<n>", "-opreturnmempool", "-opreturnreindex"}) {
+            QVERIFY2(help.find(std::string{"\n  "} + name + "\n") != std::string::npos, name);
+        }
+        for (const char* name : {"-fextindex", "-fextmaxsize", "-fextmempool", "-fextreindex"}) {
+            QVERIFY2(help.find(std::string{"\n  "} + name) == std::string::npos, name);
+        }
+        // The help of -opreturnindex ends with the program's default and the option's second name.
+        const size_t begin{help.find("\n  -opreturnindex\n")};
+        QVERIFY(begin != std::string::npos);
+        const QString index_help{QString::fromStdString(help.substr(begin, help.find("\n\n", begin + 1) - begin)).simplified()};
+        QVERIFY2(index_help.endsWith(QString{gui_host ? "(default: 1; 0 with -disablewallet)" : "(default: 0)"} + ". -fextindex is another name for it"),
+                 qPrintable(index_help));
+
+        const char* argv[]{"ferrite-qt-fext", "-opreturnindex=0", "-fextmaxsize=2048", "-noopreturnreindex", "-nofextreindex"};
+        std::string error;
+        QVERIFY2(gArgs.ParseParameters(5, argv, error), error.c_str());
+        // A second name works as the first.
+        QVERIFY(gArgs.IsArgSet(opreturn::OptionAlias(opreturn::Option::MAX_SIZE)));
+        // The GUI host gets the index's client also while the index is off; another program gets nothing then.
+        NodeContext node;
+        node.args = &gArgs;
+        QVERIFY(opreturn::Construct(node));
+        QCOMPARE(int(node.chain_clients.size()), gui_host ? 1 : 0);
+        QCOMPARE(bool(opreturn::GetRecord()), gui_host);
+        for (const auto& client : node.chain_clients) client->stop();
+        node.chain_clients.clear();
+        QVERIFY(!opreturn::GetRecord());
+    }
+}
+
+//! At the hook after the node's base initialization the extension hands the index that init made the options the user
+//! set and, where none is set, the choices the FEXT tab stored. A stored choice of another type counts as none; a
+//! stored size limit that may not be set is ignored with a line in the log; an option value that may not be set stops
+//! start-up at verify(), and the index is never loaded.
+void FextHookTests::resolveAtH2()
+{
+    TestChain100Setup test;
+    FextExtension extension;
+    const std::string ignored{strprintf("%s the stored choice for -opreturnmaxsize is out of range and is ignored", opreturn::LOG_PREFIX)};
+    struct Case {
+        std::vector<std::string> command_line;
+        QVariant record;   //!< stored as fext/record; invalid: none
+        QVariant max_size; //!< stored as fext/maxSize; invalid: none
+        bool kept;
+        int explicit_options;
+        int ignored_lines;
+    };
+    const QVariant none;
+    for (const Case& c : std::vector<Case>{
+             {{}, none, none, true, 0, 0},
+             {{}, QVariant{false}, none, false, 0, 0},
+             {{}, QVariant{QString{"false"}}, none, false, 0, 0},
+             {{}, QVariant{true}, none, true, 0, 0},
+             {{}, QVariant{QString{"true"}}, none, true, 0, 0},
+             // An option set explicitly wins, under either name.
+             {{"-opreturnindex=1"}, QVariant{false}, none, true, opreturn::EXPLICIT_RECORD, 0},
+             {{"-fextindex=1"}, QVariant{QString{"false"}}, none, true, opreturn::EXPLICIT_RECORD, 0},
+             {{"-noopreturnindex"}, QVariant{true}, none, false, opreturn::EXPLICIT_RECORD, 0},
+             // A choice of another type, or other text, is none.
+             {{}, QVariant{0}, none, true, 0, 0},
+             {{}, QVariant{QString{"False"}}, none, true, 0, 0},
+             // The size limit: one that may not be set, as a number or as its text, is ignored and logged; with the
+             // option set, the stored one is not read; one that is not a whole number is none.
+             {{}, none, QVariant{50}, true, 0, 1},
+             {{}, none, QVariant{QString{"50"}}, true, 0, 1},
+             {{}, none, QVariant{qulonglong{50}}, true, 0, 1},
+             {{"-opreturnmaxsize=2048"}, none, QVariant{50}, true, opreturn::EXPLICIT_MAXSIZE, 0},
+             {{}, none, QVariant{QString{"2048 MiB"}}, true, 0, 0},
+             {{}, none, QVariant{2048.0}, true, 0, 0},
+             {{}, none, QVariant{2048}, true, 0, 0},
+         }) {
+        const StoredChoicesScope stored{c.record, c.max_size};
+        LogCapture log;
+        HookNode host{c.command_line};
+        extension.attachNode(host.node);
+        QCOMPARE(int(host.node.chain_clients.size()), 1);
+        QVERIFY(host.Start());
+        const std::shared_ptr<interfaces::OpReturnRecord> record{opreturn::GetRecord()};
+        QVERIFY(record);
+        if (c.kept) {
+            QVERIFY(WaitFor([&] { return Kept(record); }));
+        } else {
+            QVERIFY(record->getStatus().state == opreturn::State::OFF);
+        }
+        QCOMPARE(int(record->getStatus().explicit_options), c.explicit_options);
+        QCOMPARE(log.count(ignored), c.ignored_lines);
+    }
+
+    // The choices as the extension reads them.
+    {
+        const StoredChoicesScope stored{QVariant{QString{"false"}}, QVariant{QString{"+4096"}}};
+        const opreturn::StoredChoices choices{FextExtension::ReadStoredChoices(QSettings{})};
+        QVERIFY(choices.record && !*choices.record);
+        QVERIFY(choices.max_size_mib && *choices.max_size_mib == 4096);
+    }
+    for (const QVariant& max_size : {QVariant{std::numeric_limits<qulonglong>::max()}, QVariant{2048.0}, QVariant{QString{"2048 MiB"}}}) {
+        const StoredChoicesScope stored{QVariant{1}, max_size};
+        const opreturn::StoredChoices choices{FextExtension::ReadStoredChoices(QSettings{})};
+        QVERIFY(!choices.record && !choices.max_size_mib);
+    }
+
+    // A value that may not be set stops start-up, with the error, also while the index is off; the index is never
+    // loaded.
+    for (const auto& c : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"-opreturnmaxsize=50"}, "-opreturnmaxsize must be 0 (no limit) or from 100 to 4194304 MiB"},
+             {{"-opreturnindex=0", "-opreturnmaxsize=50"}, "-opreturnmaxsize must be 0 (no limit) or from 100 to 4194304 MiB"},
+             {{"-opreturnindex=1", "-fextindex=0"}, "-fextindex is another name for -opreturnindex, and the two are set to different values: remove -fextindex"},
+         }) {
+        const StoredChoicesScope stored{QVariant{true}, QVariant{2048}};
+        HookNode host{c.first};
+        LogCapture log;
+        extension.attachNode(host.node);
+        QCOMPARE(int(host.node.chain_clients.size()), 1);
+        QVERIFY(!host.Start());
+        QVERIFY(opreturn::GetRecord());
+        QVERIFY(opreturn::GetRecord()->getStatus().state == opreturn::State::OFF);
+        QCOMPARE(log.count("Error: " + c.second + "\n"), 1);
+    }
+}
+
+//! Without a wallet the program has no FEXT tab: no FEXT page and no FEXT action. So the record is off whatever the
+//! tab stored, unless its option is set.
+void FextHookTests::noTabWithoutWallet()
+{
+    TestChain100Setup test;
+    FextExtension extension;
+    if (!SkipOnMacMinimal()) {
+        const ExtensionScope scope{&extension};
+        const WalletDisabled disabled;
+        node().setContext(&test.m_node);
+        BitcoinGUI& window{makeWindow()};
+        QVERIFY(window.findChildren<FextPage*>().isEmpty());
+        QVERIFY(!window.findChild<QAction*>("fextAction"));
+    }
+    for (const QVariant& stored_record : {QVariant{}, QVariant{true}}) {
+        const StoredChoicesScope stored{stored_record, QVariant{}};
+        HookNode host{{}, /*gui_host=*/true, /*disable_wallet=*/true};
+        extension.attachNode(host.node);
+        QVERIFY(host.Start());
+        QVERIFY(opreturn::GetRecord());
+        QVERIFY(opreturn::GetRecord()->getStatus().state == opreturn::State::OFF);
+    }
+    const StoredChoicesScope stored{QVariant{false}, QVariant{}};
+    HookNode host{{"-opreturnindex=1"}, /*gui_host=*/true, /*disable_wallet=*/true};
+    extension.attachNode(host.node);
+    QVERIFY(host.Start());
+    QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
+}
+
+//! A window made with the extension and never given the node has the FEXT tab with no index: its page says that
+//! the record is opening, shows no rows and starts no thread, and the page goes cleanly. When the hook finds no
+//! index, the program goes on without one, and the log says so.
+void FextHookTests::pageWithoutRecord()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    QVERIFY(WaitFor([] { return FextLoader::RunningThreads() == 0; }));
+    BitcoinGUI& window{makeWindow()};
+    QCOMPARE(Describe(window), FEXT_WINDOW);
+    QVERIFY(!opreturn::GetRecord());
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(page);
+    QVERIFY(!page->loaderRunning());
+    QCOMPARE(page->messageModel()->rowCount(), 0);
+    QCOMPARE(int(FextLoader::RunningThreads()), 0);
+    bool opening{false};
+    for (const FextBanner* banner : page->findChildren<FextBanner*>()) {
+        if (banner->isVisibleTo(page)) opening = banner->text() == QString::fromUtf8("Opening the FEXT record\u2026");
+    }
+    QVERIFY(opening);
+    // The node's base initialization gave no arguments, so init made no index.
+    NodeContext node;
+    LogCapture log;
+    extension.attachNode(node);
+    QVERIFY(node.chain_clients.empty());
+    QVERIFY(!opreturn::GetRecord());
+    QCOMPARE(log.count("FEXT: the OP_RETURN index could not be made\n"), 1);
+    QCOMPARE(log.count("an unexpected error in the attachNode hook"), 0);
+    QCOMPARE(Describe(window), FEXT_WINDOW);
+    QVERIFY(!page->loaderRunning());
+    // The page goes with nothing running; the window shows the wallet frame in its place.
+    delete page;
+    QCOMPARE(int(FextLoader::RunningThreads()), 0);
+}
+
+//! The index that init makes belongs to the node's chain client, not to the extension: when the extension goes
+//! without aboutToQuit, as on GuiMain's early exits, the index runs on, and init's shutdown stops it through its
+//! client. A page that goes without aboutToQuit while its loader is inside a read of the index lets go of
+//! everything without waiting for the read; the loader thread ends when the read does.
+void FextHookTests::destroyWithoutAboutToQuit()
+{
+    if (!SkipOnMacMinimal()) {
+        const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+        QVERIFY(WaitFor([] { return FextLoader::RunningThreads() == 0; }));
+        auto fake = std::make_shared<opreturn::test::FakeRecord>();
+        fake->AddRow({0, 0}, opreturn::test::OneDataPush(std::vector<unsigned char>{'h', 'i'}), {});
+        fake->Show({{0, 0}});
+        std::atomic<bool> reading{false};
+        std::atomic<bool> release{false};
+        fake->BeforeRead([&](const opreturn::VisibilityRef&) {
+            reading = true;
+            while (!release) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        });
+        opreturn::SetRecord(fake);
+        FextExtension extension;
+        const ExtensionScope scope{&extension};
+        BitcoinGUI& window{makeWindow()};
+        NodeContext node;
+        node.args = &gArgs;
+        extension.attachNode(node);
+        FextPage* const page{window.findChild<FextPage*>()};
+        QVERIFY(page && page->loaderRunning());
+        QVERIFY(WaitFor([&] { return reading.load(); }));
+        delete page;
+        QVERIFY(!release);
+        QCOMPARE(int(fake->Listeners()), 0);
+        QCOMPARE(int(FextLoader::RunningThreads()), 1);
+        release = true;
+        QVERIFY(WaitFor([] { return FextLoader::RunningThreads() == 0; }));
+        opreturn::SetRecord(nullptr);
+        QCOMPARE(int(fake.use_count()), 1);
+    }
+    TestChain100Setup test;
+    HookNode host{{}};
+    {
+        auto extension = std::make_unique<FextExtension>();
+        const ExtensionScope scope{extension.get()};
+        extension->attachNode(host.node);
+    }
+    QVERIFY(host.Start());
+    QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
+    // It still follows the chain.
+    const int height{WITH_LOCK(cs_main, return ::ChainActive().Height()) + 1};
+    test.CreateAndProcessBlock({}, CScript() << OP_RETURN << std::vector<unsigned char>{'h', 'i'});
+    SyncWithValidationInterfaceQueue();
+    QVERIFY(WaitFor([height] {
+        const std::shared_ptr<interfaces::OpReturnRecord> record{opreturn::GetRecord()};
+        return record && record->getVisibility()->live_tip == height;
+    }));
+    opreturn::RowView row;
+    QVERIFY(opreturn::GetRecord()->readRow({height, 0}, row, nullptr) == opreturn::ReadResult::FOUND);
+    // Shutdown stops it and lets go of it.
+    const std::weak_ptr<interfaces::OpReturnRecord> weak{opreturn::GetRecord()};
+    for (const auto& client : host.node.chain_clients) {
+        client->flush();
+        client->stop();
+    }
+    QVERIFY(weak.lock()->getStatus().state == opreturn::State::STOPPED);
+    host.Stop();
+    QVERIFY(weak.expired());
+}
+
+//! The FEXT tab action is the fifth of the main window's tab actions, right of Transactions in their exclusive group
+//! and on the toolbar; it is checkable, has Alt+5, and is enabled with no wallet loaded.
+void FextHookTests::tabPlacement()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    QAction* const action{window.findChild<QAction*>("fextAction")};
+    QVERIFY(action);
+    QCOMPARE(action->text(), QString{"FEXT"});
+    QVERIFY(action->isCheckable());
+    QCOMPARE(action->shortcut(), QKeySequence(Qt::ALT + Qt::Key_5));
+    QVERIFY(action->isEnabled());
+    QVERIFY(!action->statusTip().isEmpty());
+    QCOMPARE(action->actionGroup()->actions().indexOf(action), 4);
+    QVERIFY(action->actionGroup()->isExclusive());
+    const QToolBar* const toolbar{window.findChild<QToolBar*>()};
+    const QList<QAction*> on_toolbar{toolbar->actions()};
+    QCOMPARE(on_toolbar.indexOf(action), on_toolbar.indexOf(action->actionGroup()->actions().at(3)) + 1);
+}
+
+//! Each tab action shows its page: the FEXT action the FEXT page, the others the wallet frame, through any order of
+//! switches. The central widget is the extension's container, which holds the stack of the two pages; the main
+//! window's sync overlay lies on the container, above both pages, also after many switches.
+void FextHookTests::stackSwitching()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {"w1"});
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    WalletFrame* const frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(fixture.client_model.get());
+    window.addWallet(fixture.wallet_models[0].get());
+    window.resize(1000, 700);
+    window.show();
+    QWidget* const container{window.centralWidget()};
+    QCOMPARE(container->objectName(), QString{"fextContainer"});
+    QStackedWidget* const stack{container->findChild<QStackedWidget*>("fextStack")};
+    QVERIFY(stack && stack->parentWidget() == container);
+    FextPage* const page{stack->findChild<FextPage*>()};
+    QVERIFY(page && page->parentWidget() == stack);
+    QCOMPARE(frame->parentWidget(), stack);
+    QActionGroup* const tabs{window.findChild<QAction*>("fextAction")->actionGroup()};
+    const QList<QAction*> actions{tabs->actions()};
+    QAction* const overview{actions.at(0)};
+    QAction* const history{actions.at(3)};
+    QAction* const fext{actions.at(4)};
+    for (QAction* const action : {fext, overview, fext, history, fext, actions.at(1), actions.at(2), fext}) {
+        action->trigger();
+        QCOMPARE(stack->currentWidget(), action == fext ? static_cast<QWidget*>(page) : static_cast<QWidget*>(frame));
+    }
+    // The overlay shows above whichever page is current.
+    ModalOverlay* const overlay{container->findChild<ModalOverlay*>()};
+    QVERIFY(overlay);
+    overlay->showHide(false, true);
+    QVERIFY(WaitFor([&] {
+        QCoreApplication::processEvents();
+        const QWidget* const top{container->childAt(container->rect().center())};
+        return top && (top == overlay || overlay->isAncestorOf(top));
+    }));
+    overlay->showHide(true, true);
+    frame->setClientModel(nullptr);
+    window.removeWallet(fixture.wallet_models[0].get());
+    window.hide();
+}
+
+//! When the last wallet closes, the main window checks its Overview action, which it has just disabled; with the
+//! FEXT page shown, the FEXT action is checked again and the page stays, since it needs no wallet.
+void FextHookTests::lastWalletClosedKeepsFext()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {"only"});
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    WalletFrame* const frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(fixture.client_model.get());
+    window.addWallet(fixture.wallet_models[0].get());
+    QAction* const fext{window.findChild<QAction*>("fextAction")};
+    QStackedWidget* const stack{window.findChild<QStackedWidget*>("fextStack")};
+    FextPage* const page{stack->findChild<FextPage*>()};
+    fext->trigger();
+    QCOMPARE(stack->currentWidget(), static_cast<QWidget*>(page));
+    window.removeWallet(fixture.wallet_models[0].get());
+    QTest::qWait(50);
+    QVERIFY(fext->isChecked());
+    QCOMPARE(stack->currentWidget(), static_cast<QWidget*>(page));
+    // With a wallet again, Overview shows the wallet frame as before.
+    window.addWallet(fixture.wallet_models[0].get());
+    fext->actionGroup()->actions().at(0)->trigger();
+    QCOMPARE(stack->currentWidget(), static_cast<QWidget*>(frame));
+    frame->setClientModel(nullptr);
+    window.removeWallet(fixture.wallet_models[0].get());
+}
+
+//! When the page's constructor throws inside wrapCentralWidget, the hook undoes what it made: no container, stack or
+//! page is left anywhere, and the window is ferrite-qt's, with the wallet frame in the middle, and works as that
+//! (a wallet is added and every tab is chosen). A window made later, without the fault, gets its tab.
+void FextHookTests::containerUndo()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {"only"});
+    LogCapture log;
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    fext::TestFaultRef() = fext::TestFault::PAGE_CONSTRUCTED;
+    BitcoinGUI* window{nullptr};
+    try {
+        window = &makeWindow();
+    } catch (...) {
+    }
+    fext::TestFaultRef() = fext::TestFault::NONE;
+    QVERIFY(window);
+    QCOMPARE(log.count("FEXT: an unexpected error in the wrapCentralWidget hook was caught\n"), 1);
+    // Of the windows that the earlier cases made only the FEXT ones hold such widgets.
+    QStringList loose;
+    for (const QWidget* widget : QApplication::allWidgets()) {
+        const QString name{widget->objectName()};
+        const bool fext{name == "fextContainer" || name == "fextStack" || name == "fextPage"};
+        if (fext && (widget->window() == window || !qobject_cast<const BitcoinGUI*>(widget->window()))) loose << name;
+    }
+    QCOMPARE(loose, QStringList{});
+    WalletFrame* const frame{window->findChild<WalletFrame*>()};
+    QVERIFY(frame);
+    QCOMPARE(window->centralWidget(), static_cast<QWidget*>(frame));
+    QCOMPARE(Describe(*window), PLAIN_WINDOW);
+    bool wallet_added{false};
+    const AtExit undo{[&] {
+        if (wallet_added) window->removeWallet(fixture.wallet_models[0].get());
+        frame->setClientModel(nullptr);
+        window->hide();
+    }};
+    frame->setClientModel(fixture.client_model.get());
+    window->addWallet(fixture.wallet_models[0].get());
+    wallet_added = true;
+    window->show();
+    QCoreApplication::processEvents();
+    for (QAction* action : window->findChildren<QActionGroup*>().first()->actions()) {
+        action->trigger();
+        QCoreApplication::processEvents();
+        QVERIFY(action->isChecked());
+    }
+    QCOMPARE(window->windowTitle(), Title("Ferrite Core FEXT", "only"));
+    // Only the window that was made under the fault is without the tab.
+    BitcoinGUI& second{makeWindow()};
+    QCOMPARE(Describe(second), FEXT_WINDOW);
+    QCOMPARE(second.findChildren<FextPage*>().size(), 1);
+    QCOMPARE(log.count("an unexpected error in the"), 1);
+}
+
+//! The Burned column writes amounts in the display unit of the GUI's options while a wallet is loaded, follows a
+//! change of the unit (the view is told), and uses the default unit again once no wallet is.
+void FextHookTests::burnedFollowsTheDisplayUnit()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {"only"});
+    OptionsModel& options{fixture.options_model};
+    const QVariant unit_before{options.getDisplayUnit()};
+    auto fake = std::make_shared<opreturn::test::FakeRecord>();
+    opreturn::RowView burning;
+    burning.key = {0, 0};
+    burning.value = 123456;
+    const std::vector<unsigned char> script{opreturn::test::OneDataPush(std::vector<unsigned char>{'h', 'i'})};
+    const opreturn::ParsedScript parsed{opreturn::ParseOpReturn(script, opreturn::PARSE_FACTS)};
+    burning.flags = parsed.flags;
+    burning.data_size = uint32_t(parsed.data_size);
+    fake->AddView(burning, script);
+    fake->Show({{0, 0}});
+    opreturn::SetRecord(fake);
+    const AtExit forget{[&] {
+        opreturn::SetRecord(nullptr);
+        options.setDisplayUnit(unit_before);
+    }};
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    NodeContext node;
+    node.args = &gArgs;
+    extension.attachNode(node);
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(page);
+    FextMessageModel& model{*page->messageModel()};
+    const fexttest::ModelMirror mirror{model};
+    const auto burned = [&model] { return model.index(0, FextMessageModel::BURNED_COLUMN).data().toString(); };
+    WalletFrame* const frame{window.findChild<WalletFrame*>()};
+    bool wallet_added{false};
+    const AtExit undo{[&] {
+        if (wallet_added) window.removeWallet(fixture.wallet_models[0].get());
+        frame->setClientModel(nullptr);
+        window.hide();
+        page->shutdown();
+    }};
+    options.setDisplayUnit(BitcoinUnits::mBTC);
+    frame->setClientModel(fixture.client_model.get());
+    window.addWallet(fixture.wallet_models[0].get());
+    wallet_added = true;
+    window.resize(1000, 700);
+    window.show();
+    window.findChild<QAction*>("fextAction")->trigger();
+    QVERIFY(WaitFor([&] {
+        QCoreApplication::processEvents();
+        return !burned().isEmpty();
+    }));
+    QCOMPARE(burned(), BitcoinUnits::formatWithUnit(BitcoinUnits::mBTC, 123456));
+    QCOMPARE(mirror.difference(), QString{});
+    options.setDisplayUnit(BitcoinUnits::SAT);
+    QCoreApplication::processEvents();
+    QCOMPARE(burned(), BitcoinUnits::formatWithUnit(BitcoinUnits::SAT, 123456));
+    QCOMPARE(mirror.difference(), QString{});
+    // The tab stays when the last wallet goes; the default unit again.
+    window.removeWallet(fixture.wallet_models[0].get());
+    wallet_added = false;
+    QCoreApplication::processEvents();
+    QCOMPARE(burned(), BitcoinUnits::formatWithUnit(fext::DefaultUnit(), 123456));
+    QCOMPARE(mirror.difference(), QString{});
+    // A change of the unit while no wallet is loaded leaves the default unit.
+    options.setDisplayUnit(BitcoinUnits::uBTC);
+    QCoreApplication::processEvents();
+    QCOMPARE(burned(), BitcoinUnits::formatWithUnit(fext::DefaultUnit(), 123456));
+}
+
+//! The options the program was started with reach the window's page through attachNode: -blocksonly and the rebuild
+//! option bring their banners, and the history dialog names the option of the unconfirmed list under its switch. The
+//! page of a window made after attachNode gets them too.
+void FextHookTests::startOptionsReachThePage()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    auto fake = std::make_shared<opreturn::test::FakeRecord>();
+    fake->Show({});
+    // The index started with these options set (getStatus says which were set, under either name).
+    fake->EditStatus([](opreturn::RecordStatus& status) {
+        status.node_known = true;
+        status.explicit_options = opreturn::EXPLICIT_REINDEX | opreturn::EXPLICIT_MEMPOOL;
+    });
+    opreturn::SetRecord(fake);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(page);
+    const AtExit undo{[&] {
+        page->shutdown();
+        opreturn::SetRecord(nullptr);
+    }};
+    ArgsManager args;
+    args.ForceSetArg("-blocksonly", "1");
+    args.ForceSetArg(opreturn::OptionName(opreturn::Option::REINDEX), "1");
+    args.ForceSetArg(opreturn::OptionName(opreturn::Option::MEMPOOL), "0");
+    NodeContext node_context;
+    node_context.args = &args;
+    extension.attachNode(node_context);
+    FextBannerArea* const banners{page->findChild<FextBannerArea*>()};
+    QVERIFY(banners);
+    QVERIFY(fexttest::WaitFor([&] {
+        const std::vector<fext::BannerId> shown{banners->shownBanners()};
+        return std::count(shown.begin(), shown.end(), fext::BannerId::BLOCKS_ONLY) == 1 && std::count(shown.begin(), shown.end(), fext::BannerId::REINDEX_SET) == 1;
+    }));
+    page->openHistory();
+    FextHistoryDialog* const dialog{page->findChild<FextHistoryDialog*>()};
+    QVERIFY(dialog);
+    QLabel* const note{dialog->findChild<QLabel*>("mempoolNote")};
+    QVERIFY(note && !note->isHidden());
+    QCOMPARE(note->text(), QStringLiteral("Set by -opreturnmempool=0 (in ferrite.conf or on the command line). Your choice here lasts until the program restarts."));
+    delete dialog;
+    // The page of a window made after attachNode gets them at once (the program makes its window before).
+    BitcoinGUI& later_window{makeWindow()};
+    FextPage* const later{later_window.findChild<FextPage*>()};
+    QVERIFY(later && later != page);
+    const AtExit undo_later{[&] { later->shutdown(); }};
+    FextBannerArea* const later_banners{later->findChild<FextBannerArea*>()};
+    QVERIFY(later_banners);
+    QVERIFY(fexttest::WaitFor([&] {
+        const std::vector<fext::BannerId> shown{later_banners->shownBanners()};
+        return std::count(shown.begin(), shown.end(), fext::BannerId::BLOCKS_ONLY) == 1 && std::count(shown.begin(), shown.end(), fext::BannerId::REINDEX_SET) == 1;
+    }));
+}
+
+/**
+ * With a real index, no wallet loaded, and a helper thread holding the node's main lock (cs_main) for two seconds,
+ * the FEXT page is shown, scrolled, resized, left and shown again, and takes the index's notifications, while a
+ * 10 ms timer measures how late the event loop turns. Had any of these paths of the GUI thread waited for cs_main,
+ * the timer would be late by most of the two seconds. What it proves: the paths driven here do not wait for cs_main
+ * (the loader thread may; it is not the GUI thread). It does not prove it for paths not driven.
+ */
+void FextHookTests::guiNeverWaitsForCsMain()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    HookNode host{{}};
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    extension.attachNode(host.node);
+    QVERIFY(host.Start());
+    QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
+    for (int i = 0; i < 40; ++i) {
+        test.CreateAndProcessBlock({}, CScript() << OP_RETURN << std::vector<unsigned char>{'m', 's', 'g', uint8_t('a' + i % 26)});
+    }
+    SyncWithValidationInterfaceQueue();
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(page);
+    window.resize(1000, 700);
+    window.show();
+    window.findChild<QAction*>("fextAction")->trigger();
+    // The index keeps notifying while it reads (or waits to read) older blocks, so the page is not idle: it is
+    // enough that the rows are there.
+    QVERIFY(WaitFor([&] {
+        QCoreApplication::processEvents();
+        return page->messageModel()->rowCount() >= 40;
+    }));
+
+    std::atomic<bool> held{false};
+    std::thread holder([&held] {
+        LOCK(cs_main);
+        held = true;
+        std::this_thread::sleep_for(std::chrono::seconds{2});
+    });
+    while (!held) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    QElapsedTimer clock;
+    clock.start();
+    qint64 last_tick{0};
+    qint64 latest{0};
+    QTimer ticker;
+    QObject::connect(&ticker, &QTimer::timeout, [&] {
+        const qint64 now{clock.elapsed()};
+        latest = std::max(latest, now - last_tick);
+        last_tick = now;
+    });
+    ticker.start(10);
+    FextTableView* const view{page->tableView()};
+    QAction* const overview{window.findChild<QAction*>("fextAction")->actionGroup()->actions().at(0)};
+    int step{0};
+    while (clock.elapsed() < 1800) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        switch (step++ % 5) {
+        case 0:
+            view->verticalScrollBar()->setValue(0);
+            break;
+        case 1:
+            view->verticalScrollBar()->setValue(view->verticalScrollBar()->maximum());
+            break;
+        case 2:
+            window.resize(900 + step % 200, 700);
+            break;
+        case 3:
+            overview->trigger();
+            break;
+        case 4:
+            window.findChild<QAction*>("fextAction")->trigger();
+            break;
+        }
+        view->viewport()->repaint();
+    }
+    ticker.stop();
+    holder.join();
+    QVERIFY2(step > 50, qPrintable(QString::number(step)));
+    // Late by most of the two-second hold if anything waited for cs_main. The bound is not the 100 ms that a turn
+    // of the GUI thread should stay under: a loaded machine (a sanitizer build, many test programs side by side)
+    // can be a few hundred ms late without any wait for the lock, and 500 ms still tells the two apart.
+    QVERIFY2(latest < 500, qPrintable(QString("the event loop was %1 ms late").arg(latest)));
+    window.hide();
+    page->shutdown();
+}
+
+//! As the index's GUI host the program gets the index's client from init also while the index is off, so that the tab
+//! can switch it on, and its hook hands that index the options; a program that is not the GUI host gets nothing while
+//! the index is off, and the index with its client when the option is set.
+void FextHookTests::recordConstructedForGuiHost()
+{
+    TestChain100Setup test;
+    FextExtension extension;
+    {
+        HookNode host{{"-opreturnindex=0"}};
+        QCOMPARE(int(host.node.chain_clients.size()), 1);
+        const std::shared_ptr<interfaces::OpReturnRecord> record{opreturn::GetRecord()};
+        QVERIFY(record);
+        QCOMPARE(int(record->getStatus().explicit_options), 0);
+        extension.attachNode(host.node);
+        QCOMPARE(int(host.node.chain_clients.size()), 1);
+        QCOMPARE(int(record->getStatus().explicit_options), int(opreturn::EXPLICIT_RECORD));
+        QVERIFY(host.Start());
+        QVERIFY(record->getStatus().state == opreturn::State::OFF);
+        record->setRecordEnabled(true);
+        QVERIFY(WaitFor([&] { return Kept(record); }));
+    }
+    {
+        HookNode host{{"-opreturnindex=0"}, /*gui_host=*/false};
+        QVERIFY(host.node.chain_clients.empty());
+        QVERIFY(!opreturn::GetRecord());
+    }
+    HookNode host{{"-opreturnindex=1"}, /*gui_host=*/false};
+    QCOMPARE(int(host.node.chain_clients.size()), 1);
+    QVERIFY(host.Start());
+    QVERIFY(WaitFor([] { return Kept(opreturn::GetRecord()); }));
+}
+
+//! ferrite-qt-fext's main window shows the Overview page of ferrite-qt: for a wallet with private keys and
+//! watch-only funds, one column and the line under Total that says the watch-only balances are hidden, until "Show
+//! watch-only balances separately" is turned on (it is off on a first start); privacy mode hides the line.
+void FextHookTests::watchOnlyBalances()
+{
+    if (SkipOnMacMinimal()) return;
+    const QString key{"fShowWatchOnlyBalances"};
+    QSettings{}.remove(key);
+    TestChain100Setup test;
+    CKey watched_key;
+    watched_key.MakeNewKey(true);
+    const CScript watched_script{GetScriptForDestination(PKHash(watched_key.GetPubKey()))};
+    // The first of these coinbases is mature, the others are not.
+    for (int i = 0; i <= COINBASE_MATURITY; ++i) {
+        test.CreateAndProcessBlock({}, watched_script);
+    }
+    node().setContext(&test.m_node);
+    OptionsModel options_model;
+    QVERIFY(QSettings{}.contains(key));
+    QCOMPARE(QSettings{}.value(key).toBool(), false);
+    ClientModel client_model{node(), &options_model};
+    const std::shared_ptr<CWallet> wallet{MakeWallet(test, "watching", {watched_script})};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, platformStyle()};
+    RemoveWallet(wallet, nullopt);
+    const interfaces::WalletBalances balances{wallet_model.wallet().getBalances()};
+    QVERIFY(balances.watch_only_balance > 0 && balances.immature_watch_only_balance > 0);
+
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    WalletFrame* frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(&client_model);
+    window.addWallet(&wallet_model);
+    QCOMPARE(window.windowTitle(), Title("Ferrite Core FEXT", "watching"));
+    const OverviewPage* page{window.findChild<OverviewPage*>()};
+    QVERIFY(page);
+    const QStringList column{"labelSpendable", "labelWatchonly", "labelWatchAvailable", "labelWatchPending",
+                             "labelWatchImmature", "labelWatchTotal", "lineWatchBalance"};
+    const auto shown = [page](const QString& name) { return page->findChild<QWidget*>(name)->isVisibleTo(page); };
+    const auto shown_column = [&] {
+        QStringList shown_widgets;
+        for (const QString& name : column) {
+            if (shown(name)) shown_widgets << name;
+        }
+        return shown_widgets;
+    };
+    QCOMPARE(shown_column(), QStringList{});
+    QVERIFY(shown("labelWatchHidden"));
+
+    for (const bool show : {true, false}) {
+        QVERIFY(options_model.setData(options_model.index(OptionsModel::ShowWatchOnlyBalances), show));
+        QCOMPARE(shown_column(), show ? column : QStringList{});
+        QCOMPARE(shown("labelWatchHidden"), !show);
+        QCOMPARE(QSettings{}.value(key).toBool(), show);
+    }
+
+    // Settings > Mask values.
+    QAction* mask_values{nullptr};
+    for (QAction* action : window.findChildren<QAction*>()) {
+        if (action->text() == "&Mask values") mask_values = action;
+    }
+    QVERIFY(mask_values);
+    mask_values->setChecked(true);
+    QVERIFY(!shown("labelWatchHidden"));
+    mask_values->setChecked(false);
+    QVERIFY(shown("labelWatchHidden"));
+
+    // The window outlives the models.
+    window.removeWallet(&wallet_model);
+    frame->setClientModel(nullptr);
+    QSettings{}.remove(key);
+}
+
+//! The FEXT tab action shows the page's number of new messages in its text ("FEXT (3)", "FEXT (99+)", "FEXT (12+)"
+//! when the count may be short, "FEXT (+)" when only messages that could not be counted came), and its toolbar button
+//! tells a screen reader "FEXT, 3 new messages"; with none, both say "FEXT". The shortcut stays. The count runs from the start of the program: a block's new message reaches the
+//! button of a window whose FEXT tab was never opened.
+void FextHookTests::unreadOnTheButton()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    node().setContext(&test.m_node);
+    auto fake = std::make_shared<opreturn::test::FakeRecord>();
+    fexttest::AddMessageRun(*fake, 0, 9);
+    fake->Show({{0, 9}});
+    fake->SetMempool(true);
+    opreturn::SetRecord(fake);
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    QAction* const action{window.findChild<QAction*>("fextAction")};
+    FextPage* const page{window.findChild<FextPage*>()};
+    QVERIFY(action && page);
+    QToolButton* const button{qobject_cast<QToolButton*>(window.findChild<QToolBar*>()->widgetForAction(action))};
+    QVERIFY(button);
+    const AtExit undo{[&] {
+        window.hide();
+        page->shutdown();
+        opreturn::SetRecord(nullptr);
+    }};
+    // As GuiMain: the window shows, and the node's base initialization gives the page the index.
+    window.show();
+    NodeContext node_context;
+    node_context.args = &gArgs;
+    extension.attachNode(node_context);
+    FextMessageModel& model{*page->messageModel()};
+    QVERIFY(fexttest::WaitFor([&] { return model.rowCount() == 10 && model.settled(); }));
+    QVERIFY(!page->isVisible());
+    QCOMPARE(action->text(), QStringLiteral("FEXT"));
+    // An unconfirmed message, the first news after the start; then a block's.
+    fake->PutUnconfirmed(fexttest::Unconfirmed(500, "new"));
+    fake->PublishMempool();
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT (1)"); }));
+    QCOMPARE(button->accessibleName(), QStringLiteral("FEXT, 1 new message"));
+    fexttest::AddMessage(*fake, 10, 0, "new", 11);
+    fake->Show({{0, 10}});
+    fake->Notify(fexttest::Change(opreturn::RecordChange::ROWS_ADDED | opreturn::RecordChange::STATUS, {10, 10}));
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT (2)"); }));
+    QCOMPARE(button->accessibleName(), QStringLiteral("FEXT, 2 new messages"));
+    // The tab opened: no number.
+    action->trigger();
+    QVERIFY(fexttest::WaitFor([&] { return action->text() == QStringLiteral("FEXT"); }));
+    QVERIFY(page->isVisible());
+
+    // Each form of the number.
+    struct Case {
+        int count;
+        bool cut;
+        QString text;
+        QString name;
+    };
+    for (const Case& c : std::vector<Case>{{3, false, "FEXT (3)", "FEXT, 3 new messages"},
+                                           {1, false, "FEXT (1)", "FEXT, 1 new message"},
+                                           {1, true, "FEXT (1+)", "FEXT, 1+ new messages"},
+                                           {12, true, "FEXT (12+)", "FEXT, 12+ new messages"},
+                                           {0, true, "FEXT (+)", "FEXT, there may be new messages"},
+                                           {FextUnreadCount::MAX_COUNT, false, "FEXT (99+)", "FEXT, 99+ new messages"},
+                                           {FextUnreadCount::MAX_COUNT, true, "FEXT (99+)", "FEXT, 99+ new messages"},
+                                           {0, false, "FEXT", "FEXT"}}) {
+        QVERIFY(QMetaObject::invokeMethod(page, "unreadChanged", Qt::DirectConnection, Q_ARG(int, c.count), Q_ARG(bool, c.cut)));
+        QCOMPARE(action->text(), c.text);
+        QCOMPARE(button->accessibleName(), c.name);
+        QCOMPARE(action->shortcut(), QKeySequence(Qt::ALT + Qt::Key_5));
+    }
+}
+
+//! Options > Reset (OptionsModel::Reset) clears the FEXT tab's settings with every other GUI setting, and a page made
+//! afterwards has the defaults: the table, the count of new messages on, following new messages, the introduction,
+//! and no stored choice for the index.
+void FextHookTests::resetClearsFextKeys()
+{
+    // The reset keeps a copy of the settings in the data directory: the testing setup's own.
+    const BasicTestingSetup setup{CBaseChainParams::REGTEST};
+    {
+        QSettings settings;
+        settings.setValue("fext/view", "cards");
+        settings.setValue("fext/showUnread", false);
+        settings.setValue("fext/followNewest", false);
+        settings.setValue("fext/introShown", true);
+        settings.setValue("fext/record", false);
+        settings.setValue("fext/mempool", false);
+        settings.setValue("fext/maxSize", 2048);
+    }
+    {
+        OptionsModel options;
+        options.Reset();
+    }
+    for (const QString& key : QSettings().allKeys()) QVERIFY2(!key.startsWith("fext/"), qPrintable(key));
+    FextPage page;
+    QVERIFY(page.view() == fext::ListView::TABLE);
+    QVERIFY(page.settings().show_unread && page.settings().follow_newest && !page.settings().intro_shown);
+    const opreturn::StoredChoices stored{FextExtension::ReadStoredChoices(QSettings{})};
+    QVERIFY(!stored.record && !stored.mempool && !stored.max_size_mib);
+    // The reset marks itself; the plain program reads that at its next start.
+    QSettings().remove("fReset");
+    QSettings().remove("strDataDir");
+}
+
+int GuiMainReportingAttachNode(int argc, char* argv[], const char* settings_dir)
+{
+    // GuiMain's settings go to the test's directory, not to the user's settings.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QString::fromLocal8Bit(settings_dir));
+    static AttachNodeReporter reporter;
+    g_gui_extension = &reporter;
+    // As ferrite-qt-fext's main.
+    opreturn::SetGuiHost();
+    return GuiMain(argc, argv);
+}

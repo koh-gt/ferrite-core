@@ -37,7 +37,8 @@ jobs:
           restore-keys: ccache-test-
 
       - name: Configure
-        run: ./autogen.sh && ./configure --with-incompatible-bdb --without-gui --enable-tests --disable-bench
+        # The benchmarks are built, not run, so that a change that breaks them is seen.
+        run: ./autogen.sh && ./configure --with-incompatible-bdb --without-gui --enable-tests --enable-bench
 
       - name: Build
         run: make -j"$(nproc)"
@@ -66,18 +67,68 @@ jobs:
             mweb_p2p_mutated_block_submitblock.py mweb_p2p_mutated_block_unlinked_dup.py \
             mweb_p2p_mutated_compactblock.py mweb_pegout_all.py mweb_pre_activation_hogex_marker.py \
             mweb_reorg.py mweb_wallet_basic.py mweb_weight.py mweb_wtxid_recentrejects.py \
-            feature_generated_config.py mempool_datacarrier.py \
+            feature_generated_config.py feature_opreturn_backfill.py feature_opreturn_index.py \
+            feature_opreturn_logs.py feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py \
+            interface_http.py \
+            mempool_datacarrier.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py \
-            rpc_misc.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
+            rpc_misc.py rpc_opreturn.py rpc_psbt_prevout_index.py rpc_signrawtransaction_taproot.py \
+            tool_opreturn_reader.py \
             "wallet_import_rescan.py --legacy-wallet" wallet_inactive_hdchains.py
 
+      - name: Functional tests with the OP_RETURN index on
+        # The functional tests of the step above, run again with ferrited keeping the OP_RETURN index, so that each
+        # of them also passes with the index on: every node is started with -opreturnindex=1 before the test's own
+        # arguments. The four tests of the index itself are left out, and the step fails if the list does not hold
+        # exactly them: they switch the index on and off themselves (a node that connects blocks with the index off is
+        # what two of them test the index's reading of older blocks with) and run in the step above. Afterwards every
+        # start of every node must have had the option on (no test of the list starts a node without it, so there is
+        # no exception), must show the index running, and no node may show that it failed, except in a start for
+        # which its test announced the failure in the log (contrib/devtools/fext-node-logs.py
+        # --option-at-every-start; feature_opreturn_logs.py tests that check).
+        timeout-minutes: 60
+        env:
+          INDEX_PROGRAM: ${{ github.workspace }}/src/ferrited
+        run: |
+          mkdir -p "$RUNNER_TEMP/index-bin"
+          cat > "$RUNNER_TEMP/index-bin/ferrited" <<'EOF'
+          #!/bin/sh
+          exec "$INDEX_PROGRAM" -opreturnindex=1 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/index-bin/ferrited"
+          export BITCOIND="$RUNNER_TEMP/index-bin/ferrited"
+          tests=()
+          left_out=()
+          while IFS= read -r test; do
+            case "${test%% *}" in
+              feature_opreturn_index.py|feature_opreturn_off.py|feature_opreturn_backfill.py|feature_opreturn_pruned.py) left_out+=("$test") ;;
+              *) tests+=("$test") ;;
+            esac
+          done < <(python3 -I -c '
+          import re, shlex
+          step = open(".github/workflows/ci.yml").read().split("      - name: Functional tests\n", 1)[1]
+          tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
+          print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
+          echo "Left out: ${left_out[*]}"
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_opreturn_backfill.py feature_opreturn_index.py feature_opreturn_off.py feature_opreturn_pruned.py" ] ||
+             [ "${#tests[@]}" = 0 ]; then
+            echo "::error::The list does not hold the four tests of the OP_RETURN index, or no test is left to run"
+            exit 1
+          fi
+          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 --nocleanup \
+            --tmpdirprefix="$RUNNER_TEMP/index-node" "${tests[@]}"
+          python3 contrib/devtools/fext-node-logs.py --option-at-every-start "$RUNNER_TEMP/index-node"
+
   gui:
-    name: Linux GUI build (ferrite-qt)
+    name: Linux GUI build and tests (ferrite-qt, ferrite-qt-fext)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The isolation lint below reads the history back to the commit the OP_RETURN record starts from.
+          fetch-depth: 0
 
       - name: Install dependencies
         run: |
@@ -92,7 +143,7 @@ jobs:
           restore-keys: ccache-gui-
 
       - name: Configure
-        run: ./autogen.sh && ./configure --with-incompatible-bdb --with-gui=qt5 --disable-tests --disable-bench
+        run: ./autogen.sh && ./configure --with-incompatible-bdb --with-gui=qt5 --enable-tests --disable-bench
 
       - name: Build
         run: make -j"$(nproc)"
@@ -101,3 +152,222 @@ jobs:
         run: |
           src/ferrited -version | head -n1
           test -x src/qt/ferrite-qt
+          test -x src/qt/ferrite-qt-fext
+
+      - name: GUI tests
+        # Neither needs a display: each program picks Qt's minimal platform itself. Both take seconds; the limit
+        # ends a run that waits on a modal error box (for example when the node of AppTests cannot bind its port),
+        # which does not stop on SIGTERM.
+        run: |
+          src/qt/test/test_ferrite-qt
+          src/qt/test/test_ferrite-qt-fext
+        timeout-minutes: 10
+
+      - name: FEXT GUI tests on the offscreen platform
+        # The FEXT tab's tests once more, on Qt's offscreen platform: it lays out and paints a page in small ways
+        # unlike the minimal one (the tab stops of a page have differed), and the tests must pass on both.
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: src/qt/test/test_ferrite-qt-fext
+        timeout-minutes: 10
+
+      - name: Symbols of the programs
+        run: contrib/devtools/fext-symbol-check.sh
+
+      - name: Help of the two GUI programs
+        # Both programs list the options of the OP_RETURN index, each once, and name their second names only in the
+        # texts of the first. ferrite-qt prints them exactly as contrib/devtools/fext-help-lines.txt holds them (as
+        # ferrited does). ferrite-qt-fext prints the help of ferrite-qt with its own name in the usage line, with
+        # the default of -opreturnindex that it has as the index's GUI host, and with the sentence of
+        # -opreturnmempool that is true there (its tab keeps the list of unconfirmed outputs also while the index is
+        # off): with those three put back, and each option's text on one line, the two are the same, so no other line
+        # differs.
+        env:
+          QT_QPA_PLATFORM: minimal
+        run: |
+          src/qt/ferrite-qt -help > ferrite-qt.help
+          src/qt/ferrite-qt-fext -help > ferrite-qt-fext.help
+          grep -x 'Usage:  ferrite-qt \[command-line options\] *' ferrite-qt.help
+          grep -x 'Usage:  ferrite-qt-fext \[command-line options\] *' ferrite-qt-fext.help
+          for help in ferrite-qt.help ferrite-qt-fext.help; do
+            for option in -opreturnindex '-opreturnmaxsize=<n>' -opreturnmempool -opreturnreindex; do
+              test "$(grep -c -x -F -e "  $option" "$help")" = 1
+            done
+            test "$(grep -c -E '^  -fext' "$help")" = 0
+          done
+          python3 -I - ferrite-qt.help ferrite-qt-fext.help contrib/devtools/fext-help-lines.txt <<'EOF'
+          import sys
+
+          def paragraphs(text):
+              """The help with each option's name and text on one line."""
+              lines = []
+              for line in text.split('\n'):
+                  if line.startswith('       ') and lines:
+                      lines[-1] += ' ' + line.strip()
+                  else:
+                      lines.append(line.rstrip())
+              return lines
+
+          plain_text, fext_text, committed = (open(path, encoding='utf-8').read() for path in sys.argv[1:4])
+          if plain_text.count(committed) != 1:
+              sys.exit('ferrite-qt does not print the lines of fext-help-lines.txt once')
+          plain, fext = paragraphs(plain_text), paragraphs(fext_text)
+          expected = [p.replace('Usage:  ferrite-qt ', 'Usage:  ferrite-qt-fext ') if p.startswith('Usage:') else
+                      p.replace('(default: 0).', '(default: 1; 0 with -disablewallet).') if p.startswith('  -opreturnindex ') else
+                      p.replace('. It has an effect only while the OP_RETURN index is kept (default: 1).',
+                                ', also while the OP_RETURN index is off; with -disablewallet only while it is kept (default: 1).')
+                      if p.startswith('  -opreturnmempool ') else
+                      p for p in plain]
+          if fext != expected or sum(e != p for e, p in zip(expected, plain)) != 3:
+              sys.exit('the help of ferrite-qt-fext differs from the help of ferrite-qt in more than its usage line, its default and its list sentence')
+          EOF
+
+      - name: Lints of the OP_RETURN record and the FEXT GUI
+        # The isolation lint also checks the files and lines that the record and the FEXT GUI change, given the range
+        # from the commit before the record's first one (the parent of the first commit that adds a file under
+        # src/opreturn/) to the tested commit, a pull request's own head. That range holds only their changes while
+        # it holds no merge commit; once they are merged with other work, the lint checks the tree alone.
+        env:
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          first=$(git log --diff-filter=A --format=%H -- src/opreturn | tail -n 1)
+          if [ -n "$first" ] && [ -z "$(git rev-list --merges "$first^..$TIP")" ]; then
+            FEXT_ISOLATION_RANGE="$first^..$TIP" test/lint/lint-fext-isolation.sh
+          else
+            echo "::notice::The history since the OP_RETURN record's first commit holds merge commits, so the isolation lint checks the tree only."
+            test/lint/lint-fext-isolation.sh
+          fi
+          test/lint/lint-fext-safety.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Functional tests with ferrite-qt-fext as the node
+        # The functional tests of the job above, run again with ferrite-qt-fext as the node, so that each of them also
+        # passes with the OP_RETURN index on. A test that expects an error or a warning at start-up cannot run here,
+        # as the GUI shows them in a box that waits for a click. Two such tests are left out, and the step fails if the
+        # list holds any other: feature_generated_config.py, whose start-up warning about a section of ferrite.conf is
+        # part of what it checks, and feature_opreturn_off.py, which checks the programs that keep the index off by
+        # default and skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every
+        # start of every node must show the index running where it is on and not where it is off, and no node may
+        # show that the index failed, except in a start for which its test announced the failure in the log
+        # (contrib/devtools/fext-node-logs.py).
+        timeout-minutes: 60
+        env:
+          FEXT_PROGRAM: ${{ github.workspace }}/src/qt/ferrite-qt-fext
+          QT_QPA_PLATFORM: minimal
+        run: |
+          pip install blake3
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/fext-config" XDG_RUNTIME_DIR="$RUNNER_TEMP/fext-runtime"
+          mkdir -p "$XDG_CONFIG_HOME" "$RUNNER_TEMP/fext-bin" && mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+          # The node program the tests start: ferrite-qt-fext, with the GUI settings of the node whose data
+          # directory it is given in <data directory>-gui-settings, so that no two nodes share them.
+          cat > "$RUNNER_TEMP/fext-bin/ferrite-qt-fext" <<'EOF'
+          #!/bin/sh
+          for arg in "$@"; do
+            case "$arg" in -datadir=*) XDG_CONFIG_HOME="${arg#-datadir=}-gui-settings" ;; esac
+          done
+          export XDG_CONFIG_HOME
+          exec "$FEXT_PROGRAM" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/fext-bin/ferrite-qt-fext"
+          export BITCOIND="$RUNNER_TEMP/fext-bin/ferrite-qt-fext"
+          tests=()
+          left_out=()
+          while IFS= read -r test; do
+            if grep -q -E 'assert_start_raises_init_error|expected_stderr' "test/functional/${test%% *}"; then
+              left_out+=("$test")
+            else
+              tests+=("$test")
+            fi
+          done < <(python3 -I -c '
+          import re, shlex
+          step = open(".github/workflows/ci.yml").read().split("      - name: Functional tests\n", 1)[1]
+          tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
+          print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
+          echo "Left out: ${left_out[*]}"
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_generated_config.py feature_opreturn_off.py" ] ||
+             [ "${#tests[@]}" = 0 ]; then
+            echo "::error::The tests to leave out are not the two that the step names, or no test is left to run"
+            exit 1
+          fi
+          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 --nocleanup \
+            --tmpdirprefix="$RUNNER_TEMP/fext-node" "${tests[@]}"
+          python3 contrib/devtools/fext-node-logs.py "$RUNNER_TEMP/fext-node"
+
+  gui-depends:
+    name: Linux GUI build and tests against the release Qt (depends)
+    # Qt 5.9.8 of depends, which the releases use, builds with the compiler of Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libtool autotools-dev automake cmake \
+            pkg-config bsdmainutils python3 curl patch ccache
+
+      - name: Restore depends
+        id: depends-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+          key: depends-x86_64-pc-linux-gnu-${{ hashFiles('depends/packages/*.mk', 'depends/patches/**', 'depends/hosts/*.mk', 'depends/builders/*.mk', 'depends/Makefile', 'depends/funcs.mk') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-gui-depends-${{ github.sha }}
+          restore-keys: ccache-gui-depends-
+
+      - name: Build depends
+        id: depends
+        run: make -C depends HOST=x86_64-pc-linux-gnu -j"$(nproc)"
+
+      - name: Save depends
+        # Saved as soon as depends is built, whatever the later steps do, so that a failed build or test of the tree
+        # does not make the next run build depends again. A depends build that failed is not saved.
+        if: always() && steps.depends.outcome == 'success' && steps.depends-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+          key: ${{ steps.depends-cache.outputs.cache-primary-key }}
+
+      - name: Configure
+        # The GUI test programs only: the unit tests are run by the job without the GUI.
+        run: ./autogen.sh && ./configure --prefix="$PWD/depends/x86_64-pc-linux-gnu" --disable-tests --enable-gui-tests --disable-bench
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Check the binaries
+        run: |
+          test -x src/qt/ferrite-qt
+          test -x src/qt/ferrite-qt-fext
+
+      - name: GUI tests
+        # The release Qt is static and has the minimal platform, which both programs pick themselves. As in the GUI
+        # job, the limit ends a run that waits on a modal error box.
+        run: |
+          src/qt/test/test_ferrite-qt
+          src/qt/test/test_ferrite-qt-fext
+        timeout-minutes: 10
+
+      - name: FEXT measurement
+        # How long the FEXT tab takes on the release Qt with a history of a million messages: the first screen,
+        # the frames while scrolling, the memory of a full window, and the longest the GUI thread is busy when a
+        # window of a million rows is read again, loses half its rows, or is emptied; the same history as chat
+        # cards; and the longest the GUI thread is busy when a mute or a rule hides rows all over a window of
+        # 100,000 rows. The lines are printed for comparison between runs; they have no pass mark.
+        run: |
+          FEXT_MEASURE=1 FEXT_TEST_CLASS=FextViewTests src/qt/test/test_ferrite-qt-fext largeHistory | grep -F "FEXT measurement"
+          FEXT_MEASURE=1 FEXT_TEST_CLASS=FextPageTests src/qt/test/test_ferrite-qt-fext largeHistoryCards | grep -F "FEXT measurement"
+          FEXT_MEASURE=1 FEXT_TEST_CLASS=FextModerationTests src/qt/test/test_ferrite-qt-fext largeWindowHides | grep -F "FEXT measurement"
+        timeout-minutes: 10

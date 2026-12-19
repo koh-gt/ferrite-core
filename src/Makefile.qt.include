@@ -123,6 +123,7 @@ BITCOIN_QT_H = \
   qt/csvmodelwriter.h \
   qt/editaddressdialog.h \
   qt/guiconstants.h \
+  qt/guiextension.h \
   qt/guiutil.h \
   qt/intro.h \
   qt/macdockiconhandler.h \
@@ -190,6 +191,7 @@ RES_ICONS = \
   qt/res/icons/eye.png \
   qt/res/icons/eye_minus.png \
   qt/res/icons/eye_plus.png \
+  qt/res/icons/fext_letter.png \
   qt/res/icons/fontbigger.png \
   qt/res/icons/fontsmaller.png \
   qt/res/icons/hd_disabled.png \
@@ -224,6 +226,7 @@ BITCOIN_QT_BASE_CPP = \
   qt/bitcoinunits.cpp \
   qt/clientmodel.cpp \
   qt/csvmodelwriter.cpp \
+  qt/guiextension.cpp \
   qt/guiutil.cpp \
   qt/intro.cpp \
   qt/modaloverlay.cpp \
@@ -305,7 +308,7 @@ QT_FORMS_H=$(join $(dir $(QT_FORMS_UI)),$(addprefix ui_, $(notdir $(QT_FORMS_UI:
 # Most files will depend on the forms and moc files as includes. Generate them
 # before anything else.
 $(QT_MOC): $(QT_FORMS_H)
-$(qt_libbitcoinqt_a_OBJECTS) $(qt_bitcoin_qt_OBJECTS) $(bitcoin_gui_OBJECTS) : | $(QT_MOC)
+$(qt_libbitcoinqt_a_OBJECTS) $(qt_ferrite_qt_OBJECTS) $(ferrite_gui_OBJECTS) : | $(QT_MOC)
 
 # bitcoin-qt and bitcoin-gui binaries #
 ferrite_qt_cppflags = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(BITCOIN_QT_INCLUDES) \
@@ -343,6 +346,135 @@ ferrite_gui_LDADD = $(ferrite_qt_ldadd)
 ferrite_gui_LDFLAGS = $(ferrite_qt_ldflags)
 ferrite_gui_LIBTOOLFLAGS = $(ferrite_qt_libtoolflags)
 
+# ferrite-qt-fext: ferrite-qt with a FEXT tab #
+if BUILD_FEXT_GUI
+bin_PROGRAMS += qt/ferrite-qt-fext
+EXTRA_LIBRARIES += qt/libfext_qt.a qt/libfext_qt_strict.a
+endif
+
+# The FEXT files that must include headers of the plain GUI which do not compile under the macros of the strict
+# library below: the extension and the formatting of amounts.
+BITCOIN_QT_FEXT_H = \
+  qt/fext/fextextension.h \
+  qt/fext/fextunits.h
+
+BITCOIN_QT_FEXT_CPP = \
+  qt/fext/fextextension.cpp \
+  qt/fext/fextunits.cpp
+
+# Every other FEXT file, among them all that handle text from the chain. They are compiled with
+# QT_NO_CAST_FROM_ASCII and QT_NO_CAST_FROM_BYTEARRAY, so that no byte string becomes a QString without an
+# explicit call, which the FEXT safety lint allows only in qt/fext/displaytext.cpp.
+BITCOIN_QT_FEXT_STRICT_H = \
+  qt/fext/displaytext.h \
+  qt/fext/fextbanner.h \
+  qt/fext/fextbannerarea.h \
+  qt/fext/fextcarddelegate.h \
+  qt/fext/fexthistorydialog.h \
+  qt/fext/fextlinepainter.h \
+  qt/fext/fextloader.h \
+  qt/fext/fextmessageactions.h \
+  qt/fext/fextmessagedelegate.h \
+  qt/fext/fextmessagedetails.h \
+  qt/fext/fextmessagedialog.h \
+  qt/fext/fextmessageexport.h \
+  qt/fext/fextmessagemodel.h \
+  qt/fext/fextmoderation.h \
+  qt/fext/fextmoderationdialog.h \
+  qt/fext/fextpage.h \
+  qt/fext/fextpendingswitch.h \
+  qt/fext/fextsearchbar.h \
+  qt/fext/fextsettings.h \
+  qt/fext/fextsettingsdialog.h \
+  qt/fext/fextstyle.h \
+  qt/fext/fexttableview.h \
+  qt/fext/fexttexts.h \
+  qt/fext/fexttextview.h \
+  qt/fext/fexttransactiondialog.h \
+  qt/fext/fextunread.h \
+  qt/fext/fextworker.h \
+  qt/fext/safeconnect.h
+
+BITCOIN_QT_FEXT_STRICT_CPP = \
+  qt/fext/displaytext.cpp \
+  qt/fext/fextbanner.cpp \
+  qt/fext/fextbannerarea.cpp \
+  qt/fext/fextcarddelegate.cpp \
+  qt/fext/fexthistorydialog.cpp \
+  qt/fext/fextlinepainter.cpp \
+  qt/fext/fextloader.cpp \
+  qt/fext/fextmessageactions.cpp \
+  qt/fext/fextmessagedelegate.cpp \
+  qt/fext/fextmessagedetails.cpp \
+  qt/fext/fextmessagedialog.cpp \
+  qt/fext/fextmessageexport.cpp \
+  qt/fext/fextmessagemodel.cpp \
+  qt/fext/fextmoderation.cpp \
+  qt/fext/fextmoderationdialog.cpp \
+  qt/fext/fextpage.cpp \
+  qt/fext/fextsearchbar.cpp \
+  qt/fext/fextsettings.cpp \
+  qt/fext/fextsettingsdialog.cpp \
+  qt/fext/fextstyle.cpp \
+  qt/fext/fexttableview.cpp \
+  qt/fext/fexttexts.cpp \
+  qt/fext/fexttextview.cpp \
+  qt/fext/fexttransactiondialog.cpp \
+  qt/fext/fextunread.cpp \
+  qt/fext/fextworker.cpp
+
+QT_FEXT_FORMS_UI = \
+  qt/forms/fexthistorydialog.ui \
+  qt/forms/fextpage.ui \
+  qt/forms/fextsettingsdialog.ui
+
+QT_FEXT_FORMS_H = $(join $(dir $(QT_FEXT_FORMS_UI)),$(addprefix ui_, $(notdir $(QT_FEXT_FORMS_UI:.ui=.h))))
+
+QT_FEXT_MOC_CPP = \
+  qt/fext/moc_fextbanner.cpp \
+  qt/fext/moc_fextbannerarea.cpp \
+  qt/fext/moc_fextcarddelegate.cpp \
+  qt/fext/moc_fexthistorydialog.cpp \
+  qt/fext/moc_fextmessageactions.cpp \
+  qt/fext/moc_fextmessagedelegate.cpp \
+  qt/fext/moc_fextmessagedialog.cpp \
+  qt/fext/moc_fextmessageexport.cpp \
+  qt/fext/moc_fextmessagemodel.cpp \
+  qt/fext/moc_fextmoderation.cpp \
+  qt/fext/moc_fextmoderationdialog.cpp \
+  qt/fext/moc_fextpage.cpp \
+  qt/fext/moc_fextsearchbar.cpp \
+  qt/fext/moc_fextsettingsdialog.cpp \
+  qt/fext/moc_fexttransactiondialog.cpp
+
+QT_FEXT_QRC_CPP = qt/fext/qrc_fext.cpp
+QT_FEXT_QRC = qt/fext/fext.qrc
+
+BITCOIN_FEXT_RC = qt/res/ferrite-qt-fext-res.rc
+
+qt_libfext_qt_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(BITCOIN_QT_INCLUDES) \
+  $(QT_INCLUDES) $(QT_DBUS_INCLUDES) $(QR_CFLAGS)
+qt_libfext_qt_a_CXXFLAGS = $(AM_CXXFLAGS) $(QT_PIE_FLAGS)
+qt_libfext_qt_a_SOURCES = $(BITCOIN_QT_FEXT_CPP) $(BITCOIN_QT_FEXT_H) $(QT_FEXT_QRC)
+nodist_qt_libfext_qt_a_SOURCES = $(QT_FEXT_QRC_CPP)
+
+qt_libfext_qt_strict_a_CPPFLAGS = $(qt_libfext_qt_a_CPPFLAGS) -DQT_NO_CAST_FROM_ASCII -DQT_NO_CAST_FROM_BYTEARRAY
+qt_libfext_qt_strict_a_CXXFLAGS = $(qt_libfext_qt_a_CXXFLAGS)
+qt_libfext_qt_strict_a_SOURCES = $(BITCOIN_QT_FEXT_STRICT_CPP) $(BITCOIN_QT_FEXT_STRICT_H) $(QT_FEXT_FORMS_UI)
+nodist_qt_libfext_qt_strict_a_SOURCES = $(QT_FEXT_MOC_CPP)
+
+$(qt_libfext_qt_a_OBJECTS) $(qt_libfext_qt_strict_a_OBJECTS) $(qt_ferrite_qt_fext_OBJECTS) : | $(QT_MOC) $(QT_FEXT_FORMS_H)
+
+qt_ferrite_qt_fext_CPPFLAGS = $(ferrite_qt_cppflags)
+qt_ferrite_qt_fext_CXXFLAGS = $(ferrite_qt_cxxflags)
+qt_ferrite_qt_fext_SOURCES = qt/fext/main.cpp
+if TARGET_WINDOWS
+  qt_ferrite_qt_fext_SOURCES += $(BITCOIN_FEXT_RC)
+endif
+qt_ferrite_qt_fext_LDADD = qt/libfext_qt.a qt/libfext_qt_strict.a $(LIBFEXT_NODE) $(ferrite_qt_ldadd)
+qt_ferrite_qt_fext_LDFLAGS = $(ferrite_qt_ldflags)
+qt_ferrite_qt_fext_LIBTOOLFLAGS = $(ferrite_qt_libtoolflags)
+
 #locale/foo.ts -> locale/foo.qm
 QT_QM=$(QT_TS:.ts=.qm)
 
@@ -371,6 +503,28 @@ $(QT_QRC_CPP): $(QT_QRC) $(QT_FORMS_H) $(RES_ICONS) $(RES_ANIMATION)
 CLEAN_QT = $(nodist_qt_libbitcoinqt_a_SOURCES) $(QT_QM) $(QT_FORMS_H) qt/*.gcda qt/*.gcno qt/temp_bitcoin_locale.qrc
 
 CLEANFILES += $(CLEAN_QT)
+
+$(QT_FEXT_QRC_CPP): $(QT_FEXT_QRC)
+	@test -f $(RCC)
+	@$(MKDIR_P) $(@D)
+	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(RCC) -name fext $< | \
+	  $(SED) -e '/^\*\*.*Created:/d' -e '/^\*\*.*by:/d' > $@
+
+# The FEXT tab's texts, for translators: lupdate over the FEXT files alone (with the source directory, to find the
+# headers they include), into a catalogue of their own. The tab ships in English; ferrite-qt's catalogues (the
+# target translate above) never hold a FEXT text. The catalogue is a source of the library that holds the forms, as
+# ferrite-qt's catalogues are of its library, so that a source archive (make dist) has it.
+QT_FEXT_TS = qt/fext/locale/fext_en.ts
+qt_libfext_qt_strict_a_SOURCES += $(QT_FEXT_TS)
+
+translate-fext: $(BITCOIN_QT_FEXT_H) $(BITCOIN_QT_FEXT_STRICT_H) $(BITCOIN_QT_FEXT_CPP) $(BITCOIN_QT_FEXT_STRICT_CPP) $(QT_FEXT_FORMS_UI)
+	@test -n $(LUPDATE) || echo "lupdate is required for updating translations"
+	@$(MKDIR_P) $(srcdir)/qt/fext/locale
+	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(LUPDATE) -I $(srcdir) $^ -locations relative -no-obsolete -ts $(srcdir)/$(QT_FEXT_TS)
+
+CLEAN_QT_FEXT = $(nodist_qt_libfext_qt_a_SOURCES) $(nodist_qt_libfext_qt_strict_a_SOURCES) $(QT_FEXT_FORMS_H) qt/fext/*.gcda qt/fext/*.gcno
+
+CLEANFILES += $(CLEAN_QT_FEXT)
 
 bitcoin_qt_clean: FORCE
 	rm -f $(CLEAN_QT) $(qt_libbitcoinqt_a_OBJECTS) $(qt_ferrite_qt_OBJECTS) qt/ferrite-qt$(EXEEXT) $(LIBBITCOINQT)
