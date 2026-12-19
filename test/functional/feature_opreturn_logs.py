@@ -35,6 +35,10 @@ RUNNING = TIME + '[opreturn] OP_RETURN index: state RUNNING'
 BACKFILLING = TIME + 'OP_RETURN index: state BACKFILLING'
 FAILED = TIME + 'OP_RETURN index: state FAILED (OPEN_FAILED)'
 HOOK_ERROR = TIME + 'FEXT: an unexpected error in the page'
+# A node started with -mocktime logs the mock time after the time of each line once it has read its options.
+MOCKTIME = TIME + '(mocktime: 2023-11-15T00:15:51Z) '
+ON_MOCKTIME = MOCKTIME + '[init] Command-line arg: opreturnindex="1"'
+RUNNING_MOCKTIME = MOCKTIME + '[opreturn] OP_RETURN index: state RUNNING'
 # The line a test appends to a stopped node's log, as rpc_opreturn.py does: without a time, as the test writes it.
 ANNOUNCED = 'fext-node-logs: the OP_RETURN index is expected to fail in the next start'
 
@@ -69,6 +73,8 @@ CASES = [
     ("a start without the option", [[START, ON, RUNNING, START, OTHER_OPTION, RUNNING]], ['--option-at-every-start'], 1,
      "start 2: the option of the OP_RETURN index is not on in this start"),
     ("an announced failure with the option at every start", [[ANNOUNCED, START, ON, FAILED]], ['--option-at-every-start'], 0, "as expected"),
+    ("a node with a mock time", [[START, ON_MOCKTIME, RUNNING_MOCKTIME, START, ON_MOCKTIME, RUNNING_MOCKTIME]], ['--option-at-every-start'], 0,
+     "2 starts of a node, 2 of them with the OP_RETURN index on"),
     ("no log", [], [], 1, "no regtest/debug.log below it"),
 ]
 

@@ -41,8 +41,9 @@ import os
 import re
 import sys
 
-# A line's time and thread, before its message.
-PREFIX = re.compile(r'^(?:\d{4}-\d\d-\d\dT[0-9:.]+Z )?(?:\[[^\] ]*\] )?')
+# A line's time, the mock time a test may have set ("(mocktime: <time>)", logged after the time), and the thread,
+# before its message.
+PREFIX = re.compile(r'^(?:\d{4}-\d\d-\d\dT[0-9:.]+Z (?:\(mocktime: [^)]*\) )?)?(?:\[[^\] ]*\] )?')
 START = 'Ferrite Core version '
 COMMAND_LINE_ARG = re.compile(r'^Command-line arg: ([^=]+)=(.*)$')
 CONFIG_FILE_ARG = re.compile(r'^Config file arg: (?:\[([^\]]*)\] )?([^=]+)=(.*)$')
