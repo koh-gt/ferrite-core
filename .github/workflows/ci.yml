@@ -255,10 +255,11 @@ jobs:
       - name: Functional tests with ferrite-qt-fext as the node
         # The functional tests of the job above, run again with ferrite-qt-fext as the node, so that each of them also
         # passes with the OP_RETURN index on. A test that expects an error or a warning at start-up cannot run here,
-        # as the GUI shows them in a box that waits for a click. Two such tests are left out, and the step fails if the
+        # as the GUI shows them in a box that waits for a click. Four such tests are left out, and the step fails if the
         # list holds any other: feature_generated_config.py, whose start-up warning about a section of ferrite.conf is
-        # part of what it checks, and feature_opreturn_off.py, which checks the programs that keep the index off by
-        # default and skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every
+        # part of what it checks; feature_lockin_delay_args.py and feature_softfork_upgrade.py, which check that a
+        # malformed -vbparams and -reindex-chainstate in prune mode stop a node at start; and feature_opreturn_off.py,
+        # which checks the programs that keep the index off by default and skips itself here. Each node keeps its GUI settings in a directory of its own. Afterwards every
         # start of every node must show the index running where it is on and not where it is off, and no node may
         # show that the index failed, except in a start for which its test announced the failure in the log
         # (contrib/devtools/fext-node-logs.py).
@@ -296,9 +297,9 @@ jobs:
           tests = re.search(r"test_runner\.py[^\n]*\\\n((?:[^\n]*\\\n)*[^\n]*)", step).group(1)
           print("\n".join(shlex.split(tests.replace("\\\n", " "))))')
           echo "Left out: ${left_out[*]}"
-          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_generated_config.py feature_opreturn_off.py" ] ||
+          if [ "$(printf '%s\n' "${left_out[@]}" | sort | xargs)" != "feature_generated_config.py feature_lockin_delay_args.py feature_opreturn_off.py feature_softfork_upgrade.py" ] ||
              [ "${#tests[@]}" = 0 ]; then
-            echo "::error::The tests to leave out are not the two that the step names, or no test is left to run"
+            echo "::error::The tests to leave out are not the four that the step names, or no test is left to run"
             exit 1
           fi
           python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 --nocleanup \
