@@ -474,8 +474,9 @@ blocks are valid.
   block whose MWEB data then failed its checks, the node gave up its request to the peer it had asked for the block and
   had to ask for the block again. A request to another peer now ends only once the block has connected, its MWEB data
   included.
-* Network (Ferrite fix): when the node sent a peer a transaction it had asked for while that peer was disconnecting,
-  a data race could stop the node. The node now reads what it needs about the peer under the lock that guards it.
+* Network (Ferrite fix): a look-up of a peer's state could race with the removal of a disconnecting peer's state on
+  another thread and stop the node, for example when the node sent the peer a transaction it had asked for. Every
+  look-up of a peer's state now holds the lock that guards these states.
 * Tor control (Bitcoin Core #35087): a reply of the Tor control port with more than 1,000 lines now closes the control
   connection, as an overlong line already did, so that such replies cannot make the node's memory use grow without
   bound.
@@ -1020,16 +1021,14 @@ window and the transaction view, copying, the CSV export, the keyboard and scree
 
 ### Miscellaneous
 Version increment
-New unit and functional tests for the changes above; GitHub Actions CI runs them
+New unit and functional tests for the changes above; GitHub Actions CI runs them, except the test against v3.3.0,
+which needs a v3.3.0 program
 P2P: with `-debug=net` the node logs `send buffer full for <n>s, disconnecting peer=<id>` when it disconnects a peer
 for that reason, and `HEADER ERROR - SIZE` also for messages over 4 MB that may not be that large
 
 P2P: with `-debug=net` the node logs `LARGE MESSAGES TOTAL (<type>, <length> bytes, <received> received), peer=<id>`
 when it disconnects a peer because of the total, and
 `large message unfinished for <n>s, disconnecting peer=<id>` when it disconnects a peer because of the time limit.
-
-P2P: a look-up of a peer's state could race with the removal of a disconnecting peer's state on another thread and
-stop the node. Every look-up of a peer's state now holds the lock that guards these states.
 
 ## Future changes
 The block time rule (`timewarp`) is scheduled on no network in this release; scheduling it would need a later
