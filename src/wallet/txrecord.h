@@ -64,19 +64,9 @@ struct WalletTxStatus
 class WalletTxRecord
 {
 public:
-    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx, const OutputIndex& output_index)
-        : m_pWallet(pWallet), m_wtx(wtx)
-    {
-        if (output_index.type() == typeid(mw::Hash)) {
-            index = boost::make_optional(boost::get<mw::Hash>(output_index));
-        } else {
-            index = boost::make_optional((int)boost::get<COutPoint>(output_index).n);
-        }
-    }
-    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx, const PegoutIndex& pegout_index)
-        : m_pWallet(pWallet), m_wtx(wtx), index(boost::make_optional(pegout_index)) {}
-    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx)
-        : m_pWallet(pWallet), m_wtx(wtx), index(boost::none) {}
+    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx, const OutputIndex& output_index);
+    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx, const PegoutIndex& pegout_index);
+    WalletTxRecord(const CWallet* pWallet, const CWalletTx* wtx);
 
     static const int RecommendedNumConfirmations = 6;
 
@@ -120,8 +110,12 @@ private:
     // Pointer to the CWallet instance
     const CWallet* m_pWallet;
 
-    // The actual CWalletTx
+    // The actual CWalletTx. The wallet can erase it while the transaction list of the GUI still holds this record,
+    // until the GUI handles the notification of that (CT_DELETED), which is queued. So the methods that the GUI
+    // calls use m_hash and m_time, or look the entry up again under the wallet's lock.
     const CWalletTx* m_wtx;
+    uint256 m_hash;
+    int64_t m_time;
 
     // The index of the transaction component this record is for.
     boost::optional<boost::variant<int, mw::Hash, PegoutIndex>> index;

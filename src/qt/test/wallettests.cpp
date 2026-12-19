@@ -17,7 +17,11 @@
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
+#include <qt/walletmodeltransaction.h>
 #include <key_io.h>
+#include <mw/models/crypto/PublicKey.h>
+#include <mw/models/wallet/StealthAddress.h>
+#include <wallet/coincontrol.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 #include <wallet/wallet.h>
@@ -272,6 +276,67 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(requestTableModel->rowCount({}), currentRowCount-1);
 }
 
+//! A wallet without private keys makes a PSBT of the transaction that the send dialog prepares ("Create Unsigned"),
+//! and a PSBT holds only the transparent part of a transaction. So the dialog must refuse to prepare a payment to an
+//! MWEB address, with a message that says why, also with a custom transparent change address (without one, such a
+//! wallet has no MWEB address for the change and fails anyway). A payment to a transparent address is still prepared.
+void TestUnsignedPaymentToMWEB(interfaces::Node& node)
+{
+    // A chain with 105 blocks, so that the coinbase outputs of 5 of them are mature (as in TestGUI).
+    TestChain100Setup test;
+    for (int i = 0; i < 5; ++i) {
+        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    }
+    node.setContext(&test.m_node);
+    std::shared_ptr<CWallet> wallet = std::make_shared<CWallet>(node.context()->chain.get(), "", CreateMockWalletDatabase());
+    bool firstRun;
+    wallet->LoadWallet(firstRun);
+    wallet->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    const CScript coinbase_script = GetScriptForRawPubKey(test.coinbaseKey.GetPubKey());
+    {
+        // The wallet watches the coinbase outputs of the test chain.
+        auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        QVERIFY(spk_man->AddWatchOnly(coinbase_script, /* nCreateTime */ 1));
+        wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+    }
+    {
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        CWallet::ScanResult result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        QCOMPARE(result.status, CWallet::ScanResult::SUCCESS);
+    }
+
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    OptionsModel optionsModel;
+    ClientModel clientModel(node, &optionsModel);
+    AddWallet(wallet);
+    WalletModel walletModel(interfaces::MakeWallet(wallet), clientModel, platformStyle.get());
+    RemoveWallet(wallet, nullopt);
+    QVERIFY(walletModel.wallet().privateKeysDisabled());
+    QString message;
+    QObject::connect(&walletModel, &WalletModel::message, [&message](const QString&, const QString& text, unsigned int) { message = text; });
+
+    // What the send dialog's coin control holds for such a wallet with a custom change address.
+    CCoinControl coin_control;
+    coin_control.fAllowWatchOnly = true;
+    coin_control.destChange = PKHash(test.coinbaseKey.GetPubKey());
+
+    SendCoinsRecipient to_mweb(QString::fromStdString(EncodeDestination(StealthAddress(PublicKey::Random(), PublicKey::Random()))), "", 10 * COIN, "");
+    to_mweb.type = SendCoinsRecipient::REGULAR;
+    WalletModelTransaction mweb_payment({to_mweb});
+    QCOMPARE(walletModel.prepareTransaction(mweb_payment, coin_control).status, WalletModel::TransactionCreationFailed);
+    QCOMPARE(message, QString("A wallet without private keys cannot pay an MWEB address: the PSBT that it creates holds only the transparent (non-MWEB) part of a transaction."));
+    QVERIFY(!mweb_payment.getWtx());
+
+    SendCoinsRecipient to_transparent(QString::fromStdString(EncodeDestination(PKHash(test.coinbaseKey.GetPubKey()))), "", 10 * COIN, "");
+    to_transparent.type = SendCoinsRecipient::REGULAR;
+    WalletModelTransaction transparent_payment({to_transparent});
+    QCOMPARE(walletModel.prepareTransaction(transparent_payment, coin_control).status, WalletModel::OK);
+    QVERIFY(transparent_payment.getWtx());
+    QVERIFY(!transparent_payment.getWtx()->HasMWEBTx());
+}
+
 } // namespace
 
 void WalletTests::walletTests()
@@ -288,4 +353,9 @@ void WalletTests::walletTests()
     }
 #endif
     TestGUI(m_node);
+}
+
+void WalletTests::unsignedPaymentToMWEB()
+{
+    TestUnsignedPaymentToMWEB(m_node);
 }

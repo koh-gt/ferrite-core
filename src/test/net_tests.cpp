@@ -1191,4 +1191,18 @@ BOOST_AUTO_TEST_CASE(fixed_seeds)
     BOOST_CHECK(CreateChainParams(*m_node.args, CBaseChainParams::TESTNET)->FixedSeeds().empty());
 }
 
+BOOST_AUTO_TEST_CASE(onion_service_target_port)
+{
+    // The listener for inbound Tor connections binds 127.0.0.1 at this port. The node binds it after its RPC
+    // server has bound 127.0.0.1 at the RPC port and after its ordinary listeners have bound the P2P port (on
+    // every address by default): on either of those ports the bind fails and the listener never exists.
+    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET, CBaseChainParams::SIGNET, CBaseChainParams::REGTEST}) {
+        const auto base_params{CreateBaseChainParams(chain)};
+        const int onion_port{base_params->OnionServiceTargetPort()};
+        const int p2p_port{CreateChainParams(*m_node.args, chain)->GetDefaultPort()};
+        BOOST_CHECK_MESSAGE(onion_port != p2p_port, chain << ": the onion service target port " << onion_port << " is the P2P port");
+        BOOST_CHECK_MESSAGE(onion_port != base_params->RPCPort(), chain << ": the onion service target port " << onion_port << " is the RPC port");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

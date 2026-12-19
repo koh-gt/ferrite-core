@@ -150,6 +150,10 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
     QList<SendCoinsRecipient> recipients = transaction.getRecipients();
     std::vector<CRecipient> vecSend;
     CCoinControl coin_control_copy = coinControl;
+    // A wallet without private keys makes a PSBT, which cannot carry an MWEB part (see CCoinControl::m_allow_mweb_tx).
+    if (m_wallet->privateKeysDisabled()) {
+        coin_control_copy.m_allow_mweb_tx = false;
+    }
 
     if(recipients.empty())
     {
@@ -195,6 +199,13 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
             }
             default:
                 receiver = DecodeDestination(rcp.address.toStdString());
+            }
+            // A wallet without private keys makes a PSBT ("Create Unsigned"), which holds only the transparent part
+            // of a transaction, so the payment to an MWEB address would be lost from it.
+            if (m_wallet->privateKeysDisabled() && receiver.IsMWEB()) {
+                Q_EMIT message(tr("Send Coins"), tr("A wallet without private keys cannot pay an MWEB address: the PSBT that it creates holds only the transparent (non-MWEB) part of a transaction."),
+                    CClientUIInterface::MSG_ERROR);
+                return TransactionCreationFailed;
             }
             CRecipient recipient = {receiver, rcp.amount, rcp.fSubtractFeeFromAmount};
             vecSend.push_back(recipient);
@@ -582,7 +593,7 @@ bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
     // commit the bumped transaction
     if(!m_wallet->commitBumpTransaction(hash, std::move(mtx), errors, new_hash)) {
         QMessageBox::critical(nullptr, tr("Fee bump error"), tr("Could not commit transaction") + "<br />(" +
-            QString::fromStdString(errors[0].translated)+")");
+            (errors.size() ? QString::fromStdString(errors[0].translated) : "") +")");
         return false;
     }
     return true;

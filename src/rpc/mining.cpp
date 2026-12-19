@@ -169,6 +169,10 @@ static UniValue generateBlocks(ChainstateManager& chainman, const CTxMemPool& me
     return blockHashes;
 }
 
+// The block reward is paid by the coinbase, a transparent transaction, and an MWEB address has no output script: a
+// coinbase to one would pay an empty script, which anyone can spend. So the mining calls refuse an MWEB address.
+static const std::string MWEB_COINBASE_ERROR{"The block reward cannot be paid to an MWEB address. Use a transparent (non-MWEB) address."};
+
 static bool getScriptFromDescriptor(const std::string& descriptor, CScript& script, std::string& error)
 {
     FlatSigningProvider key_provider;
@@ -176,6 +180,12 @@ static bool getScriptFromDescriptor(const std::string& descriptor, CScript& scri
     if (desc) {
         if (desc->IsRange()) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Ranged descriptor not accepted. Maybe pass through deriveaddresses first?");
+        }
+
+        // An addr() descriptor of an MWEB address, or an mweb() descriptor. This comes before the expansion, which an
+        // mweb() descriptor fails with a key error.
+        if (desc->GetOutputType() == OutputType::MWEB) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, MWEB_COINBASE_ERROR);
         }
 
         FlatSigningProvider provider;
@@ -214,7 +224,7 @@ static RPCHelpMan generatetodescriptor()
         "\nMine blocks immediately to a specified descriptor (before the RPC call returns)\n",
         {
             {"num_blocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "How many blocks are generated immediately."},
-            {"descriptor", RPCArg::Type::STR, RPCArg::Optional::NO, "The descriptor to send the newly generated ferrite to."},
+            {"descriptor", RPCArg::Type::STR, RPCArg::Optional::NO, "The descriptor to send the newly generated ferrite to. A descriptor of an MWEB address is refused, since the block reward is paid to a transparent output."},
             {"maxtries", RPCArg::Type::NUM, /* default */ ToString(DEFAULT_MAX_TRIES), "How many iterations to try."},
         },
         RPCResult{
@@ -262,7 +272,7 @@ static RPCHelpMan generatetoaddress()
                 "\nMine blocks immediately to a specified address (before the RPC call returns)\n",
                 {
                     {"nblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "How many blocks are generated immediately."},
-                    {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The address to send the newly generated ferrite to."},
+                    {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The address to send the newly generated ferrite to. An MWEB address is refused, since the block reward is paid to a transparent output."},
                     {"maxtries", RPCArg::Type::NUM, /* default */ ToString(DEFAULT_MAX_TRIES), "How many iterations to try."},
                 },
                 RPCResult{
@@ -282,8 +292,11 @@ static RPCHelpMan generatetoaddress()
     const uint64_t max_tries{request.params[2].isNull() ? DEFAULT_MAX_TRIES : request.params[2].get_int()};
 
     CTxDestination destination = DecodeDestination(request.params[1].get_str());
-    if (!IsValidDestination(destination) || destination.type() == typeid(StealthAddress)) {
+    if (!IsValidDestination(destination)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address");
+    }
+    if (destination.type() == typeid(StealthAddress)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, MWEB_COINBASE_ERROR);
     }
 
     const CTxMemPool& mempool = EnsureMemPool(request.context);
@@ -301,7 +314,7 @@ static RPCHelpMan generateblock()
     return RPCHelpMan{"generateblock",
         "\nMine a block with a set of ordered transactions immediately to a specified address or descriptor (before the RPC call returns)\n",
         {
-            {"output", RPCArg::Type::STR, RPCArg::Optional::NO, "The address or descriptor to send the newly generated ferrite to."},
+            {"output", RPCArg::Type::STR, RPCArg::Optional::NO, "The address or descriptor to send the newly generated ferrite to. An MWEB address, or a descriptor of one, is refused, since the block reward is paid to a transparent output."},
             {"transactions", RPCArg::Type::ARR, RPCArg::Optional::NO, "An array of hex strings which are either txids or raw transactions.\n"
                 "Txids must reference transactions currently in the mempool.\n"
                 "All transactions must be valid and in valid order, otherwise the block will be rejected.",
@@ -330,6 +343,9 @@ static RPCHelpMan generateblock()
         const auto destination = DecodeDestination(address_or_descriptor);
         if (!IsValidDestination(destination)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address or descriptor");
+        }
+        if (destination.type() == typeid(StealthAddress)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, MWEB_COINBASE_ERROR);
         }
 
         coinbase_script = GetScriptForDestination(destination);
