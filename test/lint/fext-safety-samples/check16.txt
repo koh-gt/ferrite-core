@@ -1,0 +1,9 @@
+// Known-bad sample of check 16 of test/lint/lint-fext-safety.sh: wallet headers and headers that send transactions.
+#include <wallet/wallet.h>
+#include <wallet/rpcwallet.h>
+#include <wallet/coincontrol.h>
+#include <interfaces/wallet.h>
+#include <node/transaction.h>
+#include <rpc/rawtransaction_util.h>
+#include "wallet/ismine.h"
+# include <wallet/scriptpubkeyman.h>

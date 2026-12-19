@@ -135,10 +135,11 @@ std::string HelpExampleCli(const std::string& methodname, const std::string& arg
     return "> ferrite-cli " + methodname + " " + args + "\n";
 }
 
+// The example uses the RPC port of the main network (see CreateBaseChainParams).
 std::string HelpExampleRpc(const std::string& methodname, const std::string& args)
 {
     return "> curl --user myusername --data-binary '{\"jsonrpc\": \"1.0\", \"id\": \"curltest\", "
-        "\"method\": \"" + methodname + "\", \"params\": [" + args + "]}' -H 'content-type: text/plain;' http://127.0.0.1:8332/\n";
+        "\"method\": \"" + methodname + "\", \"params\": [" + args + "]}' -H 'content-type: text/plain;' http://127.0.0.1:9573/\n";
 }
 
 // Converts a hex string to a public key if possible

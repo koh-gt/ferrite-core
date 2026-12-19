@@ -14,6 +14,7 @@
 
 static Mutex g_warnings_mutex;
 static bilingual_str g_misc_warnings GUARDED_BY(g_warnings_mutex);
+static bilingual_str g_softfork_upgrade_warning GUARDED_BY(g_warnings_mutex);
 static bool fLargeWorkForkFound GUARDED_BY(g_warnings_mutex) = false;
 static bool fLargeWorkInvalidChainFound GUARDED_BY(g_warnings_mutex) = false;
 
@@ -21,6 +22,12 @@ void SetMiscWarning(const bilingual_str& warning)
 {
     LOCK(g_warnings_mutex);
     g_misc_warnings = warning;
+}
+
+void SetSoftForkUpgradeWarning(const bilingual_str& warning)
+{
+    LOCK(g_warnings_mutex);
+    g_softfork_upgrade_warning = warning;
 }
 
 void SetfLargeWorkForkFound(bool flag)
@@ -57,6 +64,14 @@ bilingual_str GetWarnings(bool verbose)
     // Misc warnings like out of disk space and clock is wrong
     if (!g_misc_warnings.empty()) {
         warnings_concise = g_misc_warnings;
+        warnings_verbose.emplace_back(warnings_concise);
+    }
+
+    // Blocks connected without the rules of an active soft fork (softfork_upgrade.h). It has its own place, set
+    // once at start, so that a later miscellaneous warning cannot replace it; the fork warnings, about the chains
+    // the node sees now, stay the most important.
+    if (!g_softfork_upgrade_warning.empty()) {
+        warnings_concise = g_softfork_upgrade_warning;
         warnings_verbose.emplace_back(warnings_concise);
     }
 

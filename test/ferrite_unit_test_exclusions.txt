@@ -23,9 +23,7 @@ util_tests/message_verify
 # Subsidy, supply and coinbase-maturity assumptions (Ferrite: 100 FEC, 60.2M, maturity 10)
 validation_tests/block_subsidy_test
 validation_tests/subsidy_limit_test
-wallet_tests/CreateWallet
 wallet_tests/ListCoins
-wallet_tests/ZapSelectTx
 wallet_tests/coin_mark_dirty_immature_credit
 wallet_tests/importwallet_rescan
 wallet_tests/scan_for_wallet_transactions

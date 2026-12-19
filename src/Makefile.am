@@ -35,6 +35,8 @@ LIBBITCOIN_CLI=libbitcoin_cli.a
 LIBBITCOIN_UTIL=libbitcoin_util.a
 LIBBITCOIN_CRYPTO_BASE=crypto/libbitcoin_crypto_base.a
 LIBBITCOINQT=qt/libbitcoinqt.a
+LIBFEXT_QT=qt/libfext_qt.a
+LIBFEXT_NODE=libfext_node.a
 LIBSECP256K1=secp256k1-zkp/libsecp256k1.la
 LIBMW=libmw.a
 
@@ -79,6 +81,9 @@ EXTRA_LIBRARIES += \
   $(LIBBITCOIN_WALLET_TOOL) \
   $(LIBBITCOIN_ZMQ) \
   $(LIBMW)
+
+# The code of the FEXT GUI that does not use Qt. No node program links it.
+EXTRA_LIBRARIES += $(LIBFEXT_NODE)
 
 lib_LTLIBRARIES = $(LIBBITCOINCONSENSUS)
 
@@ -195,6 +200,7 @@ BITCOIN_CORE_H = \
   interfaces/chain.h \
   interfaces/handler.h \
   interfaces/node.h \
+  interfaces/opreturn.h \
   interfaces/wallet.h \
   key.h \
   key_io.h \
@@ -225,6 +231,18 @@ BITCOIN_CORE_H = \
   node/ui_interface.h \
   node/utxo_snapshot.h \
   noui.h \
+  opreturn/coverage.h \
+  opreturn/filter.h \
+  opreturn/cursor.h \
+  opreturn/format.h \
+  opreturn/log.h \
+  opreturn/mempoolview.h \
+  opreturn/names.h \
+  opreturn/node.h \
+  opreturn/options.h \
+  opreturn/record.h \
+  opreturn/registry.h \
+  opreturn/script.h \
   optional.h \
   outputtype.h \
   policy/feerate.h \
@@ -241,6 +259,7 @@ BITCOIN_CORE_H = \
   rpc/blockchain.h \
   rpc/client.h \
   rpc/mining.h \
+  rpc/opreturn.h \
   rpc/protocol.h \
   rpc/rawtransaction_util.h \
   rpc/register.h \
@@ -257,6 +276,7 @@ BITCOIN_CORE_H = \
   script/standard.h \
   shutdown.h \
   signet.h \
+  softfork_upgrade.h \
   streams.h \
   support/allocators/secure.h \
   support/allocators/zeroafterfree.h \
@@ -370,6 +390,17 @@ libbitcoin_server_a_SOURCES = \
   node/transaction.cpp \
   node/ui_interface.cpp \
   noui.cpp \
+  opreturn/coverage.cpp \
+  opreturn/filter.cpp \
+  opreturn/cursor.cpp \
+  opreturn/format.cpp \
+  opreturn/log.cpp \
+  opreturn/mempoolview.cpp \
+  opreturn/node.cpp \
+  opreturn/options.cpp \
+  opreturn/record.cpp \
+  opreturn/registry.cpp \
+  opreturn/script.cpp \
   policy/fees.cpp \
   policy/rbf.cpp \
   policy/settings.cpp \
@@ -379,11 +410,13 @@ libbitcoin_server_a_SOURCES = \
   rpc/mining.cpp \
   rpc/misc.cpp \
   rpc/net.cpp \
+  rpc/opreturn.cpp \
   rpc/rawtransaction.cpp \
   rpc/server.cpp \
   script/sigcache.cpp \
   shutdown.cpp \
   signet.cpp \
+  softfork_upgrade.cpp \
   timedata.cpp \
   torcontrol.cpp \
   txdb.cpp \
@@ -400,6 +433,24 @@ endif
 if !ENABLE_WALLET
 libbitcoin_server_a_SOURCES += dummywallet.cpp
 endif
+
+# the code of the FEXT GUI that does not use Qt: its log, the text rules and their Unicode tables, the pattern
+# matcher, the record queries and the local moderation #
+libfext_node_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+libfext_node_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+libfext_node_a_SOURCES = \
+  fext/log.cpp \
+  fext/log.h \
+  fext/matcher.cpp \
+  fext/matcher.h \
+  fext/moderation.cpp \
+  fext/moderation.h \
+  fext/query.cpp \
+  fext/query.h \
+  fext/text.cpp \
+  fext/text.h \
+  fext/unicode_data.cpp \
+  fext/unicode_data.h
 
 if ENABLE_ZMQ
 libbitcoin_zmq_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(ZMQ_CFLAGS)

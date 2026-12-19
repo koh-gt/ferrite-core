@@ -12,12 +12,12 @@ Bitcoin Core; the repositories they name are not Ferrite Core's, and these steps
 
 The programs take their version string from `src/obj/build.h`, which `share/genbuild.sh` writes during the build. The
 script looks for a tag with `git describe --abbrev=0`, which sees only annotated tags. When the commit being built
-carries an annotated tag and no tracked file is modified, the version string is the tag name, for example `v3.3.1`.
-Otherwise it is the version from `configure.ac` followed by the commit, in the form `v3.3.1.0-<commit>`. A lightweight
+carries an annotated tag and no tracked file is modified, the version string is the tag name, for example `v4.0.0`.
+Otherwise it is the version from `configure.ac` followed by the commit, in the form `v4.0.0.0-<commit>`. A lightweight
 tag is ignored: `git tag` without `-a` makes one, and so does GitHub when a release is created with a new tag.
 
-A release is tagged `v<version>`, where `<version>` is the version in `configure.ac`, for example `v3.3.1`. A tag that
-ends in `rN`, for example `v3.3.1r1`, is a pre-release: it comes before the full release of the same number.
+A release is tagged `v<version>`, where `<version>` is the version in `configure.ac`, for example `v4.0.0`. A tag that
+ends in `rN`, for example `v4.0.0r1`, is a pre-release: it comes before the full release of the same number.
 
 1. Check that `configure.ac` has the version being released, with `_CLIENT_VERSION_RC` 0 and
    `_CLIENT_VERSION_IS_RELEASE` true, and that the release notes are final apart from the SHA-256 sums and the upload
@@ -52,13 +52,21 @@ file is modified (the commit then ends in `-dirty`). Fix that and run `make` aga
   `make deploy`, which needs `nsis`.
 - Linux: the depends build for `HOST=x86_64-pc-linux-gnu` in [build-unix.md](build-unix.md).
 
+depends takes each source file from the project's mirror first (see "Source mirror" in [depends/README.md](../depends/README.md)).
+Before building, run the "Depends sources" workflow for the release branch from the Actions tab, or check that its
+latest run on that branch passed: the mirror then holds every source file of the release, and the build does not
+depend on the other download hosts. The first large push to a new branch may not start a run, and the Actions tab
+offers the workflow only once its file is on the default branch; if the branch has no run, fill the mirror with
+`contrib/devtools/depends-sources.sh --upload --verify`, which
+[contrib/devtools/README.md](../contrib/devtools/README.md) describes.
+
 ### 3. Package the files that the release notes list
 
 The release notes of a version link to five files of its GitHub release: the Windows installer, `ferrite-qt.exe`, the
 Windows server zip, the Linux `ferrite-qt` and the Linux server zip. Collect them in one directory next to the build
 trees; set `VERSION` and `OUT` once and use them for both builds. `zip` comes from the package of the same name.
 
-    VERSION=3.3.1    # the version being released, as in configure.ac
+    VERSION=4.0.0    # the version being released, as in configure.ac
     OUT="$PWD/../ferrite-$VERSION-files"
     mkdir -p "$OUT"
 

@@ -21,6 +21,12 @@
  */
 static constexpr int64_t MAX_FUTURE_BLOCK_TIME = 2 * 60 * 60;
 
+/** Once the timewarp deployment is active, a block's timestamp must be at least TIMEWARP_MIN_SPAN seconds after the
+ *  timestamp of the block TIMEWARP_SPAN_DEPTH below it, so the rule tightens the block timestamps the difficulty
+ *  calculation uses. */
+static constexpr int TIMEWARP_SPAN_DEPTH = 23;
+static constexpr int64_t TIMEWARP_MIN_SPAN = 480;
+
 /**
  * Timestamp window used as a grace period by code that compares external
  * timestamps (such as timestamps passed to RPCs, or wallet key creation times)
@@ -131,7 +137,17 @@ enum BlockStatus: uint32_t {
     BLOCK_HAVE_MWEB         =   (1 << 28),
 
     //! A mutated serialization was discarded, but validated transaction metadata is retained.
-    BLOCK_DISCARDED_MUTATED_DATA = (1 << 29)
+    BLOCK_DISCARDED_MUTATED_DATA = (1 << 29),
+
+    //! ConnectBlock accepted this block while the p2mr deployment was active for it. A version that does not
+    //! know the deployment never sets this, which is how a later start tells that such a version connected the
+    //! block (see softfork_upgrade.h). Only that check reads the bit; it says nothing about validity.
+    //! Stored in block index entries on disk: never give this value another meaning, and give a rule that changes
+    //! what it checks a new bit (softfork_upgrade.h).
+    BLOCK_CHECKED_P2MR = (1 << 27),
+
+    //! The same for the coinbasematurity deployment.
+    BLOCK_CHECKED_COINBASE_MATURITY = (1 << 26)
 };
 
 /** The block chain is a tree shaped structure starting with the
