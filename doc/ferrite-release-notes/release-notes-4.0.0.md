@@ -66,9 +66,9 @@ If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 Most wallets need nothing more. One `rescanblockchain` with v4.0.0 corrects a wallet with MWEB coins that an earlier
 version restored from its seed, or that shares its seed with another wallet, and a transaction that an earlier version
 made but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
-transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances
-in a second column unless you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index,
-when it is switched on, keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
+transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless
+you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on,
+keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
 > Downgrading: v3.3.0 reads what v4.0.0 writes (block files, chain state, wallets, `peers.dat` and a `ferrite.conf`
 written by v4.0.0), so going back to v3.3.0 needs no `-reindex`. v3.3.0 then has the problems listed under Security
 Updates again, and it does not check the rules of the soft forks of v4.0.0: if one of them was active while v3.3.0
@@ -467,6 +467,18 @@ blocks are valid.
   longer, in some cases indefinitely.
 * Network (Ferrite fix): incoming messages are limited to 4 MB again, apart from blocks; see "Network message sizes"
   below.
+* Network (CVE-2024-52919, Bitcoin Core #30568): the address manager numbered its entries with a counter that could
+  wrap around, which could stop the node. Entries now have 64-bit numbers, so the counter cannot wrap. `peers.dat` does
+  not change.
+* Network (Ferrite fix, the MWEB counterpart of CVE-2024-52921): when a block arrived from another peer as a compact
+  block whose MWEB data then failed its checks, the node gave up its request to the peer it had asked for the block and
+  had to ask for the block again. A request to another peer now ends only once the block has connected, its MWEB data
+  included.
+* Network (Ferrite fix): when the node sent a peer a transaction it had asked for while that peer was disconnecting,
+  a data race could stop the node. The node now reads what it needs about the peer under the lock that guards it.
+* Tor control (Bitcoin Core #35087): a reply of the Tor control port with more than 1,000 lines now closes the control
+  connection, as an overlong line already did, so that such replies cannot make the node's memory use grow without
+  bound.
 
 > An upgrade does not repair an MWEB block of the kind above that an earlier version already stored. A node holding
 one may refuse to start, or stop later when it reads that block. Start it once with `-reindex` after upgrading: it then
@@ -744,10 +756,10 @@ In these notes a transparent coin, input or address is one that is not in the MW
 * `removeprunedfunds` and MWEB coins (Ferrite fix): after `removeprunedfunds` removed a transaction that
   created an MWEB coin of the wallet, a later payment that spent that coin could stop the node. The payment
   is now made.
-* ferrite-qt and removed wallet entries (Ferrite fix, also in 3.3.0): where the wallet removed an entry that
+* ferrite-qt and removed wallet entries (Ferrite fix): where the wallet removed an entry that
   the transaction list of ferrite-qt showed, as `removeprunedfunds` does, or as the wallet now does with its
   entry for an MWEB coin (next item), ferrite-qt read the removed entry and could stop. It no longer reads it.
-* An MWEB coin counted twice (Ferrite fix, also in 3.3.0): a wallet that found one of its MWEB coins in a
+* An MWEB coin counted twice (Ferrite fix): a wallet that found one of its MWEB coins in a
   block without the transaction that created it, and later learned that transaction, for example from its
   node's memory pool after a reorganisation, counted the coin twice in `getbalance`, `getbalances`,
   `listunspent` and `listaddressgroupings`, also after a rescan and a restart, and a payment could fail with
@@ -762,7 +774,7 @@ In these notes a transparent coin, input or address is one that is not in the MW
   at the block stays beside it, so that `listwallettransactions` and `txcount` show that spend twice, once as
   conflicted. Balances are not affected. Known issue, not changed in this release: in rare cases an MWEB coin
   of the wallet can be listed under a transaction that is never confirmed.
-* An MWEB coin hidden after a reorganisation (Ferrite fix, also in 3.3.0): where a block spent one of the
+* An MWEB coin hidden after a reorganisation (Ferrite fix): where a block spent one of the
   wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
   the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
   `getbalance`, `getbalances`, `listunspent`, `listaddressgroupings`, coin selection and the coin control of
@@ -855,6 +867,20 @@ the exported CSV file still give the hex. The change is in both ferrite-qt and f
   peers connect to (the P2P port). A torrc written by hand that forwards to 127.0.0.1:9574, as `doc/tor.md`
   said before, keeps working as before, through the ordinary listener; for the node to know these peers as
   Tor peers, forward to 127.0.0.1:9575 (testnet: 19575), as `doc/tor.md` now says.
+* `peers.dat` (Bitcoin Core #26909): the file is now written from one serialization for its data and its checksum.
+  Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
+  it started without known peers.
+* Bans (Bitcoin Core #24168): a ban added while the ban list was being written could be lost at the next restart. It
+  is now kept, and one thread at a time writes `banlist.dat`.
+* Headers (Bitcoin Core #24178): the node answers `getheaders` from every peer once its chain has the minimum chain
+  work, also during initial block download, which a node is in after each start until its tip is less than a day old.
+* Address fetching (Bitcoin Core #22096): a connection made to ask a peer for addresses (for `-seednode`, and to a DNS
+  seed whose lookup fails or goes through a proxy) stays open until the peer sends more than one address, at most five
+  minutes. Before, it closed at the peer's first address message, usually its announcement of itself.
+* Self-announcement (Bitcoin Core #20561): a listening node again announces its address about once a day to the peers
+  it stays connected to. Before, only the first announcement on a connection was sent.
+* Block requests (Ferrite fix): a peer that answers a block request with a compact block after the block arrived from
+  another peer is no longer disconnected for a timeout.
 
 ### RPC
 The RPC and command-line changes of the soft forks are under "RPC and command-line changes of the soft forks" above.
@@ -955,6 +981,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   `vsize` and `weight` do not change.
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
   these keys are not counted in `getwalletinfo` "keypoolsize".
+* The RPC server (Bitcoin Core #30675 for the first part): replies above about 20 KB no longer wait about 40 ms on a
+  connection that a client keeps open, and each reply is written without copying it, which makes large replies faster
+  and lighter on memory. Every reply is the same, byte for byte.
 
 ### Checkpoints
 Added a checkpoint at height 1,089,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node has a checkpoint
@@ -1015,11 +1044,11 @@ Litecoin Core updates
 Ferrite runs on Scrypt algorithm -compatible with Litecoin/Dogecoin miners
 **Scrypt is not an ASIC-resistant algorithm.**
 Scrypt ASIC mining is recommended. You can opt to [rent an Scrypt ASIC](https://github.com/koh-gt/ferrite-core/wiki/Rent-an-ASIC-miner).
-**Pools should run v4.0.0 before block 1,250,000.** Mine with the block version from `getblocktemplate`, so that
-blocks signal for `coinbasematurity` from block 1,250,000 and for `p2mr` from block 1,300,000. Once
-`coinbasematurity` is active, pay-out software must let a new coinbase reach 100 confirmations before it spends it.
-`getblocktemplate` still accepts `{"rules": ["segwit"]}`; as before, the template always carries the MWEB block,
-and pools must include it in the blocks they mine.
+**Pools should run v4.0.0 now, and before block 1,250,000 at the latest**: its security updates apply at once, without
+signalling. Mine with the block version from `getblocktemplate`, so that blocks signal for `coinbasematurity` from
+block 1,250,000 and for `p2mr` from block 1,300,000. Once `coinbasematurity` is active, pay-out software must let a
+new coinbase reach 100 confirmations before it spends it. `getblocktemplate` still accepts `{"rules": ["segwit"]}`; as
+before, the template always carries the MWEB block, and pools must include it in the blocks they mine.
 
 ## Other notes (on v1, v2 wallets before _13 Apr 2022_).
 ### All versions of Ferrite Core **wallets** will maintain backwards compatibility
