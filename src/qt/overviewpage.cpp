@@ -229,11 +229,35 @@ void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
     // for the non-mining users
     bool showImmature = balances.immature_balance != 0;
     bool showWatchOnlyImmature = balances.immature_watch_only_balance != 0;
+    // The option, and whether the second column is shown. With the hint below, this asks the wallet's key store
+    // (hasWatchOnlyColumn) at most once per update, because both read the option first.
+    const bool showWatchOnlyBalances = walletModel->getOptionsModel()->getShowWatchOnlyBalances();
+    const bool showWatchOnlyColumn = watchOnlyColumnShown();
+    // The watch-only immature amount is on the page in the one column of a wallet without private keys, and in the
+    // second column only while that column is shown: when it is hidden, it must not make the Immature row appear.
+    const bool watchOnlyImmatureOnPage = showWatchOnlyImmature && (walletModel->wallet().privateKeysDisabled() || showWatchOnlyColumn);
 
     // for symmetry reasons also show immature label when the watch-only one is shown
-    ui->labelImmature->setVisible(showImmature || showWatchOnlyImmature);
-    ui->labelImmatureText->setVisible(showImmature || showWatchOnlyImmature);
-    ui->labelWatchImmature->setVisible(!walletModel->wallet().privateKeysDisabled() && showWatchOnlyImmature); // show watch-only immature balance
+    ui->labelImmature->setVisible(showImmature || watchOnlyImmatureOnPage);
+    ui->labelImmatureText->setVisible(showImmature || watchOnlyImmatureOnPage);
+    ui->labelWatchImmature->setVisible(showWatchOnlyColumn && showWatchOnlyImmature); // show watch-only immature balance
+
+    // While the option hides the watch-only column, a line under Total says so if a hidden amount is not zero. It
+    // shows no amount, and privacy mode hides it too, since it would tell that a masked amount is not zero.
+    const bool watchOnlyFundsHidden = !showWatchOnlyBalances &&
+        (balances.watch_only_balance != 0 || balances.unconfirmed_watch_only_balance != 0 || balances.immature_watch_only_balance != 0) &&
+        hasWatchOnlyColumn();
+    ui->labelWatchHidden->setVisible(watchOnlyFundsHidden && !m_privacy);
+}
+
+bool OverviewPage::hasWatchOnlyColumn() const
+{
+    return walletModel->wallet().haveWatchOnly() && !walletModel->wallet().privateKeysDisabled();
+}
+
+bool OverviewPage::watchOnlyColumnShown() const
+{
+    return walletModel->getOptionsModel()->getShowWatchOnlyBalances() && hasWatchOnlyColumn();
 }
 
 // show/hide watch-only labels
@@ -248,6 +272,15 @@ void OverviewPage::updateWatchOnlyLabels(bool showWatchOnly)
 
     if (!showWatchOnly)
         ui->labelWatchImmature->hide();
+}
+
+void OverviewPage::updateWatchOnlyColumn()
+{
+    updateWatchOnlyLabels(watchOnlyColumnShown());
+    // The Immature row and the hint depend on the amounts as well.
+    if (m_balances.balance != -1) {
+        setBalance(m_balances);
+    }
 }
 
 void OverviewPage::setClientModel(ClientModel *model)
@@ -287,10 +320,9 @@ void OverviewPage::setWalletModel(WalletModel *model)
 
         connect(model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &OverviewPage::updateDisplayUnit);
 
-        updateWatchOnlyLabels(wallet.haveWatchOnly() && !model->wallet().privateKeysDisabled());
-        connect(model, &WalletModel::notifyWatchonlyChanged, [this](bool showWatchOnly) {
-            updateWatchOnlyLabels(showWatchOnly && !walletModel->wallet().privateKeysDisabled());
-        });
+        updateWatchOnlyLabels(watchOnlyColumnShown());
+        connect(model, &WalletModel::notifyWatchonlyChanged, this, &OverviewPage::updateWatchOnlyColumn);
+        connect(model->getOptionsModel(), &OptionsModel::showWatchOnlyBalancesChanged, this, &OverviewPage::updateWatchOnlyColumn);
     }
 
     // update the display unit, to not use the default ("BTC")

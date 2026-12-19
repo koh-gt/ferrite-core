@@ -8,6 +8,10 @@ if ENABLE_QT
   dist_man1_MANS+=ferrite-qt.1
 endif
 
+if BUILD_FEXT_GUI
+  dist_man1_MANS+=ferrite-qt-fext.1
+endif
+
 if BUILD_BITCOIN_CLI
   dist_man1_MANS+=ferrite-cli.1
 endif

@@ -13,6 +13,7 @@ src/test/fuzz/*
 !src/test/fuzz/*.*
 src/test/test_ferrite
 src/qt/test/test_ferrite-qt
+src/qt/test/test_ferrite-qt-fext
 
 # autoreconf
 Makefile.in
@@ -47,6 +48,7 @@ src/univalue/gen
 
 src/qt/*.moc
 src/qt/moc_*.cpp
+src/qt/fext/moc_*.cpp
 src/qt/forms/ui_*.h
 
 src/qt/test/moc*.cpp
@@ -81,6 +83,7 @@ src/qt/bitcoin-qt.includes
 
 *.json.h
 *.raw.h
+*.txt.h
 
 # Only ignore unexpected patches
 *.patch
@@ -95,6 +98,7 @@ src/qt/bitcoin-qt.includes
 Makefile
 !depends/Makefile
 src/qt/ferrite-qt
+src/qt/ferrite-qt-fext
 Ferrite-Qt.app
 background.tiff*
 

@@ -9,35 +9,49 @@
 #include <interfaces/node.h>
 #include <qt/bitcoinamountfield.h>
 #include <qt/clientmodel.h>
+#include <qt/optionsdialog.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
 #include <qt/qvalidatedlineedit.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendcoinsentry.h>
+#include <qt/transactionfilterproxy.h>
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
-#include <qt/walletmodeltransaction.h>
-#include <key_io.h>
-#include <mw/models/crypto/PublicKey.h>
 #include <mw/models/wallet/StealthAddress.h>
-#include <wallet/coincontrol.h>
+#include <mw/models/crypto/PublicKey.h>
+#include <qt/walletmodeltransaction.h>
+#include <qt/walletview.h>
+#include <consensus/consensus.h>
+#include <key_io.h>
+#include <script/standard.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 #include <validation.h>
+#include <wallet/coincontrol.h>
+#include <wallet/txrecord.h>
 #include <wallet/wallet.h>
 #include <qt/overviewpage.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/receiverequestdialog.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
+#include <QComboBox>
+#include <QDataWidgetMapper>
+#include <QDir>
 #include <QPushButton>
+#include <QSettings>
 #include <QTimer>
+#include <QTranslator>
 #include <QVBoxLayout>
 #include <QTextEdit>
 #include <QListView>
@@ -98,6 +112,42 @@ QModelIndex FindTx(const QAbstractItemModel& model, const uint256& txid)
     return {};
 }
 
+//! Find every row of txid in transaction list, in the list's order.
+std::vector<QModelIndex> FindTxRows(const QAbstractItemModel& model, const uint256& txid)
+{
+    std::vector<QModelIndex> found;
+    QString hash = QString::fromStdString(txid.ToString());
+    for (int row = 0; row < model.rowCount({}); ++row) {
+        QModelIndex index = model.index(row, 0, {});
+        if (model.data(index, TransactionTableModel::TxHashRole) == hash) {
+            found.push_back(index);
+        }
+    }
+    return found;
+}
+
+//! Pay amount (by default nothing) to each of the scripts, the fee coming from
+//! the wallet, with the transaction's comments in value_map, and let the
+//! transaction list take in the transaction.
+CTransactionRef PayToScripts(WalletModel& walletModel, const std::vector<CScript>& scripts, CAmount amount = 0, const interfaces::WalletValueMap& value_map = {})
+{
+    std::vector<CRecipient> recipients;
+    for (const CScript& script : scripts) {
+        recipients.push_back({DestinationAddr{script}, amount, false /* subtract fee from amount */});
+    }
+    CCoinControl coin_control;
+    int change_pos = -1;
+    CAmount fee;
+    bilingual_str error;
+    CTransactionRef tx = walletModel.wallet().createTransaction(recipients, coin_control, true /* sign */, change_pos, fee, error);
+    if (tx) {
+        walletModel.wallet().commitTransaction(tx, value_map, {} /* order_form */, {} /* reserved_keys */);
+        // The list learns of the transaction through a queued call.
+        QCoreApplication::processEvents();
+    }
+    return tx;
+}
+
 //! Invoke bumpfee on txid and check results.
 /* Ferrite: Disable RBF
 void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, std::string expectError, bool cancel)
@@ -141,7 +191,8 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //     QT_QPA_PLATFORM=cocoa   src/qt/test/test_bitcoin-qt  # macOS
 void TestGUI(interfaces::Node& node)
 {
-    // Set up wallet and chain with 105 blocks (5 mature blocks for spending).
+    // Set up wallet and chain with 15 blocks (5 mature blocks for spending):
+    // TestChain100Setup makes COINBASE_MATURITY (10) blocks.
     TestChain100Setup test;
     for (int i = 0; i < 5; ++i) {
         test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
@@ -155,7 +206,7 @@ void TestGUI(interfaces::Node& node)
         LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
         wallet->SetAddressBook(GetDestinationForKey(test.coinbaseKey.GetPubKey(), wallet->m_default_address_type, spk_man->GetScanSecret()), "", "receive");
         spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
-        wallet->SetLastBlockProcessed(105, ::ChainActive().Tip()->GetBlockHash());
+        wallet->SetLastBlockProcessed(15, ::ChainActive().Tip()->GetBlockHash());
     }
     {
         WalletRescanReserver reserver(*wallet);
@@ -191,10 +242,10 @@ void TestGUI(interfaces::Node& node)
 
     // Send two transactions, and verify they are added to transaction list.
     TransactionTableModel* transactionTableModel = walletModel.getTransactionTableModel();
-    QCOMPARE(transactionTableModel->rowCount({}), 105);
+    QCOMPARE(transactionTableModel->rowCount({}), 15);
     uint256 txid1 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 5 * COIN, false /* rbf */);
     uint256 txid2 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 10 * COIN, true /* rbf */);
-    QCOMPARE(transactionTableModel->rowCount({}), 107);
+    QCOMPARE(transactionTableModel->rowCount({}), 17);
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
 
@@ -276,6 +327,327 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(requestTableModel->rowCount({}), currentRowCount-1);
 }
 
+//! The transaction list, its tooltips and the new-transaction notification
+//! name an OP_RETURN output "OP_RETURN data (N bytes)", N being the size of
+//! its script ("1 byte" in English); the address that is copied and searched
+//! for stays the hex of the script. A transaction's "to" comment that looks
+//! like such hex is shown as it is.
+void TestOpReturnOutputs(interfaces::Node& node)
+{
+    // The texts as an English-speaking user reads them: the English catalogue
+    // holds the singular and the plural of "%n byte(s)".
+    QTranslator english;
+    QVERIFY(english.load(":/translations/en"));
+    QCoreApplication::installTranslator(&english);
+
+    // A chain of 15 blocks, of which the wallet can spend the first five coinbases.
+    TestChain100Setup test;
+    const int extra_blocks{5};
+    for (int i = 0; i < extra_blocks; ++i) {
+        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    }
+    node.setContext(&test.m_node);
+    std::shared_ptr<CWallet> wallet = std::make_shared<CWallet>(node.context()->chain.get(), "", CreateMockWalletDatabase());
+    bool firstRun;
+    wallet->LoadWallet(firstRun);
+    {
+        auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        wallet->SetAddressBook(GetDestinationForKey(test.coinbaseKey.GetPubKey(), wallet->m_default_address_type, spk_man->GetScanSecret()), "", "receive");
+        spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+        wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+    }
+    {
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        CWallet::ScanResult result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        QCOMPARE(result.status, CWallet::ScanResult::SUCCESS);
+    }
+    wallet->SetBroadcastTransactions(true);
+
+    // Only the lowercase hex of a script that starts with OP_RETURN is named,
+    // and only in the rows that hold the encoding of an output's script: not
+    // in those that hold the transaction's "to" or "from" comment.
+    const int sent{WalletTxRecord::SendToAddress};
+    const CScript message = CScript() << OP_RETURN << std::vector<unsigned char>(44, 'm');
+    QCOMPARE(TransactionTableModel::opReturnSummary(sent, HexStr(message)), QString("OP_RETURN data (46 bytes)"));
+    QCOMPARE(TransactionTableModel::opReturnSummary(sent, "6a"), QString("OP_RETURN data (1 byte)"));
+    QCOMPARE(TransactionTableModel::opReturnSummary(sent, HexStr(CScript() << OP_RETURN << OP_1)), QString("OP_RETURN data (2 bytes)"));
+    QCOMPARE(TransactionTableModel::opReturnSummary(sent, "6a" + std::string(2 * 99999, 'f')), QString("OP_RETURN data (100000 bytes)"));
+    QCOMPARE(TransactionTableModel::opReturnSummary(sent, "6a" + std::string(2 * 998999, '0')), QString("OP_RETURN data (999000 bytes)"));
+    for (const int type : {WalletTxRecord::RecvWithAddress, WalletTxRecord::SendToSelf}) {
+        QCOMPARE(TransactionTableModel::opReturnSummary(type, HexStr(message)), QString("OP_RETURN data (46 bytes)"));
+    }
+    for (const int type : {WalletTxRecord::Other, WalletTxRecord::Generated, WalletTxRecord::SendToOther, WalletTxRecord::RecvFromOther}) {
+        QVERIFY2(TransactionTableModel::opReturnSummary(type, HexStr(message)).isEmpty(), std::to_string(type).c_str());
+    }
+    const CPubKey pubkey = test.coinbaseKey.GetPubKey();
+    CTxDestination taproot;
+    QVERIFY(ExtractDestination(CScript() << OP_1 << std::vector<unsigned char>(32, 0x6a), taproot));
+    for (const std::string& other : {std::string{}, std::string{"6"}, std::string{"6a0"}, std::string{"6A00"},
+             std::string{"6a0A"}, std::string{"6a0g"}, std::string{"6a00 "}, std::string{" 6a00"}, std::string{"6a00, 6a00"},
+             HexStr(GetScriptForMultisig(1, {pubkey})), HexStr(GetScriptForPegin(mw::Hash())),
+             EncodeDestination(PKHash(pubkey)), EncodeDestination(ScriptHash(message)),
+             EncodeDestination(WitnessV0KeyHash(pubkey)), EncodeDestination(taproot),
+             EncodeDestination(StealthAddress::Random())}) {
+        QVERIFY2(TransactionTableModel::opReturnSummary(sent, other).isEmpty(), other.c_str());
+    }
+
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    OptionsModel optionsModel;
+    ClientModel clientModel(node, &optionsModel);
+    AddWallet(wallet);
+    WalletModel walletModel(interfaces::MakeWallet(wallet), clientModel, platformStyle.get());
+    RemoveWallet(wallet, nullopt);
+    WalletView walletView(platformStyle.get(), nullptr);
+    walletView.setClientModel(&clientModel);
+    walletView.setWalletModel(&walletModel);
+    QStringList notifications;
+    QObject::connect(&walletView, &WalletView::incomingTransaction,
+        [&notifications](const QString&, int, const CAmount&, const QString& type, const QString& address, const QString& label, const QString&) {
+            notifications << type + ": " + address + (label.isEmpty() ? QString() : " [" + label + "]");
+        });
+    TransactionTableModel* model = walletModel.getTransactionTableModel();
+
+    // Every coinbase holds a witness commitment, an OP_RETURN output that is
+    // not the wallet's: the list has a row for the wallet's output only.
+    QVERIFY(std::all_of(test.m_coinbase_txns.begin(), test.m_coinbase_txns.end(), [](const CTransactionRef& coinbase) {
+        return std::any_of(coinbase->vout.begin(), coinbase->vout.end(), [](const CTxOut& out) {
+            return !out.scriptPubKey.empty() && out.scriptPubKey[0] == OP_RETURN;
+        });
+    }));
+    QCOMPARE(model->rowCount({}), int(test.m_coinbase_txns.size()) + extra_blocks);
+    for (int row = 0; row < model->rowCount({}); ++row) {
+        QCOMPARE(model->index(row, TransactionTableModel::Type).data().toString(), QString("Mined"));
+        QVERIFY(!model->index(row, TransactionTableModel::ToAddress).data().toString().contains("OP_RETURN"));
+    }
+
+    // A message of 44 bytes, its script of 46; a bare OP_RETURN; two OP_RETURN
+    // outputs in one transaction; a script near the size limit of a standard
+    // transaction. The change of each goes back to the wallet and is not listed.
+    struct Payment {
+        std::vector<CScript> scripts;
+        QStringList shown;
+    };
+    const std::vector<Payment> payments{
+        {{message}, {"OP_RETURN data (46 bytes)"}},
+        {{CScript() << OP_RETURN}, {"OP_RETURN data (1 byte)"}},
+        {{CScript() << OP_RETURN << std::vector<unsigned char>{1, 2, 3}, CScript() << OP_RETURN << std::vector<unsigned char>(80, 'n')},
+            {"OP_RETURN data (5 bytes)", "OP_RETURN data (83 bytes)"}},
+        {{CScript() << OP_RETURN << std::vector<unsigned char>(99000, 'l')}, {"OP_RETURN data (99006 bytes)"}},
+    };
+    std::vector<CTransactionRef> txs;
+    QStringList expected_notifications;
+    for (const Payment& payment : payments) {
+        CTransactionRef tx = PayToScripts(walletModel, payment.scripts);
+        QVERIFY(tx);
+        txs.push_back(tx);
+        std::vector<QModelIndex> rows = FindTxRows(*model, tx->GetHash());
+        QCOMPARE(int(rows.size()), payment.shown.size());
+        QStringList shown, addresses, expected_addresses;
+        for (const QModelIndex& row : rows) {
+            const QString text = model->index(row.row(), TransactionTableModel::ToAddress).data().toString();
+            shown << text;
+            // The list sorts by the text it shows.
+            QCOMPARE(model->index(row.row(), TransactionTableModel::ToAddress).data(Qt::EditRole).toString(), text);
+            QCOMPARE(row.data(Qt::ToolTipRole).toString().section('\n', 1), "Sent to " + text);
+            addresses << row.data(TransactionTableModel::AddressRole).toString();
+        }
+        for (const CScript& script : payment.scripts) expected_addresses << QString::fromStdString(HexStr(script));
+        shown.sort();
+        addresses.sort();
+        expected_addresses.sort();
+        QCOMPARE(shown, payment.shown);
+        QCOMPARE(addresses, expected_addresses);
+        // One notification for each new transaction, about its first row.
+        expected_notifications << "Sent to: " + model->index(rows[0].row(), TransactionTableModel::ToAddress).data().toString();
+    }
+    QCOMPARE(notifications, expected_notifications);
+
+    // An output the wallet cannot name, here one with an empty script, is
+    // listed with the transaction's "to" comment, which is shown as it is even
+    // when it looks like the hex of an OP_RETURN script.
+    const std::string comment{HexStr(message)};
+    CTransactionRef commented = PayToScripts(walletModel, {CScript()}, COIN, {{"to", comment}});
+    QVERIFY(commented);
+    std::vector<QModelIndex> commented_rows = FindTxRows(*model, commented->GetHash());
+    QCOMPARE(int(commented_rows.size()), 1);
+    const QModelIndex commented_row = commented_rows[0];
+    QCOMPARE(commented_row.data(TransactionTableModel::TypeRole).toInt(), int(WalletTxRecord::SendToOther));
+    QCOMPARE(model->index(commented_row.row(), TransactionTableModel::ToAddress).data().toString(), QString::fromStdString(comment));
+    QCOMPARE(commented_row.data(Qt::ToolTipRole).toString().section('\n', 1), "Sent to " + QString::fromStdString(comment));
+    QCOMPARE(notifications.size(), expected_notifications.size() + 1);
+    QCOMPARE(notifications.back(), "Sent to: " + QString::fromStdString(comment));
+
+    // "Copy address" and the search use the hex of the script.
+    TransactionView* transactionView = walletView.findChild<TransactionView*>();
+    QTableView* table = transactionView->findChild<QTableView*>("transactionView");
+    TransactionFilterProxy* proxy = qobject_cast<TransactionFilterProxy*>(table->model());
+    QVERIFY(proxy);
+    const QString hex = QString::fromStdString(HexStr(message));
+    const QModelIndex message_index = FindTx(*proxy, txs[0]->GetHash());
+    QVERIFY(message_index.isValid());
+    table->selectionModel()->select(message_index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    QVERIFY(QMetaObject::invokeMethod(transactionView, "copyAddress"));
+    QCOMPARE(QApplication::clipboard()->text(), hex);
+    proxy->setSearchString(hex.mid(4, 16));
+    QVERIFY(FindTx(*proxy, txs[0]->GetHash()).isValid());
+    proxy->setSearchString("OP_RETURN");
+    QVERIFY(!FindTx(*proxy, txs[0]->GetHash()).isValid());
+    proxy->setSearchString(QString());
+}
+
+//! On macOS with Qt's "minimal" platform the tests would crash inside Qt (QTBUG-49686), so they are skipped there, as
+//! walletTests is.
+bool SkipOnMacMinimal()
+{
+#ifdef Q_OS_MAC
+    if (QApplication::platformName() == "minimal") {
+        QWARN("Skipping WalletTests on mac build with 'minimal' platform set due to Qt bugs.");
+        return true;
+    }
+#endif
+    return false;
+}
+
+//! The widgets of the Overview page's second column, the watch-only one: the two column heads, the four amounts and
+//! the line above the total.
+const QStringList WATCH_ONLY_COLUMN{"labelSpendable", "labelWatchonly", "labelWatchAvailable", "labelWatchPending",
+                                    "labelWatchImmature", "labelWatchTotal", "lineWatchBalance"};
+
+//! The widgets of the Overview page's Immature row: its head, the first column's amount and the watch-only one.
+const QStringList IMMATURE_ROW{"labelImmatureText", "labelImmature", "labelWatchImmature"};
+//! The Immature row without its watch-only amount.
+const QStringList IMMATURE_ROW_ONE_COLUMN{"labelImmatureText", "labelImmature"};
+
+//! The GUI settings' key of the option "Show watch-only balances separately".
+const QString SHOW_WATCH_ONLY_KEY{"fShowWatchOnlyBalances"};
+
+//! Empties the GUI settings, as on a first start. The test program keeps them in a temporary directory of its own
+//! (test_main.cpp); this checks that first, so that a test never clears the user's settings.
+bool ClearSettings()
+{
+    QSettings settings;
+    if (!settings.fileName().startsWith(QDir::tempPath() + "/test_ferrite-qt-settings-")) return false;
+    settings.clear();
+    return true;
+}
+
+//! A chain for the tests of the watch-only column, and the scripts its wallets watch. The first COINBASE_MATURITY
+//! blocks pay the test's coinbase key, and are all mature; the next COINBASE_MATURITY + 1 pay watched_script, and only
+//! the first of those is mature. So a wallet with the coinbase key that watches watched_script has a spendable balance
+//! and no immature spendable amount, and a watch-only balance and an immature watch-only amount. Nothing pays
+//! unpaid_script.
+struct WatchOnlyChain {
+    TestChain100Setup test;
+    const CScript watched_script;
+    const CScript unpaid_script;
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+
+    explicit WatchOnlyChain(interfaces::Node& node)
+        : watched_script{GetScriptForDestination(PKHash(NewPubKey()))},
+          unpaid_script{GetScriptForDestination(PKHash(NewPubKey()))}
+    {
+        for (int i = 0; i <= COINBASE_MATURITY; ++i) {
+            test.CreateAndProcessBlock({}, watched_script);
+        }
+        node.setContext(&test.m_node);
+    }
+
+    static CPubKey NewPubKey()
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        return key.GetPubKey();
+    }
+
+    //! A legacy wallet scanned up to the tip that watches the given scripts, with the coinbase key if with_keys and
+    //! with private keys disabled otherwise.
+    std::shared_ptr<CWallet> MakeWallet(bool with_keys, const std::vector<CScript>& watched)
+    {
+        auto wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "", CreateMockWalletDatabase());
+        bool first_run;
+        wallet->LoadWallet(first_run);
+        if (!with_keys) wallet->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+        {
+            auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+            LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+            if (with_keys) {
+                wallet->SetAddressBook(GetDestinationForKey(test.coinbaseKey.GetPubKey(), wallet->m_default_address_type, spk_man->GetScanSecret()), "", "receive");
+                spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+            }
+            for (const CScript& script : watched) {
+                const bool added{spk_man->AddWatchOnly(script, 1 /* creation time: unknown */)};
+                assert(added);
+            }
+            wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        const CWallet::ScanResult result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        assert(result.status == CWallet::ScanResult::SUCCESS);
+        return wallet;
+    }
+};
+
+//! The models the GUI makes for a loaded wallet, and its Overview page.
+struct OverviewOfWallet {
+    std::shared_ptr<CWallet> wallet;
+    std::unique_ptr<WalletModel> model;
+    OverviewPage page;
+
+    OverviewOfWallet(std::shared_ptr<CWallet> wallet_in, ClientModel& client_model, const PlatformStyle* platform_style)
+        : wallet{std::move(wallet_in)}, page{platform_style}
+    {
+        AddWallet(wallet);
+        model = std::make_unique<WalletModel>(interfaces::MakeWallet(wallet), client_model, platform_style);
+        RemoveWallet(wallet, nullopt);
+        page.setWalletModel(model.get());
+    }
+
+    //! Whether the widget of that name would be seen when the page is.
+    bool shown(const QString& name) const { return page.findChild<QWidget*>(name)->isVisibleTo(&page); }
+    //! The text of the label of that name.
+    QString text(const QString& name) const { return page.findChild<QLabel*>(name)->text(); }
+    //! Those of the named widgets that would be seen when the page is.
+    QStringList shownOf(const QStringList& names) const
+    {
+        QStringList shown_widgets;
+        for (const QString& name : names) {
+            if (shown(name)) shown_widgets << name;
+        }
+        return shown_widgets;
+    }
+    QStringList shownWatchOnlyColumn() const { return shownOf(WATCH_ONLY_COLUMN); }
+    QStringList shownImmatureRow() const { return shownOf(IMMATURE_ROW); }
+    //! An amount as the page shows it.
+    QString amount(CAmount value) const
+    {
+        return BitcoinUnits::formatWithPrivacy(model->getOptionsModel()->getDisplayUnit(), value, BitcoinUnits::SeparatorStyle::ALWAYS, false);
+    }
+};
+
+//! Sets the option "Show watch-only balances separately" as the Options dialog does.
+void SetShowWatchOnly(OptionsModel& options_model, bool show)
+{
+    QVERIFY(options_model.setData(options_model.index(OptionsModel::ShowWatchOnlyBalances), show));
+}
+
+//! A wallet's balances as WalletModel::balanceChanged gives them: a spendable balance, the given immature and
+//! watch-only amounts, and nothing pending.
+interfaces::WalletBalances Balances(CAmount immature, CAmount watch_only, CAmount pending_watch_only, CAmount immature_watch_only)
+{
+    interfaces::WalletBalances balances;
+    balances.balance = 3 * COIN;
+    balances.immature_balance = immature;
+    balances.have_watch_only = true;
+    balances.watch_only_balance = watch_only;
+    balances.unconfirmed_watch_only_balance = pending_watch_only;
+    balances.immature_watch_only_balance = immature_watch_only;
+    return balances;
+}
+
+
 //! A wallet without private keys makes a PSBT of the transaction that the send dialog prepares ("Create Unsigned"),
 //! and a PSBT holds only the transparent part of a transaction. So the dialog must refuse to prepare a payment to an
 //! MWEB address, with a message that says why, also with a custom transparent change address (without one, such a
@@ -336,7 +708,6 @@ void TestUnsignedPaymentToMWEB(interfaces::Node& node)
     QVERIFY(transparent_payment.getWtx());
     QVERIFY(!transparent_payment.getWtx()->HasMWEBTx());
 }
-
 } // namespace
 
 void WalletTests::walletTests()
@@ -353,6 +724,362 @@ void WalletTests::walletTests()
     }
 #endif
     TestGUI(m_node);
+}
+
+void WalletTests::opReturnOutputs()
+{
+#ifdef Q_OS_MAC
+    if (QApplication::platformName() == "minimal") {
+        // As in walletTests above.
+        QWARN("Skipping WalletTests on mac build with 'minimal' platform set due to Qt bugs.");
+        return;
+    }
+#endif
+    TestOpReturnOutputs(m_node);
+}
+
+//! With a fresh settings store the option is off and is stored as off, and the Overview page of a wallet with private
+//! keys and watch-only funds shows one column: the spendable amounts, and none of the watch-only column.
+void WalletTests::watchOnlyHiddenByDefault()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    QVERIFY(!options_model.getShowWatchOnlyBalances());
+    QVERIFY(QSettings{}.contains(SHOW_WATCH_ONLY_KEY));
+    QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), false);
+    ClientModel client_model{m_node, &options_model};
+
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
+    QVERIFY(balances.watch_only_balance > 0 && balances.immature_watch_only_balance > 0);
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    QCOMPARE(overview.text("labelBalance"), overview.amount(balances.balance));
+    QCOMPARE(overview.text("labelTotal"), overview.amount(balances.balance + balances.unconfirmed_balance + balances.immature_balance));
+}
+
+//! Settings stored by a version without the option, here with coin control on: the option is off and is now stored
+//! as off, and the other settings stay as they were; the Overview page shows one column.
+void WalletTests::watchOnlyHiddenAfterUpgrade()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    {
+        QSettings settings;
+        settings.setValue("nSettingsVersion", 3030000); // Ferrite Core 3.3.0
+        settings.setValue("fCoinControlFeatures", true);
+    }
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    QVERIFY(!options_model.getShowWatchOnlyBalances());
+    QVERIFY(QSettings{}.contains(SHOW_WATCH_ONLY_KEY));
+    QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), false);
+    QVERIFY(options_model.getCoinControlFeatures());
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+}
+
+//! Turning the option on shows the whole watch-only column at once, with the wallet's amounts, and stores the choice,
+//! which the next start reads; turning it off hides the column again and stores that.
+void WalletTests::watchOnlyShownWhenEnabled()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script})};
+    {
+        OptionsModel options_model;
+        ClientModel client_model{m_node, &options_model};
+        OverviewOfWallet overview{wallet, client_model, chain.platform_style.get()};
+        QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+
+        SetShowWatchOnly(options_model, true);
+        QCOMPARE(overview.shownWatchOnlyColumn(), WATCH_ONLY_COLUMN);
+        const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
+        QCOMPARE(overview.text("labelBalance"), overview.amount(balances.balance));
+        QCOMPARE(overview.text("labelWatchAvailable"), overview.amount(balances.watch_only_balance));
+        QCOMPARE(overview.text("labelWatchPending"), overview.amount(balances.unconfirmed_watch_only_balance));
+        QCOMPARE(overview.text("labelWatchImmature"), overview.amount(balances.immature_watch_only_balance));
+        QCOMPARE(overview.text("labelWatchTotal"), overview.amount(balances.watch_only_balance + balances.unconfirmed_watch_only_balance + balances.immature_watch_only_balance));
+        QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), true);
+    }
+    // The next start.
+    OptionsModel options_model;
+    QVERIFY(options_model.getShowWatchOnlyBalances());
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{wallet, client_model, chain.platform_style.get()};
+    QCOMPARE(overview.shownWatchOnlyColumn(), WATCH_ONLY_COLUMN);
+
+    SetShowWatchOnly(options_model, false);
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), false);
+}
+
+//! While the watch-only column is hidden, an immature watch-only amount does not show, and does not make the Immature
+//! row appear, also when the balances come again; an immature spendable amount still does. While the column is shown,
+//! either amount shows the row.
+void WalletTests::immatureRowFollows()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
+    QCOMPARE(balances.immature_balance, CAmount{0});
+    QVERIFY(balances.immature_watch_only_balance > 0);
+
+    QCOMPARE(overview.shownImmatureRow(), QStringList{});
+    Q_EMIT overview.model->balanceChanged(balances);
+    QCOMPARE(overview.shownImmatureRow(), QStringList{});
+    Q_EMIT overview.model->balanceChanged(Balances(/*immature=*/COIN, 0, 0, /*immature_watch_only=*/COIN));
+    QCOMPARE(overview.shownImmatureRow(), IMMATURE_ROW_ONE_COLUMN);
+
+    SetShowWatchOnly(options_model, true);
+    QCOMPARE(overview.shownImmatureRow(), IMMATURE_ROW);
+    Q_EMIT overview.model->balanceChanged(balances);
+    QCOMPARE(overview.shownImmatureRow(), IMMATURE_ROW);
+    Q_EMIT overview.model->balanceChanged(Balances(0, COIN, 0, 0));
+    QCOMPARE(overview.shownImmatureRow(), QStringList{});
+
+    SetShowWatchOnly(options_model, false);
+    Q_EMIT overview.model->balanceChanged(balances);
+    QCOMPARE(overview.shownImmatureRow(), QStringList{});
+}
+
+//! The line under Total that says the watch-only balances are hidden: shown while the option hides the column of a
+//! wallet with private keys and any watch-only amount is not zero, and never with an amount in it; not shown when the
+//! option is on, when the watch-only amounts are zero, in privacy mode, or for a wallet without private keys or
+//! without watch-only addresses.
+void WalletTests::hintWhenHidden()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
+    QVERIFY(overview.shown("labelWatchHidden"));
+    // The hint shows no amount: it holds no digit. (No QRegularExpression: the Qt of release builds has none.)
+    const QString hint{overview.text("labelWatchHidden")};
+    QVERIFY(std::none_of(hint.begin(), hint.end(), [](QChar c) { return c.isDigit(); }));
+
+    // Each watch-only amount alone shows it; none does not.
+    for (const interfaces::WalletBalances& one : {Balances(0, COIN, 0, 0), Balances(0, 0, COIN, 0), Balances(0, 0, 0, COIN)}) {
+        Q_EMIT overview.model->balanceChanged(one);
+        QVERIFY(overview.shown("labelWatchHidden"));
+    }
+    Q_EMIT overview.model->balanceChanged(Balances(COIN, 0, 0, 0));
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    Q_EMIT overview.model->balanceChanged(balances);
+    QVERIFY(overview.shown("labelWatchHidden"));
+
+    overview.page.setPrivacy(true);
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    overview.page.setPrivacy(false);
+    QVERIFY(overview.shown("labelWatchHidden"));
+
+    SetShowWatchOnly(options_model, true);
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    SetShowWatchOnly(options_model, false);
+    QVERIFY(overview.shown("labelWatchHidden"));
+
+    // Wallets whose watch-only amounts are zero, that have no private keys, or that have no watch-only address.
+    for (const auto& wallet : {chain.MakeWallet(/*with_keys=*/true, {chain.unpaid_script}),
+             chain.MakeWallet(/*with_keys=*/false, {chain.watched_script}), chain.MakeWallet(/*with_keys=*/true, {})}) {
+        OverviewOfWallet other{wallet, client_model, chain.platform_style.get()};
+        QVERIFY(!other.shown("labelWatchHidden"));
+    }
+}
+
+//! A wallet without private keys shows its watch-only balances in its one column, Immature row included, whether the
+//! option is on or off, and the Send page calls its balance "Watch-only balance:".
+void WalletTests::watchOnlyWalletUnchanged()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/false, {chain.watched_script}), client_model, chain.platform_style.get()};
+    const interfaces::WalletBalances balances{overview.model->wallet().getBalances()};
+    QVERIFY(balances.watch_only_balance > 0 && balances.immature_watch_only_balance > 0);
+    for (const bool show : {false, true}) {
+        SetShowWatchOnly(options_model, show);
+        QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+        QCOMPARE(overview.text("labelBalance"), overview.amount(balances.watch_only_balance));
+        QCOMPARE(overview.text("labelImmature"), overview.amount(balances.immature_watch_only_balance));
+        QCOMPARE(overview.text("labelTotal"), overview.amount(balances.watch_only_balance + balances.unconfirmed_watch_only_balance + balances.immature_watch_only_balance));
+        QCOMPARE(overview.shownImmatureRow(), IMMATURE_ROW_ONE_COLUMN);
+        QVERIFY(!overview.shown("labelWatchHidden"));
+
+        SendCoinsDialog send_page(chain.platform_style.get());
+        send_page.setModel(overview.model.get());
+        QCOMPARE(send_page.findChild<QLabel*>("labelBalanceName")->text(), QString("Watch-only balance:"));
+        QCOMPARE(send_page.findChild<QLabel*>("labelBalance")->text(), BitcoinUnits::formatWithUnit(options_model.getDisplayUnit(), balances.watch_only_balance));
+    }
+}
+
+//! A wallet without watch-only addresses shows one column also with the option on.
+void WalletTests::noWatchOnlyNoColumn()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    SetShowWatchOnly(options_model, true);
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {}), client_model, chain.platform_style.get()};
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    QCOMPARE(overview.text("labelBalance"), overview.amount(overview.model->wallet().getBalance()));
+}
+
+//! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;
+//! ticking it changes nothing until OK, Cancel keeps the option and the settings as they were, and OK stores the box's
+//! value and the Overview page follows at once. A dialog without the Wallet tab (-disablewallet) leaves the option as
+//! it is. Options > Reset, which takes effect at the next start, and -resetguisettings turn the option off again.
+void WalletTests::optionsDialogMaps()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    // The dialog asks the node for its proxies, and OK passes the UPnP choice to the node.
+    options_model.setNode(m_node);
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    for (const bool show : {false, true}) {
+        SetShowWatchOnly(options_model, show);
+        OptionsDialog dialog{nullptr, /*enableWallet=*/true};
+        dialog.setModel(&options_model);
+        QCheckBox* box{dialog.findChild<QCheckBox*>("showWatchOnlyBalances")};
+        QVERIFY(box->isVisibleTo(dialog.findChild<QWidget*>("tabWallet")));
+        QCOMPARE(box->isChecked(), show);
+        QCOMPARE(dialog.findChild<QDataWidgetMapper*>()->mappedSection(box), int{OptionsModel::ShowWatchOnlyBalances});
+    }
+    SetShowWatchOnly(options_model, false);
+
+    {
+        OptionsDialog dialog{nullptr, /*enableWallet=*/true};
+        dialog.setModel(&options_model);
+        dialog.findChild<QCheckBox*>("showWatchOnlyBalances")->setChecked(true);
+        QVERIFY(!options_model.getShowWatchOnlyBalances());
+        dialog.findChild<QPushButton*>("cancelButton")->click();
+        QVERIFY(!options_model.getShowWatchOnlyBalances());
+        QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), false);
+        QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    }
+    for (const bool show : {true, false}) {
+        OptionsDialog dialog{nullptr, /*enableWallet=*/true};
+        dialog.setModel(&options_model);
+        QCheckBox* box{dialog.findChild<QCheckBox*>("showWatchOnlyBalances")};
+        QCOMPARE(box->isChecked(), !show);
+        box->setChecked(show);
+        dialog.findChild<QPushButton*>("okButton")->click();
+        QCOMPARE(options_model.getShowWatchOnlyBalances(), show);
+        QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), show);
+        QCOMPARE(overview.shownWatchOnlyColumn(), show ? WATCH_ONLY_COLUMN : QStringList{});
+        QCOMPARE(overview.shown("labelWatchHidden"), !show);
+    }
+    {
+        SetShowWatchOnly(options_model, true);
+        OptionsDialog dialog{nullptr, /*enableWallet=*/false};
+        dialog.setModel(&options_model);
+        dialog.findChild<QPushButton*>("okButton")->click();
+        QVERIFY(options_model.getShowWatchOnlyBalances());
+    }
+
+    // After Options > Reset, or with -resetguisettings, the next start makes its options model with resetSettings.
+    OptionsModel reset_model{nullptr, /*resetSettings=*/true};
+    QVERIFY(!reset_model.getShowWatchOnlyBalances());
+    QVERIFY(QSettings{}.contains(SHOW_WATCH_ONLY_KEY));
+    QCOMPARE(QSettings{}.value(SHOW_WATCH_ONLY_KEY).toBool(), false);
+}
+
+//! The page follows the wallet's watch-only addresses while it is open, through the wallet's own notification
+//! (WalletModel::notifyWatchonlyChanged): with the option on, the column appears at once when the wallet gets a
+//! watch-only address and goes when it loses it; with the option off, an added address whose funds are found brings
+//! the line under Total with the next balances, and removing the last address takes the line away at once.
+void WalletTests::columnFollowsWatchOnlyAddresses()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {})};
+    OverviewOfWallet overview{wallet, client_model, chain.platform_style.get()};
+    LegacyScriptPubKeyMan* spk_man{wallet->GetLegacyScriptPubKeyMan()};
+    // An address without funds shows the column without its Immature amount, which shows only when it is not zero.
+    QStringList column_without_immature{WATCH_ONLY_COLUMN};
+    column_without_immature.removeAll("labelWatchImmature");
+
+    SetShowWatchOnly(options_model, true);
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    {
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        QVERIFY(spk_man->AddWatchOnly(chain.unpaid_script, 1 /* creation time: unknown */));
+    }
+    // The wallet's notification reaches the page through a queued call.
+    QCoreApplication::processEvents();
+    QCOMPARE(overview.shownWatchOnlyColumn(), column_without_immature);
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    QVERIFY(spk_man->RemoveWatchOnly(chain.unpaid_script));
+    QCoreApplication::processEvents();
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+
+    SetShowWatchOnly(options_model, false);
+    {
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        QVERIFY(spk_man->AddWatchOnly(chain.watched_script, 1 /* creation time: unknown */));
+    }
+    QCoreApplication::processEvents();
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    {
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        const CWallet::ScanResult result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        QCOMPARE(result.status, CWallet::ScanResult::SUCCESS);
+    }
+    // The rescan's transactions reach the model through queued calls; then the model's poll emits the balances.
+    QCoreApplication::processEvents();
+    overview.model->pollBalanceChanged();
+    QVERIFY(overview.model->wallet().getBalances().watch_only_balance > 0);
+    QVERIFY(overview.shown("labelWatchHidden"));
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+    QVERIFY(spk_man->RemoveWatchOnly(chain.watched_script));
+    QCoreApplication::processEvents();
+    QVERIFY(!overview.shown("labelWatchHidden"));
+    QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
+}
+
+//! The Transactions tab keeps its watch-only column and filter whatever the option says.
+void WalletTests::transactionsTabUnchanged()
+{
+    if (SkipOnMacMinimal()) return;
+    QVERIFY(ClearSettings());
+    WatchOnlyChain chain{m_node};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{chain.MakeWallet(/*with_keys=*/true, {chain.watched_script}), client_model, chain.platform_style.get()};
+    TransactionView view{chain.platform_style.get()};
+    view.setModel(overview.model.get());
+    const QTableView* table{view.findChild<QTableView*>("transactionView")};
+    const QComboBox* filter{nullptr};
+    for (const QComboBox* box : view.findChildren<QComboBox*>()) {
+        if (box->findData(TransactionFilterProxy::WatchOnlyFilter_Yes) != -1) filter = box;
+    }
+    QVERIFY(filter);
+    for (const bool show : {false, true, false}) {
+        SetShowWatchOnly(options_model, show);
+        QVERIFY(!table->isColumnHidden(TransactionTableModel::Watchonly));
+        QVERIFY(filter->isVisibleTo(&view));
+    }
 }
 
 void WalletTests::unsignedPaymentToMWEB()

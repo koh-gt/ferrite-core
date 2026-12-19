@@ -1,0 +1,3 @@
+// Known-bad sample of check 11's calls (the part that reads the files of qt/libfext_qt.a too).
+wallet->createTransaction(recipients, coin_control, true, change, fee, error);
+BroadcastTransaction(node, tx, error, max_fee, true, false);
