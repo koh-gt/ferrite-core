@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>FextSettingsDialog</class>
+ <widget class="QDialog" name="FextSettingsDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>520</width>
+    <height>300</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>FEXT settings</string>
+  </property>
+  <property name="accessibleName">
+   <string>FEXT settings</string>
+  </property>
+  <layout class="QVBoxLayout" name="dialogLayout">
+   <item>
+    <layout class="QHBoxLayout" name="viewLayout">
+     <item>
+      <widget class="QLabel" name="viewTitle">
+       <property name="textInteractionFlags">
+        <set>Qt::NoTextInteraction</set>
+       </property>
+       <property name="textFormat">
+        <enum>Qt::PlainText</enum>
+       </property>
+       <property name="text">
+        <string>View:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QRadioButton" name="viewTable">
+       <property name="accessibleName">
+        <string>View the messages as a table</string>
+       </property>
+       <property name="text">
+        <string>Table</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QRadioButton" name="viewCards">
+       <property name="accessibleName">
+        <string>View the messages as chat cards</string>
+       </property>
+       <property name="text">
+        <string>Chat</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="viewSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="showUnread">
+     <property name="accessibleName">
+      <string>Show the number of new messages on the FEXT button</string>
+     </property>
+     <property name="text">
+      <string>Show the number of new messages on the FEXT button</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="mempoolSwitch">
+     <property name="accessibleName">
+      <string>Show unconfirmed messages</string>
+     </property>
+     <property name="text">
+      <string>Show unconfirmed messages</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QLabel" name="mempoolNote">
+     <property name="textInteractionFlags">
+      <set>Qt::NoTextInteraction</set>
+     </property>
+     <property name="textFormat">
+      <enum>Qt::PlainText</enum>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="followNewest">
+     <property name="accessibleName">
+      <string>Scroll to new messages when at the bottom</string>
+     </property>
+     <property name="text">
+      <string>Scroll to new messages when at the bottom</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="searchWhole">
+     <property name="accessibleName">
+      <string>Search whole messages</string>
+     </property>
+     <property name="toolTip">
+      <string>Without it, a text search looks at the first 64 KiB of a long message</string>
+     </property>
+     <property name="text">
+      <string>Search whole messages (slower for very long messages)</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="hideRepeated">
+     <property name="accessibleName">
+      <string>Hide repeated texts</string>
+     </property>
+     <property name="toolTip">
+      <string>Of messages with the same text only one is shown: the first the list reads, usually the newest</string>
+     </property>
+     <property name="text">
+      <string>Hide repeated texts</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="asciiOnly">
+     <property name="accessibleName">
+      <string>Show only messages of plain ASCII text</string>
+     </property>
+     <property name="toolTip">
+      <string>Hides every message with a character other than the printable ASCII ones, the tab and the line ends</string>
+     </property>
+     <property name="text">
+      <string>Show only messages of plain ASCII text</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="minFeeRateLayout">
+     <item>
+      <widget class="QLabel" name="minFeeRateTitle">
+       <property name="textInteractionFlags">
+        <set>Qt::NoTextInteraction</set>
+       </property>
+       <property name="textFormat">
+        <enum>Qt::PlainText</enum>
+       </property>
+       <property name="text">
+        <string>Hide messages that paid a fee rate below:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QDoubleSpinBox" name="minFeeRate">
+       <property name="accessibleName">
+        <string>Minimum fee rate, in atoms per virtual byte</string>
+       </property>
+       <property name="specialValueText">
+        <string>none</string>
+       </property>
+       <property name="suffix">
+        <string> atom/vB</string>
+       </property>
+       <property name="keyboardTracking">
+        <bool>false</bool>
+       </property>
+       <property name="decimals">
+        <number>3</number>
+       </property>
+       <property name="maximum">
+        <double>100000.000000000000000</double>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="minFeeRateSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <spacer name="dialogSpacer">
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+    </spacer>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="buttonsLayout">
+     <item>
+      <spacer name="buttonsSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QPushButton" name="closeButton">
+       <property name="accessibleName">
+        <string>Close</string>
+       </property>
+       <property name="text">
+        <string>Close</string>
+       </property>
+       <property name="autoDefault">
+        <bool>false</bool>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+  </layout>
+ </widget>
+ <tabstops>
+  <tabstop>viewTable</tabstop>
+  <tabstop>viewCards</tabstop>
+  <tabstop>showUnread</tabstop>
+  <tabstop>mempoolSwitch</tabstop>
+  <tabstop>followNewest</tabstop>
+  <tabstop>searchWhole</tabstop>
+  <tabstop>hideRepeated</tabstop>
+  <tabstop>asciiOnly</tabstop>
+  <tabstop>minFeeRate</tabstop>
+  <tabstop>closeButton</tabstop>
+ </tabstops>
+ <resources/>
+ <connections/>
+</ui>

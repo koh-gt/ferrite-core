@@ -27,6 +27,14 @@ BITCOIN_TX_BIN=$(top_builddir)/src/$(BITCOIN_TX_NAME)$(EXEEXT)
 BITCOIN_WALLET_BIN=$(top_builddir)/src/$(BITCOIN_WALLET_TOOL_NAME)$(EXEEXT)
 BITCOIN_WIN_INSTALLER=$(PACKAGE)-$(PACKAGE_VERSION)-win64-setup$(EXEEXT)
 
+if BUILD_FEXT_GUI
+# The installer's command that copies ferrite-qt-fext. Without the program it is empty, and make skips a line of a
+# recipe that is empty, so that the installer's recipe is then exactly the plain programs' one (automake allows no
+# condition inside a recipe).
+BITCOIN_QT_FEXT_BIN=$(top_builddir)/src/qt/$(BITCOIN_FEXT_GUI_NAME)$(EXEEXT)
+FEXT_INSTALLER_COPY=STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIN_QT_FEXT_BIN) $(top_builddir)/release
+endif
+
 empty :=
 space := $(empty) $(empty)
 
@@ -78,6 +86,7 @@ $(BITCOIN_WIN_INSTALLER): all-recursive
 	$(MKDIR_P) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIND_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIN_QT_BIN) $(top_builddir)/release
+	$(FEXT_INSTALLER_COPY)
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIN_CLI_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIN_TX_BIN) $(top_builddir)/release
 	STRIPPROG="$(STRIP)" $(INSTALL_STRIP_PROGRAM) $(BITCOIN_WALLET_BIN) $(top_builddir)/release
@@ -273,6 +282,9 @@ EXTRA_DIST = $(DIST_SHARE) $(DIST_CONTRIB) $(WINDOWS_PACKAGING) $(OSX_PACKAGING)
 EXTRA_DIST += \
     test/functional \
     test/fuzz
+
+# test/functional/feature_p2mr_guide.py follows this guide.
+EXTRA_DIST += doc/p2mr.md
 
 EXTRA_DIST += \
     test/util/bitcoin-util-test.py \

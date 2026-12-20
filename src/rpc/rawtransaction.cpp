@@ -395,7 +395,7 @@ static RPCHelpMan createrawtransaction()
                         {
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
                                 {
-                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, the value (float or string) is the amount in " + CURRENCY_UNIT},
+                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, not an MWEB address; the value (float or string) is the amount in " + CURRENCY_UNIT},
                                 },
                                 },
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
@@ -706,6 +706,18 @@ static RPCHelpMan combinerawtransaction()
             }
         }
         ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(&mergedTx, i, coin.out.nValue, 1), coin.out.scriptPubKey, sigdata);
+
+        // Native Taproot and P2MR witnesses are not merged: keep the first one given for the input.
+        std::vector<std::vector<unsigned char>> solutions;
+        const TxoutType type = Solver(coin.out.scriptPubKey, solutions);
+        if (type == TxoutType::WITNESS_V1_TAPROOT || type == TxoutType::WITNESS_V2_P2MR) {
+            for (const CMutableTransaction& txv : txVariants) {
+                if (txv.vin.size() > i && !txv.vin[i].scriptWitness.IsNull()) {
+                    sigdata.scriptWitness = txv.vin[i].scriptWitness;
+                    break;
+                }
+            }
+        }
 
         UpdateInput(txin, sigdata);
     }
@@ -1436,7 +1448,7 @@ static RPCHelpMan createpsbt()
                         {
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
                                 {
-                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, the value (float or string) is the amount in " + CURRENCY_UNIT},
+                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, not an MWEB address; the value (float or string) is the amount in " + CURRENCY_UNIT},
                                 },
                                 },
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",

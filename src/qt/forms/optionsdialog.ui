@@ -224,6 +224,16 @@
            </widget>
           </item>
           <item>
+           <widget class="QCheckBox" name="showWatchOnlyBalances">
+            <property name="toolTip">
+             <string>Show the balances of watch-only addresses in a second column on the Overview tab, beside the balances this wallet can spend. A wallet without private keys shows its watch-only balances either way.</string>
+            </property>
+            <property name="text">
+             <string>Show watch-onl&amp;y balances separately</string>
+            </property>
+           </widget>
+          </item>
+          <item>
            <widget class="QCheckBox" name="spendZeroConfChange">
             <property name="toolTip">
              <string>If you disable the spending of unconfirmed change, the change from a transaction cannot be used until that transaction has at least one confirmation. This also affects how your balance is computed.</string>

@@ -26,7 +26,7 @@ These are the dependencies currently used by Ferrite Core. You can find instruct
 | XCB | [1.10](https://xcb.freedesktop.org/dist/) |  |  | Yes | [Yes](https://github.com/bitcoin/bitcoin/blob/master/depends/packages/qt.mk) (Linux only) |
 | xkbcommon |  |  |  |  | [Yes](https://github.com/bitcoin/bitcoin/blob/master/depends/packages/qt.mk) (Linux only) |
 | ZeroMQ | [4.3.1](https://github.com/zeromq/libzmq/releases) | 4.0.0 | No |  |  |
-| zlib | [1.3.1](https://zlib.net/fossils/) |  |  |  | No |
+| zlib | [1.3.1](https://github.com/madler/zlib/releases) |  |  |  | No |
 
 Shared: in the Linux build with depends, `ferrite-qt` loads these from the system at run time
 (`libfontconfig.so.1`, `libfreetype.so.6` and `libxcb.so.1`; Expat through fontconfig). Every

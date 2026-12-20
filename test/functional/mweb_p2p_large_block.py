@@ -115,7 +115,7 @@ class MWEBP2PLargeBlockTest(BitcoinTestFramework):
         before = self.bytes_from_node0(node1)
 
         self.log.info("Mine the large block")
-        with node1.assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR']):
+        with node1.assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR', 'LARGE MESSAGES TOTAL']):
             block_hash = node0.generate(1)[0]
             self.sync_blocks([node0, node1])
         block = node0.getblock(block_hash, 2)
@@ -140,7 +140,7 @@ class MWEBP2PLargeBlockTest(BitcoinTestFramework):
         self.log.info("Mine one more block and connect node2, which downloads all three in full")
         node0.generate(1)
         self.sync_blocks([node0, node1])
-        with node2.assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR']):
+        with node2.assert_debug_log(expected_msgs=[], unexpected_msgs=['HEADER ERROR', 'LARGE MESSAGES TOTAL']):
             self.connect_nodes(0, 2)
             self.sync_blocks()
         received = self.bytes_from_node0(node2)

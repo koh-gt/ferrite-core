@@ -59,8 +59,14 @@ static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 4 * 1000 * 1000;
 /** Maximum length of an incoming block or compact block message after the version handshake. These messages
  *  carry a whole MWEB block, which can take them over MAX_PROTOCOL_MESSAGE_LENGTH. */
 static const unsigned int MAX_BLOCK_MESSAGE_LENGTH = 32 * 1000 * 1000;
-/** Maximum total length of the messages over MAX_PROTOCOL_MESSAGE_LENGTH that inbound peers are still sending. */
+/** Maximum total of the bytes received so far of the messages over MAX_PROTOCOL_MESSAGE_LENGTH that inbound peers
+ *  without the noban permission are still sending (see LargeMessageBudget): room for four block messages of
+ *  MAX_BLOCK_MESSAGE_LENGTH at once. */
 static const uint64_t MAX_INBOUND_LARGE_MESSAGES_TOTAL = 128 * 1000 * 1000;
+/** How long a message counted in the large message budget may stay unfinished before its peer is disconnected (see
+ *  LargeMessageBudget). It has the length of the ping timeout, which no peer can meet in the middle of a message, but
+ *  it runs from the message's first counted bytes, not from the node's ping. */
+static constexpr std::chrono::seconds LARGE_MESSAGE_TIMEOUT{TIMEOUT_INTERVAL};
 /** Maximum length of the user agent string in `version` message */
 static const unsigned int MAX_SUBVERSION_LENGTH = 256;
 /** Maximum number of automatic outgoing nodes over which we'll relay everything (blocks, tx, addrs, etc) */
@@ -188,16 +194,72 @@ enum class ConnectionType {
     ADDR_FETCH,
 };
 
-/** The total length of the messages over MAX_PROTOCOL_MESSAGE_LENGTH that peers are still sending, kept within a limit. */
+/**
+ * The bytes that peers have sent so far of their unfinished large messages, kept within a limit.
+ *
+ * Why: once the version handshake is complete, a block or compact block message may be up to
+ * MAX_BLOCK_MESSAGE_LENGTH, far more than the MAX_PROTOCOL_MESSAGE_LENGTH of any other message, because a block with
+ * MWEB data can be that large. The node keeps a message's payload in memory until the message is complete, so
+ * without a shared limit every inbound peer could make it hold that much at the same time. CConnman gives one budget
+ * to the inbound peers without the noban permission. Outbound peers, which the node chooses itself, and noban peers,
+ * which the operator trusts, have none: the budget never refuses them, and each of them can hold one message of up to
+ * MAX_BLOCK_MESSAGE_LENGTH outside it. noban is among the default permissions of -whitelist and -whitebind, so every
+ * entry without a permission list grants it, and every peer that connects through a whitelisted address (such as a
+ * local proxy's) gets it.
+ *
+ * What counts is what has arrived, never what a header announces: a peer holds nothing for announcing a large message,
+ * and a peer that sends its message slowly holds only the bytes it has sent so far. So peers that are slow, or that
+ * stop in the middle of a message, cannot keep the budget from the others without sending that much data, and a
+ * peer on a slow link costs the others no more than what it has delivered.
+ *
+ * How V1TransportDeserializer uses it: for a message over MAX_PROTOCOL_MESSAGE_LENGTH, it calls Reserve() with the
+ * length of each chunk of payload before storing the chunk, and Release()s everything the message holds when the
+ * message is complete, when the deserializer refuses its input, or when the deserializer is destroyed with its CNode,
+ * after the peer has disconnected. A chunk that does not fit is refused and its peer disconnected, as for any refused
+ * input (it is not banned or discouraged, and may reconnect); the other peers keep what they hold. Smaller messages are
+ * never counted.
+ *
+ * Why that peer is disconnected and not made to wait for room: a waiting peer keeps what it holds, and if every
+ * peer that holds a share waits, none of them can finish its message and release it. Why not the peer that has
+ * held its share longest or sends slowest instead: that is the honest peer on a slow link. The budget is first
+ * come, first served by bytes, with no share per peer or per network group.
+ *
+ * Invariant: GetTotal() is the sum, over the deserializers that use this budget and are receiving a message over
+ * MAX_PROTOCOL_MESSAGE_LENGTH, of the payload bytes received of that message, and it never exceeds the limit.
+ *
+ * Memory: the deserializer sizes a message's buffer at most 256 KiB beyond the bytes received, as for any message, and
+ * the buffer's allocation grows geometrically, so a counted message holds less than twice the sum of its count and
+ * 256 KiB, and all counted messages together less than twice the sum of the limit and 256 KiB for each peer that is
+ * sending one.
+ *
+ * Not covered: a message leaves the budget when it is complete and then waits in its peer's queue until the message
+ * handler processes it. The receive-flood limit bounds it there instead: the node stops reading from a peer whose
+ * queue exceeds -maxreceivebuffer, so a peer's queue holds at most that plus one message of up to
+ * MAX_BLOCK_MESSAGE_LENGTH and the smaller messages of the same read. Counting queued messages as well would refuse honest peers that serve blocks while the
+ * handler is busy, as it is during initial block download. The handler processes queued messages in turn; a peer
+ * that does not read the node's replies holds up its own queue only until the send-buffer timeout (TIMEOUT_INTERVAL)
+ * disconnects it or, if it keeps reading slowly, until the receive timeout does, since the node stops reading from it.
+ *
+ * Time limit: CConnman::InactivityCheck disconnects a peer whose counted message has been unfinished for longer than
+ * LARGE_MESSAGE_TIMEOUT, whatever its protocol version, so a peer keeps a share of the total only by delivering it
+ * again within each LARGE_MESSAGE_TIMEOUT. The limit has the length of the ping timeout, which already ends such a
+ * message for a peer that answers pings (it cannot answer in the middle of a message). It runs from the message's
+ * first counted bytes, though, and the ping timeout from the node's ping, which the node sends up to PING_INTERVAL
+ * later: for a peer that answers pings the limit can end a message up to PING_INTERVAL sooner than the ping timeout
+ * would. It also covers a peer too old for pings that ask for a reply, which the ping timeout never ends.
+ *
+ * Thread safety: every member may be called from any thread; m_mutex is only held inside them.
+ */
 class LargeMessageBudget
 {
 public:
     explicit LargeMessageBudget(uint64_t limit) : m_limit(limit) {}
 
-    /** Add a message's length to the total, unless that would take the total over the limit. Returns whether it was added. */
+    /** Add a number of bytes to the total, unless that would take the total over the limit. Returns whether it was added. */
     bool Reserve(uint64_t length);
-    /** Subtract a length that Reserve() added. */
+    /** Subtract bytes that Reserve() added. */
     void Release(uint64_t length);
+    /** The bytes Reserve() has added and Release() has not yet subtracted. */
     uint64_t GetTotal() const;
 
 private:
@@ -530,7 +592,8 @@ private:
     unsigned int nSendBufferMaxSize{0};
     unsigned int nReceiveFloodSize{0};
 
-    /** Large messages that inbound peers are still sending (see MAX_INBOUND_LARGE_MESSAGES_TOTAL). */
+    /** The bytes received so far of the large messages that inbound peers without the noban permission are still
+     *  sending (see LargeMessageBudget). */
     LargeMessageBudget m_inbound_large_messages{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
 
     std::vector<ListenSocket> vhListenSocket;
@@ -801,6 +864,9 @@ public:
     virtual int Read(const char *data, unsigned int bytes) = 0;
     // decomposes a message from the context
     virtual Optional<CNetMessage> GetMessage(std::chrono::microseconds time, uint32_t& out_err) = 0;
+    // when the message being received started to count against a large message budget (a time of the mockable
+    // clock, GetTime), or 0 if it does not count
+    virtual std::chrono::seconds GetLargeMessageStart() const = 0;
     virtual ~TransportDeserializer() {}
 };
 
@@ -810,8 +876,10 @@ private:
     const CChainParams& m_chain_params;
     const NodeId m_node_id; // Only for logging
     const std::atomic_bool& m_handshake_complete; // once true, block messages may be longer than MAX_PROTOCOL_MESSAGE_LENGTH
-    LargeMessageBudget* const m_large_message_budget; // counts this peer's large messages, unless nullptr
-    uint32_t m_large_message_length{0}; // length of the current message counted in m_large_message_budget, or 0
+    // Counts the bytes of this peer's unfinished large message; nullptr if the peer is not counted (outbound, noban)
+    LargeMessageBudget* const m_large_message_budget;
+    uint32_t m_large_message_counted{0}; // bytes of the current message counted in m_large_message_budget, or 0
+    std::chrono::seconds m_large_message_start{0}; // when the current message started to count, or 0
     mutable CHash256 hasher;
     mutable uint256 data_hash;
     bool in_data;                   // parsing header (false) or data (true)
@@ -824,12 +892,17 @@ private:
     const uint256& GetMessageHash() const;
     int readHeader(const char *pch, unsigned int nBytes);
     int readData(const char *pch, unsigned int nBytes);
+    bool CountLargeMessageBytes(unsigned int bytes);
 
     void ReleaseLargeMessage()
     {
-        if (m_large_message_length > 0) {
-            m_large_message_budget->Release(m_large_message_length);
-            m_large_message_length = 0;
+        if (m_large_message_counted > 0) {
+            // Free the buffer before its bytes stop counting, so that the budget never falls short of what a refused or
+            // disconnected peer's message still holds (a complete message's buffer has already moved to the message).
+            vRecv = CDataStream{vRecv.GetType(), vRecv.GetVersion()};
+            m_large_message_budget->Release(m_large_message_counted);
+            m_large_message_counted = 0;
+            m_large_message_start = std::chrono::seconds{0};
         }
     }
 
@@ -878,6 +951,7 @@ public:
         return ret;
     }
     Optional<CNetMessage> GetMessage(std::chrono::microseconds time, uint32_t& out_err_raw_size) override;
+    std::chrono::seconds GetLargeMessageStart() const override { return m_large_message_start; }
 };
 
 /** The TransportSerializer prepares messages for the network transport
@@ -1179,6 +1253,11 @@ public:
     }
 
     bool ReceiveMsgBytes(const char *pch, unsigned int nBytes, bool& complete);
+
+    /** For how long, at time now, this peer's message that counts against the large message budget has been
+     *  unfinished; 0 if it is not sending one (see LARGE_MESSAGE_TIMEOUT). Both times are of the mockable clock
+     *  (GetTime). Locks cs_vRecv. */
+    std::chrono::seconds GetLargeMessageAge(std::chrono::seconds now);
 
     void SetCommonVersion(int greatest_common_version)
     {

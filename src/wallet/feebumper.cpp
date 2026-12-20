@@ -53,6 +53,14 @@ static feebumper::Result PreconditionChecks(const CWallet& wallet, const CWallet
         return feebumper::Result::WALLET_ERROR;
     }
 
+    // The replacement is rebuilt from the outputs of the original transaction (CreateRateBumpTransaction()), and a
+    // transaction with an MWEB part does not list its payments there: a peg-out is paid through its kernel, and the
+    // peg-in output that moves the transparent inputs into MWEB is not a payment. A replacement built from them would
+    // drop or redirect payments, so such a transaction is refused before anything reads its outputs.
+    if (wtx.tx->HasMWEBTx()) {
+        errors.push_back(Untranslated("Transaction has an MWEB part, so its fee cannot be bumped"));
+        return feebumper::Result::WALLET_ERROR;
+    }
 
     return feebumper::Result::OK;
 }
@@ -177,6 +185,8 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
     for (const auto& output : wtx.GetOutputs()) {
         CTxDestination dest;
         if (!wallet.ExtractOutputDestination(output, dest)) {
+            // The replacement pays each output again to its address; an OP_RETURN output, for example, has none.
+            errors.push_back(Untranslated("Transaction has an output whose address the wallet cannot determine, such as an OP_RETURN output"));
             return Result::INVALID_ADDRESS_OR_KEY;
         }
 

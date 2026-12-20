@@ -1,6 +1,6 @@
-### v3.3.1 replaces this release
-v3.3.0 and its pre-release v3.3.0r1 lack the security and stability fixes of v3.3.1. Run v3.3.1 instead; its release
-notes are in `doc/ferrite-release-notes/release-notes-3.3.1.md`.
+### v4.0.0 replaces this release
+v3.3.0 and its pre-release v3.3.0r1 lack the security and stability fixes of v4.0.0. Run v4.0.0 instead; its release
+notes are in `doc/ferrite-release-notes/release-notes-4.0.0.md`.
 
 ## v3.3.0 wallets
 | <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/ce12f90e-286d-4229-b5db-db4c462e6256 height=32> <br> `-        Windows        -` | SHA256 Hash |
@@ -74,8 +74,9 @@ received: when you add up amounts across transactions, count each such peg-out o
 of that coin's spend only from a block too, keeps showing the coin as unspent. This happens when a wallet is restored
 from its seed (`sethdseed`) and rescans the chain, and it can happen when a `wallet.dat` backup older than the spend is
 restored. The balance is then too high, and transactions that use such a coin cannot be broadcast. A rescan
-(`rescanblockchain`) does not correct this in this version or in v3.3.1; a later release is to fix it. Until then, keep
-a backup of the wallet made after your latest MWEB transaction, and restore from that backup rather than from the seed.
+(`rescanblockchain`) does not correct this in this version. v4.0.0 fixes it: one `rescanblockchain` with v4.0.0 gives
+such a wallet the spends it lacks. Until then, keep a backup of the wallet made after your latest MWEB transaction,
+and restore from that backup rather than from the seed.
 Make the backup with File > Backup Wallet in ferrite-qt or with `backupwallet`: a copy of `wallet.dat` taken while the
 wallet is loaded can be damaged.
 
@@ -100,7 +101,7 @@ Mempool: MWEB transactions with too many inputs, too much weight, invalid output
 longer accepted or relayed. Peg-outs now pass the same standard-script and dust checks as outputs, and a transaction may
 carry only one OP_RETURN script among its outputs and peg-outs
 Windows: `ferrited` has no daemon mode. Remove `daemon=1` from `ferrite.conf` (or `-daemon` from the command line).
-The `ferrite.conf` that v3.3.0 writes into a new data directory contains this line; fixed in v3.3.1, whose notes list
+The `ferrite.conf` that v3.3.0 writes into a new data directory contains this line; fixed in v4.0.0, whose notes list
 the other lines of that file worth removing
 > Downgrading: v3.3.0 stores an extra flag in the block undo files (`rev*.dat`) that older versions read wrongly. To go
 back to an older version after running v3.3.0, shut v3.3.0 down and start the older version once with `-reindex`

@@ -81,20 +81,46 @@ depends-sources.sh
 Fetches every depends source for the Linux, Windows and macOS builds from its own host
 and collects the files that the depends source mirror (`MIRROR_DOWNLOAD_PATH`, see
 [depends/README.md](../../depends/README.md)) does not have yet, each named by its SHA-256
-hash, then prints the command that uploads them. Run it whenever a depends package is
-added or its version changes:
+hash, then prints the command that uploads them:
 
 ```bash
-contrib/devtools/depends-sources.sh /tmp/depends-sources
+contrib/devtools/depends-sources.sh ../depends-sources
 ```
 
-The release has to exist before the first upload. Create it as a pre-release, so that it
-is never shown as the latest Ferrite Core release:
+`--upload` uploads those files itself, with the GitHub CLI (`gh`) signed in to an account
+that may edit the repository's releases. If the `depends-sources` release does not exist
+yet, it is created first, as a pre-release, so that it is never shown as the latest
+Ferrite Core release. `--verify` reads every file back from the mirror and checks its
+hash; the script names each file that is missing or does not match, and fails. A release
+serves a file only some time after its upload, and a host can turn downloads away for a
+while: for a file that the run has just uploaded, or that the mirror refused with another
+status than "not found", the script asks again for up to ten minutes in all (the
+environment variable `MIRROR_WAIT`, in seconds) before it gives up and names the status.
 
 ```bash
-gh release create depends-sources --repo koh-gt/ferrite-core --prerelease \
-    --title "depends sources" --notes "Source files for depends, each named by its SHA-256 hash."
+contrib/devtools/depends-sources.sh --upload --verify ../depends-sources
 ```
+
+Every hash is the one that the depends recipe pins, not the hash of the file at hand. The
+script reads these hashes from a dry run of `make download`, and before it fetches or
+uploads anything it checks that list against the files that depends fetches: each file
+once, with one hash, and no hash for two files. If they differ, it names the files and
+stops. Every count that it prints is the number of files in that list. A
+file in the output directory that does not match its pinned hash is named and is never
+uploaded. A file that could not be fetched, because no host serves it any more, is read
+back from the mirror: if the mirror has it, the script only warns, since depends takes
+the file from there; it fails if the mirror lacks the file too. Whenever the download
+failed, the script ends by running `make download` once more, this time with the mirror.
+That run has to pass, and it puts the files that only the mirror has into the output
+directory as well.
+
+The "Depends sources" workflow (`.github/workflows/depends-sources.yml`) runs this
+command on GitHub whenever a depends recipe changes on `ferrite-main`, and when it is
+started by hand from the Actions tab for `ferrite-main` or a `fec-v*` branch. When a
+recipe changes on a `fec-v*` branch, it runs the script with `--verify` only, without
+write access to the repository, so it fails if the mirror lacks a file: start it by hand
+for that branch to upload the file. Run the script yourself only when the workflow cannot
+run.
 
 gen-manpages.sh
 ===============
@@ -157,10 +183,50 @@ Read-only scan of a synced node's MWEB history against the MWEB rules added in F
 every MWEB input must match the output it spends, and kernel lock heights above 903,321 must not
 exceed the block height. Kernels that would break the two MWEB rules of the `mwebkernel` soft fork,
 which miners signal for from block 1,250,000, are reported for information. The script only calls `getblockchaininfo`,
-`getblockhash` and `getblock`; it needs Python 3.8+ and no extra packages.
+`getblockhash` and `getblock`; it needs Python 3.8+ and no extra packages. It connects only to the host and port
+of `--rpcurl`: no proxy is used and no redirect is followed. The RPC cookie is the password of this computer's
+node, so the script reads and sends it only when `--rpcurl` names this computer (`localhost`, `127.0.0.1` or
+`::1`); for a node on another computer, pass that node's `--rpcuser` and `--rpcpassword`.
 
 Example usage (reads the RPC cookie from the default data directory):
 
     python3 contrib/devtools/mweb_history_check.py
     python3 contrib/devtools/mweb_history_check.py --datadir /path/to/datadir
     python3 contrib/devtools/mweb_history_check.py --rpcuser USER --rpcpassword PASS
+
+p2mr\_census.py
+===============
+
+Read-only census of a node's chain for the soft forks of Ferrite Core v4.0.0: every output of
+witness version 2 (an unspent output with a 32-byte program can no longer be spent without a valid
+P2MR script path once the `p2mr` soft fork is active), the spends of coinbase outputs 10 to 99
+blocks after their block (which the `coinbasematurity` soft fork refuses for coinbases created once
+it is active), and the blocks that signal for the soft forks in each window. The script only calls
+`getblockchaininfo`, `getblockhash` and `getblock`, and it connects only to the host and port of
+`--rpcurl`: no proxy is used and no redirect is followed. It needs Python 3.8+ and no extra
+packages. On the computer that runs the node it reads the RPC cookie, or the `rpcuser` and
+`rpcpassword` lines of `ferrite.conf`, from the data directory; `--rpcuser` and `--rpcpassword` are
+shown in the process list to other users of the computer, and without `--rpcpassword` the script
+asks for the password. The report goes to standard output and ends with `RESULT:` lines.
+
+Example usage:
+
+    python3 contrib/devtools/p2mr_census.py > census.txt
+    python3 contrib/devtools/p2mr_census.py --datadir /path/to/datadir --start 1050000 > census.txt
+    python3 contrib/devtools/p2mr_census.py --testnet > census-testnet.txt
+
+timewarp\_count.py
+==================
+
+Read-only count of the blocks whose time is earlier than 480 seconds after the time of the block 23
+below them, which the block time rule of the `timewarp` soft fork refuses once it is active (the
+rule tightens the block timestamps the difficulty calculation uses), and of the blocks whose time
+is ahead of the median time of the 11 blocks after them. By default it reads the last 100,000
+blocks; `--start 24` reads the whole chain. It works on a pruned node. The script only calls
+`getblockchaininfo`, `getblockhash`, `getblockheader` and `getblock`, and it connects and
+authenticates as `p2mr_census.py` does.
+
+Example usage:
+
+    python3 contrib/devtools/timewarp_count.py > timewarp.txt
+    python3 contrib/devtools/timewarp_count.py --start 24 > timewarp.txt
