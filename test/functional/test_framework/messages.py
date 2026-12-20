@@ -48,7 +48,8 @@ MAX_MONEY = 60221400 * COIN
 
 BIP125_SEQUENCE_NUMBER = 0xfffffffd  # Sequence number that is BIP 125 opt-in and BIP 68-opt-out
 
-MAX_PROTOCOL_MESSAGE_LENGTH = 32 * 1000 * 1000  # Maximum length of incoming protocol messages
+MAX_PROTOCOL_MESSAGE_LENGTH = 4000000  # Maximum length of incoming protocol messages
+MAX_BLOCK_MESSAGE_LENGTH = 32 * 1000 * 1000  # Maximum length of incoming block and compact block messages
 MAX_HEADERS_RESULTS = 2000  # Number of headers sent in one getheaders result
 MAX_INV_SIZE = 50000  # Maximum number of entries in an 'inv' protocol message
 
@@ -1256,6 +1257,25 @@ class msg_addrv2:
         return "msg_addrv2(addrs=%s)" % (repr(self.addrs))
 
 
+class msg_alert:
+    """The alert that the node sends once to a peer of protocol version 70012 or lower; its payload is kept as it is
+    (the alert system it belongs to is retired)."""
+    __slots__ = ("payload",)
+    msgtype = b"alert"
+
+    def __init__(self, payload=b""):
+        self.payload = payload
+
+    def deserialize(self, f):
+        self.payload = f.read()
+
+    def serialize(self):
+        return self.payload
+
+    def __repr__(self):
+        return "msg_alert(%d bytes)" % len(self.payload)
+
+
 class msg_sendaddrv2:
     __slots__ = ()
     msgtype = b"sendaddrv2"
@@ -1450,7 +1470,9 @@ class msg_ping:
         self.nonce = nonce
 
     def deserialize(self, f):
-        self.nonce = struct.unpack("<Q", f.read(8))[0]
+        # A ping to a peer of protocol version 60000 (BIP0031_VERSION) or lower has no nonce
+        nonce = f.read(8)
+        self.nonce = struct.unpack("<Q", nonce)[0] if nonce else 0
 
     def serialize(self):
         r = b""

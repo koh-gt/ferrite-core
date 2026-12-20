@@ -1502,8 +1502,9 @@ static RPCHelpMan listtransactions()
                             {RPCResult::Type::STR, "category", "The transaction category.\n"
                                 "\"send\"                  Transactions sent.\n"
                                 "\"receive\"               Non-coinbase transactions received.\n"
-                                "\"generate\"              Coinbase transactions received with more than 100 confirmations.\n"
-                                "\"immature\"              Coinbase transactions received with 100 or fewer confirmations.\n"
+                                "\"generate\"              Coinbase transactions received with more than 10 confirmations, or more than 100 for\n"
+                                "                        a coinbase at or above the activation height of the coinbasematurity deployment.\n"
+                                "\"immature\"              Coinbase transactions received with fewer confirmations.\n"
                                 "\"orphan\"                Orphaned coinbase transactions received."},
                             {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT + ". This is negative for the 'send' category, and is positive\n"
                                 "for all other categories"},
@@ -1610,8 +1611,9 @@ static RPCHelpMan listwallettransactions()
                             {RPCResult::Type::STR, "category", "The transaction category.\n"
                                 "\"send\"                  Transactions sent.\n"
                                 "\"receive\"               Non-coinbase transactions received.\n"
-                                "\"generate\"              Coinbase transactions received with more than 100 confirmations.\n"
-                                "\"immature\"              Coinbase transactions received with 100 or fewer confirmations.\n"
+                                "\"generate\"              Coinbase transactions received with more than 10 confirmations, or more than 100 for\n"
+                                "                        a coinbase at or above the activation height of the coinbasematurity deployment.\n"
+                                "\"immature\"              Coinbase transactions received with fewer confirmations.\n"
                                 "\"orphan\"                Orphaned coinbase transactions received."},
                             {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT + ". This is negative for the 'send' category, and is positive\n"
                                 "for all other categories"},
@@ -1707,8 +1709,9 @@ static RPCHelpMan listsinceblock()
                                 {RPCResult::Type::STR, "category", "The transaction category.\n"
                                     "\"send\"                  Transactions sent.\n"
                                     "\"receive\"               Non-coinbase transactions received.\n"
-                                    "\"generate\"              Coinbase transactions received with more than 100 confirmations.\n"
-                                    "\"immature\"              Coinbase transactions received with 100 or fewer confirmations.\n"
+                                    "\"generate\"              Coinbase transactions received with more than 10 confirmations, or more than 100 for\n"
+                                    "                        a coinbase at or above the activation height of the coinbasematurity deployment.\n"
+                                    "\"immature\"              Coinbase transactions received with fewer confirmations.\n"
                                     "\"orphan\"                Orphaned coinbase transactions received."},
                                 {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT + ". This is negative for the 'send' category, and is positive\n"
                                     "for all other categories"},
@@ -1852,8 +1855,9 @@ static RPCHelpMan gettransaction()
                                 {RPCResult::Type::STR, "category", "The transaction category.\n"
                                     "\"send\"                  Transactions sent.\n"
                                     "\"receive\"               Non-coinbase transactions received.\n"
-                                    "\"generate\"              Coinbase transactions received with more than 100 confirmations.\n"
-                                    "\"immature\"              Coinbase transactions received with 100 or fewer confirmations.\n"
+                                    "\"generate\"              Coinbase transactions received with more than 10 confirmations, or more than 100 for\n"
+                                    "                        a coinbase at or above the activation height of the coinbasematurity deployment.\n"
+                                    "\"immature\"              Coinbase transactions received with fewer confirmations.\n"
                                     "\"orphan\"                Orphaned coinbase transactions received."},
                                 {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT},
                                 {RPCResult::Type::STR, "label", "A comment for the address/transaction, if any"},
@@ -3310,6 +3314,11 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
             if (!ParseOutputType(options["change_type"].get_str(), out_type)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown change type '%s'", options["change_type"].get_str()));
             }
+            // The calls that fund here keep only the transparent part of a transaction, so their change is a
+            // transparent output, and an MWEB address has no output script for one.
+            if (out_type == OutputType::MWEB) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "This call cannot send change to an MWEB address. Use the change type \"legacy\", \"p2sh-segwit\" or \"bech32\".");
+            }
             coinControl.m_change_type.emplace(out_type);
         }
 
@@ -3376,6 +3385,7 @@ static RPCHelpMan fundrawtransaction()
     return RPCHelpMan{"fundrawtransaction",
                 "\nIf the transaction has no inputs, they will be automatically selected to meet its out value.\n"
                 "It will add at most one change output to the outputs.\n"
+                "Only transparent (non-MWEB) coins are added: where MWEB coins would be needed, the call fails.\n"
                 "No existing outputs will be modified unless \"subtractFeeFromOutputs\" is specified.\n"
                 "Note that inputs which were signed may need to be resigned after completion since in/outputs have been added.\n"
                 "The inputs added will not be signed, use signrawtransactionwithkey\n"
@@ -3392,7 +3402,7 @@ static RPCHelpMan fundrawtransaction()
                             {"add_inputs", RPCArg::Type::BOOL, /* default */ "true", "For a transaction with existing inputs, automatically include more if they are not enough."},
                             {"changeAddress", RPCArg::Type::STR, /* default */ "pool address", "The ferrite address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
+                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only.\n"
                                                           "Only solvable inputs can be used. Watch-only destinations are solvable if the public key and/or output script was imported,\n"
                                                           "e.g. with 'importpubkey' or 'importmulti' with the 'pubkeys' or 'desc' field."},
@@ -3566,6 +3576,13 @@ RPCHelpMan signrawtransactionwithwallet()
     };
 }
 
+//! The text of the first error of a failed fee bump. The fee bumper gives one with every failure; should a failure
+//! ever come without one, the call still fails with an error instead of reading past the end of the list.
+static std::string FirstFeeBumpError(const std::vector<bilingual_str>& errors)
+{
+    return errors.empty() ? std::string{"Unable to bump the fee"} : errors.front().original;
+}
+
 static RPCHelpMan bumpfee_helper(std::string method_name)
 {
     bool want_psbt = method_name == "psbtbumpfee";
@@ -3573,8 +3590,10 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
 
     return RPCHelpMan{method_name,
         "\nBumps the fee of an opt-in-RBF transaction T, replacing it with a new transaction B.\n"
-        + std::string(want_psbt ? "Returns a PSBT instead of creating and signing a new transaction.\n" : "") +
+        + std::string(want_psbt ? "Returns a PSBT instead of creating and signing a new transaction.\n"
+                                  "Only transparent (non-MWEB) coins are added: where the new fee would need MWEB coins, the call fails.\n" : "") +
         "An opt-in RBF transaction with the given txid must be in the wallet.\n"
+        "A transaction with an MWEB part, such as a peg-in or a peg-out, cannot be bumped.\n"
         "The command will pay the additional fee by reducing change outputs or adding inputs when necessary.\n"
         "It may add a new change output if one does not already exist.\n"
         "All inputs in the original transaction will be included in the replacement transaction.\n"
@@ -3644,6 +3663,8 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
 
     CCoinControl coin_control;
     coin_control.fAllowWatchOnly = pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    // A PSBT cannot carry an MWEB part, so a replacement that needs MWEB coins is refused rather than returned without it.
+    coin_control.m_allow_mweb_tx = !want_psbt;
     // optional parameters
     coin_control.m_signal_bip125_rbf = true;
 
@@ -3689,19 +3710,19 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
     if (res != feebumper::Result::OK) {
         switch(res) {
             case feebumper::Result::INVALID_ADDRESS_OR_KEY:
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::INVALID_REQUEST:
-                throw JSONRPCError(RPC_INVALID_REQUEST, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_REQUEST, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::INVALID_PARAMETER:
-                throw JSONRPCError(RPC_INVALID_PARAMETER, errors[0].original);
+                throw JSONRPCError(RPC_INVALID_PARAMETER, FirstFeeBumpError(errors));
                 break;
             case feebumper::Result::WALLET_ERROR:
-                throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
+                throw JSONRPCError(RPC_WALLET_ERROR, FirstFeeBumpError(errors));
                 break;
             default:
-                throw JSONRPCError(RPC_MISC_ERROR, errors[0].original);
+                throw JSONRPCError(RPC_MISC_ERROR, FirstFeeBumpError(errors));
                 break;
         }
     }
@@ -3717,7 +3738,7 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
 
         uint256 txid;
         if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
-            throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
+            throw JSONRPCError(RPC_WALLET_ERROR, FirstFeeBumpError(errors));
         }
 
         result.pushKV("txid", txid.GetHex());
@@ -4202,7 +4223,8 @@ static RPCHelpMan send()
 {
     return RPCHelpMan{"send",
         "\nEXPERIMENTAL warning: this call may be changed in future releases.\n"
-        "\nSend a transaction.\n",
+        "\nSend a transaction.\n"
+        "Only transparent (non-MWEB) coins are spent: where MWEB coins would be needed, the call fails.\n",
         {
             {"outputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The outputs (key-value pairs), where none of the keys are duplicated.\n"
                     "That is, each address can only appear once and there can only be one 'data' object.\n"
@@ -4210,7 +4232,7 @@ static RPCHelpMan send()
                 {
                     {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
                         {
-                            {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, the value (float or string) is the amount in " + CURRENCY_UNIT + ""},
+                            {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, not an MWEB address; the value (float or string) is the amount in " + CURRENCY_UNIT + ""},
                         },
                         },
                     {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
@@ -4230,7 +4252,7 @@ static RPCHelpMan send()
                     {"add_to_wallet", RPCArg::Type::BOOL, /* default */ "true", "When false, returns a serialized transaction which will not be added to the wallet or broadcast"},
                     {"change_address", RPCArg::Type::STR_HEX, /* default */ "pool address", "The ferrite address to receive the change"},
                     {"change_position", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                    {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
+                    {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
                     {"conf_target", RPCArg::Type::NUM, /* default */ "wallet -txconfirmtarget", "Confirmation target in blocks"},
                     {"estimate_mode", RPCArg::Type::STR, /* default */ "unset", std::string() + "The fee estimate mode, must be one of (case insensitive):\n"
             "       \"" + FeeModes("\"\n\"") + "\""},
@@ -4537,7 +4559,8 @@ static RPCHelpMan walletcreatefundedpsbt()
 {
     return RPCHelpMan{"walletcreatefundedpsbt",
                 "\nCreates and funds a transaction in the Partially Signed Transaction format.\n"
-                "Implements the Creator and Updater roles.\n",
+                "Implements the Creator and Updater roles.\n"
+                "Only transparent (non-MWEB) coins are added: where MWEB coins would be needed, the call fails.\n",
                 {
                     {"inputs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED_NAMED_ARG, "Leave empty to add inputs automatically. See add_inputs option.",
                         {
@@ -4557,7 +4580,7 @@ static RPCHelpMan walletcreatefundedpsbt()
                         {
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
                                 {
-                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, the value (float or string) is the amount in " + CURRENCY_UNIT + ""},
+                                    {"address", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "A key-value pair. The key (string) is the ferrite address, not an MWEB address; the value (float or string) is the amount in " + CURRENCY_UNIT + ""},
                                 },
                                 },
                             {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
@@ -4573,7 +4596,7 @@ static RPCHelpMan walletcreatefundedpsbt()
                             {"add_inputs", RPCArg::Type::BOOL, /* default */ "false", "If inputs are specified, automatically include more if they are not enough."},
                             {"changeAddress", RPCArg::Type::STR_HEX, /* default */ "pool address", "The ferrite address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
+                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only"},
                             {"lockUnspents", RPCArg::Type::BOOL, /* default */ "false", "Lock selected unspent outputs"},
                             {"fee_rate", RPCArg::Type::AMOUNT, /* default */ "not set, fall back to wallet fee estimation", "Specify a fee rate in " + CURRENCY_ATOM + "/vB."},

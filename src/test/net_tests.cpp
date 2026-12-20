@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <net.h>
 #include <netbase.h>
+#include <random.h>
 #include <serialize.h>
 #include <span.h>
 #include <streams.h>
@@ -99,7 +100,12 @@ BOOST_AUTO_TEST_CASE(cnode_listen_port)
 
 BOOST_AUTO_TEST_CASE(caddrdb_read)
 {
-    CAddrManUncorrupted addrmanUncorrupted;
+    // The address managers of this test and the next are on the heap: three
+    // of them, 640 KiB each, would take nearly all of a 2 MiB stack, the
+    // default for Windows programs built with MinGW, and do not fit in the
+    // 1 MiB that MSVC gives by default.
+    auto addrmanUncorrupted_ptr = MakeUnique<CAddrManUncorrupted>();
+    CAddrManUncorrupted& addrmanUncorrupted = *addrmanUncorrupted_ptr;
     addrmanUncorrupted.MakeDeterministic();
 
     CService addr1, addr2, addr3;
@@ -119,7 +125,8 @@ BOOST_AUTO_TEST_CASE(caddrdb_read)
     // Test that the de-serialization does not throw an exception.
     CDataStream ssPeers1 = AddrmanToStream(addrmanUncorrupted);
     bool exceptionThrown = false;
-    CAddrMan addrman1;
+    auto addrman1_ptr = MakeUnique<CAddrMan>();
+    CAddrMan& addrman1 = *addrman1_ptr;
 
     BOOST_CHECK(addrman1.size() == 0);
     try {
@@ -136,7 +143,8 @@ BOOST_AUTO_TEST_CASE(caddrdb_read)
     // Test that CAddrDB::Read creates an addrman with the correct number of addrs.
     CDataStream ssPeers2 = AddrmanToStream(addrmanUncorrupted);
 
-    CAddrMan addrman2;
+    auto addrman2_ptr = MakeUnique<CAddrMan>();
+    CAddrMan& addrman2 = *addrman2_ptr;
     BOOST_CHECK(addrman2.size() == 0);
     BOOST_CHECK(CAddrDB::Read(addrman2, ssPeers2));
     BOOST_CHECK(addrman2.size() == 3);
@@ -145,13 +153,15 @@ BOOST_AUTO_TEST_CASE(caddrdb_read)
 
 BOOST_AUTO_TEST_CASE(caddrdb_read_corrupted)
 {
-    CAddrManCorrupted addrmanCorrupted;
+    auto addrmanCorrupted_ptr = MakeUnique<CAddrManCorrupted>();
+    CAddrManCorrupted& addrmanCorrupted = *addrmanCorrupted_ptr;
     addrmanCorrupted.MakeDeterministic();
 
     // Test that the de-serialization of corrupted addrman throws an exception.
     CDataStream ssPeers1 = AddrmanToStream(addrmanCorrupted);
     bool exceptionThrown = false;
-    CAddrMan addrman1;
+    auto addrman1_ptr = MakeUnique<CAddrMan>();
+    CAddrMan& addrman1 = *addrman1_ptr;
     BOOST_CHECK(addrman1.size() == 0);
     try {
         unsigned char pchMsgTmp[4];
@@ -167,7 +177,8 @@ BOOST_AUTO_TEST_CASE(caddrdb_read_corrupted)
     // Test that CAddrDB::Read leaves addrman in a clean state if de-serialization fails.
     CDataStream ssPeers2 = AddrmanToStream(addrmanCorrupted);
 
-    CAddrMan addrman2;
+    auto addrman2_ptr = MakeUnique<CAddrMan>();
+    CAddrMan& addrman2 = *addrman2_ptr;
     BOOST_CHECK(addrman2.size() == 0);
     BOOST_CHECK(!CAddrDB::Read(addrman2, ssPeers2));
     BOOST_CHECK(addrman2.size() == 0);
@@ -767,6 +778,431 @@ BOOST_AUTO_TEST_CASE(PoissonNextSend)
     BOOST_CHECK_EQUAL(poisson, poisson_chrono.count());
 
     g_mock_deterministic_tests = false;
+}
+
+BOOST_AUTO_TEST_CASE(large_message_budget)
+{
+    LargeMessageBudget budget{100};
+    BOOST_CHECK(budget.Reserve(60));
+    BOOST_CHECK(!budget.Reserve(41));
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 60U);
+    BOOST_CHECK(budget.Reserve(40));
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 100U);
+    BOOST_CHECK(!budget.Reserve(1));
+    budget.Release(60);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 40U);
+    BOOST_CHECK(budget.Reserve(60));
+    budget.Release(40);
+    budget.Release(60);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+}
+
+static std::vector<unsigned char> SerializedMessageHeader(const std::string& command, uint32_t length)
+{
+    CDataStream stream{SER_NETWORK, INIT_PROTO_VERSION};
+    stream << CMessageHeader{Params().MessageStart(), command.c_str(), length};
+    return {stream.begin(), stream.end()};
+}
+
+// Feed a message header to the deserializer: returns the number of bytes taken, or -1 if the header is refused
+static int ReadMessageHeader(TransportDeserializer& deserializer, const std::string& command, uint32_t length)
+{
+    const std::vector<unsigned char> header{SerializedMessageHeader(command, length)};
+    return deserializer.Read((const char*)header.data(), header.size());
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_message_length_limits)
+{
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    std::atomic_bool handshake_complete{false};
+    LargeMessageBudget budget{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
+    auto make_deserializer = [&](LargeMessageBudget* large_message_budget) {
+        return MakeUnique<V1TransportDeserializer>(Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, large_message_budget);
+    };
+
+    // Before the version handshake, every message is limited to MAX_PROTOCOL_MESSAGE_LENGTH
+    for (const std::string command : {NetMsgType::BLOCK, NetMsgType::CMPCTBLOCK, NetMsgType::TX}) {
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_PROTOCOL_MESSAGE_LENGTH), header_size);
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_PROTOCOL_MESSAGE_LENGTH + 1), -1);
+    }
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+
+    // After it, block and compact block messages may be up to MAX_BLOCK_MESSAGE_LENGTH, and only these
+    handshake_complete = true;
+    for (const std::string command : {NetMsgType::BLOCK, NetMsgType::CMPCTBLOCK}) {
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_BLOCK_MESSAGE_LENGTH), header_size);
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_BLOCK_MESSAGE_LENGTH + 1), -1);
+    }
+    for (const std::string command : {NetMsgType::TX, NetMsgType::BLOCKTXN, NetMsgType::HEADERS, NetMsgType::MWEBHEADER,
+                                      NetMsgType::MWEBLEAFSET, NetMsgType::MWEBUTXOS, "badmsg"}) {
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_PROTOCOL_MESSAGE_LENGTH), header_size);
+        BOOST_CHECK_EQUAL(ReadMessageHeader(*make_deserializer(&budget), command, MAX_PROTOCOL_MESSAGE_LENGTH + 1), -1);
+    }
+    // None of these headers left anything counted (see v1_transport_large_message_budget)
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+
+    // A peer whose large messages are not counted (an outbound peer) has the same limits
+    auto uncounted{make_deserializer(nullptr)};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(*uncounted, NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH), header_size);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+}
+
+// The header of a message of the given type whose payload is `length` zero bytes, with that payload's checksum
+static std::vector<unsigned char> HeaderOfZeroPayload(const std::string& command, uint32_t length)
+{
+    CSerializedNetMsg msg;
+    msg.m_type = command;
+    msg.data.assign(length, 0);
+    std::vector<unsigned char> header;
+    V1TransportSerializer{}.prepareForTransport(msg, header);
+    return header;
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_budget)
+{
+    // A large message counts against the budget with the payload bytes received so far, never with the length its
+    // header announces; the peer whose next chunk would take the total over the limit is refused, and only that
+    // peer's message stops counting; completion, a failed checksum and destruction (disconnection) release a message.
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    // The shortest message that counts, and a limit with room for two of them and 1,000 bytes more
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    const uint64_t limit{2 * uint64_t{large} + 1000};
+    LargeMessageBudget budget{limit};
+    auto make_deserializer = [&](LargeMessageBudget* large_message_budget) {
+        return MakeUnique<V1TransportDeserializer>(Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, large_message_budget);
+    };
+    const std::vector<unsigned char> header{HeaderOfZeroPayload(NetMsgType::BLOCK, large)};
+    const std::vector<char> zeros(large, 0);
+    auto read_header = [&](TransportDeserializer& deserializer) { return deserializer.Read((const char*)header.data(), header.size()); };
+    auto read_payload = [&](TransportDeserializer& deserializer, uint32_t bytes) { return deserializer.Read(zeros.data(), bytes); };
+
+    // A header counts nothing, whatever length it announces; then the payload counts chunk by chunk as it arrives
+    auto announced{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(*announced, NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH), header_size);
+    auto first{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(read_header(*first), header_size);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+    BOOST_CHECK_EQUAL(read_payload(*first, 1), 1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1U);
+    BOOST_CHECK_EQUAL(read_payload(*first, 999999), 999999);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U);
+
+    // Messages up to MAX_PROTOCOL_MESSAGE_LENGTH do not count, nor do those of a peer without a budget (outbound)
+    auto small{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(*small, NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*small, MAX_PROTOCOL_MESSAGE_LENGTH - 1), (int)MAX_PROTOCOL_MESSAGE_LENGTH - 1);
+    auto uncounted{make_deserializer(nullptr)};
+    BOOST_CHECK_EQUAL(read_header(*uncounted), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*uncounted, large - 1), (int)large - 1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U);
+
+    // A second peer sends all of its message but the last byte
+    auto second{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(read_header(*second), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*second, large - 1), (int)large - 1);
+    const uint64_t held{1000000 + uint64_t{large} - 1};
+    BOOST_CHECK_EQUAL(budget.GetTotal(), held);
+
+    // A third peer's chunk that would cross the limit is refused whole: Read() fails and nothing of it counts
+    auto third{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(read_header(*third), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*third, limit - held + 1), -1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), held);
+
+    // A fourth's chunk may take the total exactly to the limit. Messages that do not count still arrive then, but
+    // the fourth's next byte is refused, which releases all that its message held; the others keep theirs
+    auto fourth{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(read_header(*fourth), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*fourth, limit - held), (int)(limit - held));
+    BOOST_CHECK_EQUAL(budget.GetTotal(), limit);
+    BOOST_CHECK_EQUAL(read_payload(*small, 1), 1);
+    BOOST_CHECK(small->Complete());
+    BOOST_CHECK_EQUAL(read_payload(*uncounted, 1), 1);
+    BOOST_CHECK(uncounted->Complete());
+    BOOST_CHECK_EQUAL(read_payload(*fourth, 1), -1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), held);
+
+    // Completing a message releases its bytes; the message keeps its whole payload
+    BOOST_CHECK_EQUAL(read_payload(*second, 1), 1);
+    BOOST_REQUIRE(second->Complete());
+    uint32_t out_err_raw_size{0};
+    const Optional<CNetMessage> msg{second->GetMessage(std::chrono::microseconds{0}, out_err_raw_size)};
+    BOOST_REQUIRE(msg);
+    BOOST_CHECK_EQUAL(msg->m_command, NetMsgType::BLOCK);
+    BOOST_CHECK_EQUAL(msg->m_message_size, large);
+    BOOST_CHECK_EQUAL(msg->m_recv.size(), large);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U);
+
+    // So does completing one that fails its checksum (it is dropped), and a header refused for its length holds nothing
+    auto corrupt{make_deserializer(&budget)};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(*corrupt, NetMsgType::CMPCTBLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(read_payload(*corrupt, large), (int)large);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U + large);
+    BOOST_REQUIRE(corrupt->Complete());
+    BOOST_CHECK(!corrupt->GetMessage(std::chrono::microseconds{0}, out_err_raw_size));
+    BOOST_CHECK_EQUAL(out_err_raw_size, header_size + large);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U);
+    BOOST_CHECK_EQUAL(ReadMessageHeader(*corrupt, NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH + 1), -1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 1000000U);
+
+    // Destroying a deserializer (its peer disconnects) releases the bytes of its partly received message
+    first.reset();
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_budget_interleavings)
+{
+    // Peers start, send, finish and abandon messages in a random but fixed interleaving. After every step the
+    // budget's total equals the total the rule predicts (the payload bytes received of the unfinished messages over
+    // MAX_PROTOCOL_MESSAGE_LENGTH of the peers that have the budget) and never exceeds the limit, and exactly the
+    // chunks the rule says do not fit are refused.
+    FastRandomContext rng{/* fDeterministic */ true};
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    const uint32_t max_length{2 * MAX_PROTOCOL_MESSAGE_LENGTH}; // message lengths stay below this to keep the test light
+    const uint64_t limit{3 * uint64_t{large}};
+    LargeMessageBudget budget{limit};
+    const std::vector<char> zeros(max_length, 0);
+
+    struct Peer {
+        bool counted{false};                                    // whether its deserializer has the budget (inbound)
+        std::unique_ptr<V1TransportDeserializer> deserializer;
+        uint32_t length{0};                                     // length of the message it is sending, or 0
+        uint32_t received{0};                                   // payload bytes of that message received
+    };
+    std::vector<Peer> peers(6);
+    auto connect = [&](Peer& peer) {
+        peer.deserializer = MakeUnique<V1TransportDeserializer>(Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, peer.counted ? &budget : nullptr);
+        peer.length = peer.received = 0;
+    };
+    for (size_t i = 0; i < peers.size(); ++i) {
+        peers[i].counted = i < 4;
+        connect(peers[i]);
+    }
+    auto expected_total = [&]() {
+        uint64_t total{0};
+        for (const Peer& peer : peers) {
+            if (peer.counted && peer.length > MAX_PROTOCOL_MESSAGE_LENGTH) total += peer.received;
+        }
+        return total;
+    };
+
+    int refused_headers{0}, refused_chunks{0}, completed_large{0}, disconnected{0};
+    for (int step = 0; step < 3000; ++step) {
+        Peer& peer = peers[rng.randrange(peers.size())];
+        if (peer.length == 0) {
+            if (rng.randrange(8) == 0) {
+                // A header over the length limit is refused before anything counts; its peer is disconnected
+                BOOST_CHECK_EQUAL(ReadMessageHeader(*peer.deserializer, NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH + 1), -1);
+                connect(peer);
+                ++refused_headers;
+            } else {
+                const bool is_large{rng.randbool()};
+                peer.length = is_large ? large + rng.randrange(max_length - large) : 1 + rng.randrange(MAX_PROTOCOL_MESSAGE_LENGTH);
+                const std::string command{rng.randbool() ? NetMsgType::BLOCK : NetMsgType::CMPCTBLOCK};
+                BOOST_CHECK_EQUAL(ReadMessageHeader(*peer.deserializer, command, peer.length), header_size);
+            }
+        } else if (rng.randrange(64) == 0) {
+            // The peer disconnects in the middle of its message
+            connect(peer);
+            ++disconnected;
+        } else {
+            const uint32_t bytes{1 + (uint32_t)rng.randrange(std::min<uint32_t>(peer.length - peer.received, 1000000))};
+            const bool counts{peer.counted && peer.length > MAX_PROTOCOL_MESSAGE_LENGTH};
+            const bool fits{!counts || expected_total() + bytes <= limit};
+            BOOST_CHECK_EQUAL(peer.deserializer->Read(zeros.data(), bytes), fits ? (int)bytes : -1);
+            if (!fits) {
+                connect(peer); // the node disconnects a peer whose input is refused
+                ++refused_chunks;
+            } else if ((peer.received += bytes) == peer.length) {
+                BOOST_REQUIRE(peer.deserializer->Complete());
+                uint32_t out_err_raw_size{0};
+                peer.deserializer->GetMessage(std::chrono::microseconds{0}, out_err_raw_size); // dropped: the checksum is zero
+                if (counts) ++completed_large;
+                peer.length = peer.received = 0;
+            }
+        }
+        BOOST_CHECK_EQUAL(budget.GetTotal(), expected_total());
+        BOOST_CHECK_LE(budget.GetTotal(), limit);
+    }
+    // The interleaving exercised every path
+    BOOST_CHECK_GT(refused_headers, 0);
+    BOOST_CHECK_GT(refused_chunks, 0);
+    BOOST_CHECK_GT(completed_large, 0);
+    BOOST_CHECK_GT(disconnected, 0);
+    peers.clear();
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(cnode_large_messages)
+{
+    // An inbound CNode counts the bytes it receives of a large message once the handshake is complete, and releases
+    // them when it is destroyed; a CNode without a budget (an outbound peer) counts nothing.
+    LargeMessageBudget budget{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
+    const CAddress addr{CService{in_addr{0x0100007f}, 7777}, NODE_NETWORK};
+    const std::vector<unsigned char> header{SerializedMessageHeader(NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH)};
+    const std::vector<unsigned char> part(1000, 0); // the first bytes of its payload
+    bool complete;
+
+    // An inbound peer: refused before the version handshake, counted after it
+    auto inbound{MakeUnique<CNode>(0, NODE_NETWORK, 0, INVALID_SOCKET, addr, 0, 0, CAddress{}, std::string{}, ConnectionType::INBOUND, false, &budget)};
+    BOOST_CHECK(!inbound->ReceiveMsgBytes((const char*)header.data(), header.size(), complete));
+    inbound->fSuccessfullyConnected = true;
+    BOOST_CHECK(inbound->ReceiveMsgBytes((const char*)header.data(), header.size(), complete));
+    BOOST_CHECK(!complete);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+    BOOST_CHECK(inbound->ReceiveMsgBytes((const char*)part.data(), part.size(), complete));
+    BOOST_CHECK(!complete);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), part.size());
+    inbound.reset();
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+
+    // A peer created without a budget (as outbound peers are): accepted after the handshake, not counted
+    auto outbound{MakeUnique<CNode>(1, NODE_NETWORK, 0, INVALID_SOCKET, addr, 0, 0, CAddress{}, std::string{}, ConnectionType::OUTBOUND_FULL_RELAY)};
+    BOOST_CHECK(!outbound->ReceiveMsgBytes((const char*)header.data(), header.size(), complete));
+    outbound->fSuccessfullyConnected = true;
+    BOOST_CHECK(outbound->ReceiveMsgBytes((const char*)header.data(), header.size(), complete));
+    BOOST_CHECK(outbound->ReceiveMsgBytes((const char*)part.data(), part.size(), complete));
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+}
+
+// A CDataStream whose allocation can be read, to see which buffer a message was given
+struct StreamWithCapacity : CDataStream {
+    explicit StreamWithCapacity(CDataStream&& stream) : CDataStream(std::move(stream)) {}
+    size_t capacity() const { return vch.capacity(); }
+};
+
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_refused_buffer)
+{
+    // When a chunk is refused, the buffer of its message is freed together with the message's count: the next
+    // message of the same deserializer gets a buffer of its own size, not the refused message's allocation.
+    // (The node disconnects a peer whose input is refused; the test reads on only to see the buffer.)
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    const uint32_t stored{1000000};
+    LargeMessageBudget budget{stored};
+    V1TransportDeserializer deserializer{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    const std::vector<char> zeros(stored, 0);
+    BOOST_CHECK_EQUAL(ReadMessageHeader(deserializer, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(deserializer.Read(zeros.data(), stored), (int)stored);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), stored);
+    BOOST_CHECK_EQUAL(deserializer.Read(zeros.data(), 1), -1);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), 0U);
+
+    const std::vector<unsigned char> header{HeaderOfZeroPayload(NetMsgType::PING, 8)};
+    BOOST_CHECK_EQUAL(deserializer.Read((const char*)header.data(), header.size()), header_size);
+    BOOST_CHECK_EQUAL(deserializer.Read(zeros.data(), 8), 8);
+    BOOST_REQUIRE(deserializer.Complete());
+    uint32_t out_err_raw_size{0};
+    Optional<CNetMessage> msg{deserializer.GetMessage(std::chrono::microseconds{0}, out_err_raw_size)};
+    BOOST_REQUIRE(msg);
+    BOOST_CHECK_LT(StreamWithCapacity{std::move(msg->m_recv)}.capacity(), stored);
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_end_of_message)
+{
+    // A read that brings the last bytes of a large message together with bytes of the next message counts only the
+    // bytes that belong to the message, so a message that fits exactly is not refused for what follows it.
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    LargeMessageBudget budget{large};
+    V1TransportDeserializer deserializer{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    const std::vector<char> zeros(large + 100, 0);
+    BOOST_CHECK_EQUAL(ReadMessageHeader(deserializer, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(deserializer.Read(zeros.data(), large + 100), (int)large);
+    BOOST_CHECK_EQUAL(budget.GetTotal(), large);
+    BOOST_CHECK(deserializer.Complete());
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_large_message_start)
+{
+    // A counted message starts (for the time limit LARGE_MESSAGE_TIMEOUT) when its first bytes are counted, keeps that
+    // start while the rest arrives, and has none again once it stops counting, whether it completes or is refused.
+    // A header alone, a message up to MAX_PROTOCOL_MESSAGE_LENGTH and a peer without a budget have no start.
+    const int header_size{CMessageHeader::HEADER_SIZE};
+    const std::atomic_bool handshake_complete{true};
+    const uint32_t large{MAX_PROTOCOL_MESSAGE_LENGTH + 1};
+    LargeMessageBudget budget{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
+    const std::vector<char> zeros(large, 0);
+    uint32_t out_err_raw_size{0};
+
+    V1TransportDeserializer counted{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    SetMockTime(1000);
+    BOOST_CHECK_EQUAL(ReadMessageHeader(counted, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 0);
+    SetMockTime(1100);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 1100);
+    SetMockTime(1200);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), large - 2), (int)large - 2);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 1100);
+    BOOST_CHECK_EQUAL(counted.Read(zeros.data(), 1), 1);
+    BOOST_REQUIRE(counted.Complete());
+    counted.GetMessage(std::chrono::microseconds{0}, out_err_raw_size);
+    BOOST_CHECK_EQUAL(counted.GetLargeMessageStart().count(), 0);
+
+    LargeMessageBudget small_budget{10};
+    V1TransportDeserializer refused{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &small_budget};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(refused, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(refused.Read(zeros.data(), 10), 10);
+    BOOST_CHECK_EQUAL(refused.GetLargeMessageStart().count(), 1200);
+    BOOST_CHECK_EQUAL(refused.Read(zeros.data(), 1), -1);
+    BOOST_CHECK_EQUAL(refused.GetLargeMessageStart().count(), 0);
+
+    V1TransportDeserializer small{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, &budget};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(small, NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH), header_size);
+    BOOST_CHECK_EQUAL(small.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(small.GetLargeMessageStart().count(), 0);
+    V1TransportDeserializer uncounted{Params(), 0, SER_NETWORK, INIT_PROTO_VERSION, handshake_complete, nullptr};
+    BOOST_CHECK_EQUAL(ReadMessageHeader(uncounted, NetMsgType::BLOCK, large), header_size);
+    BOOST_CHECK_EQUAL(uncounted.Read(zeros.data(), 1), 1);
+    BOOST_CHECK_EQUAL(uncounted.GetLargeMessageStart().count(), 0);
+    SetMockTime(0);
+}
+
+//! Decode a fixed seed list the way the node reads it (ConvertSeeds in net.cpp).
+static std::vector<std::string> DecodeFixedSeeds(const std::vector<uint8_t>& seeds)
+{
+    std::vector<std::string> endpoints;
+    CDataStream s(seeds, SER_NETWORK, PROTOCOL_VERSION | ADDRV2_FORMAT);
+    while (!s.eof()) {
+        CService endpoint;
+        s >> endpoint;
+        endpoints.push_back(endpoint.ToString());
+    }
+    return endpoints;
+}
+
+BOOST_AUTO_TEST_CASE(fixed_seeds)
+{
+    // The lists in contrib/seeds/nodes_main.txt and nodes_test.txt
+    const std::vector<std::string> expected_main{
+        "118.189.201.104:9574",
+        "118.189.201.104:9588",
+        "118.189.201.104:9598",
+        "89.185.100.228:9574",
+    };
+    const std::vector<std::string> seeds_main{DecodeFixedSeeds(CreateChainParams(*m_node.args, CBaseChainParams::MAIN)->FixedSeeds())};
+    BOOST_CHECK_EQUAL_COLLECTIONS(seeds_main.begin(), seeds_main.end(), expected_main.begin(), expected_main.end());
+    BOOST_CHECK(CreateChainParams(*m_node.args, CBaseChainParams::TESTNET)->FixedSeeds().empty());
+}
+
+BOOST_AUTO_TEST_CASE(onion_service_target_port)
+{
+    // The listener for inbound Tor connections binds 127.0.0.1 at this port. The node binds it after its RPC
+    // server has bound 127.0.0.1 at the RPC port and after its ordinary listeners have bound the P2P port (on
+    // every address by default): on either of those ports the bind fails and the listener never exists.
+    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET, CBaseChainParams::SIGNET, CBaseChainParams::REGTEST}) {
+        const auto base_params{CreateBaseChainParams(chain)};
+        const int onion_port{base_params->OnionServiceTargetPort()};
+        const int p2p_port{CreateChainParams(*m_node.args, chain)->GetDefaultPort()};
+        BOOST_CHECK_MESSAGE(onion_port != p2p_port, chain << ": the onion service target port " << onion_port << " is the P2P port");
+        BOOST_CHECK_MESSAGE(onion_port != base_params->RPCPort(), chain << ": the onion service target port " << onion_port << " is the RPC port");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

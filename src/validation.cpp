@@ -410,7 +410,9 @@ static void UpdateMempoolForReorg(CTxMemPool& mempool, DisconnectedBlockTransact
     mempool.UpdateTransactionsFromBlock(vHashUpdate);
 
     // We also need to remove any now-immature transactions
-    mempool.removeForReorg(&::ChainstateActive().CoinsTip(), ::ChainActive().Tip()->nHeight + 1, STANDARD_LOCKTIME_VERIFY_FLAGS);
+    mempool.removeForReorg(&::ChainstateActive().CoinsTip(), ::ChainActive().Tip()->nHeight + 1,
+                           CoinbaseMaturityActivationHeight(::ChainActive().Tip(), ::Params().GetConsensus()),
+                           STANDARD_LOCKTIME_VERIFY_FLAGS);
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(mempool, gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000, std::chrono::hours{gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY)});
 }
@@ -720,7 +722,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "non-BIP68-final");
 
     CAmount nFees = 0;
-    if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), nFees)) {
+    if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), GetSpendCoinbaseMaturityActivationHeight(m_view), nFees)) {
         return false; // state filled in by CheckTxInputs
     }
 
@@ -732,7 +734,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Check for non-standard pay-to-script-hash in inputs
     const auto& params = args.m_chainparams.GetConsensus();
     auto taproot_state = VersionBitsState(::ChainActive().Tip(), params, Consensus::DEPLOYMENT_TAPROOT, versionbitscache);
-    if (fRequireStandard && !AreInputsStandard(tx, m_view, taproot_state == ThresholdState::ACTIVE)) {
+    if (fRequireStandard && !AreInputsStandard(tx, m_view, taproot_state == ThresholdState::ACTIVE, IsP2MREnabled(::ChainActive().Tip(), params))) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
     }
 
@@ -747,7 +749,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     m_pool.ApplyDelta(hash, nModifiedFees);
 
     // Keep track of transactions that spend a coinbase, which we re-scan
-    // during reorgs to ensure COINBASE_MATURITY is still met.
+    // during reorgs to ensure coinbase maturity is still met.
     bool fSpendsCoinbase = false;
     for (const CTxIn &txin : tx.vin) {
         const Coin &coin = m_view.AccessCoin(txin.prevout);
@@ -1325,7 +1327,8 @@ void CChainState::InitCoinsDB(
         leveldb_name, cache_size_bytes, in_memory, should_wipe);
 
     CBlock block;
-    CBlockIndex* pindex = LookupBlockIndex(CoinsDB().GetBestBlock());
+    // Node start-up already holds cs_main here; test setups do not.
+    CBlockIndex* pindex = WITH_LOCK(::cs_main, return LookupBlockIndex(CoinsDB().GetBestBlock()));
     if (pindex != nullptr) {
         if (!ReadBlockFromDisk(block, pindex, Params().GetConsensus())) {
             // MW: TODO - Throw? return error("AppInitMain(): ReadBlockFromDisk() failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
@@ -1989,6 +1992,11 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_VERIFY_TAPROOT;
     }
 
+    // Start enforcing P2MR (BIP 360) using versionbits logic.
+    if (IsP2MREnabled(pindex->pprev, consensusparams)) {
+        flags |= SCRIPT_VERIFY_P2MR;
+    }
+
     // Start enforcing BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (IsWitnessEnabled(pindex->pprev, consensusparams)) {
         flags |= SCRIPT_VERIFY_WITNESS;
@@ -2192,6 +2200,9 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // Get the script flags for this block
     unsigned int flags = GetBlockScriptFlags(pindex, chainparams.GetConsensus());
 
+    // Coinbase outputs created from this height on need the extended maturity
+    const int coinbase_maturity_activation_height = CoinbaseMaturityActivationHeight(pindex->pprev, chainparams.GetConsensus());
+
     int64_t nTime2 = GetTimeMicros(); nTimeForks += nTime2 - nTime1;
     LogPrint(BCLog::BENCH, "    - Fork checks: %.2fms [%.2fs (%.2fms/blk)]\n", MILLI * (nTime2 - nTime1), nTimeForks * MICRO, nTimeForks * MILLI / nBlocksTotal);
 
@@ -2220,7 +2231,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         {
             CAmount txfee = 0;
             TxValidationState tx_state;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, coinbase_maturity_activation_height, txfee)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                             tx_state.GetRejectReason(), tx_state.GetDebugMessage());
@@ -2318,6 +2329,22 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
 
     if (!pindex->IsValid(BLOCK_VALID_SCRIPTS)) {
         pindex->RaiseValidity(BLOCK_VALID_SCRIPTS);
+        setDirtyBlockIndex.insert(pindex);
+    }
+
+    // Note in the block index which of the newer soft-fork rules were in force for this block, so that a later
+    // start can tell the blocks that a version without those rules connected (softfork_upgrade.h). The values are
+    // the ones the checks above used. Nothing that decides validity or the best chain reads these bits.
+    // Keep this behind the fJustCheck return and behind the last step that can fail: a block template is checked
+    // with a temporary index entry (TestBlockValidity), which must never enter setDirtyBlockIndex, and a block
+    // that failed must not be marked.
+    uint32_t rules_checked = 0;
+    if (flags & SCRIPT_VERIFY_P2MR) rules_checked |= BLOCK_CHECKED_P2MR;
+    if (coinbase_maturity_activation_height != COINBASE_MATURITY_NOT_ACTIVE) rules_checked |= BLOCK_CHECKED_COINBASE_MATURITY;
+    if ((pindex->nStatus & rules_checked) != rules_checked) {
+        pindex->nStatus |= rules_checked;
+        // Nothing else may have made the entry dirty: a block connected again with -reindex-chainstate already
+        // has its undo data and its validity level.
         setDirtyBlockIndex.insert(pindex);
     }
 
@@ -2815,8 +2842,7 @@ CBlockIndex* CChainState::FindMostWorkChain() {
                         // If we're missing data, then add back to m_blocks_unlinked,
                         // so that if the block arrives in the future we can try adding
                         // to setBlockIndexCandidates again.
-                        m_blockman.m_blocks_unlinked.insert(
-                            std::make_pair(pindexFailed->pprev, pindexFailed));
+                        m_blockman.AddUnlinkedBlock(pindexFailed);
                     }
                     setBlockIndexCandidates.erase(pindexFailed);
                     pindexFailed = pindexFailed->pprev;
@@ -3370,6 +3396,20 @@ CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block)
     return pindexNew;
 }
 
+void BlockManager::AddUnlinkedBlock(CBlockIndex* pindex)
+{
+    AssertLockHeld(cs_main);
+    // Avoid duplicate entries in m_blocks_unlinked. If the same entry is
+    // processed twice in ReceivedBlockTransactions(), it may be re-added to
+    // setBlockIndexCandidates with a modified nSequenceId, breaking ordering
+    // guarantees and leading to undefined behavior.
+    auto range = m_blocks_unlinked.equal_range(pindex->pprev);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == pindex) return;
+    }
+    m_blocks_unlinked.emplace(pindex->pprev, pindex);
+}
+
 /** Mark a block as having its data received and checked (up to BLOCK_VALID_TRANSACTIONS). */
 void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos, const Consensus::Params& consensusParams)
 {
@@ -3413,7 +3453,7 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
         }
     } else {
         if (pindexNew->pprev && pindexNew->pprev->IsValid(BLOCK_VALID_TREE)) {
-            m_blockman.m_blocks_unlinked.insert(std::make_pair(pindexNew->pprev, pindexNew));
+            m_blockman.AddUnlinkedBlock(pindexNew);
         }
     }
 }
@@ -3599,6 +3639,63 @@ bool IsMWEBKernelRuleEnabled(const CBlockIndex* pindexPrev, const Consensus::Par
     return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_MWEB_KERNEL, versionbitscache) == ThresholdState::ACTIVE);
 }
 
+bool IsP2MREnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    LOCK(cs_main);
+    return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_P2MR, versionbitscache) == ThresholdState::ACTIVE);
+}
+
+bool IsTimewarpEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    LOCK(cs_main);
+    return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_TIMEWARP, versionbitscache) == ThresholdState::ACTIVE);
+}
+
+int CoinbaseMaturityActivationHeight(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    const Consensus::DeploymentPos pos = Consensus::DEPLOYMENT_COINBASE_MATURITY;
+    // The "since" height of a deployment is 0 for DEFINED and NEVER_ACTIVE as well, so the state is checked first.
+    if (VersionBitsState(pindexPrev, params, pos, versionbitscache) != ThresholdState::ACTIVE) {
+        return COINBASE_MATURITY_NOT_ACTIVE;
+    }
+    if (params.vDeployments[pos].nStartTime == Consensus::BIP9Deployment::ALWAYS_ACTIVE) return 0;
+    // The state is the same for every block of a window and ACTIVE is final, so the first active window can be
+    // found by bisection over the windows up to the one of the block after pindexPrev, which is active.
+    const int period = params.nMinerConfirmationWindow;
+    int low = 0;
+    int high = (pindexPrev->nHeight + 1) / period;
+    while (low < high) {
+        const int mid = low + (high - low) / 2;
+        // The state of the window starting at mid * period is that of the block after its predecessor.
+        const CBlockIndex* window_prev = pindexPrev->GetAncestor(mid * period - 1);
+        if (VersionBitsState(window_prev, params, pos, versionbitscache) == ThresholdState::ACTIVE) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    return low * period;
+}
+
+int GetSpendCoinbaseMaturityActivationHeight(const CCoinsViewCache& inputs)
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* pindexPrev = LookupBlockIndex(inputs.GetBestBlock());
+    return CoinbaseMaturityActivationHeight(pindexPrev, Params().GetConsensus());
+}
+
+int64_t GetMinimumBlockTime(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    assert(pindexPrev != nullptr);
+    const int64_t min_time = pindexPrev->GetMedianTimePast() + 1;
+    const int height = pindexPrev->nHeight + 1;
+    if (height <= TIMEWARP_SPAN_DEPTH || !IsTimewarpEnabled(pindexPrev, params)) return min_time;
+    const CBlockIndex* window_start = pindexPrev->GetAncestor(height - TIMEWARP_SPAN_DEPTH);
+    assert(window_start != nullptr);
+    return std::max(min_time, window_start->GetBlockTime() + TIMEWARP_MIN_SPAN);
+}
+
 void UpdateUncommittedBlockStructures(CBlock& block, const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams)
 {
     int commitpos = GetWitnessCommitmentIndex(block);
@@ -3690,6 +3787,11 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     // Check timestamp against prev
     if (block.GetBlockTime() <= pindexPrev->GetMedianTimePast())
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block's timestamp is too early");
+
+    // Once the timewarp deployment is active, check the timestamp against the block TIMEWARP_SPAN_DEPTH below. Nodes
+    // without this rule accept such a block, so its sender is not punished.
+    if (block.GetBlockTime() < GetMinimumBlockTime(pindexPrev, consensusParams))
+        return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", "block's timestamp is less than 480 seconds after the block 23 below it");
 
     // Check timestamp
     if (block.GetBlockTime() > nAdjustedTime + MAX_FUTURE_BLOCK_TIME)
@@ -4314,7 +4416,7 @@ bool BlockManager::LoadBlockIndex(
                     pindex->nChainTx = pindex->pprev->nChainTx + pindex->nTx;
                 } else {
                     pindex->nChainTx = 0;
-                    m_blocks_unlinked.insert(std::make_pair(pindex->pprev, pindex));
+                    AddUnlinkedBlock(pindex);
                 }
             } else {
                 pindex->nChainTx = pindex->nTx;
@@ -5104,13 +5206,12 @@ void CChainState::CheckBlockIndex(const Consensus::Params& consensusParams)
         // Check whether this block is in m_blocks_unlinked.
         std::pair<std::multimap<CBlockIndex*,CBlockIndex*>::iterator,std::multimap<CBlockIndex*,CBlockIndex*>::iterator> rangeUnlinked = m_blockman.m_blocks_unlinked.equal_range(pindex->pprev);
         bool foundInUnlinked = false;
-        while (rangeUnlinked.first != rangeUnlinked.second) {
-            assert(rangeUnlinked.first->first == pindex->pprev);
-            if (rangeUnlinked.first->second == pindex) {
+        for (auto it = rangeUnlinked.first; it != rangeUnlinked.second; ++it) {
+            assert(it->first == pindex->pprev);
+            if (it->second == pindex) {
+                assert(!foundInUnlinked); // No duplicates in m_blocks_unlinked
                 foundInUnlinked = true;
-                break;
             }
-            rangeUnlinked.first++;
         }
         if (pindex->pprev && (pindex->nStatus & BLOCK_HAVE_DATA) && pindexFirstNeverProcessed != nullptr && pindexFirstInvalid == nullptr) {
             // If this block has block data available, some parent was never received, and has no invalid parents, it must be in m_blocks_unlinked.

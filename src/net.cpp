@@ -55,8 +55,12 @@ static_assert(MINIUPNPC_API_VERSION >= 10, "miniUPnPc API version >= 10 assumed"
 static constexpr size_t MAX_BLOCK_RELAY_ONLY_ANCHORS = 2;
 static_assert (MAX_BLOCK_RELAY_ONLY_ANCHORS <= static_cast<size_t>(MAX_BLOCK_RELAY_ONLY_CONNECTIONS), "MAX_BLOCK_RELAY_ONLY_ANCHORS must not exceed MAX_BLOCK_RELAY_ONLY_CONNECTIONS.");
 static_assert(
-    MAX_PROTOCOL_MESSAGE_LENGTH > MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB,
-    "MAX_PROTOCOL_MESSAGE_LENGTH must exceed MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB.");
+    MAX_BLOCK_MESSAGE_LENGTH > MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB,
+    "MAX_BLOCK_MESSAGE_LENGTH must exceed MAX_BLOCK_SERIALIZED_SIZE_WITH_MWEB.");
+// Otherwise no inbound peer could ever send a block message of the maximum length, even with no other peer counted
+static_assert(
+    MAX_INBOUND_LARGE_MESSAGES_TOTAL >= MAX_BLOCK_MESSAGE_LENGTH,
+    "MAX_INBOUND_LARGE_MESSAGES_TOTAL must hold at least one message of MAX_BLOCK_MESSAGE_LENGTH.");
 /** Anchor IP address database file name */
 const char* const ANCHORS_DATABASE_FILENAME = "anchors.dat";
 
@@ -694,6 +698,34 @@ bool CNode::ReceiveMsgBytes(const char *pch, unsigned int nBytes, bool& complete
     return true;
 }
 
+std::chrono::seconds CNode::GetLargeMessageAge(std::chrono::seconds now)
+{
+    LOCK(cs_vRecv);
+    const std::chrono::seconds start{m_deserializer->GetLargeMessageStart()};
+    return start.count() == 0 ? std::chrono::seconds{0} : now - start;
+}
+
+bool LargeMessageBudget::Reserve(uint64_t length)
+{
+    LOCK(m_mutex);
+    if (length > m_limit - m_total) return false;
+    m_total += length;
+    return true;
+}
+
+void LargeMessageBudget::Release(uint64_t length)
+{
+    LOCK(m_mutex);
+    assert(length <= m_total);
+    m_total -= length;
+}
+
+uint64_t LargeMessageBudget::GetTotal() const
+{
+    LOCK(m_mutex);
+    return m_total;
+}
+
 int V1TransportDeserializer::readHeader(const char *pch, unsigned int nBytes)
 {
     // copy data to temporary parsing buffer
@@ -722,11 +754,18 @@ int V1TransportDeserializer::readHeader(const char *pch, unsigned int nBytes)
         return -1;
     }
 
-    // reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH
-    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+    // reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH, except that, once the version
+    // handshake is complete, block and compact block messages may be up to MAX_BLOCK_MESSAGE_LENGTH
+    const std::string command{hdr.GetCommand()};
+    const bool block_message{command == NetMsgType::BLOCK || command == NetMsgType::CMPCTBLOCK};
+    const unsigned int max_length{block_message && m_handshake_complete ? MAX_BLOCK_MESSAGE_LENGTH : MAX_PROTOCOL_MESSAGE_LENGTH};
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > max_length) {
         LogPrint(BCLog::NET, "HEADER ERROR - SIZE (%s, %u bytes), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, m_node_id);
         return -1;
     }
+
+    // A message over MAX_PROTOCOL_MESSAGE_LENGTH counts against this peer's large message budget only as its bytes
+    // arrive (readData), not for the length announced here, so a peer cannot hold budget it has not used
 
     // switch state to reading message data
     in_data = true;
@@ -739,6 +778,8 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     unsigned int nRemaining = hdr.nMessageSize - nDataPos;
     unsigned int nCopy = std::min(nRemaining, nBytes);
 
+    if (!CountLargeMessageBytes(nCopy)) return -1;
+
     if (vRecv.size() < nDataPos + nCopy) {
         // Allocate up to 256 KiB ahead, but never more than the total message size.
         vRecv.resize(std::min(hdr.nMessageSize, nDataPos + nCopy + 256 * 1024));
@@ -749,6 +790,26 @@ int V1TransportDeserializer::readData(const char *pch, unsigned int nBytes)
     nDataPos += nCopy;
 
     return nCopy;
+}
+
+/**
+ * Count the next bytes of the message being received against this peer's large message budget, before they are
+ * stored (see LargeMessageBudget). Only messages over MAX_PROTOCOL_MESSAGE_LENGTH of a peer that has a budget count.
+ *
+ * @param[in] bytes  The number of payload bytes about to be stored.
+ * @return  False if they would take the budget's total over its limit: nothing is counted, and the caller must
+ *          refuse the input. True otherwise, also when the message does not count.
+ */
+bool V1TransportDeserializer::CountLargeMessageBytes(unsigned int bytes)
+{
+    if (m_large_message_budget == nullptr || hdr.nMessageSize <= MAX_PROTOCOL_MESSAGE_LENGTH) return true;
+    if (!m_large_message_budget->Reserve(bytes)) {
+        LogPrint(BCLog::NET, "LARGE MESSAGES TOTAL (%s, %u bytes, %u received), peer=%d\n", hdr.GetCommand(), hdr.nMessageSize, nDataPos, m_node_id);
+        return false;
+    }
+    if (m_large_message_counted == 0) m_large_message_start = GetTime<std::chrono::seconds>();
+    m_large_message_counted += bytes;
+    return true;
 }
 
 const uint256& V1TransportDeserializer::GetMessageHash() const
@@ -832,7 +893,11 @@ size_t CConnman::SocketSendData(CNode *pnode) const EXCLUSIVE_LOCKS_REQUIRED(pno
             if (pnode->nSendOffset == data.size()) {
                 pnode->nSendOffset = 0;
                 pnode->nSendSize -= data.size();
-                pnode->fPauseSend = pnode->nSendSize > nSendBufferMaxSize;
+                const bool pause_send{pnode->nSendSize > nSendBufferMaxSize};
+                if (pause_send && !pnode->fPauseSend) {
+                    pnode->m_pause_send_since = GetTime<std::chrono::seconds>();
+                }
+                pnode->fPauseSend = pause_send;
                 it++;
             } else {
                 // could not send full message; stop sending more
@@ -1145,7 +1210,10 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     }
 
     const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
-    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion);
+    // The operator trusts noban peers, as the node trusts the outbound peers it chooses: their large messages are not
+    // counted, so the budget never refuses them (see LargeMessageBudget)
+    LargeMessageBudget* const large_message_budget{NetPermissions::HasFlag(permissionFlags, PF_NOBAN) ? nullptr : &m_inbound_large_messages};
+    CNode* pnode = new CNode(id, nodeServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, addr_bind, "", ConnectionType::INBOUND, inbound_onion, large_message_budget);
     pnode->AddRef();
     pnode->m_permissionFlags = permissionFlags;
     // If this flag is present, the user probably expect that RPC and QT report it as whitelisted (backward compatibility)
@@ -1278,6 +1346,9 @@ void CConnman::InactivityCheck(CNode *pnode)
     int64_t nTime = GetSystemTimeInSeconds();
     if (nTime - pnode->nTimeConnected > m_peer_connect_timeout)
     {
+        // For how long the peer's message that counts against the large message budget has been unfinished, if it is
+        // sending one: the ping timeout below does not end it for a peer too old for pings that ask for a reply
+        const std::chrono::seconds large_message_age{pnode->GetLargeMessageAge(GetTime<std::chrono::seconds>())};
         if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
         {
             LogPrint(BCLog::NET, "socket no message in first %i seconds, %d %d from %d\n", m_peer_connect_timeout, pnode->nLastRecv != 0, pnode->nLastSend != 0, pnode->GetId());
@@ -1293,9 +1364,19 @@ void CConnman::InactivityCheck(CNode *pnode)
             LogPrintf("socket receive timeout: %is\n", nTime - pnode->nLastRecv);
             pnode->fDisconnect = true;
         }
+        else if (pnode->fPauseSend && pnode->m_pause_send_since.load() + std::chrono::seconds{TIMEOUT_INTERVAL} < GetTime<std::chrono::seconds>())
+        {
+            LogPrint(BCLog::NET, "send buffer full for %is, disconnecting peer=%d\n", count_seconds(GetTime<std::chrono::seconds>() - pnode->m_pause_send_since.load()), pnode->GetId());
+            pnode->fDisconnect = true;
+        }
         else if (pnode->nPingNonceSent && pnode->m_ping_start.load() + std::chrono::seconds{TIMEOUT_INTERVAL} < GetTime<std::chrono::microseconds>())
         {
             LogPrintf("ping timeout: %fs\n", 0.000001 * count_microseconds(GetTime<std::chrono::microseconds>() - pnode->m_ping_start.load()));
+            pnode->fDisconnect = true;
+        }
+        else if (large_message_age > LARGE_MESSAGE_TIMEOUT)
+        {
+            LogPrint(BCLog::NET, "large message unfinished for %is, disconnecting peer=%d\n", count_seconds(large_message_age), pnode->GetId());
             pnode->fDisconnect = true;
         }
         else if (!pnode->fSuccessfullyConnected)
@@ -1398,7 +1479,11 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
 void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_set, std::set<SOCKET> &error_set)
 {
     std::set<SOCKET> recv_select_set, send_select_set, error_select_set;
-    if (!GenerateSelectSet(recv_select_set, send_select_set, error_select_set)) {
+    // Exceptional conditions are only watched on sockets that are also
+    // watched for reading (see below). With no socket to watch for reading or
+    // sending, sleep instead: select() fails on Windows when given no socket.
+    if (!GenerateSelectSet(recv_select_set, send_select_set, error_select_set) ||
+        (recv_select_set.empty() && send_select_set.empty())) {
         interruptNet.sleep_for(std::chrono::milliseconds(SELECT_TIMEOUT_MILLISECONDS));
         return;
     }
@@ -1428,9 +1513,14 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
         hSocketMax = std::max(hSocketMax, hSocket);
     }
 
+    // Watch a socket for exceptional conditions only while also waiting to
+    // read from it. SocketHandler() reads from every socket reported here,
+    // which must not happen while receiving from that peer is paused or
+    // while its send buffer is being drained first.
     for (SOCKET hSocket : error_select_set) {
-        FD_SET(hSocket, &fdsetError);
-        hSocketMax = std::max(hSocketMax, hSocket);
+        if (recv_select_set.count(hSocket)) {
+            FD_SET(hSocket, &fdsetError);
+        }
     }
 
     int nSelect = select(hSocketMax + 1, &fdsetRecv, &fdsetSend, &fdsetError, &timeout);
@@ -2992,7 +3082,7 @@ int CConnman::GetBestHeight() const
 
 unsigned int CConnman::GetReceiveFloodSize() const { return nReceiveFloodSize; }
 
-CNode::CNode(NodeId idIn, ServiceFlags nLocalServicesIn, int nMyStartingHeightIn, SOCKET hSocketIn, const CAddress& addrIn, uint64_t nKeyedNetGroupIn, uint64_t nLocalHostNonceIn, const CAddress& addrBindIn, const std::string& addrNameIn, ConnectionType conn_type_in, bool inbound_onion)
+CNode::CNode(NodeId idIn, ServiceFlags nLocalServicesIn, int nMyStartingHeightIn, SOCKET hSocketIn, const CAddress& addrIn, uint64_t nKeyedNetGroupIn, uint64_t nLocalHostNonceIn, const CAddress& addrBindIn, const std::string& addrNameIn, ConnectionType conn_type_in, bool inbound_onion, LargeMessageBudget* large_message_budget)
     : nTimeConnected(GetSystemTimeInSeconds()),
     addr(addrIn),
     addrBind(addrBindIn),
@@ -3028,7 +3118,7 @@ CNode::CNode(NodeId idIn, ServiceFlags nLocalServicesIn, int nMyStartingHeightIn
         LogPrint(BCLog::NET, "Added connection peer=%d\n", id);
     }
 
-    m_deserializer = MakeUnique<V1TransportDeserializer>(V1TransportDeserializer(Params(), GetId(), SER_NETWORK, INIT_PROTO_VERSION));
+    m_deserializer = MakeUnique<V1TransportDeserializer>(Params(), GetId(), SER_NETWORK, INIT_PROTO_VERSION, fSuccessfullyConnected, large_message_budget);
     m_serializer = MakeUnique<V1TransportSerializer>(V1TransportSerializer());
 }
 
@@ -3061,8 +3151,10 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
         pnode->mapSendBytesPerMsgCmd[msg.m_type] += nTotalSize;
         pnode->nSendSize += nTotalSize;
 
-        if (pnode->nSendSize > nSendBufferMaxSize)
+        if (pnode->nSendSize > nSendBufferMaxSize && !pnode->fPauseSend) {
+            pnode->m_pause_send_since = GetTime<std::chrono::seconds>();
             pnode->fPauseSend = true;
+        }
         pnode->vSendMsg.push_back(std::move(serializedHeader));
         if (nMessageSize)
             pnode->vSendMsg.push_back(std::move(msg.data));

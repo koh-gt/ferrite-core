@@ -1,6 +1,6 @@
 AC_PREREQ([2.69])
-define(_CLIENT_VERSION_MAJOR, 3)
-define(_CLIENT_VERSION_MINOR, 3)
+define(_CLIENT_VERSION_MAJOR, 4)
+define(_CLIENT_VERSION_MINOR, 0)
 define(_CLIENT_VERSION_REVISION, 0)
 define(_CLIENT_VERSION_BUILD, 0)
 define(_CLIENT_VERSION_RC, 0)
@@ -22,6 +22,7 @@ fi
 
 BITCOIN_DAEMON_NAME=ferrited
 BITCOIN_GUI_NAME=ferrite-qt
+BITCOIN_FEXT_GUI_NAME=ferrite-qt-fext
 BITCOIN_CLI_NAME=ferrite-cli
 BITCOIN_TX_NAME=ferrite-tx
 BITCOIN_WALLET_TOOL_NAME=ferrite-wallet
@@ -155,6 +156,12 @@ AC_ARG_ENABLE(gui-tests,
     AS_HELP_STRING([--disable-gui-tests],[do not compile GUI tests (default is to compile if GUI and tests enabled)]),
     [use_gui_tests=$enableval],
     [use_gui_tests=$use_tests])
+
+AC_ARG_ENABLE([fext-gui],
+  [AS_HELP_STRING([--disable-fext-gui],
+  [do not build ferrite-qt-fext, the GUI with the FEXT tab (default: build it when the GUI and the wallet are built)])],
+  [build_fext_gui=$enableval],
+  [build_fext_gui=auto])
 
 AC_ARG_ENABLE(bench,
     AS_HELP_STRING([--disable-bench],[do not compile benchmarks (default is to compile)]),
@@ -1591,6 +1598,31 @@ if test x$bitcoin_enable_qt != xno; then
   fi
 fi
 
+dnl ferrite-qt-fext is ferrite-qt with a FEXT tab, so it needs the GUI and the wallet
+AC_MSG_CHECKING([whether to build ferrite-qt-fext])
+if test "x$bitcoin_enable_qt$enable_wallet" = xyesyes; then
+  if test "x$build_fext_gui" != xno; then
+    build_fext_gui=yes
+  fi
+elif test "x$build_fext_gui" = xyes; then
+  AC_MSG_RESULT([no])
+  AC_MSG_ERROR([ferrite-qt-fext needs the GUI and the wallet. Use --disable-fext-gui to build without it.])
+else
+  build_fext_gui=no
+fi
+AC_MSG_RESULT([$build_fext_gui])
+
+dnl The lines of the Windows installer for ferrite-qt-fext begin with @FEXT_NSIS@ in share/setup.nsi.in. When the
+dnl program is built, the mark is empty. Otherwise it makes them NSIS comments, which config.status then deletes
+dnl (AC_CONFIG_FILES of share/setup.nsi below), so that the installer script is exactly the plain programs' one.
+if test "x$build_fext_gui" = xyes; then
+  FEXT_NSIS=
+else
+  FEXT_NSIS=";fext; "
+fi
+AC_SUBST(FEXT_NSIS)
+AM_SUBST_NOTMAKE(FEXT_NSIS)
+
 AM_CONDITIONAL([ENABLE_ZMQ], [test "x$use_zmq" = "xyes"])
 
 AC_MSG_CHECKING([whether to build test_ferrite])
@@ -1633,6 +1665,7 @@ AM_CONDITIONAL([ENABLE_TESTS],[test x$BUILD_TEST = xyes])
 AM_CONDITIONAL([ENABLE_FUZZ],[test x$enable_fuzz = xyes])
 AM_CONDITIONAL([ENABLE_QT],[test x$bitcoin_enable_qt = xyes])
 AM_CONDITIONAL([ENABLE_QT_TESTS],[test x$BUILD_TEST_QT = xyes])
+AM_CONDITIONAL([BUILD_FEXT_GUI],[test x$build_fext_gui = xyes])
 AM_CONDITIONAL([ENABLE_BENCH],[test x$use_bench = xyes])
 AM_CONDITIONAL([USE_QRCODE], [test x$use_qr = xyes])
 AM_CONDITIONAL([USE_SSE2], [test x$use_sse2 = xyes])
@@ -1669,6 +1702,7 @@ AC_SUBST(COPYRIGHT_HOLDERS_SUBSTITUTION, "_COPYRIGHT_HOLDERS_SUBSTITUTION")
 AC_SUBST(COPYRIGHT_HOLDERS_FINAL, "_COPYRIGHT_HOLDERS_FINAL")
 AC_SUBST(BITCOIN_DAEMON_NAME)
 AC_SUBST(BITCOIN_GUI_NAME)
+AC_SUBST(BITCOIN_FEXT_GUI_NAME)
 AC_SUBST(BITCOIN_CLI_NAME)
 AC_SUBST(BITCOIN_TX_NAME)
 AC_SUBST(BITCOIN_WALLET_TOOL_NAME)
@@ -1717,7 +1751,13 @@ AC_SUBST(HAVE_BUILTIN_PREFETCH)
 AC_SUBST(HAVE_MM_PREFETCH)
 AC_SUBST(HAVE_STRONG_GETAUXVAL)
 AC_SUBST(HAVE_WEAK_GETAUXVAL)
-AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile share/setup.nsi share/qt/Info.plist test/config.ini])
+AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile share/qt/Info.plist test/config.ini])
+dnl Without ferrite-qt-fext, the installer script's lines for it (FEXT_NSIS above) are deleted. The commands run also
+dnl when make has config.status make the script again.
+AC_CONFIG_FILES([share/setup.nsi], [
+  if test "x$build_fext_gui" != xyes; then
+    sed -e '/^;fext; /d' share/setup.nsi > share/setup.nsi.tmp && mv -f share/setup.nsi.tmp share/setup.nsi
+  fi], [build_fext_gui=$build_fext_gui])
 AC_CONFIG_FILES([contrib/devtools/split-debug.sh],[chmod +x contrib/devtools/split-debug.sh])
 AM_COND_IF([HAVE_DOXYGEN], [AC_CONFIG_FILES([doc/Doxyfile])])
 AC_CONFIG_LINKS([contrib/devtools/security-check.py:contrib/devtools/security-check.py])
@@ -1779,6 +1819,7 @@ fi
 echo "  with gui / qt = $bitcoin_enable_qt"
 if test x$bitcoin_enable_qt != xno; then
     echo "    with qr     = $use_qr"
+    echo "    with fext gui = $build_fext_gui"
 fi
 echo "  with zmq      = $use_zmq"
 echo "  with test     = $use_tests"

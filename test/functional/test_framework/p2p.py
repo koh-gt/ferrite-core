@@ -35,6 +35,7 @@ from test_framework.messages import (
     MIN_VERSION_SUPPORTED,
     msg_addr,
     msg_addrv2,
+    msg_alert,
     msg_block,
     MSG_BLOCK,
     msg_blocktxn,
@@ -88,6 +89,7 @@ logger = logging.getLogger("TestFramework.p2p")
 MESSAGEMAP = {
     b"addr": msg_addr,
     b"addrv2": msg_addrv2,
+    b"alert": msg_alert,
     b"block": msg_block,
     b"blocktxn": msg_blocktxn,
     b"cfcheckpt": msg_cfcheckpt,
@@ -383,6 +385,7 @@ class P2PInterface(P2PConnection):
 
     def on_addr(self, message): pass
     def on_addrv2(self, message): pass
+    def on_alert(self, message): pass
     def on_block(self, message): pass
     def on_blocktxn(self, message): pass
     def on_cfcheckpt(self, message): pass
