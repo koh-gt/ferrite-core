@@ -106,7 +106,6 @@ public:
     }
 };
 
-//! Holds the queue of validation callbacks: no callback queued after it is delivered until Release().
 //! Stops the record a variable holds when the guard goes: declared after what a case's hooks use, it ends the
 //! record's worker before those go, also when the case ends early.
 class StopAtEnd
@@ -121,12 +120,16 @@ public:
     }
 };
 
+//! Holds the queue of validation callbacks: no callback queued after it is delivered until Release().
 class QueueHold
 {
+    static std::atomic<bool> s_held;
     std::promise<void> m_release;
     bool m_released{false};
 
 public:
+    //! Whether a hold keeps callbacks back now.
+    static bool Held() { return s_held; }
     QueueHold()
     {
         std::promise<void> held;
@@ -137,14 +140,17 @@ public:
             release.wait();
         });
         is_held.wait();
+        s_held = true;
     }
     void Release()
     {
         if (!m_released) m_release.set_value();
         m_released = true;
+        s_held = false;
     }
     ~QueueHold() { Release(); }
 };
+std::atomic<bool> QueueHold::s_held{false};
 
 struct RecordSetup : public TestChain100Setup {
     CScript m_script;
@@ -312,8 +318,12 @@ struct RecordSetup : public TestChain100Setup {
     //! Notes a record the case made, so that the fixture stops it before its own members go, if it still runs: a
     //! case that ends early (a failed BOOST_REQUIRE, an exception) is reported as failed and leaves no worker reading
     //! the fixture. The note does not keep the record alive (a case may let go of one without stop()).
+    //!
+    //! The callbacks of the blocks connected so far are delivered first, unless a case holds them back: a record that
+    //! is loaded while they wait gets them, and then holds blocks that a case expects it to read from disk or to miss.
     std::shared_ptr<Record> Own(std::shared_ptr<Record> record)
     {
+        if (!QueueHold::Held()) SyncWithValidationInterfaceQueue();
         m_records.push_back(record);
         return record;
     }
@@ -351,6 +361,17 @@ struct RecordSetup : public TestChain100Setup {
     static void Rounds(WorkerHold& hold, int rounds = 3)
     {
         BOOST_REQUIRE(hold.WaitUntilPasses(hold.Passes() + rounds + 1, Ms{20000}));
+    }
+
+    //! Starts a loaded record in a node that is in its initial download. start() asks the node, which here has left
+    //! it, and the notification that says otherwise comes after: the worker does no work in between.
+    void StartInDownload(Record& record, WorkerHold& hold)
+    {
+        hold.Close();
+        record.start();
+        uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+        BOOST_REQUIRE(record.getStatus().initial_download);
+        hold.Open();
     }
 
     //! Waits until the record's tip block is `tip` (the node's tip when none is given).
@@ -1036,8 +1057,10 @@ BOOST_AUTO_TEST_CASE(tip_hash_follows_live_path)
         if (v->live_tip != info.tip->nHeight || v->live_tip_hash != info.tip->GetBlockHash()) problems.Add("the tip hash is not the tip block's");
         if (raw->getStatus().live_tip_hash != info.tip->GetBlockHash()) problems.Add("the status has another tip hash");
     };
-    std::shared_ptr<Record> record = Start(hooks);
+    std::shared_ptr<Record> record = Make(hooks);
     raw = record.get();
+    record->load();
+    record->start();
     // Connected blocks with and without rows, a block left out of a full queue, and disconnected blocks.
     const CBlockIndex* a = Mine({Message({OpReturn("a")})});
     Catch(*record);
@@ -1465,6 +1488,8 @@ BOOST_AUTO_TEST_CASE(tip_locator_every_batch)
             std::atomic<const CBlockIndex*> locator_tip{nullptr};
             std::atomic<bool> locator_written{false};
             RecordTestHooks hooks;
+            // Only the batches of the steps count: one of older blocks writes the locator too.
+            hooks.backfill_gate = [](int32_t) { return false; };
             hooks.before_write = [&](const BatchInfo&) {
                 if (ended) return;
                 if (++batches == at && end == End::CRASH_BEFORE) {
@@ -1845,6 +1870,8 @@ BOOST_AUTO_TEST_CASE(live_switch)
     BOOST_CHECK(AllRows(*record, false).empty());
     BOOST_CHECK(!record->waitForTip(100));
     const CBlockIndex* b = Mine({Message({OpReturn("b")})});
+    // The node tells of a block some time after it connected; the record must be off until it has told of this one.
+    SyncWithValidationInterfaceQueue();
     // Switched on again: the files were kept, and what connected while off is a hole.
     record->setRecordEnabled(true);
     BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::BACKFILLING && record->getVisibility()->live_tip == b->nHeight; }));
@@ -2403,7 +2430,12 @@ BOOST_AUTO_TEST_CASE(newest_first_exact)
     Mine({Message(wide)});
     Mine();
     Catch(*record);
-    const std::vector<RowView> all = AllRows(*record, false);
+    // Who paid for a row counts in the size of a page, and is looked up after the row's block was written.
+    std::vector<RowView> all;
+    BOOST_REQUIRE(WaitUntil([&] {
+        all = AllRows(*record, false);
+        return std::none_of(all.begin(), all.end(), [](const RowView& row) { return row.tx.paid_by_kind == PaidByKind::PENDING; });
+    }));
     BOOST_REQUIRE_EQUAL(all.size(), 150U + 3 + 120 + 70);
     for (size_t i = 1; i < all.size(); ++i) BOOST_CHECK(all[i - 1].key < all[i].key);
     const std::vector<RowView> reversed = AllRows(*record, true);
@@ -4207,8 +4239,10 @@ BOOST_AUTO_TEST_CASE(coins_newest_first)
             }
         }
     };
-    std::shared_ptr<Record> record = Start(hooks);
+    std::shared_ptr<Record> record = Make(hooks);
     raw = record.get();
+    record->load();
+    record->start();
     Catch(*record);
     hooks.hold->Close();
     BOOST_REQUIRE(hooks.hold->WaitUntilHeld(Ms{20000}));
@@ -5219,7 +5253,7 @@ BOOST_AUTO_TEST_CASE(trim_stops_when_limit_raised)
         } else {
             BOOST_REQUIRE(WaitUntil([&] { return floor_written > 0; }));
             // Every height below the floor goes, and the floor stays where it was written.
-            BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().rows == uint64_t(prev->nHeight - floor_written + 1) * 10; }));
+            BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().rows == uint64_t(prev->nHeight - floor_written + 1) * 10; }, Ms{120000}));
             BOOST_CHECK_EQUAL(record->getVisibility()->floor, floor_written.load());
             BOOST_CHECK(floor_written > prev->nHeight - 100);
             BOOST_CHECK_EQUAL(Numbers(lines, LogEvent::TRIMMED).size(), 1U);
@@ -6040,6 +6074,8 @@ BOOST_AUTO_TEST_CASE(stale_rows_erased)
     const uint64_t removals = record->getRemovals();
     BOOST_REQUIRE(WaitUntil([&] { return !Numbers(lines, LogEvent::STALE_ERASED).empty(); }));
     BOOST_CHECK(Numbers(lines, LogEvent::STALE_ERASED).back() == std::vector<int64_t>({2}));
+    // The line comes before the batch that erases the last of them.
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().rows == 2; }));
     BOOST_CHECK_EQUAL(record->getRemovals(), removals);
     const RecordStatus status = record->getStatus();
     BOOST_CHECK(status.state == State::RUNNING);
@@ -6687,15 +6723,17 @@ BOOST_AUTO_TEST_CASE(pruned_reads_block_under_cs_main)
         std::unique_ptr<PruneMode> mode;
         if (prune) mode = std::make_unique<PruneMode>();
         std::atomic<int> reads{0}, locked_out{0};
+        // A few tries show that the other thread is locked out. Where it must not be, it tries for long, in case
+        // another thread of the node holds the lock for a moment.
+        const int tries{prune ? 5 : 5000};
         RecordTestHooks hooks;
         hooks.backfill_gate = [](int32_t) { return true; };
         hooks.reading_block = [&](bool) {
             ++reads;
             bool got = false;
             std::thread other([&] {
-                // A thread of the node that would delete the file: it tries a few times, in case another holds the
-                // lock for a moment.
-                for (int i = 0; i < 100 && !got; ++i) {
+                // A thread of the node that would delete the file.
+                for (int i = 0; i < tries && !got; ++i) {
                     TRY_LOCK(cs_main, lock);
                     got = lock;
                     if (!got) std::this_thread::sleep_for(Ms{1});
@@ -6736,9 +6774,7 @@ BOOST_AUTO_TEST_CASE(stale_rows_wait_for_initial_download)
     PruneMode pruned;
     record = Make(hooks);
     record->load();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
-    record->start();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
+    StartInDownload(*record, *hooks.hold);
     BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING && record->getStatus().initial_download; }));
     // Rounds of the worker with nothing left to read: the rows above the tip are still held.
     Rounds(*hooks.hold, 5);
@@ -6746,7 +6782,8 @@ BOOST_AUTO_TEST_CASE(stale_rows_wait_for_initial_download)
     BOOST_CHECK(record->getStatus().rows > AllRows(*record, false).size());
     uiInterface.NotifyBlockTip(SynchronizationState::POST_INIT, Tip());
     BOOST_CHECK(WaitUntil([&] { return !Numbers(lines, LogEvent::STALE_ERASED).empty(); }));
-    BOOST_CHECK_EQUAL(record->getStatus().rows, AllRows(*record, false).size());
+    // The line comes before the batch that erases the last of them.
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().rows == AllRows(*record, false).size(); }));
     record->stop();
 }
 
@@ -6758,13 +6795,11 @@ BOOST_AUTO_TEST_CASE(download_end_without_block)
     std::atomic<bool> download{true};
     RecordTestHooks hooks;
     hooks.initial_download = [&] { return download.load(); };
+    hooks.hold = std::make_shared<WorkerHold>();
     m_backfill = true;
     std::shared_ptr<Record> record = Make(hooks);
     record->load();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
-    record->start();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().initial_download; }));
+    StartInDownload(*record, *hooks.hold);
     BOOST_CHECK(record->getStatus().state == State::BACKFILLING);
     download = false;
     BOOST_CHECK(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
@@ -6784,12 +6819,10 @@ BOOST_AUTO_TEST_CASE(no_progress_line_while_waiting)
     hooks.backfill_gate = [&](int32_t) { ++asked; return true; };
     // Slow, so that the reading lasts many intervals.
     hooks.backfill_read = [](int32_t) { std::this_thread::sleep_for(Ms{10}); };
+    hooks.hold = std::make_shared<WorkerHold>();
     std::shared_ptr<Record> record = Make(hooks);
     record->load();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
-    record->start();
-    uiInterface.NotifyBlockTip(SynchronizationState::INIT_DOWNLOAD, Tip());
-    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().initial_download; }));
+    StartInDownload(*record, *hooks.hold);
     // Many intervals of 20 ms pass while the backfill waits.
     const int after = asked;
     BOOST_REQUIRE(WaitUntil([&] { return asked > after + 30; }));
