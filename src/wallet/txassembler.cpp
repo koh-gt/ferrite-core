@@ -55,6 +55,7 @@ AssembledTx TxAssembler::CreateTransaction(
     const bool sign)
 {
     VerifyRecipients(recipients);
+    VerifyNoPeginScripts(recipients, coin_control);
     VerifyWitnessV2Destinations(recipients, coin_control);
 
     if (boost::get<StealthAddress>(&coin_control.destChange)) {
@@ -282,6 +283,23 @@ void TxAssembler::VerifyRecipients(const std::vector<CRecipient>& recipients)
             throw CreateTxError(_("Transaction amounts must not be negative"));
         }
     }
+}
+
+// A witness version 9 program of 32 bytes is the script of a pegin: it names a kernel in the MWEB part of the same
+// transaction. The wallet adds this output itself where it pegs coins in. As a payment to an address, from MWEB coins or
+// others, it is in no valid block: refused here, it does not tie up the wallet's coins in a transaction that never
+// confirms. Calls that only return the transaction let it pass for a recipient, because their caller may have the MWEB
+// part (see CCoinControl::m_allow_pegin_scripts). The change is never a pegin: a kernel commits to the amount of its
+// pegin, and the amount of the change is known only once the transaction has been funded.
+void TxAssembler::VerifyNoPeginScripts(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control)
+{
+    bool pegin = GetScriptForDestination(coin_control.destChange).IsMWEBPegin();
+    if (!coin_control.m_allow_pegin_scripts) {
+        for (const auto& recipient : recipients) {
+            if (!recipient.IsMWEB() && recipient.GetScript().IsMWEBPegin()) pegin = true;
+        }
+    }
+    if (pegin) throw CreateTxError(_("Witness version 9 addresses are reserved for pegins and cannot be paid"));
 }
 
 // Witness version 2 outputs can be spent by anyone until the P2MR rules (BIP 360) apply, so the wallet does not create

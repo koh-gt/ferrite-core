@@ -3471,6 +3471,8 @@ static RPCHelpMan fundrawtransaction()
     CCoinControl coin_control;
     // Automatically select (additional) coins. Can be overridden by options.add_inputs.
     coin_control.m_add_inputs = true;
+    // The transaction may carry an MWEB part with pegins of its own, whose outputs are funded like any other.
+    coin_control.m_allow_pegin_scripts = true;
     FundTransaction(pwallet, tx, fee, change_position, request.params[1], coin_control, /* override_min_fee */ true);
 
     UniValue result(UniValue::VOBJ);
@@ -4370,6 +4372,8 @@ static RPCHelpMan send()
             // Automatically select coins, unless at least one is manually selected. Can
             // be overridden by options.add_inputs.
             coin_control.m_add_inputs = rawTx.vin.size() == 0;
+            // Only a transaction that is not sent here can still get the MWEB part that a pegin output needs.
+            coin_control.m_allow_pegin_scripts = psbt_opt_in || options["add_to_wallet"].isFalse();
             FundTransaction(pwallet, rawTx, fee, change_position, options, coin_control, /* override_min_fee */ false);
 
             bool add_to_wallet = true;
@@ -4658,6 +4662,8 @@ static RPCHelpMan walletcreatefundedpsbt()
     // Automatically select coins, unless at least one is manually selected. Can
     // be overridden by options.add_inputs.
     coin_control.m_add_inputs = rawTx.vin.size() == 0;
+    // The caller can still add the MWEB part that a pegin output needs, after the PSBT has been signed and extracted.
+    coin_control.m_allow_pegin_scripts = true;
     FundTransaction(pwallet, rawTx, fee, change_position, request.params[3], coin_control, /* override_min_fee */ true);
 
     // Make a blank psbt
