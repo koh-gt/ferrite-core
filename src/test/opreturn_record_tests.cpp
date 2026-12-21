@@ -5558,7 +5558,9 @@ BOOST_AUTO_TEST_CASE(backfill_follows_record_tip)
             BOOST_REQUIRE(ActivateBestChain(state, Params()));
             SyncWithValidationInterfaceQueue();
         };
-        hooks.after_write = [&](const BatchInfo& info) {
+        // Before the write: the wait below ends as soon as the height is visible, which can be before the worker comes to
+        // after_write.
+        hooks.before_write = [&](const BatchInfo& info) {
             if (info.kind == BatchInfo::Kind::BACKFILL && info.coverage.Contains(a2->nHeight)) {
                 b2_covered_by_backfill = info.tip && info.tip->GetAncestor(a2->nHeight) == b2;
             }
