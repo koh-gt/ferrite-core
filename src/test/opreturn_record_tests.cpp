@@ -1929,6 +1929,38 @@ BOOST_AUTO_TEST_CASE(shutdown_order)
     record->stop();
 }
 
+BOOST_AUTO_TEST_CASE(shutdown_during_measurement)
+{
+    // Shutdown() lets go of the coins cache after flush() and before stop(). A measurement of the disk that a slow
+    // disk holds up until then goes on without the cache.
+    std::atomic<bool> slow{false};
+    std::atomic<bool> held{false};
+    RecordTestHooks hooks;
+    hooks.measure_after_bytes = 0; // the worker measures on every block
+    hooks.file_size = [&]() -> uint64_t {
+        while (slow) {
+            held = true;
+            std::this_thread::sleep_for(Ms{1});
+        }
+        return 1 << 20;
+    };
+    std::shared_ptr<Record> record = Start(hooks);
+    Mine({Message({OpReturn("last")})});
+    Catch(*record);
+    slow = true;
+    BOOST_REQUIRE(WaitUntil([&] { return held.load(); }));
+    record->flush();
+    {
+        LOCK(cs_main);
+        ::ChainstateActive().ForceFlushStateToDisk();
+        ::ChainstateActive().ResetCoinsViews();
+    }
+    slow = false;
+    record->stop();
+    BOOST_CHECK(record->getStatus().state == State::STOPPED);
+    BOOST_CHECK(record->getStatus().reason == FailReason::NONE);
+}
+
 BOOST_AUTO_TEST_CASE(values_obfuscated)
 {
     const std::string marker = "zq-the-marker-of-values-obfuscated-zq";

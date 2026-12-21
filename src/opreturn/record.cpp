@@ -3609,10 +3609,12 @@ bool Record::Measure(bool now)
     w.written_since_measure = 0;
     const uint64_t size = m_hooks.file_size ? m_hooks.file_size() : DirectorySize(m_path);
     // What the node's next flush of its coins cache may need, as the node itself reckons it (FLUSH_BYTES_PER_COIN):
-    // one short hold of cs_main.
+    // one short hold of cs_main. A node that shuts down flushes its coins cache for the last time and lets go of it
+    // before it stops the record (Shutdown() in init.cpp), and a slow disk may hold this measurement up until then:
+    // there is nothing left to flush.
     uint64_t coins = 0;
     WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-        coins = ::ChainstateActive().CoinsTip().GetCacheSize();
+        if (::ChainstateActive().CanFlushToDisk()) coins = ::ChainstateActive().CoinsTip().GetCacheSize();
     });
     const uint64_t needed = NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES + FLUSH_BYTES_PER_COIN * coins;
     uint64_t free = std::numeric_limits<uint64_t>::max();
