@@ -13,8 +13,11 @@
 #include <test/util/setup_common.h>
 #include <util/time.h>
 #include <validation.h>
+#include <validationinterface.h>
 
 #include <boost/test/unit_test.hpp>
+
+#include <future>
 
 BOOST_AUTO_TEST_SUITE(blockfilter_index_tests)
 
@@ -301,6 +304,57 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_index_init_destroy, BasicTestingSetup)
 
     filter_index = GetBlockFilterIndex(BlockFilterType::BASIC);
     BOOST_CHECK(filter_index == nullptr);
+}
+
+// An index that is started while the chain has no tip, as at the first start of a data directory and at a start
+// with -reindex or -reindex-chainstate, counts as synced and has no best block. The chain gets its genesis block
+// next, and the index learns of it from a notification, which can still be in the queue when the RPC server begins
+// to answer. In that time the index must answer what getindexinfo reads (the summary) and what getblockfilter calls
+// first (the wait for the index), and not end the program.
+BOOST_FIXTURE_TEST_CASE(blockfilter_index_before_first_block, RegTestingSetup)
+{
+    CBlockIndex* genesis = WITH_LOCK(cs_main, return ::ChainActive().Tip());
+    BOOST_REQUIRE_EQUAL(genesis->nHeight, 0);
+
+    BlockFilterIndex filter_index(BlockFilterType::BASIC, 1 << 20, true);
+    // The index starts on a chain without a tip; after that the chain has its genesis block.
+    WITH_LOCK(cs_main, ::ChainActive().SetTip(nullptr));
+    filter_index.Start();
+    WITH_LOCK(cs_main, ::ChainActive().SetTip(genesis));
+
+    // The summary: the index counts as synced, and its height is that of the block it waits for.
+    IndexSummary summary = filter_index.GetSummary();
+    BOOST_CHECK(summary.synced);
+    BOOST_CHECK_EQUAL(summary.best_block_height, 0);
+
+    // The wait. The notification of the genesis block is in the queue, as validation queues it before start-up
+    // goes on; here the queue is held in front of it. The wait cannot end before the index has handled it.
+    std::promise<void> queue_held;
+    std::promise<void> release_queue;
+    CallFunctionInValidationInterfaceQueue([&] {
+        queue_held.set_value();
+        release_queue.get_future().wait();
+    });
+    queue_held.get_future().wait();
+    GetMainSignals().BlockConnected(std::make_shared<const CBlock>(Params().GenesisBlock()), genesis);
+    std::future<bool> ready = std::async(std::launch::async, [&] {
+        return filter_index.BlockUntilSyncedToCurrentChain();
+    });
+    BOOST_CHECK(ready.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+    release_queue.set_value();
+    BOOST_CHECK(ready.get());
+
+    // The index has the genesis block now and answers as any index that has a best block.
+    BlockFilter filter;
+    BOOST_CHECK(filter_index.LookupFilter(genesis, filter));
+    summary = filter_index.GetSummary();
+    BOOST_CHECK(summary.synced);
+    BOOST_CHECK_EQUAL(summary.best_block_height, 0);
+    BOOST_CHECK(filter_index.BlockUntilSyncedToCurrentChain());
+
+    filter_index.Stop();
+    // Let the queue finish before the index is destroyed.
+    SyncWithValidationInterfaceQueue();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
