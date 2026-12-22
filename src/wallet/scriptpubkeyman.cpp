@@ -1139,6 +1139,10 @@ void LegacyScriptPubKeyMan::DeriveNewChildKey(WalletBatch& batch, CKeyMetadata& 
         // childIndex | BIP32_HARDENED_KEY_LIMIT = derive childIndex in hardened child-index-range
         // example: 1 | BIP32_HARDENED_KEY_LIMIT == 0x80000001 == 2147483649
 
+        // Every turn of this loop derives another key, so the path starts empty. Without this the paths of the keys
+        // that were skipped, because the wallet has them already, would stay in front of the path of the key that
+        // is returned, and the wallet could not read that key's metadata when it is loaded the next time.
+        metadata.key_origin.path.clear();
         if (purpose == KeyPurpose::MWEB) {
             SecretKey spend_key = m_mwebKeychain->GetSpendKey(chain_counter);
             secret.Set(spend_key.vec().begin(), spend_key.vec().end(), true);
@@ -1245,10 +1249,12 @@ void LegacyScriptPubKeyMan::SetHDSeed(const CPubKey& seed)
     newHdChain.nVersion = m_storage.CanSupportFeature(FEATURE_HD_SPLIT) ? CHDChain::VERSION_HD_MWEB : CHDChain::VERSION_HD_BASE;
     newHdChain.seed_id = seed.GetID();
     AddHDChain(newHdChain);
-    LoadMWEBKeychain();
-    NotifyCanGetAddressesChanged();
+    // With a seed the wallet is no longer blank. The flag goes first: LoadMWEBKeychain() does nothing for a blank
+    // wallet, which would be left without MWEB keys and addresses until it is loaded the next time.
     WalletBatch batch(m_storage.GetDatabase());
     m_storage.UnsetBlankWalletFlag(batch);
+    LoadMWEBKeychain();
+    NotifyCanGetAddressesChanged();
 }
 
 /**

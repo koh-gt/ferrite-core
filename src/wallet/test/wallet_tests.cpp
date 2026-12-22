@@ -14,12 +14,14 @@
 #include <consensus/consensus.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
+#include <mw/consensus/Aggregation.h>
 #include <node/context.h>
 #include <policy/policy.h>
 #include <rpc/server.h>
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <test_framework/TxBuilder.h>
+#include <util/bip32.h>
 #include <util/ref.h>
 #include <util/translation.h>
 #include <validation.h>
@@ -1338,6 +1340,370 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryRepairedOnLoad)
     LOCK(tool_wallet.cs_wallet);
     BOOST_CHECK_EQUAL(tool_wallet.mapWallet.count(entry_hash), 1U);
     BOOST_CHECK(HasTxRecord(tool_wallet, entry_hash));
+}
+
+// A key that is derived after keys that the wallet had already gets a key origin with its own path only: the paths of
+// the skipped keys are not stored in front of it. Checked for the external, the internal and the MWEB chain.
+BOOST_AUTO_TEST_CASE(KeyOriginAfterSkippedKeys)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    wallet.SetMinVersion(FEATURE_LATEST);
+    LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+    LOCK2(wallet.cs_wallet, keyman.cs_KeyStore);
+
+    // The wallet holds the first two external keys and the first internal key of a seed before it is given the seed,
+    // as after it imported the dump of another wallet with that seed.
+    constexpr uint32_t hardened{0x80000000};
+    CKey seed;
+    seed.MakeNewKey(true);
+    CExtKey master, account, chain, child;
+    master.SetSeed(seed.begin(), seed.size());
+    BOOST_REQUIRE(master.Derive(account, hardened));
+    for (const auto& chain_and_index : std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {0, 1}, {1, 0}}) {
+        BOOST_REQUIRE(account.Derive(chain, hardened | chain_and_index.first));
+        BOOST_REQUIRE(chain.Derive(child, hardened | chain_and_index.second));
+        BOOST_REQUIRE(keyman.AddKeyPubKey(child.key, child.key.GetPubKey()));
+    }
+    keyman.SetHDSeed(keyman.DeriveNewSeed(seed));
+    // The seed's MWEB keys 0 and 1 are derived with the seed (change and peg-in). The wallet holds the next one too.
+    const mw::Keychain::Ptr mweb_keychain = keyman.GetMWEBKeychain();
+    BOOST_REQUIRE(mweb_keychain != nullptr);
+    const SecretKey mweb_spend_key = mweb_keychain->GetSpendKey(2);
+    CKey mweb_key;
+    mweb_key.Set(mweb_spend_key.vec().begin(), mweb_spend_key.vec().end(), true);
+    BOOST_REQUIRE(keyman.AddKeyPubKey(mweb_key, mweb_key.GetPubKey()));
+
+    // Two more keys of each chain, derived after the keys that the wallet holds.
+    BOOST_REQUIRE(keyman.TopUp(2));
+    BOOST_CHECK_EQUAL(keyman.GetHDChain().nExternalChainCounter, 4U);
+    BOOST_CHECK_EQUAL(keyman.GetHDChain().nInternalChainCounter, 3U);
+    BOOST_CHECK_EQUAL(keyman.GetHDChain().nMWEBIndexCounter, 5U);
+
+    size_t derived{0};
+    for (const auto& entry : keyman.mapKeyMetadata) {
+        const CKeyMetadata& meta = entry.second;
+        // Without a key origin: the seed, and the keys that the wallet held before.
+        if (!meta.has_key_origin) continue;
+        ++derived;
+        std::vector<uint32_t> path;
+        if (meta.mweb_index) {
+            path.push_back(*meta.mweb_index);
+        } else {
+            BOOST_REQUIRE(ParseHDKeypath(meta.hdKeypath, path));
+        }
+        BOOST_CHECK_MESSAGE(meta.key_origin.path == path,
+                            meta.hdKeypath << " has a key origin of " << meta.key_origin.path.size() << " elements");
+    }
+    // Two external keys, two internal keys, and four MWEB keys.
+    BOOST_CHECK_EQUAL(derived, 8U);
+}
+
+// The key metadata record that the wallet file holds for a public key.
+static CKeyMetadata StoredKeyMetadata(CWallet& wallet, const CPubKey& pubkey)
+{
+    CKeyMetadata meta;
+    BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Read(std::make_pair(std::string("keymeta"), pubkey), meta));
+    return meta;
+}
+
+// A key origin that holds the paths of skipped keys in front of the path of the key itself, as earlier versions
+// stored it, is corrected when the wallet is loaded, in memory and in the wallet file. The wallet is then loaded as
+// any other: without a warning, and with its MWEB keys.
+BOOST_FIXTURE_TEST_CASE(RepeatedPathInKeyOrigin, TestChain100Setup)
+{
+    NodeContext node;
+    auto chain = interfaces::MakeChain(node);
+    constexpr uint32_t hardened{0x80000000};
+
+    auto wallet = TestLoadWallet(*chain);
+    // The third external key of the wallet's seed.
+    CTxDestination dest;
+    std::string error;
+    for (int i = 0; i < 3; ++i) {
+        BOOST_REQUIRE(wallet->GetNewDestination(OutputType::BECH32, "", dest, error));
+    }
+    CPubKey pubkey;
+    BOOST_REQUIRE(wallet->GetLegacyScriptPubKeyMan()->GetPubKey(ToKeyID(boost::get<WitnessV0KeyHash>(dest)), pubkey));
+    const CKeyMetadata right = StoredKeyMetadata(*wallet, pubkey);
+    BOOST_REQUIRE_EQUAL(right.hdKeypath, "m/0'/0'/2'");
+    BOOST_REQUIRE(right.key_origin.path == (std::vector<uint32_t>{hardened, hardened, hardened | 2}));
+
+    // As stored by a version that skipped the two keys before it.
+    CKeyMetadata repeated = right;
+    repeated.key_origin.path = {hardened, hardened, hardened,
+                                hardened, hardened, hardened | 1,
+                                hardened, hardened, hardened | 2};
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WriteKeyMetadata(repeated, pubkey, /* overwrite= */ true));
+    TestUnloadWallet(std::move(wallet));
+
+    bool logged{false};
+    {
+        // The helper that asserts a log line would end the test where the line is missing; this one only notes it.
+        DebugLogHelper log_line("Corrected the derivation path of 1 keys", [&logged](const std::string* line) {
+            logged = logged || line != nullptr;
+            return false;
+        });
+        wallet = TestLoadWallet(*chain);
+    }
+    BOOST_CHECK(logged);
+    {
+        const LegacyScriptPubKeyMan& keyman = *wallet->GetLegacyScriptPubKeyMan();
+        LOCK(keyman.cs_KeyStore);
+        BOOST_CHECK(keyman.GetMWEBKeychain() != nullptr);
+        BOOST_CHECK(keyman.mapKeyMetadata.at(pubkey.GetID()).key_origin.path == right.key_origin.path);
+    }
+    BOOST_CHECK(wallet->GetNewDestination(OutputType::MWEB, "", dest, error));
+    const CKeyMetadata corrected = StoredKeyMetadata(*wallet, pubkey);
+    BOOST_CHECK(corrected.key_origin.path == right.key_origin.path);
+    // Nothing else of the record changed.
+    BOOST_CHECK_EQUAL(corrected.hdKeypath, right.hdKeypath);
+    BOOST_CHECK(corrected.hd_seed_id == right.hd_seed_id);
+    BOOST_CHECK(std::equal(std::begin(corrected.key_origin.fingerprint), std::end(corrected.key_origin.fingerprint),
+                           std::begin(right.key_origin.fingerprint)));
+    BOOST_CHECK_EQUAL(corrected.nCreateTime, right.nCreateTime);
+    BOOST_CHECK_EQUAL(corrected.nVersion, right.nVersion);
+    TestUnloadWallet(std::move(wallet));
+}
+
+// Loading a wallet changes a key origin only if it has exactly the form that earlier versions stored by mistake: the
+// paths of consecutive keys of one chain of the seed, the last of which is the path of the key itself. Every other
+// key origin stays as it is, in memory and in the wallet file: one that was imported, of whatever length, that of an
+// MWEB key, and one that the wallet has no explanation for. A wallet that is read with an error is not written to,
+// so a correction then stays in memory.
+BOOST_AUTO_TEST_CASE(OtherKeyOriginsKept)
+{
+    constexpr uint32_t h{0x80000000};
+    CKey seed;
+    seed.MakeNewKey(true);
+    const CKeyID seed_id = seed.GetPubKey().GetID();
+
+    struct Record {
+        const char* what;
+        std::string keypath;                //!< The path string of the record
+        std::vector<uint32_t> origin;       //!< The key origin of the record
+        bool of_seed;                       //!< Whether the record names the seed that the key was derived from
+        boost::optional<uint32_t> mweb;     //!< The index of an MWEB key
+        std::vector<uint32_t> corrected;    //!< The key origin that the wallet corrects it to; empty if it is kept
+    };
+    const auto load_and_check = [&](const std::vector<Record>& records, DBErrors expected_result, bool expect_stored) {
+        CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+        std::vector<CPubKey> pubkeys;
+        for (const Record& record : records) {
+            CKey key;
+            key.MakeNewKey(true);
+            pubkeys.push_back(key.GetPubKey());
+            CKeyMetadata meta(1);
+            meta.hdKeypath = record.keypath;
+            meta.key_origin.path = record.origin;
+            // Every record of the table has a key origin but the record of the seed itself.
+            meta.has_key_origin = !record.origin.empty();
+            if (record.of_seed) meta.hd_seed_id = seed_id;
+            meta.mweb_index = record.mweb;
+            BOOST_REQUIRE(WalletBatch(wallet.GetDatabase()).WriteKeyMetadata(meta, pubkeys.back(), /* overwrite= */ true));
+        }
+        bool first_run;
+        BOOST_CHECK(wallet.LoadWallet(first_run) == expected_result);
+        LegacyScriptPubKeyMan* keyman = wallet.GetLegacyScriptPubKeyMan();
+        BOOST_REQUIRE(keyman != nullptr);
+        LOCK(keyman->cs_KeyStore);
+        for (size_t i = 0; i < records.size(); ++i) {
+            const Record& record = records[i];
+            const std::vector<uint32_t>& expected = record.corrected.empty() ? record.origin : record.corrected;
+            const std::vector<uint32_t>& in_memory = keyman->mapKeyMetadata.at(pubkeys[i].GetID()).key_origin.path;
+            BOOST_CHECK_MESSAGE(in_memory == expected, record.what << ": in memory " << WriteHDKeypath(in_memory));
+            const CKeyMetadata stored = StoredKeyMetadata(wallet, pubkeys[i]);
+            BOOST_CHECK_MESSAGE(stored.key_origin.path == (expect_stored ? expected : record.origin),
+                                record.what << ": in the wallet file " << WriteHDKeypath(stored.key_origin.path));
+            BOOST_CHECK_MESSAGE(stored.hdKeypath == record.keypath, record.what << ": path string " << stored.hdKeypath);
+        }
+    };
+    const boost::optional<uint32_t> no_mweb;
+
+    // Records that the wallet reads without an error. The two of the mistaken form are corrected and stored.
+    load_and_check({
+        {"two keys skipped", "m/0'/0'/9'", {h, h, h | 7, h, h, h | 8, h, h, h | 9}, true, no_mweb, {h, h, h | 9}},
+        {"internal chain, every key before it skipped", "m/0'/1'/3'",
+            {h, h | 1, h, h, h | 1, h | 1, h, h | 1, h | 2, h, h | 1, h | 3}, true, no_mweb, {h, h | 1, h | 3}},
+        {"right record", "m/0'/1'/4'", {h, h | 1, h | 4}, true, no_mweb, {}},
+        {"the seed itself", "s", {}, true, no_mweb, {}},
+        {"imported, six elements", "m/0'/0'/8'/0'/0'/9'", {h, h, h | 8, h, h, h | 9}, false, no_mweb, {}},
+        {"imported, nine elements", "m/48'/0'/0'/2'/0/5/1/2/3", {h | 48, h, h, h | 2, 0, 5, 1, 2, 3}, false, no_mweb, {}},
+        {"imported, one element", "m/7", {7}, false, no_mweb, {}},
+        {"the mistaken form for a key of no seed", "m/0'/0'/9'", {h, h, h | 8, h, h, h | 9}, false, no_mweb, {}},
+        {"MWEB key after a skipped one", "x/3", {2, 3}, true, 3, {}},
+        {"MWEB key with the path string of another key", "m/0'/0'/9'", {h, h, h | 8, h, h, h | 9}, true, 9, {}},
+    }, DBErrors::LOAD_OK, /* expect_stored= */ true);
+
+    // Records of keys of the seed that the wallet refuses, as before. None of them is changed. The record of the
+    // mistaken form beside them is corrected in memory only.
+    load_and_check({
+        {"two keys skipped", "m/0'/0'/9'", {h, h, h | 7, h, h, h | 8, h, h, h | 9}, true, no_mweb, {h, h, h | 9}},
+        {"imported for a key of the seed", "m/0'/0'/8'/0'/0'/9'", {h, h, h | 8, h, h, h | 9}, true, no_mweb, {}},
+        {"not the key before it", "m/0'/0'/9'", {h, h, h | 7, h, h, h | 9}, true, no_mweb, {}},
+        {"key of the other chain in front", "m/0'/0'/9'", {h, h | 1, h | 8, h, h, h | 9}, true, no_mweb, {}},
+        {"ends with another key", "m/0'/0'/9'", {h, h, h | 9, h, h, h | 10}, true, no_mweb, {}},
+        {"more keys in front than its index", "m/0'/0'/1'", {h, h, h - 1, h, h, h, h, h, h | 1}, true, no_mweb, {}},
+        {"not hardened", "m/0'/0'/9", {h, h, 8, h, h, 9}, true, no_mweb, {}},
+        {"part of a path in front", "m/0'/0'/9'", {h, h | 8, h, h, h | 9}, true, no_mweb, {}},
+        {"another account", "m/1'/0'/9'", {h | 1, h, h | 8, h | 1, h, h | 9}, true, no_mweb, {}},
+        {"neither the external nor the internal chain", "m/0'/100'/9'",
+            {h, h | 100, h | 8, h, h | 100, h | 9}, true, no_mweb, {}},
+    }, DBErrors::NONCRITICAL_ERROR, /* expect_stored= */ false);
+}
+
+// A seed that is set in a blank wallet starts the wallet's MWEB keychain at once: the wallet gives out MWEB addresses
+// without being loaded again.
+BOOST_AUTO_TEST_CASE(SeedOfBlankWalletStartsMWEB)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    wallet.SetMinVersion(FEATURE_LATEST);
+    wallet.SetWalletFlag(WALLET_FLAG_BLANK_WALLET);
+    LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+    LOCK(wallet.cs_wallet);
+    BOOST_REQUIRE(keyman.GetMWEBKeychain() == nullptr);
+
+    keyman.SetHDSeed(keyman.GenerateNewSeed());
+    BOOST_CHECK(!wallet.IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET));
+    BOOST_CHECK(keyman.GetMWEBKeychain() != nullptr);
+    CTxDestination dest;
+    std::string error;
+    BOOST_CHECK_MESSAGE(wallet.GetNewDestination(OutputType::MWEB, "", dest, error), error);
+}
+
+// A wallet transaction with nothing but the given MWEB transaction.
+static CTransactionRef MWEBOnlyTx(const test::Tx& tx)
+{
+    CMutableTransaction mtx;
+    mtx.mweb_tx = MWEB::Tx{tx.GetTransaction()};
+    return MakeTransactionRef(std::move(mtx));
+}
+
+// A block whose MWEB part joins the given transactions as a miner joins them: every input, output and kernel
+// stays, also an output that another transaction of the same block spends. Of a block the wallet reads its
+// transactions and the inputs, outputs and kernels of its MWEB part, so the rest is left empty.
+static CBlock BlockWithMWEBTxs(const std::vector<test::Tx>& txs)
+{
+    std::vector<mw::Transaction::CPtr> transactions;
+    for (const test::Tx& tx : txs) {
+        transactions.push_back(tx.GetTransaction());
+    }
+    const mw::Transaction::CPtr joined = Aggregation::Aggregate(transactions);
+    const auto header = std::make_shared<mw::Header>(1, mw::Hash{}, mw::Hash{}, mw::Hash{}, joined->GetKernelOffset(),
+        joined->GetStealthOffset(), joined->GetOutputs().size(), joined->GetKernels().size());
+    CBlock block;
+    block.mweb_block = MWEB::Block{std::make_shared<mw::Block>(header, joined->GetBody())};
+    // The last transaction of a block with an MWEB part moves the coins into and out of that part.
+    CMutableTransaction integrating;
+    integrating.vin.emplace_back(COutPoint(uint256::ONE, 0));
+    integrating.vout.emplace_back(0, CScript() << OP_TRUE);
+    integrating.m_hogEx = true;
+    block.vtx.push_back(MakeTransactionRef(std::move(integrating)));
+    return block;
+}
+
+// One block can hold the transaction that creates one of the wallet's MWEB coins and the transaction that spends it:
+// two payments in a row, the second from the change of the first. A wallet that follows the chain must end up with
+// the coins that are left, whether it had the block's transactions before or learns of them from the block: a copy
+// of the wallet that did not make the payments sees a coin and its spend for the first time in the same block.
+BOOST_AUTO_TEST_CASE(MWEBCoinSpentInItsBlock)
+{
+    const CAmount fee{1'000};
+    // The wallets of this test are copies of one wallet: they have the same seed.
+    CKey seed;
+    seed.MakeNewKey(true);
+    const auto copy_of_wallet = [&](CWallet& wallet) {
+        wallet.SetMinVersion(FEATURE_LATEST);
+        LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+        LOCK(wallet.cs_wallet);
+        keyman.SetHDSeed(keyman.DeriveNewSeed(seed));
+        BOOST_REQUIRE(keyman.GetMWEBKeychain() != nullptr);
+        // The address that takes the wallet's MWEB change.
+        return keyman.GetMWEBKeychain()->GetStealthAddress(mw::CHANGE_INDEX);
+    };
+    const auto trusted_balance = [](CWallet& wallet) { return wallet.GetBalance().m_mine_trusted; };
+    const auto is_spent = [](CWallet& wallet, const test::Tx& tx) {
+        LOCK(wallet.cs_wallet);
+        return wallet.IsSpent(tx.GetOutputs().front().GetOutputID());
+    };
+
+    CWallet late_copy(m_chain.get(), "", CreateMockWalletDatabase());
+    const StealthAddress change_address = copy_of_wallet(late_copy);
+
+    // Three payments in a row. Each pays its fee and returns the rest to the wallet as change, and the next one
+    // spends that change. The coin that the first one spends is not the wallet's.
+    const test::Tx first = test::TxBuilder().AddInput(10 * fee)
+        .AddOutput(9 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const test::Tx second = test::TxBuilder().AddInput(first.GetOutputs().front())
+        .AddOutput(8 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const test::Tx third = test::TxBuilder().AddInput(second.GetOutputs().front())
+        .AddOutput(7 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const CBlock block = BlockWithMWEBTxs({first, second, third});
+    const int height{1};
+
+    // This copy has none of the transactions. It finds three coins in the block, and the spends of two of them.
+    late_copy.blockConnected(block, height);
+    BOOST_CHECK(is_spent(late_copy, first));
+    BOOST_CHECK(is_spent(late_copy, second));
+    BOOST_CHECK(!is_spent(late_copy, third));
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 7 * fee);
+    // An entry for each coin, and for each spend an entry with a hash of its own beside the entry of its coin.
+    const auto entries = [](CWallet& wallet) { return WITH_LOCK(wallet.cs_wallet, return wallet.mapWallet.size()); };
+    BOOST_CHECK_EQUAL(entries(late_copy), 5U);
+    for (const test::Tx& tx : {first, second}) {
+        const uint256 spend_hash = MWEB::WalletTxInfo::SpendWithOwnHash(tx.GetOutputs().front().GetOutputID()).GetHash();
+        const size_t spend_entries = WITH_LOCK(late_copy.cs_wallet, return late_copy.mapWallet.count(spend_hash));
+        BOOST_CHECK_EQUAL(spend_entries, 1U);
+    }
+    // Without the block the wallet has none of the coins, and with it again the last one only.
+    late_copy.blockDisconnected(block, height);
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 0);
+    BOOST_CHECK(!is_spent(late_copy, first));
+    late_copy.blockConnected(block, height);
+    BOOST_CHECK(is_spent(late_copy, first));
+    BOOST_CHECK(is_spent(late_copy, second));
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 7 * fee);
+    BOOST_CHECK_EQUAL(entries(late_copy), 5U);
+
+    // This copy has the first payment, and a payment of its own from the change of the first, which the block does
+    // not hold: the block's second payment takes its place. The spend of the first change is recorded although the
+    // wallet has no transaction of the block that spends it, and the wallet's own payment conflicts with the block.
+    {
+        CWallet copy(m_chain.get(), "", CreateMockWalletDatabase());
+        copy_of_wallet(copy);
+        const test::Tx own = test::TxBuilder().AddInput(first.GetOutputs().front())
+            .AddOutput(6 * fee, SecretKey::Random(), change_address).AddPlainKernel(3 * fee).Build();
+        copy.transactionAddedToMempool(MWEBOnlyTx(first), 0);
+        copy.transactionAddedToMempool(MWEBOnlyTx(own), 0);
+        BOOST_REQUIRE_EQUAL(entries(copy), 2U);
+        copy.blockConnected(block, height);
+        LOCK(copy.cs_wallet);
+        BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(first)->GetHash()).isConfirmed());
+        BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(own)->GetHash()).isConflicted());
+        BOOST_CHECK(copy.IsSpent(first.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(copy.IsSpent(second.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(!copy.IsSpent(third.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK_EQUAL(copy.GetBalance().m_mine_trusted, 7 * fee);
+    }
+
+    // This copy has all three payments, as the wallet that made them: the block confirms them, and the wallet
+    // needs no entry beside them.
+    {
+        CWallet copy(m_chain.get(), "", CreateMockWalletDatabase());
+        copy_of_wallet(copy);
+        for (const test::Tx& tx : {first, second, third}) {
+            copy.transactionAddedToMempool(MWEBOnlyTx(tx), 0);
+        }
+        copy.blockConnected(block, height);
+        LOCK(copy.cs_wallet);
+        BOOST_CHECK_EQUAL(copy.mapWallet.size(), 3U);
+        for (const test::Tx& tx : {first, second, third}) {
+            BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(tx)->GetHash()).isConfirmed());
+        }
+        BOOST_CHECK(copy.IsSpent(first.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(copy.IsSpent(second.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(!copy.IsSpent(third.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK_EQUAL(copy.GetBalance().m_mine_trusted, 7 * fee);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

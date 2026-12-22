@@ -282,10 +282,52 @@ public:
     std::map<std::pair<uint256, CKeyID>, CKey> m_descriptor_keys;
     std::map<std::pair<uint256, CKeyID>, std::pair<CPubKey, std::vector<unsigned char>>> m_descriptor_crypt_keys;
     std::map<uint160, CHDChain> m_hd_chains;
+    //! The keys whose key origin was corrected when it was read (see CorrectKeyOrigin()), with the corrected metadata.
+    std::vector<std::pair<CPubKey, CKeyMetadata>> m_corrected_key_metadata;
 
     CWalletScanState() {
     }
 };
+
+/**
+ * Versions before 4.0.0 could store a wrong key origin for a key that they derived from an HD seed. Where they skipped
+ * keys that the wallet had already, the paths of those keys stayed in front of the path of the key that was stored:
+ * m/0'/0'/8'/0'/0'/9' for the key m/0'/0'/9'. The path string of such a record is right, and so is the rest of it.
+ * ReadKeyValue() refuses the record of an HD key whose key origin does not have three elements, and a wallet with a
+ * refused record is loaded without its MWEB keys and without the chains of its earlier seeds.
+ *
+ * Only a record of exactly that form is changed: the key origin of an HD key that holds the paths of consecutive keys
+ * of one chain, of which the last is the path that the path string gives. A key origin that was imported is never of
+ * this form, as it is stored together with a path string of the same length, and the key origin of an MWEB key is not
+ * read as a path.
+ *
+ * @return whether the key origin was of that form, and now holds the path of the key itself.
+ */
+static bool CorrectKeyOrigin(CKeyMetadata& meta)
+{
+    // The path of a key that the wallet derives from its seed: m / 0' / chain' / index'.
+    static const size_t HD_PATH_LENGTH{3};
+    static const uint32_t HARDENED{0x80000000};
+
+    if (!meta.has_key_origin || meta.hd_seed_id.IsNull() || meta.mweb_index) return false;
+    std::vector<uint32_t> own;
+    if (!ParseHDKeypath(meta.hdKeypath, own) || own.size() != HD_PATH_LENGTH) return false;
+    const bool external_or_internal = own[1] == HARDENED || own[1] == (HARDENED | 1);
+    if (own[0] != HARDENED || !external_or_internal || own[2] < HARDENED) return false;
+
+    const std::vector<uint32_t>& stored = meta.key_origin.path;
+    if (stored.size() <= HD_PATH_LENGTH || stored.size() % HD_PATH_LENGTH != 0) return false;
+    const size_t skipped = stored.size() / HD_PATH_LENGTH - 1;
+    // A key has at most as many keys before it as its index says.
+    if (skipped > (own[2] & ~HARDENED)) return false;
+    for (size_t i = 0; i <= skipped; ++i) {
+        const auto path = stored.begin() + i * HD_PATH_LENGTH;
+        // The key that is (skipped - i) keys before the key itself, on the same chain.
+        if (path[0] != own[0] || path[1] != own[1] || path[2] != own[2] - (skipped - i)) return false;
+    }
+    meta.key_origin.path = std::move(own);
+    return true;
+}
 
 static bool
 ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
@@ -489,6 +531,9 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             CKeyMetadata keyMeta;
             ssValue >> keyMeta;
             wss.nKeyMeta++;
+            // Before the metadata is used: the wallet works with the corrected key origin, and it is stored once
+            // every record is read (see LoadWallet()).
+            if (CorrectKeyOrigin(keyMeta)) wss.m_corrected_key_metadata.emplace_back(vchPubKey, keyMeta);
             pwallet->GetOrCreateLegacyScriptPubKeyMan()->LoadKeyMetadata(vchPubKey.GetID(), keyMeta);
 
             // Extract some CHDChain info from this metadata if it has any
@@ -870,6 +915,26 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
     // Only "tx" records move to another hash (see ReadKeyValue): erase the "tx" record that was read, nothing else.
     for (const uint256& hash : wss.vWalletRemove) {
         EraseIC(std::make_pair(DBKeys::TX, hash));
+    }
+
+    // Store the key origins that were corrected when they were read (see CorrectKeyOrigin()): earlier versions can
+    // then load the wallet again, and nothing is left to correct the next time. Like the other upgrades, this is
+    // only done for a wallet that was read without an error. A record that cannot be written stays as it was and
+    // is corrected again when the wallet is loaded the next time; until then the wallet works with the corrected
+    // metadata that it holds in memory.
+    if (!wss.m_corrected_key_metadata.empty()) {
+        size_t not_stored = 0;
+        for (const auto& key_and_metadata : wss.m_corrected_key_metadata) {
+            if (!WriteKeyMetadata(key_and_metadata.second, key_and_metadata.first, /* overwrite= */ true)) {
+                ++not_stored;
+            }
+        }
+        pwallet->WalletLogPrintf("Corrected the derivation path of %u keys, which an earlier version " /* Continued */
+                                 "stored with the paths of other keys in front\n", wss.m_corrected_key_metadata.size());
+        if (not_stored > 0) {
+            pwallet->WalletLogPrintf("Could not store the corrected derivation path of %u keys: they are " /* Continued */
+                                     "corrected again when the wallet is loaded the next time\n", not_stored);
+        }
     }
 
     // Rewrite encrypted wallets of versions 0.4.0 and 0.5.0rc:
