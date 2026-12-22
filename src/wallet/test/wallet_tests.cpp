@@ -12,18 +12,24 @@
 
 #include <chainparams.h>
 #include <consensus/consensus.h>
+#include <core_io.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
+#include <key_io.h>
+#include <merkleblock.h>
 #include <policy/policy.h>
 #include <rpc/server.h>
+#include <script/descriptor.h>
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <test_framework/TxBuilder.h>
 #include <util/ref.h>
 #include <util/translation.h>
 #include <validation.h>
+#include <validationinterface.h>
 #include <wallet/coincontrol.h>
+#include <wallet/rpcwallet.h>
 #include <wallet/test/wallet_test_fixture.h>
 #include <wallet/txlist.h>
 #include <wallet/txrecord.h>
@@ -297,18 +303,23 @@ BOOST_FIXTURE_TEST_CASE(importwallet_rescan, TestChain100Setup)
     // were scanned, and no prior blocks were scanned.
     {
         std::shared_ptr<CWallet> wallet = std::make_shared<CWallet>(chain.get(), "", CreateDummyWalletDatabase());
-        LOCK(wallet->cs_wallet);
-        wallet->SetupLegacyScriptPubKeyMan();
+        {
+            LOCK(wallet->cs_wallet);
+            wallet->SetupLegacyScriptPubKeyMan();
+            wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
 
         util::Ref context;
         JSONRPCRequest request(context);
         request.params.setArray();
         request.params.push_back(backup_file);
         AddWallet(wallet);
-        wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        // The RPC waits for the wallet to catch up with the chain, so it is called as the RPC server calls it:
+        // without the wallet's lock.
         ::importwallet().HandleRequest(request);
         RemoveWallet(wallet, nullopt);
 
+        LOCK(wallet->cs_wallet);
         BOOST_CHECK_EQUAL(wallet->mapWallet.size(), 3U);
         BOOST_CHECK_EQUAL(m_coinbase_txns.size(), 103U);
         for (size_t i = 0; i < m_coinbase_txns.size(); ++i) {
@@ -637,6 +648,181 @@ BOOST_FIXTURE_TEST_CASE(new_transaction_before_first_block, RegTestingSetup)
     FeeCalculation fee_calc;
     BOOST_CHECK(!before.wallet->CreateTransaction({{CScript() << OP_TRUE, 1 * COIN, false}}, tx, fee, change_pos, error, coin_control, fee_calc));
     BOOST_CHECK_EQUAL(error.original, "Insufficient funds");
+}
+
+/** Calls a wallet RPC on the one loaded wallet, as the RPC server does. */
+static UniValue CallWalletRPC(const std::string& method, const UniValue& params)
+{
+    for (const CRPCCommand& command : GetWalletRPCCommands()) {
+        if (command.name != method) continue;
+        util::Ref context;
+        JSONRPCRequest request(context);
+        request.strMethod = method;
+        request.params = params;
+        UniValue result;
+        command.actor(request, result, /* last_handler */ true);
+        return result;
+    }
+    throw std::runtime_error("no wallet RPC " + method);
+}
+
+static UniValue RPCParams(std::initializer_list<UniValue> values)
+{
+    UniValue params(UniValue::VARR);
+    for (const UniValue& value : values) params.push_back(value);
+    return params;
+}
+
+/** The RPCs that read the wallet's last block wait for a wallet that has not been given one. Such a wallet is loaded
+ *  while the node's chain has no tip; its first block is a notification, which can still be in the queue when the
+ *  RPC server begins to answer. Here the queue is held, as it is behind any work of the scheduler thread, with the
+ *  notification of a block behind it. The RPC must wait for that notification and then answer. */
+struct RPCBeforeFirstBlockSetup : public TestChain100Setup {
+    //! A key that the wallets of the tests do not have, and its address.
+    CKey other_key;
+    std::string other_address;
+
+    RPCBeforeFirstBlockSetup()
+    {
+        other_key.MakeNewKey(true);
+        other_address = EncodeDestination(PKHash(other_key.GetPubKey()));
+    }
+
+    //! The RPC's result, and the wallet after the call in wallet_out.
+    UniValue CallWhileFirstBlockIsQueued(const std::string& method, const UniValue& params, std::shared_ptr<CWallet>& wallet_out, bool descriptor_wallet = false)
+    {
+        // A wallet as CWallet::Create() leaves it on a chain without a tip: it follows the notifications of the
+        // chain and has no last block.
+        auto wallet = std::make_shared<CWallet>(m_node.chain.get(), "", CreateMockWalletDatabase());
+        {
+            LOCK(wallet->cs_wallet);
+            if (descriptor_wallet) {
+                wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+                wallet->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+            } else {
+                auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+                LOCK(spk_man->cs_KeyStore);
+                BOOST_REQUIRE(spk_man->AddKeyPubKey(coinbaseKey, coinbaseKey.GetPubKey()));
+            }
+            BOOST_REQUIRE(!wallet->HasLastBlock());
+        }
+        wallet->m_chain_notifications_handler = m_node.chain->handleNotifications(wallet);
+        AddWallet(wallet);
+
+        std::promise<void> queue_held;
+        std::promise<void> release_queue;
+        CallFunctionInValidationInterfaceQueue([&] {
+            queue_held.set_value();
+            release_queue.get_future().wait();
+        });
+        queue_held.get_future().wait();
+        CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        const int height = WITH_LOCK(cs_main, return ::ChainActive().Height());
+
+        std::future<UniValue> answer = std::async(std::launch::async, [&] { return CallWalletRPC(method, params); });
+        // The RPC cannot answer while the wallet's first block is in the queue: it waits.
+        BOOST_CHECK(answer.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+        BOOST_CHECK(WITH_LOCK(wallet->cs_wallet, return !wallet->HasLastBlock()));
+        release_queue.set_value();
+        UniValue result;
+        try {
+            result = answer.get();
+        } catch (const UniValue& error) {
+            BOOST_ERROR(method + ": " + error.write());
+        }
+        BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->GetLastBlockHeight()), height);
+
+        SyncWithValidationInterfaceQueue();
+        wallet->m_chain_notifications_handler.reset();
+        RemoveWallet(wallet, nullopt);
+        wallet_out = wallet;
+        return result;
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(rescanblockchain_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    std::shared_ptr<CWallet> wallet;
+    const UniValue result = CallWhileFirstBlockIsQueued("rescanblockchain", RPCParams({}), wallet);
+    const int height = WITH_LOCK(cs_main, return ::ChainActive().Height());
+    BOOST_CHECK_EQUAL(result["start_height"].get_int(), 0);
+    BOOST_CHECK_EQUAL(result["stop_height"].get_int(), height);
+    // The coinbases of the chain, which pay the wallet's key.
+    BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->mapWallet.size()), (size_t)height);
+}
+
+BOOST_FIXTURE_TEST_CASE(importprivkey_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    std::shared_ptr<CWallet> wallet;
+    BOOST_CHECK(CallWhileFirstBlockIsQueued("importprivkey", RPCParams({EncodeSecret(other_key)}), wallet).isNull());
+}
+
+BOOST_FIXTURE_TEST_CASE(importaddress_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    std::shared_ptr<CWallet> wallet;
+    BOOST_CHECK(CallWhileFirstBlockIsQueued("importaddress", RPCParams({other_address}), wallet).isNull());
+}
+
+BOOST_FIXTURE_TEST_CASE(importpubkey_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    std::shared_ptr<CWallet> wallet;
+    BOOST_CHECK(CallWhileFirstBlockIsQueued("importpubkey", RPCParams({HexStr(other_key.GetPubKey())}), wallet).isNull());
+}
+
+BOOST_FIXTURE_TEST_CASE(importmulti_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    UniValue script(UniValue::VOBJ);
+    script.pushKV("address", other_address);
+    UniValue request(UniValue::VOBJ);
+    request.pushKV("scriptPubKey", script);
+    request.pushKV("timestamp", 0);
+    request.pushKV("watchonly", true);
+    std::shared_ptr<CWallet> wallet;
+    const UniValue result = CallWhileFirstBlockIsQueued("importmulti", RPCParams({RPCParams({request})}), wallet);
+    BOOST_CHECK_MESSAGE(result[0]["success"].get_bool(), result.write());
+}
+
+BOOST_FIXTURE_TEST_CASE(importdescriptors_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    UniValue request(UniValue::VOBJ);
+    request.pushKV("desc", InferDescriptor(GetScriptForDestination(DecodeDestination(other_address)), FlatSigningProvider())->ToString());
+    request.pushKV("timestamp", 0);
+    std::shared_ptr<CWallet> wallet;
+    const UniValue result = CallWhileFirstBlockIsQueued("importdescriptors", RPCParams({RPCParams({request})}), wallet, /* descriptor_wallet */ true);
+    BOOST_CHECK_MESSAGE(result[0]["success"].get_bool(), result.write());
+}
+
+BOOST_FIXTURE_TEST_CASE(importwallet_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    // A dump file, made by a wallet that is up to date.
+    const std::string dump_file = (GetDataDir() / "wallet.dump").string();
+    {
+        auto dumped = std::make_shared<CWallet>(m_node.chain.get(), "", CreateDummyWalletDatabase());
+        {
+            auto spk_man = dumped->GetOrCreateLegacyScriptPubKeyMan();
+            LOCK2(dumped->cs_wallet, spk_man->cs_KeyStore);
+            BOOST_REQUIRE(spk_man->AddKeyPubKey(other_key, other_key.GetPubKey()));
+            dumped->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
+        AddWallet(dumped);
+        CallWalletRPC("dumpwallet", RPCParams({dump_file}));
+        RemoveWallet(dumped, nullopt);
+    }
+    std::shared_ptr<CWallet> wallet;
+    BOOST_CHECK(CallWhileFirstBlockIsQueued("importwallet", RPCParams({dump_file}), wallet).isNull());
+}
+
+BOOST_FIXTURE_TEST_CASE(importprunedfunds_waits_for_first_block, RPCBeforeFirstBlockSetup)
+{
+    // A transaction that pays the wallet's key, with the proof that it is in its block.
+    CBlock block;
+    BOOST_REQUIRE(ReadBlockFromDisk(block, WITH_LOCK(cs_main, return ::ChainActive()[1]), Params().GetConsensus()));
+    const CTransactionRef funds = block.vtx[0];
+    CDataStream proof(SER_NETWORK, PROTOCOL_VERSION);
+    proof << CMerkleBlock(block, std::set<uint256>{funds->GetHash()});
+    std::shared_ptr<CWallet> wallet;
+    BOOST_CHECK(CallWhileFirstBlockIsQueued("importprunedfunds", RPCParams({EncodeHexTx(*funds), HexStr(proof)}), wallet).isNull());
+    BOOST_CHECK_EQUAL(WITH_LOCK(wallet->cs_wallet, return wallet->mapWallet.count(funds->GetHash())), 1U);
 }
 
 static int64_t AddTx(ChainstateManager& chainman, CWallet& wallet, uint32_t lockTime, int64_t mockTime, int64_t blockTime)
