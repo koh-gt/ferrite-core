@@ -11,10 +11,16 @@ accept. The same holds for a wallet that sees a coin and its spend only in block
 Both unencrypted and encrypted wallets are tested. The wallet file must keep such a spend in a record of its
 own type, next to the receipt of the coin; removeprunedfunds removes the spend with its record, and a rescan
 records it again. Only legacy wallets hold MWEB coins: createwallet refuses descriptor wallets.
+
+The wallets are restored with sethdseed in a blank wallet, which must give them their MWEB keys at once. One
+also imports the dump of the original wallet: it then holds keys that its seed gives again later, and every
+key that it derives after them must be stored with its own derivation path, so that the wallet is loaded
+without a warning and keeps its MWEB keys.
 """
 
 from decimal import Decimal
 import os
+import re
 
 from test_framework.bdb import dump_bdb_kv
 from test_framework.test_framework import BitcoinTestFramework
@@ -37,15 +43,16 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def seeded_wallet(self, node, name, seed, passphrase=''):
-        """A legacy wallet with the given HD seed, loaded once more to load its MWEB keys."""
+        """A legacy wallet with the given HD seed, locked if it has a passphrase. It is not loaded again: the seed
+        gives it its MWEB keys at once."""
         node.createwallet(wallet_name=name, descriptors=False, blank=True, passphrase=passphrase)
         wallet = node.get_wallet_rpc(name)
         if passphrase:
             wallet.walletpassphrase(passphrase, 600)
         wallet.sethdseed(True, seed.privkey)
-        wallet.unloadwallet()
-        node.loadwallet(name)
-        return node.get_wallet_rpc(name)
+        if passphrase:
+            wallet.walletlock()
+        return wallet
 
     def state(self, wallet):
         """Balances and unspent coins."""
@@ -117,6 +124,66 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
             if os.path.isdir(os.path.join(node.datadir, self.chain, 'wallets', name)):
                 node.loadwallet(name)
         return [node.get_wallet_rpc(name) for name in WALLETS]
+
+    def dumped_key_indexes(self, wallet, name):
+        """Dump the wallet. Returns, for each chain of an HD seed, the indexes of the keys that the dump lists with
+        a derivation path. Every path must be that of one key: m/0'/<chain>'/<index>', or x/<index> for MWEB."""
+        dump = os.path.join(self.options.tmpdir, name)
+        wallet.dumpwallet(dump)
+        with open(dump, encoding='utf8') as dump_file:
+            paths = re.findall(r' hdkeypath=(\S+)', dump_file.read())
+        indexes = {'external': set(), 'internal': set(), 'mweb': set()}
+        for path in paths:
+            match = re.fullmatch(r"m/0'/([01])'/(\d+)'|x/(\d+)", path)
+            assert match, "%s is not the derivation path of one key" % path
+            if match.group(3) is not None:
+                chain, index = 'mweb', match.group(3)
+            else:
+                chain, index = ('external', 'internal')[int(match.group(1))], match.group(2)
+            assert int(index) not in indexes[chain]
+            indexes[chain].add(int(index))
+        return dump, indexes
+
+    def test_seed_and_dump(self, seed):
+        self.log.info("Restore it from its seed and its dump, which holds keys that the seed gives again later")
+        node = self.nodes[1]
+        key_pool = 100
+        # The original wallet has handed out addresses, so the key pool in its dump reaches further than the key
+        # pool of a new wallet with the same seed.
+        used = [self.original.getnewaddress(address_type='bech32') for _ in range(3)]
+        used += [self.original.getrawchangeaddress(address_type='bech32') for _ in range(2)]
+        dump, original_keys = self.dumped_key_indexes(self.original, 'original.dump')
+        for chain in original_keys:
+            assert max(original_keys[chain]) >= key_pool + 2
+        wallet = self.seeded_wallet(node, 'dumped', seed)
+        wallet.importwallet(dump)
+        self.check_copies([wallet])
+        # With an address of each chain taken, the wallet derives the next key of each chain for its key pool. The
+        # keys of the dump come first: the wallet has them already and skips them.
+        taken = [wallet.getnewaddress(address_type='bech32'), wallet.getrawchangeaddress(address_type='bech32'),
+                 wallet.getnewaddress(address_type='mweb')]
+        wallet.keypoolrefill()
+        for address in used + taken:
+            assert_equal(wallet.getaddressinfo(address)['ismine'], True)
+        # Derived from the seed: the first key pool of each chain (and the MWEB keys for change and peg-ins before
+        # it), and the first key after those of the dump. Each is stored with its own path.
+        _, keys = self.dumped_key_indexes(wallet, 'dumped.dump')
+        assert_equal(keys['external'], set(range(key_pool)) | {max(original_keys['external']) + 1})
+        assert_equal(keys['internal'], set(range(key_pool)) | {max(original_keys['internal']) + 1})
+        assert_equal(keys['mweb'], set(range(2 + key_pool)) | {max(original_keys['mweb']) + 1})
+
+        self.log.info("It is loaded again without a warning, and receives and spends MWEB coins")
+        wallet.unloadwallet()
+        assert_equal(node.loadwallet('dumped')['warning'], '')
+        assert_equal(wallet.getaddressinfo(taken[2])['ismine'], True)
+        self.check_copies([wallet])
+        self.funder.sendtoaddress(self.original.getnewaddress(address_type='mweb'), 1)
+        self.nodes[0].generate(1)
+        self.sync_all()
+        self.check_copies([wallet])
+        self.send(wallet, Decimal('0.5'))
+        self.check_copies([wallet])
+        wallet.unloadwallet()
 
     def run_test(self):
         node, restore_node = self.nodes
@@ -224,6 +291,8 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         self.check_copies(wallets)
         self.send(watcher, Decimal('0.2'))
         self.check_copies(wallets)
+
+        self.test_seed_and_dump(seed)
 
         self.log.info("Descriptor wallets cannot be created, so they hold no MWEB coins")
         assert_raises_rpc_error(-4, "Descriptor wallets not supported.", restore_node.createwallet, wallet_name='descriptors', descriptors=True)
