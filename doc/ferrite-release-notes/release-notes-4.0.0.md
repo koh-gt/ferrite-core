@@ -978,8 +978,9 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
 * The end of the program (Ferrite fix): the program did not end on Exit, the `stop` RPC or SIGTERM while "Sign
   message", "Verify message" or "Create Wallet" was open, until the user closed that window. If it was stopped while
   "Reset Options" asked for confirmation, it reset the options, and if it was stopped while the box was open that
-  offers to save the PSBT of an unsigned payment, it aborted. It now ends in order in all these cases, and a question
-  that was not answered changes nothing.
+  offers to save the PSBT of an unsigned payment, it aborted. It could also crash if it was stopped while a wallet was
+  being loaded or created, or a moment later. It now ends in order in all these cases, and a question that was not
+  answered changes nothing.
 * Rows of the Transactions list (Ferrite fix): while another part of the program was using the wallet, for example
   during a rescan, a row whose status had not been read yet could show arbitrary values. It now shows "Unconfirmed"
   until then.
