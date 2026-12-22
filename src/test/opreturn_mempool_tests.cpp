@@ -5,6 +5,10 @@
 // The OP_RETURN index's list of unconfirmed outputs (opreturn/mempoolview.h). The first cases drive the list's rules
 // (MempoolList) one step at a time, with times the test gives; the later ones run the list with its thread on a node
 // with a mempool (MempoolView), alone or inside a record, and check what readers get through the interface.
+//
+// All of them are cases of one suite, which has the file's name: `make check` runs the suites that a file names with
+// one filter, which matches nothing when the file names two, and test/lint/lint-tests.sh expects one suite named
+// after its file. The later cases need another fixture than the first ones and name it themselves (ListSetup).
 
 #include <opreturn/mempoolview.h>
 
@@ -1079,8 +1083,6 @@ BOOST_AUTO_TEST_CASE(switch_off_forgets)
     BOOST_CHECK_EQUAL(s->epoch, 2U);
 }
 
-BOOST_AUTO_TEST_SUITE_END()
-
 // ---- The list with its thread, on a node ----
 
 namespace {
@@ -1224,9 +1226,7 @@ struct Heard {
 
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(opreturn_mempool_view_tests, ListSetup)
-
-BOOST_AUTO_TEST_CASE(thread_switch)
+BOOST_FIXTURE_TEST_CASE(thread_switch, ListSetup)
 {
     // setMempoolEnabled returns at once on the caller's thread; the work happens on opret-mempool, which the
     // listeners hear on. A switch before init has loaded the record does nothing; one after load() and before start()
@@ -1268,7 +1268,7 @@ BOOST_AUTO_TEST_CASE(thread_switch)
     }
 }
 
-BOOST_AUTO_TEST_CASE(on_off_epochs)
+BOOST_FIXTURE_TEST_CASE(on_off_epochs, ListSetup)
 {
     // Switching on reads what the mempool holds, in a new epoch; switching off forgets it all; switching on again
     // begins another epoch, and a callback of the earlier registration that comes late is ignored.
@@ -1298,7 +1298,7 @@ BOOST_AUTO_TEST_CASE(on_off_epochs)
     BOOST_CHECK(!view->getMempoolSnapshot());
 }
 
-BOOST_AUTO_TEST_CASE(order_is_idempotent)
+BOOST_FIXTURE_TEST_CASE(order_is_idempotent, ListSetup)
 {
     // A transaction the mempool took before the list read it, whose callback is delivered after the read, leaves the
     // list as the read made it; so does a removal delivered after a read that no longer found the transaction.
@@ -1327,7 +1327,7 @@ BOOST_AUTO_TEST_CASE(order_is_idempotent)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(mempool_removals)
+BOOST_FIXTURE_TEST_CASE(mempool_removals, ListSetup)
 {
     // The mempool's own removals reach the list with their reasons: a transaction replaced by one that pays more for
     // the same coin (REPLACED), one in conflict with a block's transaction (CONFLICT), one that stayed too long
@@ -1381,7 +1381,7 @@ BOOST_AUTO_TEST_CASE(mempool_removals)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(fee_and_payer_looked_up)
+BOOST_FIXTURE_TEST_CASE(fee_and_payer_looked_up, ListSetup)
 {
     // After its round an entry has who paid (the script of the coin its first input spends) and its fee, worked out
     // as the record works them out; a transaction with more than MEMPOOL_LOOKUP_INPUTS inputs has who paid and no fee.
@@ -1418,7 +1418,7 @@ BOOST_AUTO_TEST_CASE(fee_and_payer_looked_up)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(lookup_back_off)
+BOOST_FIXTURE_TEST_CASE(lookup_back_off, ListSetup)
 {
     // A look-up that held cs_main and the mempool's lock longer than MEMPOOL_LOOKUP_SLICE makes the next one wait
     // twice as long; one hold looks up at most MEMPOOL_LOOKUP_OUTPOINTS coins. Two requests answered one after the
@@ -1452,7 +1452,7 @@ BOOST_AUTO_TEST_CASE(lookup_back_off)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(tx_request_async)
+BOOST_FIXTURE_TEST_CASE(tx_request_async, ListSetup)
 {
     // A request is answered once, on opret-mempool, never inside the call: with the transaction as readTransaction
     // gives one (key {-1, 0}, no block, the coins it spends) cut to the two limits. A transaction the mempool does
@@ -1569,7 +1569,7 @@ BOOST_AUTO_TEST_CASE(tx_request_async)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(request_withdrawn)
+BOOST_FIXTURE_TEST_CASE(request_withdrawn, ListSetup)
 {
     // Releasing the handle withdraws a request: one released before its turn is dropped and `done` is never called;
     // one released during its look-up stops after it, and `done` is not called either. Requests that wait when the
@@ -1700,7 +1700,7 @@ bool Recorded(Record& record, const uint256& txid)
     return record.findTransaction(txid, key, nullptr) == ReadResult::FOUND;
 }
 
-BOOST_AUTO_TEST_CASE(flush_stops_the_list)
+BOOST_FIXTURE_TEST_CASE(flush_stops_the_list, ListSetup)
 {
     // Shutdown() calls the record's flush() first, and resets the coins views before it calls stop(): the list stops
     // at the flush, so that no look-up of its reads them afterwards. After flush(), with a message arriving and
@@ -1747,7 +1747,7 @@ BOOST_AUTO_TEST_CASE(flush_stops_the_list)
     record->stop();
 }
 
-BOOST_AUTO_TEST_CASE(confirmed_after_visibility)
+BOOST_FIXTURE_TEST_CASE(confirmed_after_visibility, ListSetup)
 {
     // The hand-over on a block (interfaces/opreturn.h, "The two lists as one"): the list lets a message go as
     // CONFIRMED only once the record's snapshot shows the block's rows. Held before it writes the block, the record
@@ -1807,7 +1807,7 @@ BOOST_AUTO_TEST_CASE(confirmed_after_visibility)
     record->stop();
 }
 
-BOOST_AUTO_TEST_CASE(recorded_before_the_list_heard)
+BOOST_FIXTURE_TEST_CASE(recorded_before_the_list_heard, ListSetup)
 {
     // The order that the node allows and that used to keep a mined message for MEMPOOL_CONFIRM_WAIT: the record's
     // worker writes the block and reports it before the list's own callback has made the entry confirming, so the
@@ -1865,7 +1865,7 @@ BOOST_AUTO_TEST_CASE(recorded_before_the_list_heard)
     record->stop();
 }
 
-BOOST_AUTO_TEST_CASE(reorganisation_returns_a_message)
+BOOST_FIXTURE_TEST_CASE(reorganisation_returns_a_message, ListSetup)
 {
     // A message confirmed in a block that then leaves the chain: the mempool takes it back, and the list holds it
     // again as a new entry, unconfirmed, whose sequence number is above that of its removal; the record no longer
@@ -1929,7 +1929,7 @@ BOOST_AUTO_TEST_CASE(reorganisation_returns_a_message)
     record->stop();
 }
 
-BOOST_AUTO_TEST_CASE(fake_matches_record)
+BOOST_FIXTURE_TEST_CASE(fake_matches_record, ListSetup)
 {
     // The test double of the readers' tests is checked against the record: a record with its list and FakeRecord are
     // taken through "arrives, fee known, confirming, confirmed" and "confirming, block disconnected", and at each
@@ -2077,7 +2077,7 @@ BOOST_AUTO_TEST_CASE(fake_matches_record)
     record->stop();
 }
 
-BOOST_AUTO_TEST_CASE(cheap_members_never_wait)
+BOOST_FIXTURE_TEST_CASE(cheap_members_never_wait, ListSetup)
 {
     // With cs_main and the mempool's lock held by another thread for two seconds, and the list's thread waiting for
     // them, getMempoolSnapshot, markOwn, setMempoolEnabled and requestMempoolTransaction each return within 100 ms.
@@ -2107,7 +2107,7 @@ BOOST_AUTO_TEST_CASE(cheap_members_never_wait)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(failure_stops_the_list)
+BOOST_FIXTURE_TEST_CASE(failure_stops_the_list, ListSetup)
 {
     // A failure on the list's thread (an exception, which in a node program nothing there throws; here a hook throws
     // inside a round's look-up) stops the list for good, as
@@ -2159,7 +2159,7 @@ BOOST_AUTO_TEST_CASE(failure_stops_the_list)
     BOOST_CHECK(Clock::now() - before < Ms{1000});
 }
 
-BOOST_AUTO_TEST_CASE(failure_answers_the_running_request)
+BOOST_FIXTURE_TEST_CASE(failure_answers_the_running_request, ListSetup)
 {
     // A failure inside the look-up of a request: that request is answered "not found", once, on the list's thread,
     // and the list stops for good.
@@ -2193,7 +2193,7 @@ BOOST_AUTO_TEST_CASE(failure_answers_the_running_request)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(timers_on_the_thread)
+BOOST_FIXTURE_TEST_CASE(timers_on_the_thread, ListSetup)
 {
     // The thread's timers on the test clock, which moves only when the case moves it. A snapshot comes at most each
     // MEMPOOL_INTERVAL: a change while the clock stands is published only once it has moved on. A message confirming
@@ -2288,7 +2288,7 @@ BOOST_AUTO_TEST_CASE(timers_on_the_thread)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(first_seen_from_the_mempool)
+BOOST_FIXTURE_TEST_CASE(first_seen_from_the_mempool, ListSetup)
 {
     // first_seen is the earliest time the node's mempool held the transaction, as far as the list learned it. A, in
     // the mempool before the switch on, has the mempool's time at once. B, heard of by its callback (as a saved
@@ -2353,7 +2353,7 @@ BOOST_AUTO_TEST_CASE(first_seen_from_the_mempool)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(switch_on_keeps_the_rest_for_later)
+BOOST_FIXTURE_TEST_CASE(switch_on_keeps_the_rest_for_later, ListSetup)
 {
     // A mempool of 256 messages (the oldest; 64 inputs each), 600 transactions without an OP_RETURN output and 1,300
     // more messages. The switch on takes the 256, keeps MEMPOOL_MAX_LATER of the rest by txid and
@@ -2394,7 +2394,7 @@ BOOST_AUTO_TEST_CASE(switch_on_keeps_the_rest_for_later)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(flood_kept_for_later_through_callbacks)
+BOOST_FIXTURE_TEST_CASE(flood_kept_for_later_through_callbacks, ListSetup)
 {
     // 600 messages accepted while no round can run (the case holds cs_main until the list's callbacks have heard of
     // all of them): the callbacks take MEMPOOL_MAX_NEW and keep the rest for later; the rounds after take them. None
@@ -2436,7 +2436,7 @@ BOOST_AUTO_TEST_CASE(flood_kept_for_later_through_callbacks)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(arrival_not_added_once_the_mempool_let_go)
+BOOST_FIXTURE_TEST_CASE(arrival_not_added_once_the_mempool_let_go, ListSetup)
 {
     // The arrivals read at a switch on are made holding no lock and added holding the mempool's lock, and only while
     // the mempool still holds them: one it let go of meanwhile (here without an event, as for a block) is not added.
@@ -2464,7 +2464,7 @@ BOOST_AUTO_TEST_CASE(arrival_not_added_once_the_mempool_let_go)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(no_look_up_after_the_coins_views_reset)
+BOOST_FIXTURE_TEST_CASE(no_look_up_after_the_coins_views_reset, ListSetup)
 {
     // The second guard: Shutdown() resets the coins views before it stops the record. A round after that (were the
     // list not stopped at the flush) finds nothing to look up in: it leaves its transactions waiting, and the program
@@ -2491,7 +2491,7 @@ BOOST_AUTO_TEST_CASE(no_look_up_after_the_coins_views_reset)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(hold_stops_after_the_slice)
+BOOST_FIXTURE_TEST_CASE(hold_stops_after_the_slice, ListSetup)
 {
     // A hold of the node's locks stops once MEMPOOL_LOOKUP_SLICE has passed: a round before its next transaction, a
     // request before its next MEMPOOL_LOOKUP_INPUTS coins. What it did not look up waits for the next hold, and each
@@ -2555,7 +2555,7 @@ BOOST_AUTO_TEST_CASE(hold_stops_after_the_slice)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(reorg_removal_and_random_epochs)
+BOOST_FIXTURE_TEST_CASE(reorg_removal_and_random_epochs, ListSetup)
 {
     // The mempool's REORG reason reaches the list as REORG: a message spending a coinbase that is just mature leaves
     // when the tip is disconnected and the coinbase is immature again. And each switch on chooses its epoch at
@@ -2585,7 +2585,7 @@ BOOST_AUTO_TEST_CASE(reorg_removal_and_random_epochs)
     view->Stop();
 }
 
-BOOST_AUTO_TEST_CASE(list_with_the_record_off_and_stopped)
+BOOST_FIXTURE_TEST_CASE(list_with_the_record_off_and_stopped, ListSetup)
 {
     // The list is kept while the record is off (the tab's choice in ferrite-qt-fext): a message joins it. The record's
     // stop() stops it: the snapshot is null from then on.
