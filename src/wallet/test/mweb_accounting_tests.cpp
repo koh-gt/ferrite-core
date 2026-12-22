@@ -512,6 +512,43 @@ BOOST_AUTO_TEST_CASE(MinedKernelDoesNotConfirmUnminedMWEBBody)
     BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, REAL_AMOUNT);
 }
 
+// "The whole transaction" and not a part of it: a block with the kernel and one of the two coins of a stored
+// transaction confirms that coin, but not the transaction, whose other coin is in no block.
+BOOST_AUTO_TEST_CASE(PartlyMinedMWEBBodyIsNotConfirmed)
+{
+    static constexpr CAmount MINED_AMOUNT{4 * COIN};
+    static constexpr CAmount UNMINED_AMOUNT{50 * COIN};
+    const StealthAddress address = NewMWEBAddress();
+    const test::Tx mined_tx = test::TxBuilder()
+        .AddPeginKernel(MINED_AMOUNT)
+        .AddOutput(MINED_AMOUNT, SecretKey::Random(), address)
+        .Build();
+    const Output mined_output = mined_tx.GetOutputs().front().GetOutput();
+    const Output unmined_output = test::TxOutput::Create(SecretKey::Random(), address, UNMINED_AMOUNT).GetOutput();
+    const mw::Transaction::CPtr stored_body = mw::Transaction::Create(
+        mined_tx.GetKernelOffset(),
+        mined_tx.GetTransaction()->GetStealthOffset(),
+        std::vector<Input>{},
+        std::vector<Output>{mined_output, unmined_output},
+        mined_tx.GetKernels()
+    );
+    SaveMWEBCoin(mined_output.GetOutputID(), MINED_AMOUNT, address);
+    SaveMWEBCoin(unmined_output.GetOutputID(), UNMINED_AMOUNT, address);
+    CWalletTx& stored_wtx = AddWalletTx(MWEBOnly(stored_body), Unconfirmed(), /* in_mempool */ true);
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_untrusted_pending, MINED_AMOUNT + UNMINED_AMOUNT);
+
+    Connect(BlockWith({}, mined_tx.GetTransaction()));
+
+    BOOST_CHECK(!stored_wtx.isConfirmed());
+    const CWalletTx* receipt = FindByOutput(mined_output.GetOutputID());
+    BOOST_REQUIRE(receipt);
+    BOOST_CHECK(receipt->IsPartialMWEB());
+    BOOST_CHECK(receipt->isConfirmed());
+    const CWallet::Balance balance = m_wallet.GetBalance();
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, MINED_AMOUNT);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 0);
+}
+
 // Every wallet transaction carrying a mined kernel is reconciled with the block, not only the first one stored.
 BOOST_AUTO_TEST_CASE(SharedKernelIsReconciledForEveryWalletTransaction)
 {
