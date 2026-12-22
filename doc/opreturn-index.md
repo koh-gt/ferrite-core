@@ -180,7 +180,7 @@ call it about once a second and compare `sequence` with the value it saw last; t
 | `state` | always | as above |
 | `error` | when `state` is `failed` | the failure reason |
 | `synced` | always | true only while the state is "running" and the index has recorded the node's best block, with nothing older left to read; false in any other state, also when the index is paused at the node's best block. It says nothing about the node's own download |
-| `initialblockdownload` | always | whether the node is in its initial block download, as in `getblockchaininfo` |
+| `initialblockdownload` | always | whether the node is in its initial block download, as in `getblockchaininfo`. For a moment after a start it can still be true where `getblockchaininfo` already says false: the index asks the node only once the node has loaded its mempool, so that its question cannot end the download before the blocks of that start are connected |
 | `pruned` | always | whether the node prunes blocks |
 | `tip` | while the index holds a block | `{"height", "hash"}` of the newest block it has recorded |
 | `node_tip` | once the node has a best block | the node's best block as the index last saw it. `tip` below `node_tip` means the index is catching up |
