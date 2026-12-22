@@ -104,6 +104,7 @@ private Q_SLOTS:
     void transactionShowsInputsAndOutputs();
     void transactionOfEachKind();
     void keyboardOpensAndCopies();
+    void transactionCopyMenu();
     void unconfirmedTransaction();
     void rowMenuAndCopy();
     void exportFormulaGuard();
