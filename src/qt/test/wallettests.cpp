@@ -12,6 +12,7 @@
 #include <qt/optionsdialog.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
+#include <qt/psbtoperationsdialog.h>
 #include <qt/qvalidatedlineedit.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendcoinsentry.h>
@@ -25,6 +26,7 @@
 #include <qt/walletview.h>
 #include <consensus/consensus.h>
 #include <key_io.h>
+#include <psbt.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
@@ -817,6 +819,23 @@ void TestConfirmedAmounts(interfaces::Node& node)
         QVERIFY2(change_first && change_last, payment.what);
     }
 }
+
+//! The PSBT window opens a PSBT that spends a coin the program knows nothing about, for example the input of another
+//! participant of a joint payment, and says that it cannot work out the fee.
+void TestPSBTWithUnknownCoin(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint(InsecureRand256(), 0));
+    tx.vout.emplace_back(COIN, GetScriptForDestination(PKHash(w.test.coinbaseKey.GetPubKey())));
+    PSBTOperationsDialog dialog(nullptr, w.model.get(), w.client_model.get());
+    dialog.openWithPSBT(PartiallySignedTransaction(tx));
+    const QTextEdit* const description{dialog.findChild<QTextEdit*>("transactionDescription")};
+    QVERIFY(description);
+    const QString text{description->toPlainText()};
+    QVERIFY(text.contains("Unable to calculate transaction fee or total transaction amount."));
+    QVERIFY(text.contains("Transaction has 1 unsigned inputs."));
+}
 } // namespace
 
 void WalletTests::walletTests()
@@ -1052,6 +1071,12 @@ void WalletTests::confirmedAmountsArePaid()
 {
     if (SkipOnMacMinimal()) return;
     TestConfirmedAmounts(m_node);
+}
+
+void WalletTests::psbtWithUnknownCoin()
+{
+    if (SkipOnMacMinimal()) return;
+    TestPSBTWithUnknownCoin(m_node);
 }
 
 //! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;

@@ -32,6 +32,7 @@ private Q_SLOTS:
     void watchOnlyWalletUnchanged();
     void noWatchOnlyNoColumn();
     void confirmedAmountsArePaid();
+    void psbtWithUnknownCoin();
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();
