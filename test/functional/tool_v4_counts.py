@@ -6,13 +6,13 @@
 mweb_history_check.py against a regtest node.
 
 The test builds a chain of 760 blocks whose content it knows: witness version 2 outputs of
-several lengths and outputs that only look like them, spends of 32-byte ones with every
-outcome of the BIP 360 structure check, coinbase spends at depths 10, 11, 50, 99 and 100,
-version bits 6, 7 and 8, block times 479 and 480 seconds after the block 23 below, runs of
-fast blocks, blocks dated ahead (also by exactly 600, 1,200, 1,800 and 3,600 seconds and one
-second more) and miner tags with control characters. MWEB never activates on it, because no
-block signals bit 4. The test computes every figure itself from what it built and compares
-each report line by line.
+several lengths, outputs that only look like them or are too long to be spent, spends of
+32-byte ones with every outcome of the BIP 360 structure check, coinbase spends at depths
+10, 11, 50, 99 and 100, version bits 6, 7 and 8, block times 479 and 480 seconds after the
+block 23 below, runs of fast blocks, blocks dated ahead (also by exactly 600, 1,200, 1,800
+and 3,600 seconds and one second more) and miner tags with control characters. MWEB never
+activates on it, because no block signals bit 4. The test computes every figure itself from
+what it built and compares each report line by line.
 
 It also checks what the scripts must never do: send a method that is not on their list, use
 a proxy from the environment, follow a redirect, accept a URL other than http://HOST:PORT/,
@@ -47,7 +47,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from test_framework.blocktools import add_witness_commitment, create_block, script_BIP34_coinbase_height
 from test_framework.fec_util import setup_mweb_chain
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, sha256
-from test_framework.script import CScript, OP_0, OP_1, OP_2, OP_3, OP_EQUAL, OP_HASH160, OP_TRUE, hash160, p2mr_construct
+from test_framework.script import (CScript, OP_0, OP_1, OP_2, OP_3, OP_EQUAL, OP_HASH160, OP_RETURN, OP_TRUE, hash160,
+                                   p2mr_construct)
 from test_framework.segwit_addr import encode_segwit_address
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than_or_equal, rpc_port
@@ -501,6 +502,9 @@ class CountScriptsTest(BitcoinTestFramework):
             CScript([OP_HASH160, hash160(bytes(CScript([OP_2, sha256(b"wrapped")]))), OP_EQUAL]),
             CScript(bytes([0x52, 0x4c, 0x20]) + sha256(b"pushdata1")),
             CScript(bytes(CScript([OP_2, sha256(b"extra")])) + b"\x51"),
+            # Longer than a script that can be spent: data as long as the node relays it, and a push after OP_2
+            CScript([OP_RETURN, b"\x07" * 100000]),
+            CScript([OP_2, bytes(10001)]),
         ]
         assert_equal(bytes(look_alikes[2]).hex(), "520107")
         assert_equal(bytes(look_alikes[3])[:2].hex(), "5229")
