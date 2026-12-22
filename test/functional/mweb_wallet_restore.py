@@ -7,7 +7,8 @@
 A wallet restored from its seed and rescanned finds its MWEB coins in blocks, without the transactions that
 created them, and it finds their spends in blocks as well. It must show the balances and unspent coins of the
 original wallet, keep that view when it is loaded again, and spend its coins in transactions that nodes
-accept. The same holds for a wallet that sees a coin and its spend only in blocks while it follows the chain.
+accept. The same holds for a wallet that sees a coin and its spend only in blocks while it follows the chain,
+also where one block holds both the coin and its spend.
 Both unencrypted and encrypted wallets are tested. The wallet file must keep such a spend in a record of its
 own type, next to the receipt of the coin; removeprunedfunds removes the spend with its record, and a rescan
 records it again. Only legacy wallets hold MWEB coins: createwallet refuses descriptor wallets.
@@ -282,7 +283,45 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         # The coin of 5 and at least one more, which the watcher also knows from a block only.
         inputs = self.mweb_inputs(self.original, txid)
         assert inputs > 1
-        assert_equal(self.check_records('watcher'), spends + inputs)
+        spends += inputs
+        assert_equal(self.check_records('watcher'), spends)
+
+        self.log.info("They see a coin for the first time in the block that also spends it")
+        # The encrypted copy is locked, as after a restart: it finds coins and spends without the passphrase.
+        encrypted.walletlock()
+        balance = self.original.getbalance()
+        # The original wallet has one coin, so the second of two payments in a row spends the change of the first.
+        assert_equal(len(self.original.listunspent()), 1)
+        self.disconnect_nodes(0, 1)
+        first, second = [self.original.sendtoaddress(self.funder.getnewaddress(address_type='mweb'), Decimal('0.01')) for _ in range(2)]
+        created = {txout['output_id'] for txout in self.original.gettransaction(txid=first, verbose=True)['decoded']['vout'] if txout['ismweb']}
+        spent = {txin['output_id'] for txin in self.original.gettransaction(txid=second, verbose=True)['decoded']['vin']}
+        assert_equal(len(created & spent), 1)
+        # One block holds both payments. The other node was not connected when they were sent, so its wallets
+        # learn of them from that block.
+        block_hash = node.generate(1)[0]
+        assert_equal([self.original.gettransaction(txid)['blockhash'] for txid in (first, second)], [block_hash] * 2)
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        self.check_copies(wallets)
+        # Two more spends that the watcher knows from a block only: of the coin that the first payment spent, and
+        # of the change of the first payment.
+        spends += 2
+        assert_equal(self.check_records('watcher'), spends)
+        # Without that block the copies have the coin that the first payment spent, and no change of either
+        # payment. With the block again they agree with the original wallet.
+        restore_node.invalidateblock(block_hash)
+        for wallet in wallets:
+            assert_equal(wallet.getbalance(), balance)
+            assert_equal(len(wallet.listunspent()), 1)
+        restore_node.reconsiderblock(block_hash)
+        self.check_copies(wallets)
+        assert_equal(self.check_records('watcher'), spends)
+        # A rescan finds the same coins and spends, and adds no record.
+        for wallet in wallets:
+            wallet.rescanblockchain()
+        self.check_copies(wallets)
+        assert_equal(self.check_records('watcher'), spends)
 
         self.log.info("All of them keep that view after a restart and can spend")
         wallets = self.restart_restore_node()

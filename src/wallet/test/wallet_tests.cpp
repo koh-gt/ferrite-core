@@ -14,6 +14,7 @@
 #include <consensus/consensus.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
+#include <mw/consensus/Aggregation.h>
 #include <node/context.h>
 #include <policy/policy.h>
 #include <rpc/server.h>
@@ -1567,6 +1568,142 @@ BOOST_AUTO_TEST_CASE(SeedOfBlankWalletStartsMWEB)
     CTxDestination dest;
     std::string error;
     BOOST_CHECK_MESSAGE(wallet.GetNewDestination(OutputType::MWEB, "", dest, error), error);
+}
+
+// A wallet transaction with nothing but the given MWEB transaction.
+static CTransactionRef MWEBOnlyTx(const test::Tx& tx)
+{
+    CMutableTransaction mtx;
+    mtx.mweb_tx = MWEB::Tx{tx.GetTransaction()};
+    return MakeTransactionRef(std::move(mtx));
+}
+
+// A block whose MWEB part joins the given transactions as a miner joins them: every input, output and kernel
+// stays, also an output that another transaction of the same block spends. Of a block the wallet reads its
+// transactions and the inputs, outputs and kernels of its MWEB part, so the rest is left empty.
+static CBlock BlockWithMWEBTxs(const std::vector<test::Tx>& txs)
+{
+    std::vector<mw::Transaction::CPtr> transactions;
+    for (const test::Tx& tx : txs) {
+        transactions.push_back(tx.GetTransaction());
+    }
+    const mw::Transaction::CPtr joined = Aggregation::Aggregate(transactions);
+    const auto header = std::make_shared<mw::Header>(1, mw::Hash{}, mw::Hash{}, mw::Hash{}, joined->GetKernelOffset(),
+        joined->GetStealthOffset(), joined->GetOutputs().size(), joined->GetKernels().size());
+    CBlock block;
+    block.mweb_block = MWEB::Block{std::make_shared<mw::Block>(header, joined->GetBody())};
+    // The last transaction of a block with an MWEB part moves the coins into and out of that part.
+    CMutableTransaction integrating;
+    integrating.vin.emplace_back(COutPoint(uint256::ONE, 0));
+    integrating.vout.emplace_back(0, CScript() << OP_TRUE);
+    integrating.m_hogEx = true;
+    block.vtx.push_back(MakeTransactionRef(std::move(integrating)));
+    return block;
+}
+
+// One block can hold the transaction that creates one of the wallet's MWEB coins and the transaction that spends it:
+// two payments in a row, the second from the change of the first. A wallet that follows the chain must end up with
+// the coins that are left, whether it had the block's transactions before or learns of them from the block: a copy
+// of the wallet that did not make the payments sees a coin and its spend for the first time in the same block.
+BOOST_AUTO_TEST_CASE(MWEBCoinSpentInItsBlock)
+{
+    const CAmount fee{1'000};
+    // The wallets of this test are copies of one wallet: they have the same seed.
+    CKey seed;
+    seed.MakeNewKey(true);
+    const auto copy_of_wallet = [&](CWallet& wallet) {
+        wallet.SetMinVersion(FEATURE_LATEST);
+        LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+        LOCK(wallet.cs_wallet);
+        keyman.SetHDSeed(keyman.DeriveNewSeed(seed));
+        BOOST_REQUIRE(keyman.GetMWEBKeychain() != nullptr);
+        // The address that takes the wallet's MWEB change.
+        return keyman.GetMWEBKeychain()->GetStealthAddress(mw::CHANGE_INDEX);
+    };
+    const auto trusted_balance = [](CWallet& wallet) { return wallet.GetBalance().m_mine_trusted; };
+    const auto is_spent = [](CWallet& wallet, const test::Tx& tx) {
+        LOCK(wallet.cs_wallet);
+        return wallet.IsSpent(tx.GetOutputs().front().GetOutputID());
+    };
+
+    CWallet late_copy(m_chain.get(), "", CreateMockWalletDatabase());
+    const StealthAddress change_address = copy_of_wallet(late_copy);
+
+    // Three payments in a row. Each pays its fee and returns the rest to the wallet as change, and the next one
+    // spends that change. The coin that the first one spends is not the wallet's.
+    const test::Tx first = test::TxBuilder().AddInput(10 * fee)
+        .AddOutput(9 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const test::Tx second = test::TxBuilder().AddInput(first.GetOutputs().front())
+        .AddOutput(8 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const test::Tx third = test::TxBuilder().AddInput(second.GetOutputs().front())
+        .AddOutput(7 * fee, SecretKey::Random(), change_address).AddPlainKernel(fee).Build();
+    const CBlock block = BlockWithMWEBTxs({first, second, third});
+    const int height{1};
+
+    // This copy has none of the transactions. It finds three coins in the block, and the spends of two of them.
+    late_copy.blockConnected(block, height);
+    BOOST_CHECK(is_spent(late_copy, first));
+    BOOST_CHECK(is_spent(late_copy, second));
+    BOOST_CHECK(!is_spent(late_copy, third));
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 7 * fee);
+    // An entry for each coin, and for each spend an entry with a hash of its own beside the entry of its coin.
+    const auto entries = [](CWallet& wallet) { return WITH_LOCK(wallet.cs_wallet, return wallet.mapWallet.size()); };
+    BOOST_CHECK_EQUAL(entries(late_copy), 5U);
+    for (const test::Tx& tx : {first, second}) {
+        const uint256 spend_hash = MWEB::WalletTxInfo::SpendWithOwnHash(tx.GetOutputs().front().GetOutputID()).GetHash();
+        const size_t spend_entries = WITH_LOCK(late_copy.cs_wallet, return late_copy.mapWallet.count(spend_hash));
+        BOOST_CHECK_EQUAL(spend_entries, 1U);
+    }
+    // Without the block the wallet has none of the coins, and with it again the last one only.
+    late_copy.blockDisconnected(block, height);
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 0);
+    BOOST_CHECK(!is_spent(late_copy, first));
+    late_copy.blockConnected(block, height);
+    BOOST_CHECK(is_spent(late_copy, first));
+    BOOST_CHECK(is_spent(late_copy, second));
+    BOOST_CHECK_EQUAL(trusted_balance(late_copy), 7 * fee);
+    BOOST_CHECK_EQUAL(entries(late_copy), 5U);
+
+    // This copy has the first payment, and a payment of its own from the change of the first, which the block does
+    // not hold: the block's second payment takes its place. The spend of the first change is recorded although the
+    // wallet has no transaction of the block that spends it, and the wallet's own payment conflicts with the block.
+    {
+        CWallet copy(m_chain.get(), "", CreateMockWalletDatabase());
+        copy_of_wallet(copy);
+        const test::Tx own = test::TxBuilder().AddInput(first.GetOutputs().front())
+            .AddOutput(6 * fee, SecretKey::Random(), change_address).AddPlainKernel(3 * fee).Build();
+        copy.transactionAddedToMempool(MWEBOnlyTx(first), 0);
+        copy.transactionAddedToMempool(MWEBOnlyTx(own), 0);
+        BOOST_REQUIRE_EQUAL(entries(copy), 2U);
+        copy.blockConnected(block, height);
+        LOCK(copy.cs_wallet);
+        BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(first)->GetHash()).isConfirmed());
+        BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(own)->GetHash()).isConflicted());
+        BOOST_CHECK(copy.IsSpent(first.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(copy.IsSpent(second.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(!copy.IsSpent(third.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK_EQUAL(copy.GetBalance().m_mine_trusted, 7 * fee);
+    }
+
+    // This copy has all three payments, as the wallet that made them: the block confirms them, and the wallet
+    // needs no entry beside them.
+    {
+        CWallet copy(m_chain.get(), "", CreateMockWalletDatabase());
+        copy_of_wallet(copy);
+        for (const test::Tx& tx : {first, second, third}) {
+            copy.transactionAddedToMempool(MWEBOnlyTx(tx), 0);
+        }
+        copy.blockConnected(block, height);
+        LOCK(copy.cs_wallet);
+        BOOST_CHECK_EQUAL(copy.mapWallet.size(), 3U);
+        for (const test::Tx& tx : {first, second, third}) {
+            BOOST_CHECK(copy.mapWallet.at(MWEBOnlyTx(tx)->GetHash()).isConfirmed());
+        }
+        BOOST_CHECK(copy.IsSpent(first.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(copy.IsSpent(second.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK(!copy.IsSpent(third.GetOutputs().front().GetOutputID()));
+        BOOST_CHECK_EQUAL(copy.GetBalance().m_mine_trusted, 7 * fee);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
