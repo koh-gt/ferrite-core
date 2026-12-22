@@ -911,6 +911,21 @@ void WithCsMain(Clock::time_point& next_hold, std::chrono::milliseconds slice, F
     }
 }
 
+//! Reads a block's undo data for the worker; false when it could not be read. The node's reader (UndoReadFromDisk in
+//! validation.cpp) tells of that in two ways. For undo data that fails its checks it returns false. But it reads the
+//! size that precedes the undo data outside its own try block, so when the undo file ends before that size, as in a
+//! blocks directory that was copied only in part, it throws what the file reader throws. To the record both are undo
+//! data that the node has and that could not be read (UndoUnreadable). If the exception were let through, it would
+//! fail the record at every start, for the sake of coins that the record can do without.
+bool ReadUndo(CBlockUndo& undo, const CBlockIndex* index) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    try {
+        return UndoReadFromDisk(undo, index);
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+}
+
 } // namespace
 
 Record::Record(fs::path path, const Options& options) : Record(std::move(path), options, RecordTestHooks{}) {}
@@ -1838,7 +1853,7 @@ bool Record::ResolvePending()
     // A hold of cs_main for one block's undo data, which is about a tenth of the block's size: a few milliseconds.
     WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         undo_kept = index->nStatus & BLOCK_HAVE_UNDO;
-        if (undo_kept) undo_read = UndoReadFromDisk(undo, index);
+        if (undo_kept) undo_read = ReadUndo(undo, index);
         if (m_hooks.in_cs_main) m_hooks.in_cs_main();
     });
     if (undo_kept && !undo_read) return UndoUnreadable(height);
@@ -3364,7 +3379,7 @@ bool Record::ReadOlderBlocks()
                     return;
                 }
                 read.undo = std::make_unique<CBlockUndo>();
-                read.undo_state = UndoReadFromDisk(*read.undo, index) ? BackfillRead::Undo::READ : BackfillRead::Undo::UNREADABLE;
+                read.undo_state = ReadUndo(*read.undo, index) ? BackfillRead::Undo::READ : BackfillRead::Undo::UNREADABLE;
                 if (read.undo_state != BackfillRead::Undo::READ) read.undo.reset();
             });
         }

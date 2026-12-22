@@ -7044,6 +7044,61 @@ BOOST_AUTO_TEST_CASE(backfill_undo_unreadable)
     record->stop();
 }
 
+BOOST_AUTO_TEST_CASE(undo_file_ends_early)
+{
+    // An undo file that ends before a block's undo data, as in a blocks directory that was copied only in part. The
+    // node's reader of undo data returns false for undo data that is damaged, but for this it throws. To the record
+    // both are undo data that the node has and that could not be read: it tries twice, the first time when it reads
+    // the block and the second time when it looks the coins up again, and then takes the block's coins as not
+    // available. It does not fail.
+    LogLines lines;
+    const TestCoin coin = Take();
+    const CMutableTransaction paid = Spend({coin}, {CTxOut(0, OpReturn("paid")), CTxOut(coin.value - 12000, m_script)});
+    const CBlockIndex* b = Mine({paid});
+    // The file is cut where b's undo data begin: before the eight bytes (the network's mark and the size) that
+    // precede them. What is cut off is put back at the end.
+    std::string rev_path;
+    uint32_t cut_at = 0;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(b->nStatus & BLOCK_HAVE_UNDO);
+        rev_path = GetBlockPosFilename(FlatFilePos(b->nFile, 0)).string();
+        rev_path.replace(rev_path.rfind("blk"), 3, "rev");
+        cut_at = b->nUndoPos - 8;
+    }
+    std::string cut_off;
+    {
+        std::ifstream file(rev_path, std::ios::binary);
+        BOOST_REQUIRE(file.good());
+        file.seekg(cut_at);
+        cut_off.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    BOOST_REQUIRE(!cut_off.empty());
+    fs::resize_file(rev_path, cut_at);
+
+    RecordTestHooks hooks;
+    hooks.undo_retry_delay = Ms{300};
+    m_backfill = true;
+    std::shared_ptr<Record> record = Start(hooks);
+    const auto line = [&](int attempt) {
+        return strprintf("%s the undo data of block %d could not be read (try %d of 2)", LOG_PREFIX, b->nHeight, attempt);
+    };
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::FAILED || !lines.Containing(line(2)).empty(); }));
+    BOOST_REQUIRE(record->getStatus().state != State::FAILED);
+    BOOST_CHECK_EQUAL(lines.Containing(line(1)).size(), 1U);
+    BOOST_CHECK(WaitUntil([&] {
+        RowView row;
+        return record->readRow({b->nHeight, 0}, row, nullptr) == ReadResult::FOUND && row.tx.paid_by_kind == PaidByKind::UNAVAILABLE;
+    }));
+    BOOST_CHECK(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    BOOST_CHECK(record->getVisibility()->gaps->empty());
+    record->stop();
+    {
+        std::ofstream file(rev_path, std::ios::binary | std::ios::app);
+        file.write(cut_off.data(), cut_off.size());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(walk_bounded)
 {
     // A run of more heights whose blocks are gone than one walk looks at: each walk classifies at most
