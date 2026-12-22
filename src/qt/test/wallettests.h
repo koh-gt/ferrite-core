@@ -24,6 +24,7 @@ private Q_SLOTS:
     void walletTests();
     void unsignedPaymentToMWEB();
     void opReturnOutputs();
+    void walletLoadedAtShutdown();
     void watchOnlyHiddenByDefault();
     void watchOnlyHiddenAfterUpgrade();
     void watchOnlyShownWhenEnabled();
