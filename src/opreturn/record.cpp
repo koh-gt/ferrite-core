@@ -3673,7 +3673,8 @@ bool Record::TrimStep()
     }
     // The floor: block entry by block entry from the oldest, the heights whose bytes must go for the record's count
     // of its bytes to be at the target, for at most BACKFILL_STEP_TIME a step. Heights above the record's tip are
-    // left to the erasing of stale rows: the floor never rises above the tip's next height.
+    // not a trim's to take (rows left there at heights the record does not cover go with the stale rows): the floor
+    // never rises above the tip's next height.
     const int32_t tip = w.TipHeight();
     Reader reader(*this, w.db);
     const Clock::time_point deadline = Clock::now() + BACKFILL_STEP_TIME;
@@ -3836,7 +3837,11 @@ bool Record::EraseStaleStep()
     bool cut;
     reader.BlockEntries(w.stale_from, std::numeric_limits<int32_t>::max(), entries, cut);
     for (const auto& entry : entries) {
-        if (!w.IsVisible(entry.first) && !w.skipped.Contains(entry.first)) {
+        // The test is "not covered", which is not the same as "not visible". After a start at which the node was
+        // behind the record's tip on the same branch (Open), the record still covers the heights above the node's
+        // tip. No reader sees them, but the stored coverage and tip locator go on naming them, and a later start on
+        // the longer chain shows them again without reading their blocks: their rows have to be there then.
+        if (!w.coverage.Contains(entry.first) && !w.skipped.Contains(entry.first)) {
             EraseHeight(batch, entry.first, entry.second);
             ++w.stale_erased;
         }

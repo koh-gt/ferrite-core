@@ -3860,7 +3860,15 @@ BOOST_AUTO_TEST_CASE(case_b_stop_before_a_block)
     // Start-up case B (the node is behind the record's tip, on its branch), then a stop before any block connects:
     // the last batch keeps the stored tip locator. So the next start, after the node has connected those blocks again
     // while the record was stopped, still covers the heights above the node's tip of then.
-    std::shared_ptr<Record> record = Start();
+    //
+    // The rows of those heights must still be there then. So the records of this case read the older blocks too: a
+    // worker with nothing left to read looks once for rows at heights its record does not cover and erases them, and
+    // the run on the shorter chain is given the rounds in which its worker does that. The heights above the node's
+    // tip are covered, although no reader sees them, and so their rows are not such rows.
+    m_backfill = true;
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    std::shared_ptr<Record> record = Start(hooks);
     const CBlockIndex* a = Mine({Message({OpReturn("a")})});
     const CBlockIndex* b = Mine({Message({OpReturn("b")})});
     const CBlockIndex* c = Mine({Message({OpReturn("c")})});
@@ -3868,14 +3876,17 @@ BOOST_AUTO_TEST_CASE(case_b_stop_before_a_block)
     record->stop();
     Invalidate(b);
     BOOST_REQUIRE(Tip() == a);
-    record = Start();
+    record = Start(hooks);
     BOOST_CHECK(!record->getVisibility()->IsVisible(c->nHeight));
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    Rounds(*hooks.hold, 5);
     record->stop();
     Reconsider(b);
     BOOST_REQUIRE(Tip() == c);
-    record = Start();
+    record = Start(hooks);
     BOOST_CHECK(record->getVisibility()->IsVisible(b->nHeight));
     BOOST_CHECK(record->getVisibility()->IsVisible(c->nHeight));
+    BOOST_CHECK_EQUAL(RowsAt(*record, b->nHeight).size(), 1U);
     BOOST_CHECK_EQUAL(RowsAt(*record, c->nHeight).size(), 1U);
     record->stop();
 }
@@ -6124,6 +6135,60 @@ BOOST_AUTO_TEST_CASE(stale_rows_erased)
     BOOST_CHECK_EQUAL(totals.first.blocks, 2U);
 }
 
+BOOST_AUTO_TEST_CASE(stale_rows_spare_covered_heights)
+{
+    // The rows that are erased as stale are those of heights the record does not cover, and no others. A height that
+    // the record covers above its tip is seen by no reader, but its rows are not stale: after a start at which the
+    // node is behind the record's tip on the same branch, the stored coverage still names the height, and a later
+    // start on the longer chain shows it again without reading its block. Here the record holds, above the node's
+    // tip, b's row at a height it covers and c's row at a height it does not cover: c's row goes, b's row stays.
+    LogLines lines;
+    std::shared_ptr<Record> record = Start();
+    const CBlockIndex* a = Mine({}, {CTxOut(0, OpReturn("a"))});
+    const CBlockIndex* b = Mine({}, {CTxOut(0, OpReturn("b"))});
+    const CBlockIndex* c = Mine({}, {CTxOut(0, OpReturn("c"))});
+    Catch(*record);
+    record->stop();
+    // While no record runs, the node replaces c by two other blocks. The next record cuts its coverage at b. It reads
+    // no older block (the fixture holds that back), so c's row stays where it is, at a height that is no longer
+    // covered, and nothing is erased yet: the height is still to be read.
+    Invalidate(c);
+    Mine();
+    const CBlockIndex* longer = Mine();
+    record = Start();
+    BOOST_REQUIRE(*record->getVisibility()->coverage == std::vector<HeightRange>({{a->nHeight, b->nHeight}}));
+    record->stop();
+    BOOST_REQUIRE(BytesAt(m_path, c->nHeight).total > 0);
+    // The node goes back to a: the record's tip is now ahead of the node's on the same branch, so the record goes on
+    // covering b's height. This record reads the older blocks and then looks for stale rows.
+    Invalidate(b);
+    BOOST_REQUIRE(Tip() == a);
+    m_backfill = true;
+    record = Start();
+    const VisibilityRef behind = record->getVisibility();
+    BOOST_REQUIRE(!behind->coverage->empty());
+    BOOST_CHECK_EQUAL(behind->coverage->back().hi, b->nHeight);
+    BOOST_CHECK(!behind->IsVisible(b->nHeight));
+    BOOST_REQUIRE(WaitUntil([&] { return !Numbers(lines, LogEvent::STALE_ERASED).empty(); }));
+    BOOST_CHECK(Numbers(lines, LogEvent::STALE_ERASED).back() == std::vector<int64_t>({1}));
+    // The line comes before the batch that erases the rows; a stop lets the worker end the step it is in.
+    record->stop();
+    BOOST_CHECK(BytesAt(m_path, b->nHeight).total > 0);
+    BOOST_CHECK_EQUAL(BytesAt(m_path, c->nHeight).total, 0U);
+    // The node connects b again while no record runs. The next record finds its tip on the active chain and shows
+    // b's height at once, without reading b: the row must be there.
+    Reconsider(b);
+    BOOST_REQUIRE(Tip() == longer);
+    record = Start();
+    BOOST_CHECK(record->getVisibility()->IsVisible(b->nHeight));
+    BOOST_CHECK_EQUAL(RowsAt(*record, b->nHeight).size(), 1U);
+    BOOST_REQUIRE(WaitUntil([&] { return record->getStatus().state == State::RUNNING; }));
+    Problems problems;
+    CheckHolds(*record, record->getVisibility(), Tip(), problems);
+    for (const std::string& problem : problems.List()) BOOST_ERROR(problem);
+    record->stop();
+}
+
 BOOST_AUTO_TEST_CASE(unreadable_list_full)
 {
     // The record keeps at most MAX_UNREADABLE_RANGES ranges of unreadable heights. With that many kept, a block
@@ -6789,7 +6854,8 @@ BOOST_AUTO_TEST_CASE(stale_rows_wait_for_initial_download)
 {
     // Rows left at heights the record does not cover are erased only after the node's initial download, also on
     // a node that prunes, whose backfill does not wait for it: here rows above the record's tip after the chain
-    // became shorter while the record was not running.
+    // became shorter on another branch while the record was not running. (On the same branch the record would go on
+    // covering those heights, and their rows would not be stale.)
     HavePruned have_pruned;
     LogLines lines;
     std::shared_ptr<Record> record = Start();
@@ -6800,6 +6866,7 @@ BOOST_AUTO_TEST_CASE(stale_rows_wait_for_initial_download)
     record->stop();
     Invalidate(a[0]);
     BOOST_REQUIRE(Tip() == fork);
+    Mine();
     RecordTestHooks hooks;
     hooks.backfill_gate = [](int32_t) { return true; };
     hooks.hold = std::make_shared<WorkerHold>();
