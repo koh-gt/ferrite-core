@@ -3795,6 +3795,10 @@ static RPCHelpMan rescanblockchain()
     if (!wallet) return NullUniValue;
     CWallet* const pwallet = wallet.get();
 
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
+
     WalletRescanReserver reserver(*pwallet);
     if (!reserver.reserve()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Wallet is currently rescanning. Abort existing rescan or wait.");

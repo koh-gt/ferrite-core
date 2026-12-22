@@ -4482,6 +4482,11 @@ int CWalletTx::GetDepthInMainChain() const
     assert(pwallet != nullptr);
     AssertLockHeld(pwallet->cs_wallet);
     if (isUnconfirmed() || isAbandoned()) return 0;
+    // A wallet that has not been given a block yet knows no chain, so none of its transactions is in a block of
+    // it or in conflict with one. (Such a wallet normally holds no confirmed or conflicted transaction at all:
+    // LoadToWallet() makes them unconfirmed when their block is not in the active chain. Only a wallet without
+    // a chain, as the wallet tool makes, keeps the marks of its file.)
+    if (!pwallet->HasLastBlock()) return 0;
 
     return (pwallet->GetLastBlockHeight() - m_confirm.block_height + 1) * (isConflicted() ? -1 : 1);
 }
@@ -4490,8 +4495,11 @@ int CWalletTx::GetCoinbaseMaturityConfirmations() const
 {
     assert(IsCoinBase());
     AssertLockHeld(pwallet->cs_wallet);
-    // A coinbase that is not in the active chain is treated as if it were created in the next block.
-    const int creation_height = GetDepthInMainChain() > 0 ? m_confirm.block_height : pwallet->GetLastBlockHeight() + 1;
+    // A coinbase that is not in the active chain is treated as if it were created in the next block. For a wallet
+    // that has not been given a block yet (HasLastBlock()), the next block is the first one, at height 0. That is
+    // the state of every coinbase of a wallet between its load on a chain without a tip and its first block.
+    const int next_height = pwallet->HasLastBlock() ? pwallet->GetLastBlockHeight() + 1 : 0;
+    const int creation_height = GetDepthInMainChain() > 0 ? m_confirm.block_height : next_height;
     return GetCoinbaseMaturity(creation_height, pwallet->chain().getCoinbaseMaturityActivationHeight()) + 1;
 }
 
