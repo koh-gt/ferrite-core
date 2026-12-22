@@ -59,9 +59,14 @@ Shut down the version you are running and wait until it has stopped completely. 
 v4.0.0 and start again. v4.0.0 uses the data directory, the wallets and the `ferrite.conf` of v3.3.0 as they are and
 needs no `-reindex`. There are two exceptions: a node that holds an MWEB block it cannot read back (see the note under
 Security Updates), and a data directory on which an earlier version ran after one of the soft forks of v4.0.0 had
-become active (see "Upgrading after a soft fork has become active"). Your `ferrite.conf` is not changed: "New
-ferrite.conf in new data directories" below lists the lines worth removing from a file that an earlier version wrote.
-If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
+become active (see "Upgrading after a soft fork has become active"). If you upgrade from v3.2.x or older, the v3.3.0
+release notes apply as well.
+
+**Look into your `ferrite.conf` while the program is stopped.** The upgrade does not change it. If it holds the lines
+`rpcuser=user` and `rpcpassword=password`, remove both: v2.1.1 to v3.3.0 wrote them into every new file, so everyone
+knows the password of your node (see the first point under Security Updates). If mining software or another program
+uses the RPC of this node, choose your own values instead and give them to that program too. "New ferrite.conf in new
+data directories" below lists other lines worth removing.
 
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
@@ -458,6 +463,13 @@ No RPC is added or removed, and no RPC gains or loses an argument.
 ### Security Updates
 v3.3.0 and v3.3.0r1 do not have these fixes; most of the problems also affect v3.2.x. None of the fixes changes which
 blocks are valid.
+* **The RPC password in old configuration files** (Ferrite fix): v2.1.1 to v3.3.0 wrote the same RPC user name and
+  password into the `ferrite.conf` of every new data directory. Whoever knows them and can send requests to the RPC
+  port of your computer can use the wallet, and a page that you open in a web browser may be able to do that. v4.0.0
+  writes no password into a new file. While a node uses the old name and password, it now refuses the requests of web
+  browsers and shows a warning; other programs, such as mining software, go on working. **Remove the two lines or
+  choose your own values, also on computers that keep an earlier version** ("How to upgrade" says how): earlier
+  versions do not refuse such requests.
 * MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
   back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
   IDs, kernel roots and block hashes are computed exactly as before.
@@ -649,7 +661,9 @@ from the built-in defaults. Compared with the file that v3.3.0 and earlier versi
 > Existing installs: the file is written only when none exists, so your `ferrite.conf` is not changed.
 > * Files written by earlier versions (since v2.1.1) contain an `rpcuser` and an `rpcpassword` line with the same
 >   values on every install. Remove both lines (`ferrite-cli` then uses the cookie file), or replace them with your own
->   `rpcauth` line.
+>   `rpcauth` line. Do it while the node is stopped, because `ferrite-cli stop` reads the same file. Until then the
+>   node shows a warning, also in the `warnings` field of `getnetworkinfo`, `getblockchaininfo` and `getmininginfo`,
+>   which monitoring may report, and answers the RPC requests of a web browser with HTTP status 403.
 > * Depending on the version that wrote them, these files also set `daemon=1`, `server=1`, `txindex=1`, `listen=1`,
 >   `upnp=1`, `rpcallowip=127.0.0.1`, `rpcthreads=32` and `maxconnections=500` (since v2.1.1), `prune=0` (since
 >   v2.1.2), `blockfilterindex=basic` and `maxtxfee=1000` (since v3.1.2), and `datacarriersize=10000` (v3.2.0 and
