@@ -1019,6 +1019,14 @@ private:
             m_gaps.push_back({gap["from"].get_int(), gap["to"].get_int(), GapKind::PRUNED});
         }
         if (answer.exists("next")) m_cursor = answer["next"];
+        // What the documents tell a service that acts on whole blocks: an answer that has a "range" ends in the block
+        // at its "range.to" or at that block's end, so every block below it is whole; and at that block's end when the
+        // answer has neither "more" nor "waiting". An answer without "range" is no such sign: it hands back the
+        // position it was given, which can be inside a block (bounds_and_clamping).
+        Cursor next;
+        if (!answer.exists("range") || !answer.exists("next") || !DecodeCursor(answer["next"].get_str(), next)) return;
+        BOOST_CHECK_EQUAL(next.height, answer["range"]["to"].get_int());
+        if (!answer["more"].get_bool() && !answer.exists("waiting")) BOOST_CHECK_EQUAL(next.row, CURSOR_ROW_ASC_DONE);
     }
 
     ChainSetup& m_setup;
@@ -1181,6 +1189,25 @@ BOOST_FIXTURE_TEST_CASE(bounds_and_clamping, ChainSetup)
     answer = List(ListParams("asc", UniValue(beyond), NullUniValue, NullUniValue, UniValue(25)));
     BOOST_CHECK_EQUAL(answer["rows"].size(), 0U);
     BOOST_CHECK_EQUAL(answer["next"].get_str(), beyond);
+    // The same for a cursor that stands inside a block beyond to_height. The answer has "more" false and no
+    // "waiting", as one that ends at the end of a block has, but no "range": it dealt with no height, so it does not
+    // say that the block its cursor stands in is whole. With to_height at that block, the answer deals with the rest
+    // of the block and says so.
+    Message({30, 1}, "bounded");
+    index.Show({{0, 40}});
+    const std::string inside = EncodeCursor({false, 30, 0, HashAt(30)});
+    answer = List(ListParams("asc", UniValue(inside), NullUniValue, NullUniValue, UniValue(25)));
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 0U);
+    BOOST_CHECK(!answer.exists("range"));
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(!answer.exists("waiting"));
+    BOOST_CHECK_EQUAL(answer["next"].get_str(), inside);
+    answer = List(ListParams("asc", UniValue(inside), NullUniValue, NullUniValue, UniValue(30)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"30:1"});
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":30,\"to\":30}");
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(!answer.exists("waiting"));
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 30, CURSOR_ROW_ASC_DONE, HashAt(30)}));
     // from_height above to_height is refused.
     BOOST_CHECK_EQUAL(ListError(ListParams("asc", NullUniValue, NullUniValue, UniValue(26), UniValue(25))).code, RPC_INVALID_PARAMETER);
 }
@@ -1865,8 +1892,12 @@ BOOST_FIXTURE_TEST_CASE(follow_cases, ChainSetup)
     BOOST_CHECK_EQUAL(answer["rows"].size(), 1000U);
     BOOST_CHECK(answer["more"].get_bool());
     BOOST_CHECK(NextOf(answer) == (Cursor{false, 43, 999, HashAt(43)}));
+    // "range" names height 43 although the answer holds only a part of that block: only "next" says where it ended.
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":43,\"to\":43}");
     follower.Check("page boundary inside a block, first page");
-    BOOST_CHECK_EQUAL(follower.Run()["rows"].size(), 500U);
+    answer = follower.Run();
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 500U);
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":43,\"to\":43}");
     follower.Check("page boundary inside a block");
 
     // A block whose live write was dropped: 44 stays a hole while 45 is written. The follower waits at 44 and gets

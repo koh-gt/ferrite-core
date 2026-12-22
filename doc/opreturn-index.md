@@ -278,6 +278,12 @@ transaction's position in its block), `value` (the coins the output burns, norma
 for a transaction that moves coins into MWEB, part of whose fee is paid there), `paid_by` (see
 [What the index holds](#what-the-index-holds)), and at verbosity 1 and 2 `data`, at verbosity 2 `script`.
 
+`range` names the heights the answer dealt with, both ends included. It may have dealt with the last of them in its
+direction (`to` in order "asc", `from` in order "desc") only in part: an answer can end inside a block, at `count`,
+at the byte limit or, in order "asc", before an output whose coins are still being looked up, and the next answer
+goes on in the same block. Only `next` says where an answer ended. A client that goes on at `range.to` + 1 instead
+loses the rest of that block.
+
 The first output of a chain on regtest, oldest first:
 
 ```sh
@@ -408,9 +414,18 @@ answer before, that recovers from error -5 as just described, and that stores ea
 block its cursor names:
 
 1. only rows of C and of the ancestors of C: its rows are of one chain;
-2. for every height from `from_height` up to C's height, every OP_RETURN output of that chain's block at that height
-   (witness commitments excepted), each once, or else the answer that passed the height listed it in `gaps`;
+2. for every height from `from_height` up to the one below C's, every OP_RETURN output of that chain's block at that
+   height (witness commitments excepted), each once, or else the answer that passed the height listed it in `gaps`;
+   and of C itself every such output up to the place where its newest answer ended, which can lie inside C;
 3. nothing else; and no row it holds changes later.
+
+So the newest block a follower holds outputs of can lack its last outputs until a later answer brings them. A
+service that acts on whole blocks, for example one that closes a block's balance, waits until an answer's `range.to`
+is above that block's height, or is that height in an answer with `more` false and no `waiting`: such an answer ends
+at the end of the block at its `range.to`. The follower then holds the whole block, for as long as it does not
+delete it after error -5. An answer without `range` dealt with no height and is no such sign: its `next` stands
+where the cursor it was given stood, which can be inside a block, for example when `to_height` lies below that
+block.
 
 This holds across new blocks, restarts of the node, `-reindex`, `-reindex-chainstate`, `-opreturnreindex`, an index
 still reading older blocks, and reorganisations, which are reported by error -5 and never passed over silently. No

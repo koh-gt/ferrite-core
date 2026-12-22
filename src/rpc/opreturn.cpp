@@ -1495,8 +1495,9 @@ RPCResult PageResult(const std::string& rows, const std::vector<RPCResult>& coun
     std::vector<RPCResult> fields{
         {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Outputs "
             "of later blocks are not in this answer. Omitted while it holds no block", noun), block},
-        {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer covers; omitted when "
-            "it covers none",
+        {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer deals with; omitted when "
+            "it deals with none. The last of them in its direction can be dealt with in part: an answer can end inside "
+            "a block, and only \"next\" says where",
             {
                 {RPCResult::Type::NUM, "from", "The lowest height"},
                 {RPCResult::Type::NUM, "to", "The highest height"},
