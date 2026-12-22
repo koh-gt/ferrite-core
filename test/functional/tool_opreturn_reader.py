@@ -38,10 +38,11 @@ it runs the reader and compares the balances the reader prints with the model:
   lim with a point (the reader's reading), and a deploy with lim above max, which are void; a later valid deploy of
   that ticker, which counts (the reader's reading: a void deploy does not make its ticker exist); a dec of "0", which
   counts; amounts with a sign, white space, an exponent, a point without dec, more digits after the point than dec as
-  written and no digit after the point, which are void; mints beside an object whose p is FEC-20 and beside data that
-  is not UTF-8, and one in an output that burns coins, which count; a transfer of the sender's whole balance, which
-  moves it; and three transactions mined in a chosen order in one block, where a mint before the deploy of its ticker
-  is void and one after it counts;
+  written and no digit after the point, which are void; mints beside an object whose p is FEC-20, beside data that
+  is not UTF-8 and beside an operation after a byte order mark, and one in an output that burns coins, which count; a
+  mint beside an object with the escape of half a surrogate pair, which is void; a transfer of the sender's whole
+  balance, which moves it; and three transactions mined in a chosen order in one block, where a mint before the
+  deploy of its ticker is void and one after it counts;
 - the receiver, for an output of every type that the node names: a transfer to it, and then a mint whose first input
   spends the coin it made, so that the node's paid_by says which address that coin sends from. The reader credits
   the transfer to exactly that address, a P2MR address and one of a witness version that is not defined yet among
@@ -508,6 +509,14 @@ class OpReturnReaderTest(BitcoinTestFramework):
         model.mint('FEXT', alice, 6)
         self.send(alice, [self.operation('mint', 'FEXT', amt=4), CScript([OP_RETURN, b'{"p":"fec-20","x":"\xff"}'])])
         model.mint('FEXT', alice, 4)
+        # Two texts on which the JSON readers of programming languages differ, which the draft does not name. Data
+        # that begins with a byte order mark is not JSON for the reader, so it is no FEC-20 operation: the mint beside
+        # it counts. A string with the escape of half a surrogate pair is JSON for the reader, so the data is an FEC-20
+        # operation, void for its backslash: the mint beside it is void too.
+        with_mark = CScript([OP_RETURN, b'\xef\xbb\xbf' + self.operation('mint', 'FEXT', amt=1).encode('utf-8')])
+        self.send(alice, [self.operation('mint', 'FEXT', amt=3), with_mark])
+        model.mint('FEXT', alice, 3)
+        self.send(alice, [self.operation('mint', 'FEXT', amt=2), '{"p":"fec-20","x":"\\ud800"}'])
         # An "op" other than deploy, mint and transfer has no effect, also one that differs from mint only in case. A
         # key the reader does not know makes a mint void, as it does a deploy, and so does amt in a deploy: the reader
         # reads the keys of each operation as that operation's own.
