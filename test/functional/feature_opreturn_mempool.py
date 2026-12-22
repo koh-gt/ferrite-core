@@ -134,7 +134,9 @@ class OpReturnMempoolTest(BitcoinTestFramework):
         self.restart([])
         self.send_message(['saved one'])
         self.send_message(['saved two'])
-        position = self.restart(['-persistmempool=1'])
+        # With -walletbroadcast=0 the wallet does not give its two transactions to the mempool again at start: they
+        # would be there, and in the list, also if the node did not read the saved mempool.
+        position = self.restart(['-persistmempool=1', '-walletbroadcast=0'])
         assert_equal(len(node.getrawmempool()), 2)
         self.wait_for_list(position, 2, 2)
 
