@@ -934,7 +934,7 @@ A wallet can also hold transactions of these kinds from an earlier version:
 
 #### Known limits of wallets with MWEB coins
 v3.3.0 has these limits too, and this release removes none of them. No coins are lost in any of these cases, but a
-wallet can fail to show them.
+wallet can fail to show them, or lists a payment with a wrong amount.
 * A new seed in a wallet that has one: after `sethdseed` the wallet no longer recognises the MWEB addresses that it
   gave out before. It does not show later payments to them, not even after a rescan. Its transparent addresses and the
   MWEB coins that it holds already are not affected. To see such payments, make a second wallet that is blank, give it
@@ -954,6 +954,12 @@ wallet can fail to show them.
   when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
   descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
   described for `importwallet`.
+* A pegout to an address of the same wallet: `gettransaction` of the last transaction of its block (the HogEx) shows the
+  amount as received, and a wallet that was not loaded when the block came also lists it as received, beside the pegout
+  itself. The balance is right.
+* A payment from transparent coins into MWEB that the wallet knows only from a block, such as one that another wallet with
+  the same seed made: the transaction lists show about twice the amount that it took from the transparent coins. The
+  balance is right.
 * Coin control in ferrite-qt: a payment from MWEB coins chosen by hand to two or more transparent addresses gets too
   low a fee. Nodes can refuse it although the wallet lists it as sent. Pay one transparent address at a time, or do
   not choose the coins. `abandontransaction` frees the coins of such a payment.
@@ -1072,8 +1078,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   `getbalances` (was: unspent until the wallet was loaded again). After the removal of the transaction
   that created an MWEB coin, `sendtoaddress` and `sendmany` spend that coin (was: the node could stop).
 * A block with MWEB data, when it is disconnected: the wallet's transactions that it confirmed or marked as
-  conflicted, over an MWEB coin or a transparent one, have 0 `confirmations` (was: of several transactions on
-  one MWEB coin only the first, and none that conflicted over a transparent coin). The record of a spend that
+  conflicted, over an MWEB coin or a transparent one, have 0 `confirmations` until another block confirms or marks
+  them again (was: of several transactions on one MWEB coin only the first; one that conflicted over a transparent
+  coin showed negative `confirmations` again as soon as other blocks followed). The record of a spend that
   the wallet knew only from that block is gone from `gettransaction` and the lists if the wallet was loaded at
   that moment (was: it stayed, usually with 0 `confirmations`, and went on hiding the coin). After another block
   with the same spend takes its place and a restart, the wallet's transactions that conflict with that spend
