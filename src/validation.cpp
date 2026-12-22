@@ -618,6 +618,22 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (fRequireStandard && !IsStandardTx(tx, reason))
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
 
+    // MWEB: Once the mwebkernel deployment is active, a block is invalid when one of its kernels sets the pegout or
+    // the extra data feature with an empty field. The standardness rules above refuse such a kernel. Where they are
+    // not applied the transaction has to be refused here, or the block assembler would take it into every block
+    // template. Nodes without this check accept and relay it there, so the result is one that does not penalize
+    // the peer.
+    if (tx.HasMWEBTx() && IsMWEBKernelRuleEnabled(::ChainActive().Tip(), args.m_chainparams.GetConsensus())) {
+        for (const Kernel& kernel : tx.mweb_tx.m_transaction->GetKernels()) {
+            if (!kernel.HasCanonicalPegOutFeature()) {
+                return state.Invalid(TxValidationResult::TX_RECENT_CONSENSUS_CHANGE, "bad-mweb-empty-pegout");
+            }
+            if (!kernel.HasCanonicalExtraDataFeature()) {
+                return state.Invalid(TxValidationResult::TX_RECENT_CONSENSUS_CHANGE, "bad-mweb-empty-extradata");
+            }
+        }
+    }
+
     // Do not work on transactions that are too small.
     // A transaction with 1 segwit input and 1 P2WPHK output has non-witness size of 82 bytes.
     // Transactions smaller than this are not relayed to mitigate CVE-2017-12842 by not relaying
