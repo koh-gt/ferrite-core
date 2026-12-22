@@ -7,7 +7,8 @@
 A wallet restored from its seed and rescanned finds its MWEB coins in blocks, without the transactions that
 created them, and it finds their spends in blocks as well. It must show the balances and unspent coins of the
 original wallet, keep that view when it is loaded again, and spend its coins in transactions that nodes
-accept. The same holds for a wallet that sees a coin and its spend only in blocks while it follows the chain.
+accept. The same holds for a wallet that sees a coin and its spend only in blocks while it follows the chain,
+also where one block holds both.
 Both unencrypted and encrypted wallets are tested. The wallet file must keep such a spend in a record of its
 own type, next to the receipt of the coin; removeprunedfunds removes the spend with its record, and a rescan
 records it again. Only legacy wallets hold MWEB coins: createwallet refuses descriptor wallets.
@@ -37,15 +38,15 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def seeded_wallet(self, node, name, seed, passphrase=''):
-        """A legacy wallet with the given HD seed, loaded once more to load its MWEB keys."""
+        """A legacy wallet with the given HD seed, locked if it has a passphrase. It has its MWEB keys at once."""
         node.createwallet(wallet_name=name, descriptors=False, blank=True, passphrase=passphrase)
         wallet = node.get_wallet_rpc(name)
         if passphrase:
             wallet.walletpassphrase(passphrase, 600)
         wallet.sethdseed(True, seed.privkey)
-        wallet.unloadwallet()
-        node.loadwallet(name)
-        return node.get_wallet_rpc(name)
+        if passphrase:
+            wallet.walletlock()
+        return wallet
 
     def state(self, wallet):
         """Balances and unspent coins."""
@@ -117,6 +118,36 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
             if os.path.isdir(os.path.join(node.datadir, self.chain, 'wallets', name)):
                 node.loadwallet(name)
         return [node.get_wallet_rpc(name) for name in WALLETS]
+
+    def test_seed_and_dump(self, seed):
+        self.log.info("Restore it from its seed and its dump, which holds keys that are derived again later")
+        node = self.nodes[1]
+        # More addresses than the keypool holds: the dump then has keys beyond those that the seed gives at first.
+        used = [self.original.getnewaddress(address_type='bech32') for _ in range(110)]
+        dump = os.path.join(node.datadir, 'original.dump')
+        self.original.dumpwallet(dump)
+        wallet = self.seeded_wallet(node, 'dumped', seed)
+        wallet.importwallet(dump)
+        # The next keys of the seed are derived after those of the dump. Each has a path of its own.
+        new = [wallet.getnewaddress(address_type='bech32') for _ in range(20)]
+        for address in used + new:
+            assert_equal(wallet.getaddressinfo(address)['ismine'], True)
+        paths = [wallet.getaddressinfo(address)['hdkeypath'] for address in new]
+        assert_equal(len(set(paths)), len(paths))
+        self.check_copies([wallet])
+
+        self.log.info("It is read without a warning, and its MWEB addresses and coins work, after it is loaded again")
+        wallet.unloadwallet()
+        assert_equal(node.loadwallet('dumped')['warning'], '')
+        self.check_copies([wallet])
+        assert_equal([wallet.getaddressinfo(address)['hdkeypath'] for address in new], paths)
+        self.funder.sendtoaddress(self.original.getnewaddress(address_type='mweb'), 1)
+        self.nodes[0].generate(1)
+        self.sync_all()
+        self.check_copies([wallet])
+        self.send(wallet, Decimal('0.5'))
+        self.check_copies([wallet])
+        wallet.unloadwallet()
 
     def run_test(self):
         node, restore_node = self.nodes
@@ -215,7 +246,30 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         # The coin of 5 and at least one more, which the watcher also knows from a block only.
         inputs = self.mweb_inputs(self.original, txid)
         assert inputs > 1
-        assert_equal(self.check_records('watcher'), spends + inputs)
+        spends += inputs
+        assert_equal(self.check_records('watcher'), spends)
+
+        self.log.info("They see a coin for the first time in the block that also spends it")
+        balance = self.original.getbalance()
+        self.disconnect_nodes(0, 1)
+        first, second = [self.original.sendtoaddress(self.funder.getnewaddress(address_type='mweb'), Decimal('0.01')) for _ in range(2)]
+        # The second payment spends the change of the first, and one block holds both.
+        created = {txout['output_id'] for txout in self.original.gettransaction(txid=first, verbose=True)['decoded']['vout'] if txout['ismweb']}
+        spent = {txin['output_id'] for txin in self.original.gettransaction(txid=second, verbose=True)['decoded']['vin']}
+        assert_equal(len(created & spent), 1)
+        block_hash = node.generate(1)[0]
+        assert_equal([self.original.gettransaction(txid)['blockhash'] for txid in (first, second)], [block_hash] * 2)
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        self.check_copies(wallets)
+        # One coin of an earlier block and the change of the first payment.
+        assert_equal(self.check_records('watcher'), spends + 2)
+        # Without that block the coin of the earlier block is unspent, and the change does not exist.
+        restore_node.invalidateblock(block_hash)
+        for wallet in wallets:
+            assert_equal(wallet.getbalance(), balance)
+        restore_node.reconsiderblock(block_hash)
+        self.check_copies(wallets)
 
         self.log.info("All of them keep that view after a restart and can spend")
         wallets = self.restart_restore_node()
@@ -224,6 +278,8 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         self.check_copies(wallets)
         self.send(watcher, Decimal('0.2'))
         self.check_copies(wallets)
+
+        self.test_seed_and_dump(seed)
 
         self.log.info("Descriptor wallets cannot be created, so they hold no MWEB coins")
         assert_raises_rpc_error(-4, "Descriptor wallets not supported.", restore_node.createwallet, wallet_name='descriptors', descriptors=True)

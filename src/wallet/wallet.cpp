@@ -1537,32 +1537,6 @@ void CWallet::blockConnected(const CBlock& block, int height)
             }
         }
 
-        mw::Coin coin;
-        for (const mw::Hash& spent_id : block.mweb_block.GetSpentIDs()) {
-            if (GetCoin(spent_id, coin) && coin.IsMine()) {
-                // The rule of a rescan (ScanForWalletTransactions()): a wallet transaction that the block holds is
-                // confirmed by its kernel below, and an entry that records this spend already is confirmed here.
-                // Without either, record the spend and mark every wallet transaction that spends the coin, and its
-                // descendants, as conflicted with this block.
-                const CWalletTx* spend = FindMWEBSpendInBlock(spent_id, txs_in_block);
-                if (spend == nullptr) {
-                    RecordMWEBSpend(spent_id, block_hash, height, /* flush_on_close= */ true);
-                } else if (spend->IsPartialMWEB()) {
-                    SyncTransaction(
-                        spend->tx,
-                        spend->mweb_wtx_info,
-                        {CWalletTx::Status::CONFIRMED, height, block_hash, spend->m_confirm.nIndex}
-                    );
-                }
-
-                // The coin no longer counts in the balances of the entries that list it. Where the block also holds
-                // the transaction that the coin's entry stays beside, confirming that transaction (below) erases the
-                // entry and marks the transaction, so this call changes a balance only where another transaction
-                // created the same output. It is kept so that every spend of a coin marks every entry that lists it.
-                MarkSpentCoinDirty(spent_id);
-            }
-        }
-
         CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
         if (hogex_wtx != nullptr) {
             hogex_wtx->pegout_indices.clear();
@@ -1614,6 +1588,34 @@ void CWallet::blockConnected(const CBlock& block, int height)
                         {CWalletTx::Status::CONFIRMED, height, block_hash, 0}
                     );
                 }
+            }
+        }
+
+        // The spends come last, as in a rescan: the block can also hold the output that a spend is of, and the wallet
+        // knows that coin only once the loop above has added it.
+        mw::Coin coin;
+        for (const mw::Hash& spent_id : block.mweb_block.GetSpentIDs()) {
+            if (GetCoin(spent_id, coin) && coin.IsMine()) {
+                // The rule of a rescan (ScanForWalletTransactions()): a wallet transaction that the block holds was
+                // confirmed by its kernel above, and an entry that records this spend already is confirmed here.
+                // Without either, record the spend and mark every wallet transaction that spends the coin, and its
+                // descendants, as conflicted with this block.
+                const CWalletTx* spend = FindMWEBSpendInBlock(spent_id, txs_in_block);
+                if (spend == nullptr) {
+                    RecordMWEBSpend(spent_id, block_hash, height, /* flush_on_close= */ true);
+                } else if (spend->IsPartialMWEB()) {
+                    SyncTransaction(
+                        spend->tx,
+                        spend->mweb_wtx_info,
+                        {CWalletTx::Status::CONFIRMED, height, block_hash, spend->m_confirm.nIndex}
+                    );
+                }
+
+                // The coin no longer counts in the balances of the entries that list it. Where the block also holds
+                // the transaction that the coin's entry stayed beside, confirming that transaction (above) erased the
+                // entry and marked the transaction, so this call changes a balance only where another transaction
+                // created the same output. It is kept so that every spend of a coin marks every entry that lists it.
+                MarkSpentCoinDirty(spent_id);
             }
         }
     }
