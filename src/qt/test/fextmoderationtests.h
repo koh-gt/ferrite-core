@@ -48,6 +48,7 @@ private Q_SLOTS:
     void rowMenuHidesTheText();
     void rowMenuMutesThePayer();
     void repeatedTextsStable();
+    void repeatedTextKeepsACopy();
     void everythingShownAgain();
     void rulesOfTheSettings();
     void lineSaysMessagesAreHidden();

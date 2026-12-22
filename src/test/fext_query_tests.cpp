@@ -812,4 +812,65 @@ BOOST_FIXTURE_TEST_CASE(real_record, TestChain100Setup)
     record->stop();
 }
 
+//! "Hide repeated texts" with the rules that read a message's text. Of the copies of a text, the first that a scan
+//! reads and shows stays the one shown. A copy that "ASCII only" hides, or that a text search does not find, is no
+//! text's first: it does not keep the copies read after it hidden, which would leave the text without a copy.
+BOOST_AUTO_TEST_CASE(scan_repeated_texts_with_text_rules)
+{
+    FakeRecord record;
+    // Each message is alone in a transaction of its own: the rule tells messages by their transaction and output.
+    const auto message = [&](int32_t height, const std::string& text) {
+        TxBrief tx;
+        tx.txid = uint256S(strprintf("%064x", height + 1));
+        tx.n_rows = 1;
+        record.AddRow({height, 0}, TextScript(text), tx);
+    };
+    // Three copies of one text, oldest first: plain; with a zero width space, so not plain ASCII; and a long one that
+    // is plain in the head of its script and not after it. They are one text for the rule: letter case, white space
+    // and invisible characters do not count, and of a long message only what is in the head counts.
+    message(0, "meet at the old mill");
+    message(1, "something else");
+    message(2, "Meet at the old\xE2\x80\x8B mill");
+    const std::string long_copy{"meet at the old mill" + std::string(5000, ' ') + "\xC3\xA9"};
+    BOOST_REQUIRE_GT(TextScript(long_copy).size(), opreturn::SCRIPT_HEAD_SIZE);
+    message(3, long_copy);
+    // Two copies of another text: the newer one has no space where the older one has one.
+    message(4, "see you at the bridge");
+    message(5, "see you at thebridge");
+    record.Show({{0, 5}});
+    const auto lists = std::make_shared<ModerationSet>();
+    lists->key = TextKey{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    ScanRequest newest_first;
+    newest_first.slice = LONG_SLICE;
+    RowFilter filter;
+    filter.moderation = lists;
+    filter.hide_repeated = true;
+    const auto shown = [&](MetTexts& met) { return Keys(Scan(record, newest_first, filter, nullptr, &met).found); };
+
+    // The rule alone: the newest copy of each text.
+    {
+        MetTexts met;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(3,0)(1,0)");
+    }
+    // With "ASCII only", which hides the two newer copies of the first text: its plain copy is shown, also when the
+    // rows are read again, and it stays the copy shown when "ASCII only" is switched off.
+    {
+        MetTexts met;
+        filter.ascii_only = true;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+        filter.ascii_only = false;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+    }
+    // With a search for words that only the older copy of the second text has apart: that copy is found, and it stays
+    // the copy shown when the search has ended.
+    {
+        MetTexts met;
+        filter.text = Needle("the bridge");
+        BOOST_CHECK_EQUAL(shown(met), "(4,0)");
+        filter.text.reset();
+        BOOST_CHECK_EQUAL(shown(met), "(4,0)(3,0)(1,0)");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

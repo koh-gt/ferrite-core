@@ -204,6 +204,20 @@ MetTexts::Met MetTexts::Meet(uint64_t text_hash, uint64_t message_id)
     }
 }
 
+bool MetTexts::IsRepeat(uint64_t text_hash, uint64_t message_id) const
+{
+    // A table that has not made its memory yet has met no text.
+    if (m_slots.empty()) return false;
+    const uint64_t hash{text_hash == 0 ? 1 : text_hash};
+    // Meet's probe sequence: it ends at the text's slot or at an empty one.
+    for (size_t slot = size_t(hash) & (m_size - 1);; slot = (slot + 1) & (m_size - 1)) {
+        const std::pair<uint64_t, uint64_t>& entry{m_slots[slot]};
+        // Another message is the text's first, unless that one was hidden by hand: Meet would hand its text over.
+        if (entry.first == hash) return entry.second != message_id && !m_hidden.count(entry.second);
+        if (entry.first == 0) return false;
+    }
+}
+
 void MetTexts::SetHidden(const std::unordered_set<COutPoint, SaltedOutpointHasher>& hidden, const TextKey& key)
 {
     m_hidden.clear();

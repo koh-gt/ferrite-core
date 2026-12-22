@@ -180,8 +180,11 @@ std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, co
     std::vector<FextRowData> rows;
     for (const opreturn::MempoolOutput& output : entry.outputs) {
         const opreturn::RowView view{FilterView(entry, output)};
-        if (!fext::PassesRules(view, filter) || !fext::PassesHeadRules(view, filter, met)) continue;
+        // As fext::DecideRow: the row's text is entered into `met` only once every rule has passed.
+        Optional<fext::TextToMeet> first;
+        if (!fext::PassesRules(view, filter) || !fext::PassesHeadRules(view, filter, met, &first)) continue;
         if (fext::MatchesText(output.script_prefix, output.flags, filter, &cancel) != fext::MatchResult::MATCH) continue;
+        if (first) met->Meet(first->text_hash, first->message_id);
         FextRowData data;
         ++g_rows_made;
         data.height = -1;
