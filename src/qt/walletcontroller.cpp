@@ -69,6 +69,12 @@ WalletController::~WalletController()
     delete m_activity_worker;
 }
 
+QThread* WalletController::endActivities()
+{
+    m_activity_thread->quit();
+    return m_activity_thread;
+}
+
 std::vector<WalletModel*> WalletController::getOpenWallets() const
 {
     QMutexLocker locker(&m_mutex);
@@ -155,7 +161,9 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     connect(wallet_model, &WalletModel::unload, this, [this, wallet_model] {
         // Defer removeAndDeleteWallet when no modal widget is active.
         // TODO: remove this workaround by removing usage of QDiallog::exec.
-        if (QApplication::activeModalWidget()) {
+        // When the program shuts down, no such dialog is left that could still use the model, and the node waits for
+        // it to be deleted. The progress dialog of a wallet that was being opened may be shown even then.
+        if (m_client_model && QApplication::activeModalWidget()) {
             connect(qApp, &QApplication::focusWindowChanged, wallet_model, [this, wallet_model]() {
                 if (!QApplication::activeModalWidget()) {
                     removeAndDeleteWallet(wallet_model);
@@ -276,6 +284,7 @@ void CreateWalletActivity::createWallet()
 void CreateWalletActivity::finish()
 {
     destroyProgressDialog();
+    if (shuttingDown()) return;
 
     if (!m_error_message.empty()) {
         QMessageBox::critical(m_parent_widget, tr("Create wallet failed"), QString::fromStdString(m_error_message.translated));
@@ -317,6 +326,7 @@ OpenWalletActivity::OpenWalletActivity(WalletController* wallet_controller, QWid
 void OpenWalletActivity::finish()
 {
     destroyProgressDialog();
+    if (shuttingDown()) return;
 
     if (!m_error_message.empty()) {
         QMessageBox::critical(m_parent_widget, tr("Open wallet failed"), QString::fromStdString(m_error_message.translated));

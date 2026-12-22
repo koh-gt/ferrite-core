@@ -180,10 +180,12 @@ void BitcoinCore::initialize()
     }
 }
 
-void BitcoinCore::shutdown()
+void BitcoinCore::shutdown(QThread* wallet_thread)
 {
     try
     {
+        // A wallet that is still being opened or created from the menu needs the node until that is done.
+        if (wallet_thread) wallet_thread->wait();
         qDebug() << __func__ << ": Running Shutdown in thread";
         m_node.appShutdown();
         qDebug() << __func__ << ": Shutdown finished";
@@ -355,8 +357,13 @@ void BitcoinApplication::requestShutdown()
     delete clientModel;
     clientModel = nullptr;
 
+    QThread* wallet_thread{nullptr};
+#ifdef ENABLE_WALLET
+    if (m_wallet_controller) wallet_thread = m_wallet_controller->endActivities();
+#endif
+
     // Request shutdown from core thread
-    Q_EMIT requestedShutdown();
+    Q_EMIT requestedShutdown(wallet_thread);
 }
 
 void BitcoinApplication::initializeResult(bool success, interfaces::BlockAndHeaderTipInfo tip_info)

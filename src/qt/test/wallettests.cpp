@@ -50,8 +50,12 @@
 #include <QComboBox>
 #include <QDataWidgetMapper>
 #include <QDir>
+#include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
+#include <QSemaphore>
 #include <QSettings>
+#include <QThread>
 #include <QTimer>
 #include <QTranslator>
 #include <QVBoxLayout>
@@ -854,6 +858,76 @@ void WalletTests::walletLoadedAtShutdown()
     QVERIFY(!timers[0]->isActive());
     QVERIFY(!controller.getOrCreateWallet(load_wallet("after")));
     QCOMPARE(controller.getOpenWallets().size(), size_t{1});
+}
+
+//! "Open Wallet" and "Create Wallet" in the menu work in a thread of their own, which may still be busy when the program
+//! shuts down. No box may ask for an answer then, no window may keep the node from unloading its wallets, and the node
+//! may only end after that thread.
+void WalletTests::walletOpenedAtShutdown()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    m_node.setContext(&test.m_node);
+    const std::unique_ptr<interfaces::WalletClient> wallet_client{interfaces::MakeWalletClient(*test.m_node.chain, *test.m_node.args)};
+    test.m_node.wallet_client = wallet_client.get();
+    const auto wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "open", CreateMockWalletDatabase());
+    bool first_run;
+    wallet->LoadWallet(first_run);
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    OptionsModel options_model;
+    std::unique_ptr<ClientModel> client_model{new ClientModel{m_node, &options_model}};
+    QSemaphore busy, go_on;
+    QObject work;
+    WalletController controller{*client_model, platform_style.get(), nullptr};
+    QVERIFY(controller.getOrCreateWallet(interfaces::MakeWallet(wallet)));
+
+    QThread* const thread{controller.findChild<QThread*>()};
+    QVERIFY(thread);
+    work.moveToThread(thread);
+    const auto keep_thread_busy = [&] {
+        QTimer::singleShot(0, &work, [&] { busy.release(); go_on.tryAcquire(1, 60000); });
+        busy.acquire();
+    };
+    bool asked{false};
+    QTimer close_boxes;
+    connect(&close_boxes, &QTimer::timeout, [&] {
+        for (QWidget* const box : QApplication::topLevelWidgets()) {
+            if (!qobject_cast<QMessageBox*>(box) || !box->isVisible()) continue;
+            asked = true;
+            box->close();
+        }
+    });
+    close_boxes.start(10);
+
+    // The program starts to shut down while a wallet is being opened. There is no such wallet, but nobody is told.
+    std::unique_ptr<QWidget> window{new QWidget};
+    keep_thread_busy();
+    (new OpenWalletActivity{&controller, window.get()})->open("none");
+    QCOMPARE(window->findChildren<QProgressDialog*>().size(), 1);
+    client_model.reset();
+    go_on.release();
+    QTRY_COMPARE(window->findChildren<QProgressDialog*>().size(), 0);
+    QVERIFY(!asked);
+
+    // The node unloads its wallets while a window is open that lets nobody use the others.
+    keep_thread_busy();
+    OpenWalletActivity* const activity{new OpenWalletActivity{&controller, window.get()}};
+    activity->open("none");
+    window->findChild<QProgressDialog*>()->show();
+    QVERIFY(QApplication::activeModalWidget());
+    wallet->NotifyUnload();
+    QCoreApplication::processEvents();
+    QCOMPARE(controller.getOpenWallets().size(), size_t{0});
+
+    // The thread ends when it is done with its work, and not before.
+    QCOMPARE(controller.endActivities(), thread);
+    QVERIFY(!thread->wait(50));
+    go_on.release();
+    QVERIFY(thread->wait(60000));
+
+    // The program deletes the window first, and the progress dialog with it.
+    window.reset();
+    delete activity;
 }
 
 //! With a fresh settings store the option is off and is stored as off, and the Overview page of a wallet with private

@@ -17,6 +17,7 @@
 
 #include <QMessageBox>
 #include <QMutex>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QThread>
 #include <QTimer>
@@ -66,6 +67,9 @@ public:
     void closeWallet(WalletModel* wallet_model, QWidget* parent = nullptr);
     void closeAllWallets(QWidget* parent = nullptr);
 
+    //! Opens and creates no more wallets from the menu. The returned thread ends once it is done with the one it has begun.
+    QThread* endActivities();
+
 Q_SIGNALS:
     void walletAdded(WalletModel* wallet_model);
     void walletRemoved(WalletModel* wallet_model);
@@ -75,7 +79,9 @@ Q_SIGNALS:
 private:
     QThread* const m_activity_thread;
     QObject* const m_activity_worker;
-    ClientModel* m_client_model; //!< Null once it was deleted; guarded by m_mutex.
+    //! Null once it was deleted, which means that the program is shutting down. Only the GUI thread changes it, and holds
+    //! m_mutex to do so; other threads hold m_mutex to read it.
+    ClientModel* m_client_model;
     interfaces::Node& m_node;
     const PlatformStyle* const m_platform_style;
     OptionsModel* const m_options_model;
@@ -100,13 +106,15 @@ Q_SIGNALS:
 protected:
     interfaces::Node& node() const { return m_wallet_controller->m_node; }
     QObject* worker() const { return m_wallet_controller->m_activity_worker; }
+    //! For the GUI thread. No box may ask for an answer then, and the node may have unloaded the wallet already.
+    bool shuttingDown() const { return !m_wallet_controller->m_client_model; }
 
     void showProgressDialog(const QString& label_text);
     void destroyProgressDialog();
 
     WalletController* const m_wallet_controller;
     QWidget* const m_parent_widget;
-    QProgressDialog* m_progress_dialog{nullptr};
+    QPointer<QProgressDialog> m_progress_dialog; //!< The parent widget deletes it as well, if it is deleted first.
     WalletModel* m_wallet_model{nullptr};
     bilingual_str m_error_message;
     std::vector<bilingual_str> m_warning_message;
