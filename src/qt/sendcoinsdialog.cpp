@@ -480,9 +480,8 @@ void SendCoinsDialog::on_sendButton_clicked()
             break;
         }
         case QMessageBox::Discard:
+        default: // No answer: the program ends while it asks. The PSBT stays in the clipboard.
             break;
-        default:
-            assert(false);
         }
     } else {
         // now send the prepared transaction

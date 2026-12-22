@@ -34,6 +34,8 @@ private Q_SLOTS:
     void confirmedAmountsArePaid();
     void psbtWithUnknownCoin();
     void sendPageRunsNoEventLoop();
+    void resetWithoutAnswer();
+    void unsignedPaymentWithoutAnswer();
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();

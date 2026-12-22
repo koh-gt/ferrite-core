@@ -79,6 +79,30 @@ void ConfirmSend(QString* text = nullptr, bool cancel = false)
     });
 }
 
+//! While it lives, takes every message box with this text off the screen as soon as it is there, without an answer: as
+//! when the program ends while the box is open.
+class LeaveUnanswered
+{
+public:
+    explicit LeaveUnanswered(const QString& text)
+    {
+        QObject::connect(&m_timer, &QTimer::timeout, [this, text] {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                QMessageBox* const box{qobject_cast<QMessageBox*>(widget)};
+                if (!box || !box->isVisible() || !(box->text() + box->informativeText()).contains(text)) continue;
+                ++m_times;
+                box->hide();
+            }
+        });
+        m_timer.start(1);
+    }
+    int times() const { return m_times; }
+
+private:
+    QTimer m_timer;
+    int m_times{0};
+};
+
 //! Send coins to address and return txid.
 uint256 SendCoins(CWallet& wallet, SendCoinsDialog& sendCoinsDialog, const CTxDestination& address, CAmount amount, bool rbf)
 {
@@ -868,6 +892,44 @@ void TestSendPageRunsNoEventLoop()
     }
     QVERIFY(area->verticalScrollBar()->maximum() > 0);
 }
+
+//! The end of the program is no answer to "Reset Options": the options stay as they are.
+void TestResetWithoutAnswer(interfaces::Node& node)
+{
+    QSettings settings;
+    settings.setValue("aSettingOfTheUser", 7);
+    OptionsModel options_model;
+    options_model.setNode(node);
+    OptionsDialog dialog(nullptr, true /* enableWallet */);
+    dialog.setModel(&options_model);
+    const LeaveUnanswered question("Do you want to proceed?");
+    dialog.findChild<QPushButton*>("resetButton")->click();
+    QCOMPARE(question.times(), 1);
+    QCOMPARE(settings.value("aSettingOfTheUser").toInt(), 7);
+    settings.remove("aSettingOfTheUser");
+}
+
+//! Nor is it an answer to the box that offers to save the PSBT of an unsigned payment: the page goes on, so that the
+//! program can end in order, and the PSBT is in the clipboard.
+void TestUnsignedPaymentWithoutAnswer(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    w.wallet->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    SendCoinsDialog dialog(w.platform_style.get());
+    dialog.setModel(w.model.get());
+    // The change goes to the wallet's own address: without private keys it makes no new one.
+    dialog.findChild<QLineEdit*>("lineEditCoinControlChange")->setText(QString::fromStdString(EncodeDestination(PKHash(w.test.coinbaseKey.GetPubKey()))));
+    dialog.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
+    CKey payee;
+    payee.MakeNewKey(true);
+    const LeaveUnanswered question("The PSBT has been copied to the clipboard.");
+    SendCoins(*w.wallet, dialog, PKHash(payee.GetPubKey()), COIN, false /* rbf */);
+    QCOMPARE(question.times(), 1);
+    PartiallySignedTransaction psbt;
+    std::string error;
+    QVERIFY2(DecodeBase64PSBT(psbt, QApplication::clipboard()->text().toStdString(), error), error.c_str());
+    QCOMPARE(psbt.tx->vout.size(), size_t{2});
+}
 } // namespace
 
 void WalletTests::walletTests()
@@ -1115,6 +1177,18 @@ void WalletTests::sendPageRunsNoEventLoop()
 {
     if (SkipOnMacMinimal()) return;
     TestSendPageRunsNoEventLoop();
+}
+
+void WalletTests::resetWithoutAnswer()
+{
+    if (SkipOnMacMinimal()) return;
+    TestResetWithoutAnswer(m_node);
+}
+
+void WalletTests::unsignedPaymentWithoutAnswer()
+{
+    if (SkipOnMacMinimal()) return;
+    TestUnsignedPaymentWithoutAnswer(m_node);
 }
 
 //! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;
