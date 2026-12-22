@@ -104,7 +104,8 @@ class TimewarpTest(BitcoinTestFramework):
 
     def mine(self, count, step, check=True, propose=True):
         """Mine count blocks on node 0, moving the clock step seconds before each, and check that each block has the
-        time the template gave."""
+        time the template gave. The clock goes on only when node 1 has the block: a node drops a peer whose block does
+        not arrive within one block interval, 60 seconds of the clock that this test sets."""
         node = self.nodes[0]
         for _ in range(count):
             self.set_clock(self.clock + step)
@@ -112,7 +113,7 @@ class TimewarpTest(BitcoinTestFramework):
             block_hash = node.generatetoaddress(1, self.address)[0]
             if check:
                 assert_equal(node.getblockheader(block_hash)['time'], tmpl['curtime'])
-        self.sync_blocks()
+            self.sync_blocks(wait=0.01)
 
     def run_test(self):
         node, other = self.nodes
