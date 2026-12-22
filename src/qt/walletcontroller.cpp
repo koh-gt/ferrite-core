@@ -31,11 +31,20 @@ WalletController::WalletController(ClientModel& client_model, const PlatformStyl
     : QObject(parent)
     , m_activity_thread(new QThread(this))
     , m_activity_worker(new QObject)
-    , m_client_model(client_model)
+    , m_client_model(&client_model)
     , m_node(client_model.node())
     , m_platform_style(platform_style)
     , m_options_model(client_model.getOptionsModel())
 {
+    // The program deletes the client model when it starts to shut down, and unloads the wallets only later. A wallet
+    // that was loaded a moment before has no page yet that would tell its model so (WalletView::setClientModel), and
+    // another one may still be loading in a different thread.
+    connect(&client_model, &QObject::destroyed, this, [this] {
+        QMutexLocker locker(&m_mutex);
+        m_client_model = nullptr;
+        for (WalletModel* wallet_model : m_wallets) wallet_model->setClientModel(nullptr);
+    });
+
     m_handler_load_wallet = m_node.walletClient().handleLoadWallet([this](std::unique_ptr<interfaces::Wallet> wallet) {
         getOrCreateWallet(std::move(wallet));
     });
@@ -127,8 +136,11 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
         }
     }
 
+    // The program is shutting down, and will unload the wallet without having shown it.
+    if (!m_client_model) return nullptr;
+
     // Instantiate model and register it.
-    WalletModel* wallet_model = new WalletModel(std::move(wallet), m_client_model, m_platform_style, nullptr);
+    WalletModel* wallet_model = new WalletModel(std::move(wallet), *m_client_model, m_platform_style, nullptr);
     // Handler callback runs in a different thread so fix wallet model thread affinity.
     wallet_model->moveToThread(thread());
     wallet_model->setParent(this);
