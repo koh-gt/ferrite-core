@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <thread>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -840,7 +841,9 @@ void WalletTests::walletLoadedAtShutdown()
     OptionsModel options_model;
     std::unique_ptr<ClientModel> client_model{new ClientModel{m_node, &options_model}};
     WalletController controller{*client_model, platform_style.get(), nullptr};
-    QVERIFY(controller.getOrCreateWallet(load_wallet("before")));
+    // Most wallets are loaded by another thread than the one of the window.
+    std::thread{[&] { controller.getOrCreateWallet(load_wallet("before")); }}.join();
+    QCOMPARE(controller.getOpenWallets().size(), size_t{1});
 
     client_model.reset();
 
