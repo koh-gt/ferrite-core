@@ -116,7 +116,7 @@ newest first, while it has nothing newer to write. `getopreturninfo` says which 
 |---|---|
 | `running` | nothing is left to read: every height from its floor up to its tip is covered, or is a gap that will not fill by itself |
 | `backfilling` | older blocks are still being read; `backfill_height` is the next height it reads |
-| `paused_low_disk` | the disk has too little free space (less than the node needs plus 1 GiB); the index writes nothing, its tip stays behind the node's, and it looks again every ten seconds. What it wrote stays readable |
+| `paused_low_disk` | the disk has too little free space (less than the node needs plus 1 GiB); the index writes nothing, its tip stays behind the node's, and it looks again every ten seconds. What it wrote stays readable, with one exception: when the newest block the index has recorded leaves the active chain while it is paused, the index cannot follow that reorganisation, and `listopreturns`, `searchopreturns`, `getblockopreturns` and `gettxopreturns` fail with -1 "The chain changed while reading, try again", for every block and transaction, until there is space again |
 | `failed` | it stopped because of an error, which `error` names. The calls that read outputs fail with -1 until it runs again (see [When the index fails](#when-the-index-fails)). The node goes on without it, and ferrited and ferrite-qt set the node's warning ("The OP_RETURN index has failed and is no longer updated. See getopreturninfo.") |
 | `opening`, `off`, `stopping`, `stopped` | seen in ferrite-qt-fext, whose tab can switch the index off and on while the program runs |
 
@@ -1317,7 +1317,10 @@ first: on a pruned node the outputs of blocks that are no longer on disk are los
 across a restart and a rebuild: a follower waits until the index has read the heights after its cursor, and goes on.
 
 A disk that is nearly full does not make the index fail: it pauses (state `paused_low_disk`), writes nothing, keeps
-answering from what it holds, and goes on when there is space again. An error -20 "The OP_RETURN index could not be
+answering from what it holds, and goes on when there is space again. If the newest block it has recorded leaves the
+active chain meanwhile, `listopreturns`, `searchopreturns`, `getblockopreturns` and `gettxopreturns` fail with -1
+"The chain changed while reading, try again" until then, while `getopreturninfo` and `getmempoolopreturns` go on
+answering: a paused index does not follow a reorganisation. An error -20 "The OP_RETURN index could not be
 read" in a call, with `read_errors` growing, is a read that failed once; the call can succeed when it is made again,
 and only if the index's own thread fails to read the same data does the index fail.
 
