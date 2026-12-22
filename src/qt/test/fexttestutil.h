@@ -29,6 +29,10 @@
 #include <QTimer>
 #include <QtGlobal>
 
+#ifndef WIN32
+#include <sys/resource.h>
+#endif
+
 class FextPage;
 
 QT_BEGIN_NAMESPACE
@@ -364,6 +368,26 @@ private:
     mutable std::mutex m_mutex;
     QStringList m_messages;
 };
+
+#ifndef WIN32
+/**
+ * While it lives, no file of the program can grow beyond this number of bytes. A write past them fails, as on a disk
+ * that is full, and it fails late: when the file's buffer is written out.
+ */
+class FileSizeLimit
+{
+public:
+    explicit FileSizeLimit(rlim_t bytes);
+    ~FileSizeLimit();
+    FileSizeLimit(const FileSizeLimit&) = delete;
+    FileSizeLimit& operator=(const FileSizeLimit&) = delete;
+
+private:
+    //! What the signal of a write past the limit did before; it would end the program.
+    void (*m_old_action)(int);
+    struct rlimit m_old_limit;
+};
+#endif
 
 /**
  * While it lives, answers every message box that shows: clicks its button with this text, or, for an empty text or a

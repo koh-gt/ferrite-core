@@ -56,6 +56,7 @@ private Q_SLOTS:
     void filesOwnerOnly();
     void damagedListsSetAside();
     void listsLeftAlone();
+    void fullDiskKeepsTheLists();
     void keyKeptAndChecked();
     void fullListRefuses();
     void dialogsArePlain();

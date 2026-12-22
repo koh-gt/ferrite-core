@@ -11,6 +11,7 @@
 #include <script/standard.h>
 
 #include <atomic>
+#include <csignal>
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -94,6 +95,22 @@ opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text)
     entry.first_seen = 1800000000;
     return entry;
 }
+
+#ifndef WIN32
+FileSizeLimit::FileSizeLimit(rlim_t bytes) : m_old_action(std::signal(SIGXFSZ, SIG_IGN))
+{
+    if (::getrlimit(RLIMIT_FSIZE, &m_old_limit) != 0) qFatal("getrlimit failed");
+    struct rlimit limit{m_old_limit};
+    limit.rlim_cur = bytes;
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) qFatal("setrlimit failed");
+}
+
+FileSizeLimit::~FileSizeLimit()
+{
+    ::setrlimit(RLIMIT_FSIZE, &m_old_limit);
+    std::signal(SIGXFSZ, m_old_action);
+}
+#endif
 
 opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added, opreturn::HeightRange removed)
 {

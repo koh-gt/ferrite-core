@@ -2017,6 +2017,53 @@ void FextModerationTests::listsLeftAlone()
 #endif
 }
 
+/**
+ * On a full disk the file of a list keeps what it held, and the page says that the change was not saved. The next
+ * change after there is room again saves the whole list, the change that was not saved included.
+ */
+void FextModerationTests::fullDiskKeepsTheLists()
+{
+#ifdef WIN32
+    QSKIP("The test makes a write fail with a limit that Windows does not have.");
+#else
+    ListsFixture l;
+    AddMessageRun(*l.f.record, 0, 4);
+    l.f.record->Show({{0, 4}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    FextPage& page{*l.f.page};
+    const auto hide = [&](const char* text) {
+        Choose(page, RowOf(l.f, QString::fromLatin1(text)));
+        Action(page, "hideAction")->trigger();
+        return l.f.settle();
+    };
+    const auto files = [&] { return QDir(l.lists()).entryList(QDir::Files | QDir::Hidden | QDir::System); };
+    QVERIFY(hide("message 0"));
+    const QByteArray before{Contents(l.file("hidden-messages"))};
+    QVERIFY(!before.isEmpty() && !page.moderation()->saveFailed());
+    for (const rlim_t room : {rlim_t(0), rlim_t(before.size())}) {
+        bool settled{false};
+        {
+            // No check in here: the limit holds for the log of the test program too.
+            const FileSizeLimit full{room};
+            settled = hide(room == 0 ? "message 1" : "message 2");
+        }
+        QVERIFY(settled);
+        QVERIFY(page.moderation()->saveFailed());
+        QCOMPARE(page.statusLine()->text(), QStringLiteral("The hidden and muted lists could not be saved on this computer; the change holds until FEXT closes."));
+        QCOMPARE(Contents(l.file("hidden-messages")), before);
+        QCOMPARE(files(), QStringList{"hidden-messages"});
+    }
+    QVERIFY(hide("message 3"));
+    QVERIFY(!page.moderation()->saveFailed());
+    std::vector<fext::HiddenMessage> saved;
+    const std::string after{Contents(l.file("hidden-messages")).toStdString()};
+    QVERIFY(fext::ParseHiddenMessages(MakeUCharSpan(after), saved));
+    QCOMPARE(saved.size(), size_t{4});
+    QCOMPARE(files(), QStringList{"hidden-messages"});
+#endif
+}
+
 //! The key of the text hashes is made once and kept: a page made later hides the same texts. Hidden texts made with
 //! another key (the key file lost) are set aside, not used.
 void FextModerationTests::keyKeptAndChecked()
