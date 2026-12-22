@@ -4668,8 +4668,9 @@ void FextViewTests::exportFormulaGuard()
 }
 
 //! The bounds of an export: it does not start when the disk lacks room for its estimate and 64 MiB; it stops when the
-//! disk fills while it writes, at its limit of bytes, when the user stops it and when the index removes rows; each
-//! time nothing is saved, a file already there is left as it was and no other file is left behind.
+//! disk fills while it writes, at its limit of bytes, when the user stops it, when the end of the file cannot be written
+//! and when the index removes rows; each time nothing is saved, a file already there is left as it was and no other file
+//! is left behind.
 void FextViewTests::exportLimits()
 {
     PageFixture f(false);
@@ -4733,6 +4734,16 @@ void FextViewTests::exportLimits()
     result = fext::WriteExport(record, ExportRequest(path, items), no_stop, [&] { return ++asked < 30; }, [&](const FextExportProgress&) { ++progress_reports; });
     QCOMPARE(int(result.outcome), int(Outcome::STOPPED));
     QVERIFY(unchanged());
+
+#ifndef WIN32
+    // The disk is full when the end of the file is written: four of the lines, which are in the file's buffer till then.
+    {
+        const FileSizeLimit full{8192};
+        result = fext::WriteExport(record, ExportRequest(path, {items.begin(), items.begin() + 4}), no_stop, live, no_progress);
+    }
+    QCOMPARE(int(result.outcome), int(Outcome::FILE_ERROR));
+    QVERIFY(unchanged());
+#endif
 
     // The index removes rows while it reads: what it read may not be the state of its snapshot.
     record.BeforeRead([&](const opreturn::VisibilityRef&) {

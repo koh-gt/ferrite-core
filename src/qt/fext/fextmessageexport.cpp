@@ -387,7 +387,8 @@ FextExportResult WriteExport(interfaces::OpReturnRecord& record, const FextExpor
     // After the last read: what was read is the state of the snapshots only if no row was removed meanwhile.
     if (record.getRemovals() != visibility->removals) return ended(Outcome::CHANGED);
     if (stopped()) return ended(Outcome::STOPPED);
-    if (!file.commit()) return ended(Outcome::FILE_ERROR);
+    // flush() first: commit() does not say when the end of the file, still in a buffer, could not be written.
+    if (!file.flush() || !file.commit()) return ended(Outcome::FILE_ERROR);
     progress(report);
     return ended(Outcome::SAVED);
 }
