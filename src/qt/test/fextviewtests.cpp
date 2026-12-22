@@ -4477,12 +4477,15 @@ void FextViewTests::rowMenuAndCopy()
 
 namespace {
 
-//! The lines of a file.
+//! The lines of a file. An export begins with a byte order mark, which is no part of its first line: it is left
+//! out here, and exportFormulaGuard checks that it is there.
 QStringList FileLines(const QString& path)
 {
     QFile file{path};
     if (!file.open(QIODevice::ReadOnly)) return {};
-    return QString::fromUtf8(file.readAll()).split('\n');
+    QByteArray bytes{file.readAll()};
+    if (bytes.startsWith(fext::UTF8_BOM)) bytes.remove(0, int(qstrlen(fext::UTF8_BOM)));
+    return QString::fromUtf8(bytes).split('\n');
 }
 
 //! An export request of the messages `items` into `path`, with the texts of the program and a disk of `free` bytes.
@@ -4583,7 +4586,8 @@ bool OnlyFiles(const QString& directory, const QStringList& names)
 //! =, +, - or @ (also after white space, and in their full-width forms), a tab, a carriage return or a line feed. So
 //! does each semicolon of a field before such a character (also after white space and quotes), where a reader whose
 //! separator is the semicolon starts a cell: read with either separator, no cell of an exported file begins like a
-//! formula. Every field is quoted with its quotes doubled, and the hex of each message is exact.
+//! formula. Every field is quoted with its quotes doubled, and the hex of each message is exact. The file begins
+//! with a byte order mark, so that a spreadsheet reads it as UTF-8 and finds these quotes and apostrophes as written.
 void FextViewTests::exportFormulaGuard()
 {
     for (const char* field : {"=1+1", "+cmd", "-2", "@SUM(A1)", "\tx", "\rx", "\nx", " =1", "\xe3\x80\x80=1", "\xef\xbc\x9d" "1", "\xef\xbc\x8b" "1",
@@ -4626,6 +4630,13 @@ void FextViewTests::exportFormulaGuard()
     const QStringList lines{FileLines(path)};
     QCOMPARE(lines.size(), int(texts.size()) + 2);
     QCOMPARE(lines[0], QString{"\"Block\",\"Time (UTC)\",\"Transaction ID\",\"Output\",\"Paid by\",\"Fee rate (atom/vB)\",\"Size (bytes)\",\"Text\",\"Hex\""});
+    // The file's first bytes are the byte order mark, by which a spreadsheet knows that the file is UTF-8, and the
+    // mark is nowhere else in the file.
+    QFile exported{path};
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    const QByteArray bytes{exported.readAll()};
+    QVERIFY(bytes.startsWith("\xef\xbb\xbf\"Block\","));
+    QCOMPARE(bytes.count("\xef\xbb\xbf"), 1);
     QVERIFY(lines.back().isEmpty());
     const QString address{AddressOf(Brief(1, 0).paid_by)};
     QCOMPARE(lines[1], QString{"\"0\",\"2023-11-14T22:13:20Z\",\""} + fext::TxidText(Txid(1)) + "\",\"0\",\"" + address +
