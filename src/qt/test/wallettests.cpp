@@ -53,8 +53,8 @@
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
-#include <QSemaphore>
 #include <QSettings>
+#include <QSemaphore>
 #include <QThread>
 #include <QTimer>
 #include <QTranslator>
