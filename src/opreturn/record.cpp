@@ -926,6 +926,23 @@ bool ReadUndo(CBlockUndo& undo, const CBlockIndex* index) EXCLUSIVE_LOCKS_REQUIR
     }
 }
 
+//! Whether the import of blocks that every start of the node makes is over, as far as the node's mempool tells: the
+//! node loads it as the last step of that import (ThreadImport in init.cpp). Without a mempool there is nothing to
+//! tell by, and the import counts as over (a test's record, which gives start() none).
+//!
+//! The record needs this before it asks the node whether its initial block download goes on, because the node's
+//! answer (IsInitialBlockDownload in validation.cpp) is more than a look: its first "no" is final, and it says "no" as
+//! soon as its best block is recent, unless it is importing blocks at that moment. The import of a start connects the
+//! blocks of the node's files that its chain state does not hold yet, after a crash up to a day of blocks. A question
+//! before the import would end the download, and the node would announce each of those blocks as a new one: to
+//! -blocknotify, to its ZMQ clients and to its peers. The import runs on a thread of its own that begins some time
+//! after the record is loaded, often after the record is started, and nothing tells that it has begun. That it has
+//! ended, the mempool tells.
+bool ImportOver(const CTxMemPool* mempool)
+{
+    return !mempool || mempool->IsLoaded();
+}
+
 } // namespace
 
 Record::Record(fs::path path, const Options& options) : Record(std::move(path), options, RecordTestHooks{}) {}
@@ -2239,8 +2256,9 @@ void Record::stop()
     {
         LOCK(m_mutex);
         SetState(State::STOPPED);
-        // No block index entry is used after this: the node may free them.
+        // No block index entry is used after this: the node may free them. Nor is its mempool.
         m_node_tip = nullptr;
+        m_node_mempool = nullptr;
         m_queue.clear();
         m_queue_bytes = 0;
     }
@@ -2255,23 +2273,28 @@ void Record::start(CTxMemPool* mempool)
 {
     const CBlockIndex* tip;
     const CBlockIndex* header;
-    bool initial_download;
+    // The node is asked about its initial download only once its import is over (ImportOver). Until then the record
+    // goes on taking the download to go on, or what a notification of the node has told it, and the worker asks later
+    // (Maintain).
+    const bool ask = ImportOver(mempool);
+    bool initial_download = true;
     {
         LOCK(cs_main);
         tip = ::ChainActive().Tip();
         header = pindexBestHeader;
-        initial_download = ::ChainstateActive().IsInitialBlockDownload();
+        if (ask) initial_download = ::ChainstateActive().IsInitialBlockDownload();
     }
     {
         LOCK(m_mutex);
         m_node_known = true;
+        m_node_mempool = mempool;
         m_node_tip = tip;
         if (tip) {
             m_node_tip_height = tip->nHeight;
             m_node_tip_time = tip->GetBlockTime();
             m_node_tip_hash = tip->GetBlockHash();
         }
-        m_initial_download = initial_download;
+        if (ask) m_initial_download = initial_download;
         if (header) {
             m_header_tip = header->nHeight;
             m_header_tip_time = header->GetBlockTime();
@@ -3547,10 +3570,19 @@ bool Record::Maintain(bool idle)
     WorkerState& w = *m_w;
     // The node leaves its initial download without a notification when no block comes (it finds out when it is next
     // asked, as after a start during which it imported blocks), and a node that does not prune reads no older block
-    // until then: while the record takes the download to go on, the worker asks the node now and then.
+    // until then: while the record takes the download to go on, the worker asks the node now and then. It does not
+    // ask before start() or a notification has told the record of the node, nor before the node's import is over: a
+    // question that comes earlier would end the node's download too soon (ImportOver).
     const Clock::time_point now = Clock::now();
-    if (now >= w.next_download_look && WITH_LOCK(m_mutex, return m_initial_download)) {
-        w.next_download_look = now + DOWNLOAD_LOOK_INTERVAL;
+    bool look = false;
+    const CTxMemPool* mempool = nullptr;
+    if (now >= w.next_download_look) {
+        LOCK(m_mutex);
+        look = m_initial_download && m_node_known;
+        mempool = m_node_mempool;
+    }
+    if (look) w.next_download_look = now + DOWNLOAD_LOOK_INTERVAL;
+    if (look && ImportOver(mempool)) {
         bool download = true;
         if (m_hooks.initial_download) {
             download = m_hooks.initial_download();

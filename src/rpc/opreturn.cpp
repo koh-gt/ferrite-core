@@ -197,7 +197,8 @@ RPCHelpMan getopreturninfo()
                     "paused at the node's best block. It says nothing about the node's own download: see "
                     "\"initialblockdownload\"", noun)},
                 {RPCResult::Type::BOOL, "initialblockdownload", "Whether the node is in its initial block download, as in "
-                    "getblockchaininfo"},
+                    "getblockchaininfo. For a moment after a start it can still be true where getblockchaininfo already "
+                    "says false"},
                 {RPCResult::Type::BOOL, "pruned", strprintf("true when this node prunes blocks; %s then keeps what it "
                     "recorded, and blocks deleted before it read them stay gaps", noun)},
                 {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Omitted "

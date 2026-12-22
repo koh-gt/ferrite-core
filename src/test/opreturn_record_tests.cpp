@@ -27,6 +27,7 @@
 #include <test/data/opreturn_mweb_blocks.json.h>
 #include <test/util/opreturn.h>
 #include <test/util/setup_common.h>
+#include <test/util/validation.h>
 #include <undo.h>
 #include <univalue.h>
 #include <util/strencodings.h>
@@ -1660,6 +1661,63 @@ BOOST_AUTO_TEST_CASE(node_state_snapshot)
     done.set_value();
     holder.join();
     BOOST_CHECK_EQUAL(status.node_tip, mined->nHeight);
+    record->stop();
+}
+
+BOOST_AUTO_TEST_CASE(download_not_asked_before_import)
+{
+    // The node's answer to "does your initial block download go on?" is more than a look. Its first "no" is final,
+    // and the node says "no" as soon as its best block is recent, unless it is importing blocks at that moment. Every
+    // start of the node imports blocks: those of its block files that its chain state does not hold yet, which after
+    // a crash can be a day of blocks. It does so after the record is loaded, and often after the record is started.
+    // A record that asked before the import would end the download, and the node would then announce every block of
+    // the import as a new block (to -blocknotify, to its ZMQ clients and to its peers). So the record does not ask
+    // before start(), and with the node's mempool given to start(), not before the node has loaded it: that is the
+    // last step of the import.
+    //
+    // The node of the tests left its download long ago. The case puts it back where a start is before the import:
+    // it has not said "no" yet, and would say it if it were asked.
+    TestChainState& node = static_cast<TestChainState&>(::ChainstateActive());
+    fImporting = true; // while it imports the node's answer is "yes", and ends nothing
+    node.ResetIbd();
+    fImporting = false;
+    RecordTestHooks hooks;
+    hooks.hold = std::make_shared<WorkerHold>();
+    hooks.backfill_gate = [](int32_t) { return false; };
+    // Whether the node has still not said "no", looked at while the record's worker is held, so that it asks nothing
+    // meanwhile.
+    const auto node_in_download = [&] {
+        hooks.hold->Close();
+        BOOST_REQUIRE(hooks.hold->WaitUntilHeld(Ms{20000}));
+        fImporting = true;
+        const bool download = node.IsInitialBlockDownload();
+        fImporting = false;
+        hooks.hold->Open();
+        return download;
+    };
+    // A record that asks the node itself: not made by Make(), which gives records an answer of the fixture's.
+    std::shared_ptr<Record> record = Own(std::make_shared<Record>(m_path, RecordOptions(), hooks));
+    const StopAtEnd stop_at_end(record);
+
+    // Loaded and not started, as during the node's start: the worker runs and does not ask.
+    record->load();
+    Rounds(*hooks.hold);
+    BOOST_CHECK(node_in_download());
+
+    // Started with the node's mempool, which is not loaded: start() does not ask either, and takes the download to
+    // go on, and so does the worker in its rounds.
+    BOOST_REQUIRE(!m_node.mempool->IsLoaded());
+    record->start(m_node.mempool.get());
+    BOOST_CHECK(record->getStatus().node_known);
+    BOOST_CHECK(record->getStatus().initial_download);
+    Rounds(*hooks.hold);
+    BOOST_CHECK(node_in_download());
+    BOOST_CHECK(record->getStatus().initial_download);
+
+    // The import has ended: the worker asks, the node says "no", and the record knows it.
+    m_node.mempool->SetIsLoaded(true);
+    BOOST_CHECK(WaitUntil([&] { return !record->getStatus().initial_download; }));
+    BOOST_CHECK(!node_in_download());
     record->stop();
 }
 
