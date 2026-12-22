@@ -68,7 +68,9 @@ enum class JoiningType : uint8_t {
     DUAL_JOINING = 2,
     LEFT_JOINING = 3,
     RIGHT_JOINING = 4,
-    TRANSPARENT = 5,
+    //! Unicode's name is Transparent. The Windows headers define TRANSPARENT as a macro (wingdi.h), so a file that
+    //! includes them could not use that name.
+    TRANSPARENT_JOINING = 5,
 };
 
 static constexpr uint32_t GRAPHEME_BREAK_MASK{0x0f};

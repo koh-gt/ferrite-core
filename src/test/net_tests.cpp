@@ -1041,7 +1041,10 @@ BOOST_AUTO_TEST_CASE(cnode_large_messages)
     // An inbound CNode counts the bytes it receives of a large message once the handshake is complete, and releases
     // them when it is destroyed; a CNode without a budget (an outbound peer) counts nothing.
     LargeMessageBudget budget{MAX_INBOUND_LARGE_MESSAGES_TOTAL};
-    const CAddress addr{CService{in_addr{0x0100007f}, 7777}, NODE_NETWORK};
+    // 127.0.0.1:7777, built from its four bytes. One number in braces cannot initialize an in_addr portably: its
+    // members differ between systems (on Windows the first one is four single bytes, and the number does not fit
+    // into the first of them).
+    const CAddress addr{CService{UtilBuildAddress(0x7f, 0x00, 0x00, 0x01), 7777}, NODE_NETWORK};
     const std::vector<unsigned char> header{SerializedMessageHeader(NetMsgType::BLOCK, MAX_BLOCK_MESSAGE_LENGTH)};
     const std::vector<unsigned char> part(1000, 0); // the first bytes of its payload
     bool complete;

@@ -153,12 +153,13 @@ Text FoldEach(Text text)
 // each construct (the set of positions at which a piece can end, starting from a position).
 
 struct RefNode {
-    enum Kind { LITERAL, ANY, CLASS, BEGIN, END, WORD_BOUNDARY, NOT_WORD_BOUNDARY, CONCAT, ALTERNATE, REPEAT };
+    // ALTERNATION, not ALTERNATE: the Windows headers, which this file includes, define ALTERNATE as a macro.
+    enum Kind { LITERAL, ANY, CLASS, BEGIN, END, WORD_BOUNDARY, NOT_WORD_BOUNDARY, CONCAT, ALTERNATION, REPEAT };
     Kind kind{LITERAL};
     uint32_t c{0};              //!< LITERAL
     std::string members;        //!< CLASS: its ASCII members
     bool negated{false};        //!< CLASS
-    std::vector<RefNode> kids;  //!< CONCAT, ALTERNATE; REPEAT: one
+    std::vector<RefNode> kids;  //!< CONCAT, ALTERNATION; REPEAT: one
     int min{0};                 //!< REPEAT
     int max{0};                 //!< REPEAT; -1: no upper bound
     std::string op;             //!< REPEAT: how it is written
@@ -190,7 +191,7 @@ RefNode RandomNode(FastRandomContext& rng, int depth)
         node.kind = RefNode::CONCAT;
         for (uint64_t k = rng.randrange(4); k > 0; --k) node.kids.push_back(RandomNode(rng, depth + 1));
     } else if (pick <= 7) {
-        node.kind = RefNode::ALTERNATE;
+        node.kind = RefNode::ALTERNATION;
         for (uint64_t k = 2 + rng.randrange(2); k > 0; --k) node.kids.push_back(RandomNode(rng, depth + 1));
     } else {
         node.kind = RefNode::REPEAT;
@@ -224,10 +225,10 @@ std::string Render(const RefNode& node)
     case RefNode::NOT_WORD_BOUNDARY: return "\\B";
     case RefNode::CONCAT: {
         std::string out;
-        for (const RefNode& kid : node.kids) out += kid.kind == RefNode::ALTERNATE ? "(?:" + Render(kid) + ")" : Render(kid);
+        for (const RefNode& kid : node.kids) out += kid.kind == RefNode::ALTERNATION ? "(?:" + Render(kid) + ")" : Render(kid);
         return out;
     }
-    case RefNode::ALTERNATE: {
+    case RefNode::ALTERNATION: {
         std::string out;
         for (size_t k = 0; k < node.kids.size(); ++k) out += (k ? "|" : "") + Render(node.kids[k]);
         return out;
@@ -313,7 +314,7 @@ private:
             out = here;
             for (const RefNode& kid : node.kids) out = Step(kid, out);
             break;
-        case RefNode::ALTERNATE:
+        case RefNode::ALTERNATION:
             for (const RefNode& kid : node.kids) out |= Ends(kid, i);
             break;
         case RefNode::REPEAT: {

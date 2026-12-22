@@ -1044,7 +1044,7 @@ BOOST_AUTO_TEST_CASE(tables_version)
     BOOST_CHECK(fext::unicode::GetProperties(0x0628).Joining() == fext::unicode::JoiningType::DUAL_JOINING);
     BOOST_CHECK(fext::unicode::GetProperties(0x062F).Joining() == fext::unicode::JoiningType::RIGHT_JOINING);
     BOOST_CHECK(fext::unicode::GetProperties(0x0640).Joining() == fext::unicode::JoiningType::JOIN_CAUSING);
-    BOOST_CHECK(fext::unicode::GetProperties(0x064B).Joining() == fext::unicode::JoiningType::TRANSPARENT);
+    BOOST_CHECK(fext::unicode::GetProperties(0x064B).Joining() == fext::unicode::JoiningType::TRANSPARENT_JOINING);
     BOOST_CHECK(fext::unicode::GetProperties(0x094D).Has(fext::unicode::VIRAMA));
     BOOST_CHECK(fext::unicode::GetProperties(0x05D0).Has(fext::unicode::STRONG));
     BOOST_CHECK(!fext::unicode::GetProperties('1').Has(fext::unicode::STRONG));

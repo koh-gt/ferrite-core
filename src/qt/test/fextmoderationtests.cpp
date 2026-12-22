@@ -619,7 +619,8 @@ void FextModerationTests::shownAgainAfterItsBlock()
 
 namespace {
 //! The changes of showingAgainKeepsThePlace: each hides rows, and its undoing shows them again.
-enum class PlaceChange { DELETE, SHOW_AGAIN, TEXT, MUTE, RULE, REPEATED };
+//! (DELETE_KEY, not DELETE: the Windows headers, which this file includes, define DELETE as a macro.)
+enum class PlaceChange { DELETE_KEY, SHOW_AGAIN, TEXT, MUTE, RULE, REPEATED };
 
 //! Whether the change hides the message of `height` (AddPlaceRows), and no other change does.
 bool HiddenBy(PlaceChange change, int32_t height)
@@ -627,7 +628,7 @@ bool HiddenBy(PlaceChange change, int32_t height)
     const bool shared{height % 3 == 0};
     const bool repeated{height % 10 == 5 || height % 10 == 7};
     switch (change) {
-    case PlaceChange::DELETE:
+    case PlaceChange::DELETE_KEY:
     case PlaceChange::SHOW_AGAIN:
         return !shared && !repeated;
     case PlaceChange::TEXT:
@@ -655,7 +656,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
 {
     for (const fext::ListView shown : {fext::ListView::TABLE, fext::ListView::CARDS}) {
         for (const int unconfirmed : {0, 2}) {
-            for (const PlaceChange change : {PlaceChange::DELETE, PlaceChange::SHOW_AGAIN, PlaceChange::TEXT, PlaceChange::MUTE,
+            for (const PlaceChange change : {PlaceChange::DELETE_KEY, PlaceChange::SHOW_AGAIN, PlaceChange::TEXT, PlaceChange::MUTE,
                                              PlaceChange::RULE, PlaceChange::REPEATED}) {
                 const QByteArray what{QStringLiteral("%1, %2 unconfirmed, change %3")
                                           .arg(shown == fext::ListView::CARDS ? QStringLiteral("cards") : QStringLiteral("table"))
@@ -715,7 +716,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                     return settings != nullptr;
                 };
                 switch (change) {
-                case PlaceChange::DELETE:
+                case PlaceChange::DELETE_KEY:
                 case PlaceChange::SHOW_AGAIN:
                     QTest::keyClick(&view, Qt::Key_Delete);
                     break;
@@ -748,7 +749,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                 // The undoing: the hidden row is back, the first row and the current row as they were.
                 QSignalSpy removed{&model, &QAbstractItemModel::rowsRemoved};
                 switch (change) {
-                case PlaceChange::DELETE:
+                case PlaceChange::DELETE_KEY:
                 case PlaceChange::TEXT:
                 case PlaceChange::MUTE:
                     QTest::mouseClick(page.statusLine()->undoButton(), Qt::LeftButton);
@@ -774,7 +775,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                 QVERIFY2(height_at(view.rowAt(0)) == top, what.constData());
                 QVERIFY2(current() == pick + 1, what.constData());
                 QVERIFY2(only_current_selected(), what.constData());
-                if (change == PlaceChange::DELETE || change == PlaceChange::SHOW_AGAIN) QVERIFY2(removed.isEmpty(), what.constData());
+                if (change == PlaceChange::DELETE_KEY || change == PlaceChange::SHOW_AGAIN) QVERIFY2(removed.isEmpty(), what.constData());
                 QVERIFY(ActivatePage(page));
                 view.setFocus();
                 QTest::keyClick(&view, Qt::Key_Down);
