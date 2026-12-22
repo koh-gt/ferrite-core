@@ -779,6 +779,11 @@ when its paying coin and fee become known (they are looked up soon after it arri
 `height` and `blockhash`), and when that block leaves the chain again (`state` "unconfirmed"). After each change all
 its outputs are returned again with the new `sequence`: keep one entry per txid and vout.
 
+The coins are looked up once. A transaction that a block held before its look-up has no coin to find then, and if
+that block leaves the chain while the transaction is still "confirming", the transaction is "unconfirmed" again and
+keeps `paid_by` "pending" and no `fee` for as long as it stays in the list. `gettxopreturns` gives its payer and its
+fee.
+
 Apply the removals of an answer before its rows: a transaction that left the list and came back (for example when
 its block left the chain) is in both, its row with the higher sequence number; the same txid can be removed more
 than once.

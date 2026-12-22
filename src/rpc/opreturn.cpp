@@ -2522,7 +2522,9 @@ RPCHelpMan getmempoolopreturns()
             "then hold only what its first %d bytes give. gettxopreturns returns all of it", SCRIPT_HEAD_SIZE, SCRIPT_HEAD_SIZE)},
     };
     Append(row, OutputResults());
-    Append(row, TxResults("not looked up yet; the row comes again when it is", "the node does not have the coin"));
+    Append(row, TxResults("not looked up yet; the row comes again when it is. It stays so for a transaction that a "
+                          "block held before its look-up, when that block leaves the chain while the transaction is "
+                          "confirming: gettxopreturns gives its payer and fee", "the node does not have the coin"));
     Append(row, {
         {RPCResult::Type::STR_HEX, "data", /* optional */ true, strprintf("(verbosity 1 and 2) The data: the bytes of every "
             "data push after OP_RETURN, joined; for a script that is not push-only, every byte after OP_RETURN. Only what "
