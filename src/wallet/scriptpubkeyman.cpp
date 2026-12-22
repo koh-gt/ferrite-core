@@ -1139,6 +1139,8 @@ void LegacyScriptPubKeyMan::DeriveNewChildKey(WalletBatch& batch, CKeyMetadata& 
         // childIndex | BIP32_HARDENED_KEY_LIMIT = derive childIndex in hardened child-index-range
         // example: 1 | BIP32_HARDENED_KEY_LIMIT == 0x80000001 == 2147483649
 
+        // The path of this key only, not of the known keys skipped before it.
+        metadata.key_origin.path.clear();
         if (purpose == KeyPurpose::MWEB) {
             SecretKey spend_key = m_mwebKeychain->GetSpendKey(chain_counter);
             secret.Set(spend_key.vec().begin(), spend_key.vec().end(), true);
@@ -1245,10 +1247,11 @@ void LegacyScriptPubKeyMan::SetHDSeed(const CPubKey& seed)
     newHdChain.nVersion = m_storage.CanSupportFeature(FEATURE_HD_SPLIT) ? CHDChain::VERSION_HD_MWEB : CHDChain::VERSION_HD_BASE;
     newHdChain.seed_id = seed.GetID();
     AddHDChain(newHdChain);
-    LoadMWEBKeychain();
-    NotifyCanGetAddressesChanged();
+    // Before the MWEB keychain, which a blank wallet does not get.
     WalletBatch batch(m_storage.GetDatabase());
     m_storage.UnsetBlankWalletFlag(batch);
+    LoadMWEBKeychain();
+    NotifyCanGetAddressesChanged();
 }
 
 /**

@@ -20,6 +20,7 @@
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <test_framework/TxBuilder.h>
+#include <util/bip32.h>
 #include <util/ref.h>
 #include <util/translation.h>
 #include <validation.h>
@@ -1338,6 +1339,110 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryRepairedOnLoad)
     LOCK(tool_wallet.cs_wallet);
     BOOST_CHECK_EQUAL(tool_wallet.mapWallet.count(entry_hash), 1U);
     BOOST_CHECK(HasTxRecord(tool_wallet, entry_hash));
+}
+
+// A key derived after keys that the wallet had already has a key origin with its own path only.
+BOOST_AUTO_TEST_CASE(KeyOriginAfterSkippedKeys)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    wallet.SetMinVersion(WalletFeature::FEATURE_HD_SPLIT);
+    LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+    LOCK(wallet.cs_wallet);
+
+    // The first two external keys and the first internal key of the seed are in the wallet without the seed.
+    CKey seed;
+    seed.MakeNewKey(true);
+    CExtKey master, account, chain, child;
+    master.SetSeed(seed.begin(), seed.size());
+    BOOST_REQUIRE(master.Derive(account, 0x80000000));
+    for (const auto& chain_and_index : std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {0, 1}, {1, 0}}) {
+        BOOST_REQUIRE(account.Derive(chain, 0x80000000 | chain_and_index.first));
+        BOOST_REQUIRE(chain.Derive(child, 0x80000000 | chain_and_index.second));
+        BOOST_REQUIRE(WITH_LOCK(keyman.cs_KeyStore, return keyman.AddKeyPubKey(child.key, child.key.GetPubKey())));
+    }
+
+    keyman.SetHDSeed(keyman.DeriveNewSeed(seed));
+    BOOST_REQUIRE(keyman.NewKeyPool());
+    size_t derived{0};
+    LOCK(keyman.cs_KeyStore);
+    for (const auto& entry : keyman.mapKeyMetadata) {
+        const CKeyMetadata& meta = entry.second;
+        if (!meta.has_key_origin || meta.hdKeypath == "s") continue;
+        ++derived;
+        if (meta.mweb_index) {
+            BOOST_CHECK_EQUAL(meta.key_origin.path.size(), 1U);
+            continue;
+        }
+        std::vector<uint32_t> path;
+        BOOST_REQUIRE(ParseHDKeypath(meta.hdKeypath, path));
+        BOOST_CHECK_MESSAGE(meta.key_origin.path == path, meta.hdKeypath << " has the key origin " << WriteHDKeypath(meta.key_origin.path));
+    }
+    BOOST_CHECK(derived > 3);
+}
+
+// A key origin that holds the paths of skipped keys before the path of the key itself, as earlier versions stored it, is
+// corrected when the wallet is loaded, in memory and in the wallet file. Nothing else about the load changes: the
+// wallet has its MWEB keys. A key origin with any other wrong path is refused as before.
+BOOST_FIXTURE_TEST_CASE(RepeatedPathInKeyOrigin, TestChain100Setup)
+{
+    NodeContext node;
+    auto chain = interfaces::MakeChain(node);
+    const auto stored = [](CWallet& wallet, const CPubKey& pubkey) {
+        CKeyMetadata meta;
+        BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Read(std::make_pair(std::string("keymeta"), pubkey), meta));
+        return meta;
+    };
+
+    auto wallet = TestLoadWallet(*chain);
+    CTxDestination dest;
+    std::string error;
+    BOOST_REQUIRE(wallet->GetNewDestination(OutputType::BECH32, "", dest, error));
+    CPubKey pubkey;
+    BOOST_REQUIRE(wallet->GetLegacyScriptPubKeyMan()->GetPubKey(ToKeyID(boost::get<WitnessV0KeyHash>(dest)), pubkey));
+    const CKeyMetadata right = stored(*wallet, pubkey);
+    BOOST_REQUIRE_EQUAL(right.key_origin.path.size(), 3U);
+
+    CKeyMetadata repeated = right;
+    for (const uint32_t index : {7U, 8U}) {
+        const std::vector<uint32_t> skipped{0x80000000, 0x80000000, 0x80000000 | index};
+        repeated.key_origin.path.insert(repeated.key_origin.path.begin(), skipped.begin(), skipped.end());
+    }
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WriteKeyMetadata(repeated, pubkey, /* overwrite= */ true));
+    TestUnloadWallet(std::move(wallet));
+
+    wallet = TestLoadWallet(*chain);
+    {
+        const LegacyScriptPubKeyMan& keyman = *wallet->GetLegacyScriptPubKeyMan();
+        LOCK(keyman.cs_KeyStore);
+        BOOST_CHECK(keyman.GetMWEBKeychain() != nullptr);
+        BOOST_CHECK(keyman.mapKeyMetadata.at(pubkey.GetID()).key_origin.path == right.key_origin.path);
+    }
+    BOOST_CHECK(wallet->GetNewDestination(OutputType::MWEB, "", dest, error));
+    BOOST_CHECK(stored(*wallet, pubkey).key_origin.path == right.key_origin.path);
+    BOOST_CHECK_EQUAL(stored(*wallet, pubkey).hdKeypath, right.hdKeypath);
+
+    // A path that does not end with the key's own is not one of these.
+    CKeyMetadata other = repeated;
+    other.key_origin.path.back() ^= 1;
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).WriteKeyMetadata(other, pubkey, /* overwrite= */ true));
+    TestUnloadWallet(std::move(wallet));
+    wallet = TestLoadWallet(*chain);
+    BOOST_CHECK(stored(*wallet, pubkey).key_origin.path == other.key_origin.path);
+    TestUnloadWallet(std::move(wallet));
+}
+
+// The seed set in a blank wallet starts its MWEB keychain at once.
+BOOST_AUTO_TEST_CASE(SeedOfBlankWalletStartsMWEB)
+{
+    CWallet wallet(m_chain.get(), "", CreateMockWalletDatabase());
+    wallet.SetMinVersion(FEATURE_LATEST);
+    wallet.SetWalletFlag(WALLET_FLAG_BLANK_WALLET);
+    LegacyScriptPubKeyMan& keyman = *wallet.GetOrCreateLegacyScriptPubKeyMan();
+    LOCK(wallet.cs_wallet);
+    BOOST_CHECK(keyman.GetMWEBKeychain() == nullptr);
+    keyman.SetHDSeed(keyman.GenerateNewSeed());
+    BOOST_CHECK(!wallet.IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET));
+    BOOST_CHECK(keyman.GetMWEBKeychain() != nullptr);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

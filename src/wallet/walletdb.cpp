@@ -20,6 +20,7 @@
 #endif
 #include <wallet/wallet.h>
 
+#include <algorithm>
 #include <atomic>
 #include <string>
 
@@ -282,10 +283,30 @@ public:
     std::map<std::pair<uint256, CKeyID>, CKey> m_descriptor_keys;
     std::map<std::pair<uint256, CKeyID>, std::pair<CPubKey, std::vector<unsigned char>>> m_descriptor_crypt_keys;
     std::map<uint160, CHDChain> m_hd_chains;
+    //! The keys whose stored key origin was corrected (CorrectKeyOrigin), with the corrected metadata.
+    std::vector<std::pair<CPubKey, CKeyMetadata>> m_corrected_key_metadata;
 
     CWalletScanState() {
     }
 };
+
+/**
+ * Versions before 4.0.0 could store a key origin that holds, before the path of the key itself, the paths of the keys
+ * that were skipped when it was derived because the wallet had them already (m/0'/0'/8'/0'/0'/9' for m/0'/0'/9'). The
+ * path string of such a record is right.
+ * @return whether the key origin was one of these, and now holds the path of the key itself.
+ */
+static bool CorrectKeyOrigin(CKeyMetadata& meta)
+{
+    if (!meta.has_key_origin || meta.mweb_index) return false;
+    std::vector<uint32_t> path;
+    if (!ParseHDKeypath(meta.hdKeypath, path) || path.size() != 3) return false;
+    const std::vector<uint32_t>& stored = meta.key_origin.path;
+    if (stored.size() <= path.size() || stored.size() % path.size() != 0) return false;
+    if (!std::equal(path.begin(), path.end(), stored.end() - path.size())) return false;
+    meta.key_origin.path = std::move(path);
+    return true;
+}
 
 static bool
 ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
@@ -489,6 +510,7 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             CKeyMetadata keyMeta;
             ssValue >> keyMeta;
             wss.nKeyMeta++;
+            if (CorrectKeyOrigin(keyMeta)) wss.m_corrected_key_metadata.emplace_back(vchPubKey, keyMeta);
             pwallet->GetOrCreateLegacyScriptPubKeyMan()->LoadKeyMetadata(vchPubKey.GetID(), keyMeta);
 
             // Extract some CHDChain info from this metadata if it has any
@@ -870,6 +892,13 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
     // Only "tx" records move to another hash (see ReadKeyValue): erase the "tx" record that was read, nothing else.
     for (const uint256& hash : wss.vWalletRemove) {
         EraseIC(std::make_pair(DBKeys::TX, hash));
+    }
+
+    if (!wss.m_corrected_key_metadata.empty()) {
+        pwallet->WalletLogPrintf("Correcting the stored derivation path of %u keys\n", wss.m_corrected_key_metadata.size());
+        for (const auto& key_and_metadata : wss.m_corrected_key_metadata) {
+            WriteKeyMetadata(key_and_metadata.second, key_and_metadata.first, /* overwrite= */ true);
+        }
     }
 
     // Rewrite encrypted wallets of versions 0.4.0 and 0.5.0rc:
