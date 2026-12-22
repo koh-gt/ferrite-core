@@ -104,6 +104,24 @@ How activation works on mainnet:
 * `getblockchaininfo` lists `coinbasematurity` and `p2mr` under `softforks`. While a soft fork is locked in, it shows
   `activation_height`, the height of the first block under its rules.
 
+What lock-in tells you, and what it does not:
+* Lock-in means that one window of 40 blocks signalled. It does not mean that most miners have upgraded. Blocks are
+  found at random, so a window can reach 39 of 40 while a sizeable share of the hash rate does not signal: with 90%
+  of blocks signalling about one window in twelve locks in (some hours), with 80% about one in 700 (about 19 days
+  on average), with 75% about one in 7,000 (about six months on average). It does not take a majority either: a
+  single miner or pool with about a quarter of the hash rate can bring such a window about by itself within days,
+  also while nobody else signals. So do not read the threshold as "the soft fork waits until nearly all miners are
+  ready".
+* Lock-in cannot be undone. From the block that completes the window, the rule applies 20,160 blocks later whether
+  or not the rest of the network has upgraded by then. Treat `locked_in` as a deadline of two weeks for every
+  miner, pool and service that has not upgraded, and watch for it (see "Monitoring" below).
+* If part of the hash rate still runs an older version when `coinbasematurity` applies, the chain can split at the
+  first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below).
+  Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work, and disconnect
+  the peers that send it; they show no warning about the other chain. Older nodes follow the chain with more work.
+  The two chains differ for a few blocks if the large majority of the hash rate has upgraded, and for as long as it
+  has not otherwise.
+
 v4.0.0 keeps signalling for the `mwebkernel` soft fork of v3.3.0 (bit 5, from block 1,250,000, one locked-in
 window), unchanged.
 
@@ -156,8 +174,10 @@ points before block 1,250,000:
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
   a payment that spends it earlier is refused.
-* Upgrade the nodes that check deposits before block 1,250,000. An older node cannot check the new rules and can,
-  for a few blocks, follow a block that upgraded nodes refuse.
+* Upgrade the nodes that check deposits before block 1,250,000. An older node cannot check the new rules and can
+  follow a chain that upgraded nodes refuse: for a few blocks if the large majority of the hash rate has upgraded,
+  for longer if it has not (see "What lock-in tells you" above). A payment confirmed only on such a chain is lost
+  when the chain is given up.
 
 #### Wallet users
 * Until `p2mr` is active, the wallet refuses to pay to a `fec1z` address (witness version 2), to use one as the
@@ -440,6 +460,11 @@ blocks are valid.
 * MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
   back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
   IDs, kernel roots and block hashes are computed exactly as before.
+* Blocks that cannot be read back (Ferrite fix): a node stopped when it could not read a stored block that a peer
+  asked for, or that it wanted to announce as a compact block, because the block file was damaged or an earlier
+  version had stored the block in the form above. It now logs an error, disconnects the peer that asked, so that the
+  peer asks another node, and keeps running. Other uses of such a block, for example a reorganisation across it,
+  still stop the node until the block files are repaired with `-reindex`.
 * MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
   wallet's address book, could stop the node. It is now rejected like any other invalid address. Valid MWEB addresses
   are not affected.
@@ -482,9 +507,11 @@ blocks are valid.
   bound.
 
 > An upgrade does not repair an MWEB block of the kind above that an earlier version already stored. A node holding
-one may refuse to start, or stop later when it reads that block. Start it once with `-reindex` after upgrading: it then
-downloads that block again from a peer that runs v4.0.0. `-reindex` rebuilds the block index and the chain state from
-the block files, which can take hours; a pruned node downloads the chain again.
+one may refuse to start, stop later when it reads that block, or read the block wrongly without reporting an error,
+so a log without errors does not show that a node holds none. Starting the node once with `-reindex` after upgrading
+repairs it: the node then downloads that block and every later one again from peers that run v4.0.0. `-reindex`
+rebuilds the block index and the chain state from the block files, which can take hours; a pruned node downloads the
+chain again.
 
 ### New features
 #### The OP_RETURN index
@@ -760,7 +787,8 @@ In these notes a transparent coin, input or address is one that is not in the MW
   is now made.
 * ferrite-qt and removed wallet entries (Ferrite fix): where the wallet removed an entry that
   the transaction list of ferrite-qt showed, as `removeprunedfunds` does, or as the wallet now does with its
-  entry for an MWEB coin (next item), ferrite-qt read the removed entry and could stop. It no longer reads it.
+  entry for an MWEB coin (next item), ferrite-qt read the removed entry and could stop. It no longer reads it;
+  the details of such an entry say that the transaction is no longer in the wallet.
 * An MWEB coin counted twice (Ferrite fix): a wallet that found one of its MWEB coins in a
   block without the transaction that created it, and later learned that transaction, for example from its
   node's memory pool after a reorganisation, counted the coin twice in `getbalance`, `getbalances`,
@@ -802,6 +830,21 @@ In these notes a transparent coin, input or address is one that is not in the MW
   enough. Otherwise, and where some inputs are fixed, as with coin control or in `bumpfee`, the payment fails
   with an error that says to send a smaller amount, or first to combine coins by sending part of the balance
   to an MWEB address of the wallet; nothing is added to the wallet.
+* A coin received and spent in one block (Ferrite fix): where a wallet learned of one of its MWEB coins and of
+  the spend of that coin from the same block, as a second copy of a wallet does, or a wallet restored from its
+  seed on a node that is still catching up, it kept the coin as unspent. Its balance was too high until
+  `rescanblockchain`, and a payment could choose the coin, which nodes refuse. The wallet now looks at the
+  outputs of a block before its spends, as a rescan does.
+* MWEB keys missing after a restart (Ferrite fix): where a wallet skipped keys that it held already, for example
+  keys imported from the dump of another wallet with the same seed, it stored the next key with the derivation
+  paths of the skipped keys in front of its own, and refused that record when it was loaded again. The wallet
+  then came up with a warning, gave no MWEB address and did not show payments to the MWEB addresses it had
+  given out. Every key is now stored with its own path. A record that an earlier version stored that way is
+  corrected when the wallet is loaded, in the wallet file too, so that v3.3.0 can load the file again, and the
+  log says how many keys were corrected. No coin was lost: the keys come from the wallet's seed.
+* `sethdseed` in a blank wallet (Ferrite fix): a wallet that `createwallet` made blank and without a passphrase
+  had no MWEB keys after `sethdseed` until it was loaded again, so a wallet restored from its seed that way
+  showed no MWEB coins. It now has them at once.
 * A wallet restored from its seed (Ferrite fix): a wallet that knows one of its MWEB coins and the spend of
   that coin only from blocks, as a wallet restored from its seed does after its rescan, did not record the
   spend. It showed the coin in `getbalance`, `getbalances` and `listunspent`, and a payment could choose it;
@@ -860,12 +903,57 @@ A wallet can also hold transactions of these kinds from an earlier version:
   shows the coins that are unspent. The conflicted transaction can stay in the wallet or be removed with
   `removeprunedfunds`; `abandontransaction` does not apply to it.
 
+#### Known limits of wallets with MWEB coins
+v3.3.0 has these limits too, and this release does not change them. No coins are lost in any of these cases, but a
+wallet can fail to show them.
+* A new seed in a wallet that has one: after `sethdseed` the wallet no longer recognises the MWEB addresses that it
+  gave out before. It does not show later payments to them, not even after a rescan. Its transparent addresses and the
+  MWEB coins that it holds already are not affected. To see such payments, make a second wallet that is blank, give it
+  the earlier seed with `sethdseed`, and call `rescanblockchain`. `dumpwallet` lists the earlier seed with
+  `inactivehdseed=1`.
+* `importwallet` takes only the transparent coins of a dumped wallet and gives no warning about its MWEB coins. To
+  restore a wallet with MWEB coins from a dump, make a blank wallet, give it the seed of the dump (the line with
+  `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
+* A payment to an MWEB address that the wallet first sees in a block, for example because the node was off when the
+  payment was sent: `getbalance`, `getbalances` and `listunspent` show it, but `listtransactions`, `listsinceblock`,
+  `getreceivedbyaddress` and `listreceivedbyaddress` do not. A service that takes deposits at MWEB addresses should
+  look for them with `listunspent`.
+* A wallet that gave out more MWEB addresses than its key pool holds (1,000 by default) and is restored from its seed:
+  one `rescanblockchain` finds the MWEB coins at the first of these addresses only. Repeat the call until the balance
+  no longer changes.
+* `importmulti` of a descriptor that names a key of the same wallet with a key origin, as a multisig descriptor can:
+  when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
+  descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
+  described for `importwallet`.
+* Coin control in ferrite-qt: a payment from MWEB coins chosen by hand to two or more transparent addresses gets too
+  low a fee. Nodes can refuse it although the wallet lists it as sent. Pay one transparent address at a time, or do
+  not choose the coins. `abandontransaction` frees the coins of such a payment.
+
 ### GUI
 #### OP_RETURN outputs in the Transactions list
 The Transactions list and its tooltips, the recent transactions on the Overview tab and the notification of a sent
 transaction show an OP_RETURN output as "OP_RETURN data (N bytes)", N being the size of its script, instead of the hex
 of the whole script, which for a large output ran to many thousands of characters. "Copy address", the search box and
 the exported CSV file still give the hex. The change is in both ferrite-qt and ferrite-qt-fext.
+
+#### Fixes
+v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
+* Amounts in the send confirmation (Ferrite fix): with "Subtract fee from amount", the box that asks to confirm a
+  payment could show wrong amounts. With a custom change address it could show the amount of the change in place of a
+  recipient's, and a wrong total; a payment to an address of the wallet that is not in its address book was shown
+  without the fee taken off, or with another recipient's amount. The transaction itself was right. The box now shows
+  what each recipient gets.
+* "Load PSBT" (Ferrite fix): a PSBT with an input whose coin is not in the PSBT, as one that another participant of a
+  joint payment has still to fill in, stopped the program. The window now opens and says that the fee cannot be
+  calculated.
+* The end of the program (Ferrite fix): the program did not end on Exit, the `stop` RPC or SIGTERM while "Sign
+  message", "Verify message" or "Create Wallet" was open, until the user closed that window. If it was stopped while
+  "Reset Options" asked for confirmation, it reset the options, and if it was stopped while the box was open that
+  offers to save the PSBT of an unsigned payment, it aborted. It now ends in order in all these cases, and a question
+  that was not answered changes nothing.
+* Rows of the Transactions list (Ferrite fix): while another part of the program was using the wallet, for example
+  during a rescan, a row whose status had not been read yet could show arbitrary values. It now shows "Unconfirmed"
+  until then.
 
 ### Network
 * Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
@@ -1023,6 +1111,9 @@ The other programs are built the same way with or without it, and the Windows in
 them alone, as before. The installer of a build with it is compressed with a dictionary of 64 MiB instead of 8 MiB:
 the second GUI program shares most of its code with the first, and so adds only a part of its size. Making that
 installer takes about ten times as much memory as the dictionary.
+
+`depends` builds Qt 5.9.8 for Windows with newer mingw-w64 headers too, such as those of Ubuntu 24.04. The release is
+built on Ubuntu 22.04, as `doc/build-windows.md` describes.
 
 ### Documentation
 `doc/p2mr.md` is a guide to P2MR outputs for developers: what they protect and what they do not, the rules of a
