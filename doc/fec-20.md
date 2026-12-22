@@ -176,13 +176,15 @@ derives from the coin's script. `decoderawtransaction` lists the addresses of an
 differ for two kinds of script: a pay-to-public-key script (type "pubkey") has the address of its key's hash in
 `paid_by` and no address in `decoderawtransaction`; a bare multisig script (type "multisig"), also one of a single
 key, has no address in `paid_by` and one address for each key in `decoderawtransaction`. The other scripts that have
-an address ("pubkeyhash", "scripthash", "witness_v0_keyhash", "witness_v0_scripthash", "witness_v1_taproot" and
-"witness_unknown") have the same one in both. The draft does not say what "the address of the coin" is for a
-pay-to-public-key or a bare multisig coin. The reference reader takes the one `paid_by` gives, a reading of its own: a
-mint paid by a pay-to-public-key coin credits the address of the key's hash, and one paid by a bare multisig coin is
-void. A reader that takes the address from `decoderawtransaction` makes the first void and credits the second to the
-key's address when the script has one key. The draft leaves open what a receiving output that pays no ordinary single
-address receives: see [The destination of a transfer](#the-destination-of-a-transfer).
+an address ("pubkeyhash", "scripthash", "witness_v0_keyhash", "witness_v0_scripthash", "witness_v1_taproot",
+"witness_v2_p2mr" and "witness_unknown") have the same one in both, and the remaining ones ("nonstandard",
+"witness_mweb_pegin" and "witness_mweb_hogaddr") have none in either. The draft does not say what "the address of
+the coin" is for a pay-to-public-key or a bare multisig coin. The reference reader takes the one `paid_by` gives, a
+reading of its own: a mint paid by a pay-to-public-key coin credits the address of the key's hash, and one paid by a
+bare multisig coin is void. A reader that takes the address from `decoderawtransaction` makes the first void and
+credits the second to the key's address when the script has one key. The draft leaves open what a receiving output
+that pays no ordinary single address receives: see
+[The destination of a transfer](#the-destination-of-a-transfer).
 
 A transaction that moves coins into MWEB (a peg-in, `pegin` true) has ordinary inputs: its `paid_by` is the coin its
 first input spends, as for any other transaction. Its fee is partly paid in MWEB, so `fee` is absent.
@@ -347,12 +349,15 @@ receiver's address from `decoderawtransaction` and the sender's from `paid_by`. 
 output credits nobody. A transfer to a bare multisig output of one key credits that key's address, from which the
 receiving coin itself cannot send. It disagrees with an indexer that takes both as `paid_by` does. The reference
 reader takes the receiver's address as `paid_by` takes the sender's, so that the coin that received the tokens can
-send them on: a pay-to-public-key output receives at the address of its key's hash, and a bare multisig output and an
-output that moves coins into MWEB cannot receive, so a transfer to one moves nothing. The node gives the address of a
-key's hash with `deriveaddresses` and the descriptor `pkh(<key>)`, whose checksum `getdescriptorinfo` returns. Both
-refuse a key that is not a valid public key (error -5), although `decoderawtransaction` gives its script the type
-"pubkey": no coin of such a script can ever be spent, and the reader counts such an output as one that cannot
-receive.
+send them on: a pay-to-public-key output receives at the address of its key's hash, and a bare multisig output, an
+output that moves coins into MWEB and an output whose script has no address at all (type "nonstandard") cannot
+receive, so a transfer to one moves nothing. An output of any other type receives at the one address that
+`decoderawtransaction` lists for it: a P2MR output (type "witness_v2_p2mr") and an output of a witness version that
+is not defined yet (type "witness_unknown") among them, for the draft's rule names no exception for them, and
+`paid_by` gives their coins the same address. The node gives the address of a key's hash with `deriveaddresses` and
+the descriptor `pkh(<key>)`, whose checksum `getdescriptorinfo` returns. Both refuse a key that is not a valid public
+key (error -5), although `decoderawtransaction` gives its script the type "pubkey": no coin of such a script can ever
+be spent, and the reader counts such an output as one that cannot receive.
 
 ## The order of operations
 
@@ -487,7 +492,7 @@ operations and the balances they give, which every reader must pass. The node de
 | Mint to another output | **Open**: whether a version 2 mint may name another receiving output | Applies no version 2 operation |
 | Transfer | Keys `tick` and `amt`, and optionally a key that names the receiving output by its index. An `amt` above the sender's balance moves nothing. Without that key, the receiver is the first output, by index, that is not an OP_RETURN output | Follows it, with a reading and a choice of its own: an OP_RETURN output is every output whose script begins with OP_RETURN (see [The destination of a transfer](#the-destination-of-a-transfer)), and a transfer whose transaction has no other output moves nothing |
 | Key of the receiving output | **Open**: the name of the key that names the receiving output | Knows no such key yet: any such key makes the transfer void |
-| Receiving output without an ordinary address | **Open**: what happens when the receiving output pays no ordinary single address (for example bare multisig or pay-to-public-key) | Takes the receiver's address as `paid_by` takes a sender's: a pay-to-public-key output receives at the address of its key's hash. A bare multisig output, an output that moves coins into MWEB and a pay-to-public-key output whose key is not valid cannot receive: the transfer moves nothing |
+| Receiving output without an ordinary address | **Open**: what happens when the receiving output pays no ordinary single address (for example bare multisig or pay-to-public-key) | Takes the receiver's address as `paid_by` takes a sender's: a pay-to-public-key output receives at the address of its key's hash. A bare multisig output, an output that moves coins into MWEB, an output whose script has no address and a pay-to-public-key output whose key is not valid cannot receive: the transfer moves nothing. Every other output receives at its one address, a P2MR output and one of a witness version that is not defined yet among them: the draft does not say whether these pay an ordinary address |
 | Other operations and conventions | An `"op"` other than `deploy`, `mint` and `transfer` has no effect. A `"p"` other than `"fec-20"` is not an FEC-20 operation | Follows it |
 | Burned coins | The coin value of the OP_RETURN output plays no part | Follows it |
 | Outputs not signed | **Open**: a transaction whose first input is signed without covering the outputs (signature hash types `NONE` and `SINGLE`). Proposed: such an operation is void | Does not check it. The node's OP_RETURN calls return a transaction without its witness, where a segwit input keeps its signature: an indexer that applies the proposal reads the block with `getblock` at verbosity 2 on a node that keeps its blocks |

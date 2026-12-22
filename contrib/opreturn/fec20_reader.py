@@ -134,15 +134,18 @@ LIM_REQUIRED = True
 OP_RETURN = 0x6a
 # Open: what happens when the receiving output pays no ordinary single address (for example bare multisig or
 # pay-to-public-key). Choice: the receiver's address is taken as paid_by takes the sender's, so that the coin that
-# received tokens can send them on: only these output types can receive. For each but "pubkey", decoderawtransaction
+# received tokens can send them on: only these output types can receive. They are all the types of
+# decoderawtransaction whose coin has an address in paid_by, a P2MR output ("witness_v2_p2mr") and one of a witness
+# version that is not defined yet ("witness_unknown") among them. For each but "pubkey", decoderawtransaction
 # gives the one address that paid_by gives its coin. A pay-to-public-key output ("pubkey") has none there: it
 # receives at the address of its key's hash, which paid_by gives its coin and which the reader gets from the node
 # (key_hash_address); one whose key the node refuses as not a valid public key cannot receive, and no coin of it can
 # ever be spent. A bare multisig output ("multisig") cannot receive, since its coin has no sender's address, and
-# neither can an output that moves coins into MWEB ("witness_mweb_pegin"), which has no address. A transfer to an
-# output that cannot receive moves nothing.
+# neither can an output whose script has no address: one that moves coins into MWEB ("witness_mweb_pegin"), one in
+# the form of the first output of a block's MWEB integrating transaction ("witness_mweb_hogaddr") and any other
+# script ("nonstandard"). A transfer to an output that cannot receive moves nothing.
 DESTINATION_TYPES = frozenset({"pubkey", "pubkeyhash", "scripthash", "witness_v0_keyhash", "witness_v0_scripthash",
-                               "witness_v1_taproot", "witness_unknown"})
+                               "witness_v1_taproot", "witness_v2_p2mr", "witness_unknown"})
 # Open: what happens when one transaction holds more than one FEC-20 operation: none counts, or each counts in output
 # order. Choice: none counts. Only FEC-20 operations are counted, valid or not otherwise, each read as ONE_PUSH_ONLY
 # says: another OP_RETURN output of the transaction, such as a text message, does not stop an operation from counting.

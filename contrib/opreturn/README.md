@@ -88,7 +88,9 @@ leaves the old state or the new one, never a mix.
 `test/functional/tool_opreturn_reader.py` runs the reader against a regtest node through the three examples of the
 convention's README, byte for byte, more deploys, mints and transfers, an invalid operation of each kind, a case for
 each rule of the draft and each choice and reading of the reader, operations on which a right and a wrong reading of
-a rule differ, a reorganisation that undoes a transfer and a restart of the reader in the middle of the history, and
+a rule differ, a transfer to an output of every type that the node names (the reader credits it to the address that
+the node's `paid_by` gives the coin of that output, or to nobody when the coin has none), a reorganisation that
+undoes a transfer and a restart of the reader in the middle of the history, and
 compares its balances with a model of the same rules and choices in the test. Six points have no case of their own:
 which address is the sender, which the reader takes from the node's `paid_by` (in the test, the first input of each
 operation's transaction spends a coin of an ordinary address, or the transaction is a coinbase); that only an
