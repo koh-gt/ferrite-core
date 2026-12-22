@@ -63,9 +63,10 @@ become active (see "Upgrading after a soft fork has become active"). Your `ferri
 ferrite.conf in new data directories" below lists the lines worth removing from a file that an earlier version wrote.
 If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 
-Most wallets need nothing more. One `rescanblockchain` with v4.0.0 corrects a wallet with MWEB coins that an earlier
-version restored from its seed, or that shares its seed with another wallet, and a transaction that an earlier version
-made but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
+Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
+with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
+version restored from its seed or that shares its seed with another wallet. A transaction that an earlier version made
+but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
 transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless
 you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on,
 keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
@@ -465,6 +466,34 @@ blocks are valid.
   version had stored the block in the form above. It now logs an error, disconnects the peer that asked, so that the
   peer asks another node, and keeps running. Other uses of such a block, for example a reorganisation across it,
   still stop the node until the block files are repaired with `-reindex`.
+* Block templates (Litecoin Core and Ferrite): a transaction that no block can hold could enter the mempool, and while
+  one was there `getblocktemplate` and the generate calls failed. The mempool now refuses a pegout to a script of the
+  pegin form (reject reason `mweb-pegout-pegin-script`), the block assembler passes such a transaction over, and the
+  wallet does not pay a witness version 9 address with a program of 32 bytes. Networks that accept non-standard
+  transactions, such as testnet, also refuse a kernel that sets the pegout or the extra data feature and leaves the
+  field empty.
+* Block templates after a block with MWEB transactions (Ferrite fix): while certain transactions waited,
+  `getblocktemplate` failed with `bad-txns-inputs-missingorspent` until one of them was gone. Every transaction in the
+  mempool now counts exactly the unconfirmed transactions that it depends on.
+* Reorganisations with MWEB transactions (Litecoin Core and Ferrite): a node could stop with an assertion when a block
+  with MWEB transactions was replaced by another one. The mempool now holds one transaction per MWEB kernel and per
+  MWEB output, and a transaction of a replaced block comes back after the transactions that it depends on.
+* Block download (Ferrite fix): after it had discarded a bad copy of a block, a node could fail to ask its connected
+  peers for the block again, and stay behind until it found a new peer or was restarted. It now asks them again.
+* MWEB payments in the wallet (Litecoin Core): the wallet now counts a transaction as confirmed only when a block holds
+  all of it, its MWEB part included, and counts each MWEB coin once. Before, it could show a payment as confirmed that
+  no block holds. **Run `rescanblockchain` once after the upgrade if the wallet has received MWEB payments:** the
+  rescan corrects an entry that an earlier version confirmed by mistake. If the wallet file cannot be written while a
+  block corrects an entry, for example because the disk is full, the node now stops; before, it ignored the error.
+* Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more
+  witness items than a valid block can hold, a long list is read in time proportional to its length, a peer cannot
+  choose MWEB hashes that slow down the node's tables, and refused headers and unbalanced MWEB transactions leave no
+  line in `debug.log` unless the log category is on.
+* Copies of a block with other MWEB data (Litecoin Core): such a copy is blamed on the peer that sent it, never on the
+  peer that sent the real block. The signatures and range proofs of a block's MWEB data are checked once, after the data
+  is tied to the block's header.
+* The MWEB state on disk (Litecoin Core): a write that fails or falls short now stops the node with an error. Before, it
+  could leave a coin database that was marked consistent without the change.
 * MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
   wallet's address book, could stop the node. It is now rejected like any other invalid address. Valid MWEB addresses
   are not affected.
@@ -764,14 +793,14 @@ In these notes a transparent coin, input or address is one that is not in the MW
   that followed the chain left it unconfirmed with its inputs counted as spent, and after
   `abandontransaction` showed the coin that the block spent as unspent. A wallet restored from its seed with
   an earlier version that then tried to send holds such a transaction, and so can a wallet that shares its
-  seed with another wallet. When such a block is disconnected, every transaction of the wallet that it
-  confirmed or marked as conflicted for that spend, and the record of the spend, become unconfirmed, and the
-  block that takes its place marks them again (the MWEB part of Bitcoin Core #27145). Before, only the first
-  did: after a reorganisation to another block with the same spend and a restart, a second transaction of the
-  wallet on the coin showed as unconfirmed, with its other inputs counted as spent, until `rescanblockchain`.
-  This version does not include Bitcoin Core #27145 for transparent coins: after a reorganisation and a
-  restart, a transaction of the wallet that conflicted with a replaced block can show as unconfirmed, with
-  its inputs counted as spent, until `rescanblockchain` is run.
+  seed with another wallet. When a block with MWEB data is disconnected, every transaction of the wallet that it
+  confirmed or marked as conflicted becomes unconfirmed, also where the conflict is about a transparent coin
+  (as Bitcoin Core #27145 does), and the block that takes its place marks them again. A wallet that is loaded
+  at that moment also erases the record of a spend that it knew only from that block. Before, only the first of
+  several transactions on one MWEB coin became unconfirmed, and none that conflicted over a transparent coin.
+  Such a transaction stayed marked as conflicted although no block held the other one, and after a
+  reorganisation to another block with the same spend and a restart it showed as unconfirmed, with its other
+  inputs counted as spent, until `rescanblockchain`.
 * Two transactions on one output (Ferrite fix): where two transactions of the wallet spend the same output,
   as a payment and its replacement, or an abandoned transaction and the one sent after it, the wallet now
   marks both as conflicted when a block conflicts with the transaction that created the output, and abandons
@@ -796,28 +825,28 @@ In these notes a transparent coin, input or address is one that is not in the MW
   "MWEB change calculation failed". The transaction now takes the place of the wallet's entry for the coin:
   `gettransaction` of that entry's ID answers error -5, and `listwallettransactions` and the wallet's
   transaction count (`txcount` of `getwalletinfo`) show one entry fewer; `listtransactions` is unchanged.
-  The entry stays until the transaction is confirmed; until then the change of a payment from the coin can
-  count as `untrusted_pending` in `getbalances`. Loading a wallet repairs a wallet file that holds both with
-  the transaction confirmed. Not changed: `listtransactions` does not list a coin that the wallet knows
-  only from a block, without the transaction that created it (`listwallettransactions` does); and where the
-  transaction is a payment of another wallet with the same seed, the record of its spend that the wallet made
-  at the block stays beside it, so that `listwallettransactions` and `txcount` show that spend twice, once as
-  conflicted. Balances are not affected. Known issue, not changed in this release: in rare cases an MWEB coin
-  of the wallet can be listed under a transaction that is never confirmed.
+  The entry stays until the transaction is confirmed. Loading a wallet repairs a wallet file that holds both
+  with the transaction confirmed. Not changed: `listtransactions` does not list a coin that the wallet knows
+  only from a block, without the transaction that created it (`listwallettransactions` does). Where the
+  transaction is a payment of another wallet with the same seed, and this wallet was not loaded when the block
+  was disconnected, its record of that spend stays beside the transaction, so that `listwallettransactions` and
+  `txcount` show the spend twice, once as conflicted. Balances are not affected.
 * An MWEB coin hidden after a reorganisation (Ferrite fix): where a block spent one of the
   wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
   the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
   `getbalance`, `getbalances`, `listunspent`, `listaddressgroupings`, coin selection and the coin control of
   ferrite-qt. Such a spend now counts only while a block holds it, or while the wallet has the transaction
   that makes it, for example from its node's memory pool. So the coin is shown again, and can be spent, as
-  soon as the block is disconnected, unless that transaction returns to the memory pool. If a block holds the
-  spend again, the coin is spent again, and a payment that the wallet made from the coin in the meantime is
-  marked as conflicted; no coin is lost. A wallet that shares its seed with another should not pay from such
-  a coin until the other wallet's payment is settled. While no block spends the coin, the wallet's record of
-  the dropped spend stays with 0 confirmations in `gettransaction`, `listwallettransactions` and the
-  transaction list of ferrite-qt, which shows it as unconfirmed, or as abandoned after `abandontransaction`
-  with the record's ID. Version 3.3.0 counts such a record as a spend unless it is abandoned, so a wallet that
-  goes back to 3.3.0 can hide the coin again.
+  soon as the block is disconnected, unless that transaction returns to the memory pool or a payment of the
+  wallet itself from the coin still waits. (Such a payment counts again even if it had been abandoned before the
+  block came; `abandontransaction` frees the coin once more.) If a block holds the spend again, the coin is
+  spent again, and a payment that the wallet made from the coin in the meantime is marked as conflicted; no coin
+  is lost. A wallet that shares its seed with another should not pay from such a coin until the other wallet's
+  payment is settled. A wallet that is loaded when the block is disconnected erases its record of the dropped
+  spend: `gettransaction` of its ID answers error -5, and the transaction list of ferrite-qt no longer shows it.
+  A wallet that is not loaded at that moment keeps the record, with 0 confirmations. Version 3.3.0 counts such a
+  record as a spend unless it is abandoned (`abandontransaction` with the record's ID), so a wallet that goes
+  back to 3.3.0 can hide the coin again.
 * ferrite-qt, wallets without private keys (Ferrite fix): "Create Unsigned" could prepare a payment to an
   MWEB address. The PSBT that it makes holds only the transparent part of a transaction, so the payment
   was missing from it and nodes would have refused the signed transaction. The send dialog now refuses to
@@ -904,7 +933,7 @@ A wallet can also hold transactions of these kinds from an earlier version:
   `removeprunedfunds`; `abandontransaction` does not apply to it.
 
 #### Known limits of wallets with MWEB coins
-v3.3.0 has these limits too, and this release does not change them. No coins are lost in any of these cases, but a
+v3.3.0 has these limits too, and this release removes none of them. No coins are lost in any of these cases, but a
 wallet can fail to show them.
 * A new seed in a wallet that has one: after `sethdseed` the wallet no longer recognises the MWEB addresses that it
   gave out before. It does not show later payments to them, not even after a rescan. Its transparent addresses and the
@@ -915,9 +944,9 @@ wallet can fail to show them.
   restore a wallet with MWEB coins from a dump, make a blank wallet, give it the seed of the dump (the line with
   `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
 * A payment to an MWEB address that the wallet first sees in a block, for example because the node was off when the
-  payment was sent: `getbalance`, `getbalances` and `listunspent` show it, but `listtransactions`, `listsinceblock`,
-  `getreceivedbyaddress` and `listreceivedbyaddress` do not. A service that takes deposits at MWEB addresses should
-  look for them with `listunspent`.
+  payment was sent: `getbalance`, `getbalances`, `listunspent` and `listreceivedbyaddress` show it, but
+  `listtransactions`, `listsinceblock` and `getreceivedbyaddress` do not. A service that takes deposits at MWEB
+  addresses should look for them with `listunspent`.
 * A wallet that gave out more MWEB addresses than its key pool holds (1,000 by default) and is restored from its seed:
   one `rescanblockchain` finds the MWEB coins at the first of these addresses only. Repeat the call until the balance
   no longer changes.
@@ -1041,12 +1070,14 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `removeprunedfunds`: coins that another transaction of the wallet spends stay spent in `listunspent` and
   `getbalances` (was: unspent until the wallet was loaded again). After the removal of the transaction
   that created an MWEB coin, `sendtoaddress` and `sendmany` spend that coin (was: the node could stop).
-* A block that spends an MWEB coin of the wallet, when it is disconnected: the wallet's transactions that it
-  confirmed or marked as conflicted for that spend, and the record of the spend, have 0 `confirmations` (was:
-  only the first; a record kept positive `confirmations` for a block no longer in the chain). After another
-  block with the same spend takes its place and a restart, the wallet's transactions that conflict with that
-  spend keep negative `confirmations`, and `getbalances` and `listunspent` count their other inputs (was: a
-  second such transaction could show 0 confirmations and hide its other inputs until `rescanblockchain`).
+* A block with MWEB data, when it is disconnected: the wallet's transactions that it confirmed or marked as
+  conflicted, over an MWEB coin or a transparent one, have 0 `confirmations` (was: of several transactions on
+  one MWEB coin only the first, and none that conflicted over a transparent coin). The record of a spend that
+  the wallet knew only from that block is gone from `gettransaction` and the lists if the wallet was loaded at
+  that moment (was: it stayed, usually with 0 `confirmations`, and went on hiding the coin). After another block
+  with the same spend takes its place and a restart, the wallet's transactions that conflict with that spend
+  keep negative `confirmations`, and `getbalances` and `listunspent` count their other inputs (was: such a
+  transaction could show 0 confirmations and hide its other inputs until `rescanblockchain`).
 * `gettransaction`, `listtransactions`, `listsinceblock`, `getbalances`, `listunspent`: the second wallet
   transaction on an output of a transaction that is conflicted or abandoned now has negative `confirmations`,
   or `abandoned` true, and its inputs count as unspent again (was: 0 confirmations, not abandoned, its inputs
@@ -1059,6 +1090,22 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   blocks, such as a wallet restored from its seed: the coin no longer counts and is not listed (was: shown
   as unspent). `listwallettransactions` and `gettransaction` show the spend as an entry with an ID of its
   own, and `txcount` in `getwalletinfo` counts it.
+* `gettransaction`, `listtransactions`, `getbalances` and every other call that shows `confirmations`, `trusted` or
+  a balance: a transaction with an MWEB part counts as confirmed only when a block holds all of it (was: when a
+  block held one of its kernels or outputs).
+* `listreceivedbyaddress`, `listreceivedbylabel`: also count MWEB coins that the wallet knows only from a block, as
+  when the node was off when the payment was sent (was: not counted).
+* `sendrawtransaction`, `testmempoolaccept`: new reject reasons for transactions with MWEB data.
+  `mweb-pegout-pegin-script`: the transaction pegs out to a script of the pegin form. `mweb-kernel-conflict`: a
+  transaction in the mempool has one of its kernels. `mweb-output-already-in-mempool`: a transaction in the mempool
+  creates one of its outputs. `mweb-output-already-known`: one of its outputs is unspent in the chain already. Only
+  where non-standard transactions are accepted: `bad-mweb-empty-pegout` and `bad-mweb-empty-extradata`.
+* `sendtoaddress`, `sendmany`, `send`: a payment to a witness version 9 address with a program of 32 bytes gives
+  "Witness version 9 addresses are reserved for pegins and cannot be paid", with error -6, or -4 from `send` (was: the
+  txid of a transaction that no block can hold). `fundrawtransaction`, `walletcreatefundedpsbt`, and `send` with `psbt`
+  true or `add_to_wallet` false take such a recipient as before, and refuse the address only for the change (-4).
+* `getmempoolinfo`: `usage` counts the MWEB data of transactions, and so does the limit `-maxmempool` (was: not
+  counted). A mempool full of MWEB transactions therefore holds fewer of them than before.
 * `fundrawtransaction`, `walletcreatefundedpsbt`, `send`: `change_type` "mweb" now gives error -5 "This call
   cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32"." (was:
   error -1, "Internal bug detected"). The help of `change_type` says so.
