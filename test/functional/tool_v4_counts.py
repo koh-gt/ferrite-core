@@ -173,7 +173,7 @@ class Listener:
 
 
 class RawServer:
-    """Answers each connection with fixed bytes after reading the request (or with nothing)."""
+    """Answers each connection with fixed bytes after reading the whole request (or with nothing)."""
 
     def __init__(self, answer, drip=False, hold=False):
         self.sock = socket.socket()
@@ -197,11 +197,26 @@ class RawServer:
         data = b""
         conn.settimeout(10)
         try:
+            # The whole request is read before anything is answered: the header block, then the body it announces.
+            # The scripts send the two in separate writes. A server that answers and closes after the header block
+            # can close while the body waits unread in its socket; the kernel then resets the connection instead of
+            # ending it, and a script that reads an answer up to the end of the connection reports "cannot reach".
             while b"\r\n\r\n" not in data:
                 chunk = conn.recv(65536)
                 if not chunk:
                     return
                 data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = 0
+            for line in head.split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    length = int(value)
+            while len(body) < length:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                body += chunk
             self.requests += 1
             if self.hold:
                 self.stop.wait(60)
