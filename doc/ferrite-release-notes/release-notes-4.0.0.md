@@ -989,6 +989,11 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   that the node had when it was called, as most wallet calls do (was: the node stopped when one of them was
   called in the first moments after the first start of a data directory or after a start with `-reindex` or
   `-reindex-chainstate`; see "A wallet in the first moments after a start" above).
+* `getindexinfo`, `getblockfilter`, and with `-txindex` `getrawtransaction`, `gettxoutproof` and the REST
+  request for a transaction: in the first moments after the first start of a data directory or after a start
+  with `-reindex` or `-reindex-chainstate`, before an index has been given the first block, `getindexinfo`
+  gives `best_block_height` 0 for that index and the other calls wait for the index (was: the node stopped
+  with a segmentation fault).
 
 #### Other RPC changes
 * Every PSBT RPC (`decodepsbt`, `analyzepsbt`, `combinepsbt`, `finalizepsbt`, `joinpsbts`, `utxoupdatepsbt`,
