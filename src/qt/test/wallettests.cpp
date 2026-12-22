@@ -961,6 +961,87 @@ void WalletTests::walletTests()
     TestGUI(m_node);
 }
 
+//! A wallet that the node loaded while its chain had no tip (the first start of a data directory, a start with
+//! -reindex) has no last block until its first block reaches it, and the GUI opens the wallet as soon as start-up
+//! has finished, which can be earlier. Opening such a wallet, with a coinbase and a payment in it, works: the
+//! Overview page shows no balance, the transaction list shows both transactions as outside the chain, the details
+//! of one can be read, and the balance poll finds nothing new. Once the wallet's blocks have arrived, the next poll
+//! brings the page and the list up to date.
+void WalletTests::walletBeforeFirstBlock()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    m_node.setContext(&test.m_node);
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+
+    // The wallet's file says that the coinbase and the payment are in a block, and the node's chain does not hold
+    // that block when the wallet is loaded: the wallet makes both unconfirmed, and it has no last block.
+    auto wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "", CreateMockWalletDatabase());
+    bool first_run;
+    wallet->LoadWallet(first_run);
+    const CTransactionRef coinbase = test.m_coinbase_txns[0];
+    CMutableTransaction payment;
+    payment.vin.emplace_back(COutPoint(coinbase->GetHash(), 0));
+    payment.vout.emplace_back(1 * COIN, GetScriptForDestination(PKHash()));
+    const uint256 payment_hash = payment.GetHash();
+    {
+        auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+        spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+    }
+    {
+        LOCK(wallet->cs_wallet);
+        for (const CTransactionRef& tx : {coinbase, MakeTransactionRef(payment)}) {
+            QVERIFY(wallet->LoadToWallet(tx->GetHash(), [&](CWalletTx& wtx, bool) {
+                wtx.SetTx(tx);
+                wtx.m_confirm = {CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+                return true;
+            }));
+            QVERIFY(wallet->mapWallet.at(tx->GetHash()).isUnconfirmed());
+        }
+        QVERIFY(!wallet->HasLastBlock());
+    }
+
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    OverviewOfWallet overview{wallet, client_model, platform_style.get()};
+    TransactionView transaction_view{platform_style.get()};
+    transaction_view.setModel(overview.model.get());
+    TransactionTableModel& table = *overview.model->getTransactionTableModel();
+    const auto status_of = [&](const uint256& txid) {
+        const QModelIndex row = FindTx(table, txid);
+        return row.isValid() ? table.data(row, TransactionTableModel::StatusRole).toInt() : -1;
+    };
+    const auto shows_no_balance = [&] {
+        return overview.text("labelBalance") == overview.amount(0) && overview.text("labelUnconfirmed") == overview.amount(0) &&
+               overview.text("labelTotal") == overview.amount(0) && overview.shownImmatureRow().isEmpty();
+    };
+
+    QVERIFY(shows_no_balance());
+    QCOMPARE(table.rowCount({}), 2);
+    QCOMPARE(status_of(coinbase->GetHash()), int(WalletTxStatus::NotAccepted));
+    QCOMPARE(status_of(payment_hash), int(WalletTxStatus::Unconfirmed));
+    const QString details = table.data(FindTx(table, coinbase->GetHash()), TransactionTableModel::LongDescriptionRole).toString();
+    QVERIFY2(details.contains("0/unconfirmed, not in memory pool"), qPrintable(details));
+    overview.model->pollBalanceChanged();
+    QVERIFY(shows_no_balance());
+
+    // The wallet's blocks arrive: the genesis block first, then the block with the wallet's coinbase.
+    for (const int height : {0, 1}) {
+        CBlock block;
+        QVERIFY(ReadBlockFromDisk(block, WITH_LOCK(cs_main, return ::ChainActive()[height]), Params().GetConsensus()));
+        wallet->blockConnected(block, height);
+        QApplication::processEvents();
+        overview.model->pollBalanceChanged();
+        if (height == 0) QVERIFY(shows_no_balance());
+    }
+    QCOMPARE(overview.shownImmatureRow(), IMMATURE_ROW_ONE_COLUMN);
+    QCOMPARE(overview.text("labelImmature"), overview.amount(coinbase->GetValueOut()));
+    QCOMPARE(overview.text("labelTotal"), overview.amount(coinbase->GetValueOut()));
+    QCOMPARE(status_of(coinbase->GetHash()), int(WalletTxStatus::Immature));
+    QCOMPARE(status_of(payment_hash), int(WalletTxStatus::Unconfirmed));
+}
+
 void WalletTests::opReturnOutputs()
 {
 #ifdef Q_OS_MAC

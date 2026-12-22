@@ -550,6 +550,80 @@ BOOST_FIXTURE_TEST_CASE(marked_transactions_before_first_block, RegTestingSetup)
     BOOST_CHECK_EQUAL(payment.GetDepthInMainChain(), -1);
 }
 
+/** The status of each listed transaction, which the GUI asks for as soon as the node's start-up has finished. That
+ *  can be before the wallet has been given a block: the status then says what the wallet knows, and it is worked out
+ *  again at the next call, by which time the wallet may have its block. */
+BOOST_FIXTURE_TEST_CASE(transaction_status_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    // The node's tip, which the GUI gives when it asks for a status.
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+
+    std::vector<WalletTxRecord> records = before.wallet_interface->getWalletTxs();
+    BOOST_REQUIRE_EQUAL(records.size(), 2U);
+    for (WalletTxRecord& record : records) {
+        const bool is_coinbase = record.GetTxHash() == before.coinbase_hash;
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+        BOOST_CHECK_EQUAL(record.status.depth, 0);
+        BOOST_CHECK(!record.status.countsForBalance);
+        // Coins that were generated in a block the wallet does not know, and a payment in no block.
+        BOOST_CHECK(record.status.status == (is_coinbase ? WalletTxStatus::NotAccepted : WalletTxStatus::Unconfirmed));
+        // The status is worked out again at the next call, although the node's tip is the same.
+        BOOST_CHECK(record.status.needsUpdate);
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+    }
+
+    // With the first block the status is final for that block.
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    for (WalletTxRecord& record : records) {
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+        BOOST_CHECK(!record.status.needsUpdate);
+        BOOST_CHECK(!record.UpdateStatusIfNeeded(genesis));
+    }
+}
+
+/** The details of a transaction, as the GUI shows them, of a wallet that has not been given a block yet: the height
+ *  of the wallet's last block is given as -1. */
+BOOST_FIXTURE_TEST_CASE(transaction_details_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    interfaces::WalletTxStatus status;
+    interfaces::WalletOrderForm order_form;
+    bool in_mempool = true;
+    int num_blocks = 0;
+    before.wallet_interface->getWalletTxDetails(before.coinbase_hash, status, order_form, in_mempool, num_blocks);
+    BOOST_CHECK_EQUAL(num_blocks, -1);
+    BOOST_CHECK(!in_mempool);
+    BOOST_CHECK_EQUAL(status.depth_in_main_chain, 0);
+    BOOST_CHECK(!status.is_in_main_chain);
+    BOOST_CHECK_EQUAL(status.blocks_to_maturity, COINBASE_MATURITY + 1);
+    BOOST_CHECK_EQUAL(status.coinbase_maturity_confirmations, COINBASE_MATURITY + 1);
+
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    before.wallet_interface->getWalletTxDetails(before.coinbase_hash, status, order_form, in_mempool, num_blocks);
+    BOOST_CHECK_EQUAL(num_blocks, 0);
+}
+
+/** The balances that the GUI polls come with the hash of the wallet's last block, by which the GUI knows when to
+ *  refresh what it shows. For a wallet that has not been given a block yet that hash is null. */
+BOOST_FIXTURE_TEST_CASE(balance_poll_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    interfaces::WalletBalances balances;
+    uint256 block_hash = genesis;
+    BOOST_CHECK(before.wallet_interface->tryGetBalances(balances, block_hash));
+    BOOST_CHECK(block_hash.IsNull());
+    BOOST_CHECK_EQUAL(balances.balance, 0);
+    BOOST_CHECK_EQUAL(balances.unconfirmed_balance, 0);
+    BOOST_CHECK_EQUAL(balances.immature_balance, 0);
+
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    BOOST_CHECK(before.wallet_interface->tryGetBalances(balances, block_hash));
+    BOOST_CHECK(block_hash == genesis);
+}
+
 static int64_t AddTx(ChainstateManager& chainman, CWallet& wallet, uint32_t lockTime, int64_t mockTime, int64_t blockTime)
 {
     CMutableTransaction tx;
