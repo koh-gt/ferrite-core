@@ -12,13 +12,13 @@ read them again. Node 1 prunes by hand (-prune=1) and keeps the index off
 while it syncs; once the node has deleted its oldest block file, the index is
 switched on: it reads the blocks the node still has, and every height whose
 block is gone is a gap with the reason "pruned" (a line in the log counts
-them). Restarted with -reindex and the same limit, node 0 writes nothing below its
-floor and nothing again above it, its files stay within the limit, and it does
-not trim. Node 2 prunes by hand with the index on from the start, so that the
-index records the blocks before the node deletes them: for a deleted block,
-getblockopreturns still gives its outputs and the proof that gettxoutproof
-makes on node 0, which verifytxoutproof accepts, and gettxopreturns its
-transaction.
+them). Restarted with -reindex and a limit that leaves room, node 0 writes
+nothing below its floor and does not write the blocks above it again: it adds
+hardly any files, and it does not trim. Node 2 prunes by hand with the index on
+from the start, so that the index records the blocks before the node deletes
+them: for a deleted block, getblockopreturns still gives its outputs and the
+proof that gettxoutproof makes on node 0, which verifytxoutproof accepts, and
+gettxopreturns its transaction.
 
 The outputs are random bytes, so that the index's files do not compress. A
 node prunes only a chain of at least 1,000 blocks on regtest, and keeps the
@@ -69,18 +69,21 @@ class OpReturnPrunedTest(BitcoinTestFramework):
         with open(os.path.join(self.nodes[i].datadir, self.chain, 'debug.log'), encoding='utf-8') as f:
             return f.read()
 
-    def index_size(self, i):
-        """The size of the files of the node's OP_RETURN index. A file the database deletes while they are listed
-        counts as empty."""
+    def index_files(self, i):
+        """The files of the node's OP_RETURN index: their sizes by name. A file the database deletes while they are
+        listed is left out."""
         path = os.path.join(self.nodes[i].datadir, self.chain, 'indexes', 'opreturn')
-        size = 0
+        files = {}
         for entry in os.scandir(path):
             try:
                 if entry.is_file():
-                    size += entry.stat().st_size
+                    files[entry.name] = entry.stat().st_size
             except FileNotFoundError:
                 pass
-        return size
+        return files
+
+    def index_size(self, i):
+        return sum(self.index_files(i).values())
 
     def mine_large_blocks(self, blocks):
         """Blocks of one transaction each with OUTPUTS_PER_BLOCK OP_RETURN outputs of random bytes, mined with
@@ -138,20 +141,23 @@ class OpReturnPrunedTest(BitcoinTestFramework):
         floor = node.getopreturninfo()['floor']
         assert_equal(node.listopreturns('asc', '', 1)['gaps'][0], {'from': 0, 'to': floor - 1, 'reason': 'trimmed'})
 
-        self.log.info("-reindex with the same limit: nothing is written below the floor, nor written again, and the index does not trim")
+        self.log.info("-reindex with room under the limit: nothing is written below the floor, nor written again, and the index does not trim")
         floor = int(TRIM_LINE.findall(self.debug_log(0))[-1][0])
         self.stop_node(0)
         position = len(self.debug_log(0))
-        self.start_node(0, extra_args=self.extra_args[0] + ['-reindex'])
-        sizes = []
-
-        def reindexed():
-            sizes.append(self.index_size(0))
-            return node.getblockcount() == tip and 'OP_RETURN index: block {},'.format(tip) in self.debug_log(0)[position:]
-        self.wait_until(reindexed, timeout=600)
-        assert max(sizes) <= limit, max(sizes)
+        # The trim made room of a tenth of the limit, and the large blocks after it filled that room again: how far
+        # depends on when the index measured its files. They may hold anything up to the limit by now, and even a start
+        # that adds no block adds a little to them, so this one gets a higher limit.
+        before = self.index_files(0)
+        self.start_node(0, extra_args=['-opreturnindex=1', '-opreturnmaxsize={}'.format(LIMIT_MIB + 20), '-vbparams=mweb:-2:0', '-reindex'])
+        self.wait_until(lambda: node.getblockcount() == tip
+                        and 'OP_RETURN index: block {},'.format(tip) in self.debug_log(0)[position:], timeout=600)
         assert TRIM_LINE.search(self.debug_log(0)[position:]) is None
         assert [h for h, _ in BLOCK_LINE.findall(self.debug_log(0)[position:]) if int(h) < floor] == []
+        # The database never changes a table that it has written, so the blocks, written again, would be in new files. A
+        # start that writes none of them again adds its log and, now and then, a merged table.
+        added = sum(size for name, size in self.index_files(0).items() if name not in before)
+        assert added < sum(before.values()) // 4, (added, sum(before.values()))
 
         self.log.info("Node 1 prunes, with its index off, and then switches its index on")
         self.sync_blocks(timeout=600)

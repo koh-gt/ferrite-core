@@ -360,6 +360,13 @@ def initialize_datadir(dirname, n, chain):
         f.write("discover=0\n")
         f.write("dnsseed=0\n")
         f.write("listenonion=0\n")
+        # A node drops a peer that has been silent for 20 minutes, once the connection is -peertimeout seconds
+        # old (60 by default). It dates the peer's last message by the clock that setmocktime sets and compares
+        # that date with the system clock, so a test that sets the clock back would lose its peers as soon as a
+        # connection is 60 seconds old, which happens on a slow machine. With this value the check does not
+        # start during a test. A test of the check gives its own -peertimeout on the command line, which
+        # overrides this file.
+        f.write("peertimeout=999999\n")
         f.write("printtoconsole=0\n")
         f.write("upnp=0\n")
         f.write("shrinkdebugfile=0\n")

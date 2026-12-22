@@ -200,7 +200,8 @@ public:
     //! Get list of all wallet transactions.
     virtual std::vector<WalletTxRecord> getWalletTxs() = 0;
 
-    //! Get transaction details.
+    //! Get transaction details. num_blocks is the height of the wallet's last block, or -1 while the wallet has
+    //! not been given a block (see CWallet::HasLastBlock()).
     virtual WalletTx getWalletTxDetails(const uint256& txid,
         WalletTxStatus& tx_status,
         WalletOrderForm& order_form,
@@ -218,7 +219,8 @@ public:
     //! Get balances.
     virtual WalletBalances getBalances() = 0;
 
-    //! Get balances if possible without blocking.
+    //! Get balances if possible without blocking. block_hash is the wallet's last block, or null while the wallet
+    //! has not been given a block (see CWallet::HasLastBlock()).
     virtual bool tryGetBalances(WalletBalances& balances, uint256& block_hash) = 0;
 
     //! Get balance.
