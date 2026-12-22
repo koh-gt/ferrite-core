@@ -66,6 +66,29 @@ static_assert(MAX_WITNESS_ITEMS_PER_TX >= MAX_BLOCK_WEIGHT, "MAX_WITNESS_ITEMS_P
 static_assert(MWEB_WEIGHT_TO_VBYTES == BASE_MWEB_FEE * 1000 / DEFAULT_MIN_RELAY_TX_FEE, "MWEB weight must owe exactly the flat MWEB fee at the default minimum relay fee rate");
 
 /**
+ * The fee rate that the rule for replacements compares: the rate that a miner
+ * ranks a transaction by (see CompareTxMemPoolEntryByAncestorFee), which is
+ * the fee that is left after the flat fee for the MWEB weight, over the
+ * virtual bytes alone. The three-argument constructor of CFeeRate gives
+ * another rate: it counts MWEB weight as virtual bytes, which suits the size
+ * limit of the mempool. With that rate a replacement that adds MWEB data would
+ * be refused although it pays more per byte, and more in total, than what it
+ * replaces.
+ *
+ * The rate is 0 if the fee does not cover the flat fee for the MWEB weight,
+ * and for a transaction without virtual bytes.
+ */
+static CFeeRate ReplacementFeeRate(const CAmount& fee, size_t bytes, uint64_t mweb_weight)
+{
+    const CAmount mweb_fee = GetMWEBFeeForWeight(mweb_weight);
+    if (mweb_fee > 0 && fee < mweb_fee) {
+        return CFeeRate(0);
+    }
+    // Without MWEB weight the constructor divides the fee by the bytes alone.
+    return CFeeRate(fee - mweb_fee, bytes, 0);
+}
+
+/**
  * An extra transaction can be added to a package, as long as it only has one
  * ancestor and is no larger than this. Not really any reason to make this
  * configurable as it doesn't materially change DoS parameters.
@@ -969,7 +992,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     fReplacementTransaction = setConflicts.size();
     if (fReplacementTransaction)
     {
-    	CFeeRate newFeeRate(nModifiedFees, nSize, mweb_weight);
+        const CFeeRate newFeeRate = ReplacementFeeRate(nModifiedFees, nSize, mweb_weight);
         std::set<uint256> setConflictsParents;
         const int maxDescendantsToVisit = 100;
         for (const auto& mi : setIterConflicting) {
@@ -987,7 +1010,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             // mean high feerate children are ignored when deciding whether
             // or not to replace, we do require the replacement to pay more
             // overall fees too, mitigating most cases.
-            CFeeRate oldFeeRate(mi->GetModifiedFee(), mi->GetTxSize(), mi->GetMWEBWeight());
+            const CFeeRate oldFeeRate = ReplacementFeeRate(mi->GetModifiedFee(), mi->GetTxSize(), mi->GetMWEBWeight());
             if (newFeeRate <= oldFeeRate)
             {
                 return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "insufficient fee",
