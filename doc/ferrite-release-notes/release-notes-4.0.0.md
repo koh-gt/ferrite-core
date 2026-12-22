@@ -987,6 +987,9 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   offers to save the PSBT of an unsigned payment, it aborted. If it was stopped while a wallet was being loaded, opened
   or created, or a moment later, it could crash, or wait until the user closed a box. It now ends in order in all these
   cases, and a question that was not answered changes nothing.
+* Unloading a wallet (Ferrite fix): `unloadwallet` could crash ferrite-qt when it came right after the start of the
+  program, or right after `createwallet` or `loadwallet`, because the program removed the wallet while it was still
+  making its page. It now completes the page first.
 * Rows of the Transactions list (Ferrite fix): while another part of the program was using the wallet, for example
   during a rescan, a row whose status had not been read yet could show arbitrary values. It now shows "Unconfirmed"
   until then.
