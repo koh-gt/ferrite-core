@@ -78,11 +78,14 @@ class TimewarpActivationTest(BitcoinTestFramework):
         return earliest
 
     def mine(self, count, step, node=None):
+        """Mine count blocks on node, moving the clock step seconds before each. The clock goes on only when the other
+        node has the block: a node drops a peer whose block does not arrive within one block interval, 60 seconds of
+        the clock that this test sets."""
         node = node or self.nodes[0]
         for _ in range(count):
             self.set_clock(self.clock + step)
             node.generate(1)
-        self.sync_blocks()
+            self.sync_blocks(wait=0.01)
 
     def restart(self):
         """Restart node 0 with the clock as it is, and reconnect it."""
