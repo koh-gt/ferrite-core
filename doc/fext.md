@@ -252,14 +252,18 @@ After a hide, the line under the search box offers Undo for ten seconds (Ctrl+Z)
 they were, and the list keeps its place, its current row and its selected rows. FEXT settings has three more rules,
 without lists:
 
-- **Hide repeated texts**: of the messages with the same text (in the sense above), only one is shown: the first the
-  list reads since you switched the rule on or the program started. When you switch the rule on, the list reads the
-  unconfirmed messages first, then those on the screen and about a screen above and below it, from the newest down,
-  then the others from the newest down. So the copy that stays shown is usually an unconfirmed one if there is one,
-  else the newest on or near the screen, else the newest. Copies that the list reads later, new ones too, are hidden.
-  The rule remembers about 390,000 texts; after that, copies of the texts it could not remember are shown, and the
-  line under the search box says "Hide repeated texts cannot remember more texts, so copies of texts read from now on
-  are shown."
+- **Hide repeated texts**: of the messages with the same text (in the sense above), only one is shown: the first that
+  the list reads and shows since you switched the rule on or the program started. When you switch the rule on, the
+  list reads the unconfirmed messages first, then those on the screen and about a screen above and below it, from the
+  newest down, then the others from the newest down. So the copy that stays shown is usually an unconfirmed one if
+  there is one, else the newest on or near the screen, else the newest. Copies that the list reads later, new ones
+  too, are hidden, and a search does not find them. A copy that another rule or one of your lists hides when the list
+  reads it does not count: the next copy read is the one shown. But a copy that was shown keeps its text when
+  something other than Hide this message hides it later: when you mute its payer, set a higher fee rate or switch on
+  plain ASCII only, or when it was unconfirmed and left the mempool without being confirmed. No copy of that text is
+  then shown until you switch the rule off and on again or start the program again. The rule remembers about 390,000
+  texts; after that, copies of the texts it could not remember are shown, and the line under the search box says "Hide
+  repeated texts cannot remember more texts, so copies of texts read from now on are shown."
 - **Show only messages of plain ASCII text**.
 - **Hide messages that paid a fee rate below** a rate in atom/vB. A message whose fee is not known stays shown.
 
@@ -339,7 +343,11 @@ choose, in the list's order.
 - **The file**: UTF-8, a line of column names, then a line per message: Block ("unconfirmed" for an unconfirmed
   message), Time (UTC) in ISO 8601, Transaction ID, Output, Paid by, Fee rate (atom/vB), Size (bytes), Text and Hex.
   Text is the message as the list shows it, on one line (line breaks as ↵), at most 65,536 characters; Hex is all of
-  its bytes. Every field is in quotes.
+  its bytes. Every field is in quotes. The file begins with a byte order mark (the bytes `EF BB BF`), by which a
+  spreadsheet knows that the file is UTF-8. If your spreadsheet asks for the file's encoding, choose UTF-8 (Unicode):
+  only then does it read the quotes and the apostrophes described below as FEXT wrote them. A program that does not
+  expect the mark reads it as the beginning of the first column name; in Python, open the file with the encoding
+  `utf-8-sig`.
 - **Formula characters.** A spreadsheet may take a cell that begins with `=`, `+`, `-` or `@` (or their full-width
   forms) for a formula and run it. So FEXT puts an apostrophe:
   - at the start of a field whose first character other than white space is one of them, or that begins with a tab

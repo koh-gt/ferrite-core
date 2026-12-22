@@ -1663,6 +1663,58 @@ void FextModerationTests::repeatedTextsStable()
     delete settings;
 }
 
+//! With "Hide repeated texts" and "Show only messages of plain ASCII text" both on, a copy of a text that is not
+//! plain ASCII and that the list reads first is not the copy that counts: the list never shows it, so the plain copy
+//! read after it is shown. A zero width space is enough to make such a copy, and anyone can write one after another
+//! person's message. The same holds for an unconfirmed copy, which the list reads before every confirmed message.
+void FextModerationTests::repeatedTextKeepsACopy()
+{
+    const QStringList plain{QStringLiteral("the same words"), QStringLiteral("something else"), QStringLiteral("other words")};
+    {
+        // Both rules are on when the program starts. The newer copy (height 2) has a zero width space.
+        QSettings().setValue(QStringLiteral("fext/asciiOnly"), true);
+        QSettings().setValue(QStringLiteral("fext/hideRepeated"), true);
+        ListsFixture l;
+        AddTexts(*l.f.record, {"the same words", "something else", "The same\xE2\x80\x8B words", "other words"});
+        l.f.record->Show({{0, 3}});
+        l.attach();
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+        // The plain copy stays the one shown when "ASCII only" no longer hides the other: a row shown never goes.
+        FextPage& page{*l.f.page};
+        page.openSettings();
+        FextSettingsDialog* const settings{page.findChild<FextSettingsDialog*>()};
+        settings->findChild<QCheckBox*>(QStringLiteral("asciiOnly"))->click();
+        delete settings;
+        QVERIFY(!QSettings().value(QStringLiteral("fext/asciiOnly")).toBool());
+        QCOMPARE(l.f.messages(), plain);
+    }
+    {
+        // "ASCII only" is on, and an unconfirmed copy of a confirmed message has a zero width space. Then "Hide
+        // repeated texts" is switched on: the list reads the unconfirmed messages first.
+        QSettings().setValue(QStringLiteral("fext/asciiOnly"), true);
+        QSettings().setValue(QStringLiteral("fext/hideRepeated"), false);
+        ListsFixture l;
+        FakeRecord& record{*l.f.record};
+        AddTexts(record, {"the same words", "something else", "other words"});
+        record.Show({{0, 2}});
+        record.SetMempool(true);
+        record.PutUnconfirmed(Unconfirmed(500, "Other\xE2\x80\x8B words"));
+        record.PublishMempool();
+        l.attach();
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+        FextPage& page{*l.f.page};
+        page.openSettings();
+        FextSettingsDialog* const settings{page.findChild<FextSettingsDialog*>()};
+        settings->findChild<QCheckBox*>(QStringLiteral("hideRepeated"))->click();
+        delete settings;
+        QVERIFY(QSettings().value(QStringLiteral("fext/hideRepeated")).toBool());
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+    }
+}
+
 //! "Hidden and muted" lists each list, newest first, and shows any entry again: the list behind follows at once.
 void FextModerationTests::everythingShownAgain()
 {

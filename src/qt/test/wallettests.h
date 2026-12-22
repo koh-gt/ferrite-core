@@ -35,6 +35,8 @@ private Q_SLOTS:
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();
+    void entryRemovedWhileListed();
+    void statusWhileWalletIsBusy();
 };
 
 #endif // BITCOIN_QT_TEST_WALLETTESTS_H

@@ -149,7 +149,7 @@ bool ReadsText(const RowFilter& filter)
     return (filter.text && !filter.text->Empty()) || filter.ascii_only || texts;
 }
 
-bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met)
+bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met, Optional<TextToMeet>* later)
 {
     const ModerationSet* const moderation{filter.moderation.get()};
     if (!moderation || (moderation->texts.empty() && !filter.hide_repeated)) return true;
@@ -158,7 +158,12 @@ bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetT
     const Optional<uint64_t> hash{TextHash(moderation->key, parsed.data)};
     if (!hash) return true;
     if (moderation->texts.count(*hash)) return false;
-    if (filter.hide_repeated && met && met->Meet(*hash, MessageId(moderation->key, row.tx.txid, row.vout)) == MetTexts::Met::REPEAT) return false;
+    if (!filter.hide_repeated || !met) return true;
+    const uint64_t message{MessageId(moderation->key, row.tx.txid, row.vout)};
+    if (!later) return met->Meet(*hash, message) != MetTexts::Met::REPEAT;
+    // The caller has rules still to decide: the text is only looked up here, and the caller enters it.
+    if (met->IsRepeat(*hash, message)) return false;
+    *later = TextToMeet{*hash, message};
     return true;
 }
 
@@ -177,9 +182,16 @@ MatchResult MatchesText(Span<const unsigned char> script, uint16_t flags, const 
 MatchResult DecideRow(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
                       const std::atomic<bool>* cancel, MetTexts* met, std::vector<unsigned char>& script, ScanResult& out)
 {
-    if (!PassesRules(row, filter) || !PassesHeadRules(row, filter, met)) return MatchResult::NO_MATCH;
-    if (!(filter.text && !filter.text->Empty()) && !filter.ascii_only) return MatchResult::MATCH;
-    return MatchText(record, row, filter, script, out, cancel);
+    if (!PassesRules(row, filter)) return MatchResult::NO_MATCH;
+    // The row's text is entered into `met` last, once every rule has passed: only a row that is shown may be its
+    // text's first. Were it entered before the rules that read its text, a row that one of them hides ("ASCII only",
+    // a search) would stay the text's first, every other copy would be a repeat, and no copy would be shown.
+    Optional<TextToMeet> first;
+    if (!PassesHeadRules(row, filter, met, &first)) return MatchResult::NO_MATCH;
+    MatchResult result{MatchResult::MATCH};
+    if ((filter.text && !filter.text->Empty()) || filter.ascii_only) result = MatchText(record, row, filter, script, out, cancel);
+    if (result == MatchResult::MATCH && first) met->Meet(first->text_hash, first->message_id);
+    return result;
 }
 
 FilterChange CompareFilters(const RowFilter& before, const RowFilter& after, std::vector<COutPoint>* hidden, std::vector<COutPoint>* shown)

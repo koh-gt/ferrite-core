@@ -158,6 +158,31 @@ BOOST_AUTO_TEST_CASE(met_texts)
     BOOST_CHECK(handed.Meet(20, MessageId(KEY, Id(2), 0)) == MetTexts::Met::FIRST);
     BOOST_CHECK(handed.Meet(20, MessageId(KEY, Id(3), 0)) == MetTexts::Met::REPEAT);
     BOOST_CHECK(handed.Meet(20, MessageId(KEY, Id(2), 0)) == MetTexts::Met::FIRST);
+
+    // IsRepeat says of a message what Meet would say, and enters nothing: asked first, a message is no text's first.
+    MetTexts asked;
+    BOOST_CHECK(!asked.IsRepeat(30, 1));
+    BOOST_CHECK_EQUAL(asked.Count(), 0U);
+    BOOST_CHECK(asked.Meet(30, 2) == MetTexts::Met::FIRST);
+    BOOST_CHECK(asked.IsRepeat(30, 1));
+    BOOST_CHECK(!asked.IsRepeat(30, 2));
+    BOOST_CHECK(!asked.IsRepeat(31, 1));
+    // A hash of 0, and one that collides in its slot with a text met.
+    BOOST_CHECK(asked.Meet(0, 3) == MetTexts::Met::FIRST);
+    BOOST_CHECK(asked.IsRepeat(0, 4) && !asked.IsRepeat(0, 3));
+    BOOST_CHECK(!asked.IsRepeat(30 + MetTexts::SLOTS, 1));
+    BOOST_CHECK_EQUAL(asked.Count(), 2U);
+    // A text whose first message was hidden by hand is free for the next message, as Meet has it.
+    BOOST_CHECK(handed.IsRepeat(20, MessageId(KEY, Id(3), 0)));
+    handed.SetHidden({COutPoint(Id(2), 0)}, KEY);
+    BOOST_CHECK(!handed.IsRepeat(20, MessageId(KEY, Id(3), 0)));
+    // A full table: a text that it does not hold is no repeat, and asking does not count as a text not remembered.
+    MetTexts::SetSlotsForTest(8);
+    MetTexts full;
+    for (uint64_t text = 1; text <= 6; ++text) BOOST_CHECK(full.Meet(text, text) == MetTexts::Met::FIRST);
+    BOOST_CHECK(!full.IsRepeat(7, 7) && full.IsRepeat(1, 8));
+    BOOST_CHECK(full.Full() && !full.Untracked());
+    MetTexts::SetSlotsForTest(0);
 }
 
 //! A file whose first line names its list and a version above this program's (all digits, without a leading zero) was

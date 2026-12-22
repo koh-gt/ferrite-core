@@ -2619,7 +2619,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+95"/>
+        <location line="+107"/>
         <source>Copy address</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2634,7 +2634,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+2"/>
+        <location line="+1"/>
         <source>Copy previous output</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2642,7 +2642,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextTransactionTableModel</name>
     <message>
-        <location line="-624"/>
+        <location line="-635"/>
         <location line="+10"/>
         <source>#</source>
         <translation type="unfinished"></translation>

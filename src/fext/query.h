@@ -134,13 +134,24 @@ bool PassesRules(const opreturn::RowView& row, const RowFilter& filter);
 //! a text search: then the rows are read with their script heads.
 bool ReadsText(const RowFilter& filter);
 
+//! A text and the message that may become its first, as MetTexts::Meet takes them: what PassesHeadRules gives a
+//! caller that enters the text itself, once the row has passed the caller's other rules.
+struct TextToMeet {
+    uint64_t text_hash;
+    uint64_t message_id;
+};
+
 /**
  * Whether a row passes the rules that read the head of its script (its row.script_prefix): the hidden texts and the
  * repeated texts, by TextHash of the data in the head. `met` keeps the texts met (null: no text is a repeat); a row
  * whose text it meets for the first time is remembered as that text's first, as the order of the calls decides.
+ * A caller that decides more rules after these passes `later`: the text is then only looked up (MetTexts::IsRepeat),
+ * and `later` gets what the caller enters with MetTexts::Meet once the row has passed its other rules (nothing where
+ * there is nothing to enter). A row that another rule hides must not become a text's first: every other copy of
+ * the text would be a repeat, and no copy would be shown.
  * Costs a parse, a skeleton and a hash of at most SCRIPT_HEAD_SIZE bytes, only when the filter has such a rule.
  */
-bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met);
+bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met, Optional<TextToMeet>* later = nullptr);
 
 /**
  * Whether the data of `script` (a script, or the beginning of one, whose whole script has the row flags `flags`)
@@ -200,9 +211,9 @@ struct ScanResult {
 /**
  * Whether one row passes the filter, decided as a scan decides each row it reads: PassesRules, then PassesHeadRules
  * with `met`, then MatchesText, for which the rest of a long script is read with readScript and `out.visibility`
- * (`script` is the caller's buffer for it). A script that cannot be read does not match and is counted in
- * `out.unreadable`, a long message searched only in part in `out.searched_in_part`. Cancelled through `cancel` as
- * FindFolded is.
+ * (`script` is the caller's buffer for it). Only a row that passes them all is entered into `met` as its text's
+ * first. A script that cannot be read does not match and is counted in `out.unreadable`, a long message searched
+ * only in part in `out.searched_in_part`. Cancelled through `cancel` as FindFolded is.
  */
 MatchResult DecideRow(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
                       const std::atomic<bool>* cancel, MetTexts* met, std::vector<unsigned char>& script, ScanResult& out);
