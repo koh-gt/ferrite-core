@@ -14,11 +14,14 @@ for it ends.
 Node 0 requests a block from a first peer and then receives that block from a
 second peer as a compact block:
 1. with MWEB data that does not connect: the request to the first peer stays
-   in place, and the first peer's answer completes the block;
+   in place, and the first peer's answer completes the block. The second peer
+   is disconnected: a compact block carries the MWEB data as it is, so data
+   that fails when the block connects is the sender's;
 2. with MWEB data that connects: the request to the first peer ends;
 3. with MWEB data that does not connect, before node 0 has the block's parent:
    the request to the first peer stays in place, and when the parent has come,
-   the first peer's answer completes the block;
+   the second peer is disconnected and the first peer's answer completes the
+   block;
 4. with the right MWEB data, before node 0 has the block's parent: the request
    to the first peer stays in place until the block connects, and ends then.
 
@@ -57,18 +60,26 @@ CMPCT_VERSION_MWEB = 3
 class CompactBlockPeer(P2PInterface):
     """A peer that sends version 3 compact blocks and answers getblocktxn when the test says so."""
 
-    def send_compact_block(self, block, prefill_all=False):
+    def send_compact_block(self, block, prefill_all=False, expect_disconnect=False):
         """Send block as a compact block.
 
         Only the coinbase is sent in full unless prefill_all is set, so the
         node has to ask this peer for the other transactions (at least the
         HogEx, which is never in a mempool). With prefill_all every
         transaction is sent in full and the node can build the block at once.
+
+        With expect_disconnect the node must disconnect this peer for the
+        block, so no answer to a ping can be waited for.
         """
         prefill = list(range(len(block.vtx))) if prefill_all else [0]
         compact_block = HeaderAndShortIDs()
         compact_block.initialize_from_block(block, prefill_list=prefill, version=CMPCT_VERSION_MWEB)
-        self.send_and_ping(msg_cmpctblock(compact_block.to_p2p(), version=CMPCT_VERSION_MWEB))
+        message = msg_cmpctblock(compact_block.to_p2p(), version=CMPCT_VERSION_MWEB)
+        if expect_disconnect:
+            self.send_message(message)
+            self.wait_for_disconnect()
+        else:
+            self.send_and_ping(message)
 
     def last_requested_indexes(self, block):
         """Return the transaction indexes of the last getblocktxn, which must be for block."""
@@ -168,11 +179,12 @@ class MWEBP2PMutatedCompactBlockInflightTest(BitcoinTestFramework):
         assert_equal(self.heights_in_flight(node, first_id), [tip_height + 1])
 
         self.log.info("A compact block whose MWEB data does not connect leaves that request in place")
+        # The node disconnects the peer that sent the data.
         with node.assert_debug_log(expected_msgs=["mweb-connect-failed"]):
-            second.send_compact_block(self.changed_copy(block), prefill_all=True)
+            second.send_compact_block(self.changed_copy(block), prefill_all=True, expect_disconnect=True)
         assert_equal(node.getbestblockhash(), tip_hash)
         assert_equal(self.heights_in_flight(node, first_id), [tip_height + 1])
-        assert_equal(self.heights_in_flight(node, second_id), [])
+        second, second_id = self.add_compact_block_peer(node)
 
         self.log.info("The first peer's answer completes the block")
         first.send_requested_transactions(block)
@@ -202,6 +214,9 @@ class MWEBP2PMutatedCompactBlockInflightTest(BitcoinTestFramework):
             first.send_and_ping(msg_block(parent))
         assert_equal(node.getbestblockhash(), parent_hash)
         assert_equal(self.heights_in_flight(node, first_id), [tip_height + 4])
+        # The child's data failed when the parent let the node check it: its sender is disconnected.
+        second.wait_for_disconnect()
+        second, second_id = self.add_compact_block_peer(node)
         first.send_and_ping(msg_block(child))
         assert_equal(node.getbestblockhash(), child_hash)
         assert_equal(self.heights_in_flight(node, first_id), [])

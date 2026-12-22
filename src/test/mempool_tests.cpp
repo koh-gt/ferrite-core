@@ -2,11 +2,13 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
 #include <txmempool.h>
 #include <util/system.h>
 #include <util/time.h>
+#include <validation.h>
 
 #include <mw/consensus/Aggregation.h>
 #include <test/util/setup_common.h>
@@ -431,6 +433,252 @@ BOOST_AUTO_TEST_CASE(MWEBRemoveForBlockPreservesValidChild)
     }
 }
 
+// The transactions kept for reorg replay are bounded by the memory they use,
+// not only by the number of their kernels.
+BOOST_AUTO_TEST_CASE(RecentMWEBTxCacheLimits)
+{
+    const auto kernel_of = [](const CTransactionRef& tx) {
+        const std::set<mw::Hash> kernel_ids = tx->mweb_tx.GetKernelIDs();
+        BOOST_REQUIRE_EQUAL(kernel_ids.size(), 1U);
+        return *kernel_ids.begin();
+    };
+
+    std::vector<CTransactionRef> txs;
+    std::vector<mw::Hash> kernels;
+    for (int i = 0; i < 3; ++i) {
+        txs.push_back(WrapMWEBTx(test::Tx::CreatePegIn(1'000 + i).GetTransaction()));
+        kernels.push_back(kernel_of(txs.back()));
+    }
+    const size_t tx_bytes = RecursiveDynamicUsage(txs[0]);
+    BOOST_REQUIRE_EQUAL(RecursiveDynamicUsage(txs[1]), tx_bytes);
+    BOOST_REQUIRE_EQUAL(RecursiveDynamicUsage(txs[2]), tx_bytes);
+    const size_t no_limit = std::numeric_limits<size_t>::max();
+
+    // The oldest kernel is dropped when there are too many.
+    {
+        RecentMWEBTxCache cache(2, no_limit);
+        for (int i = 0; i < 3; ++i) cache.Put(kernels[i], txs[i]);
+        BOOST_CHECK_EQUAL(cache.Size(), 2U);
+        BOOST_CHECK(!cache.Cached(kernels[0]));
+        BOOST_CHECK(cache.Get(kernels[0]) == nullptr);
+        BOOST_CHECK(cache.Get(kernels[1]) == txs[1]);
+        BOOST_CHECK(cache.Get(kernels[2]) == txs[2]);
+    }
+
+    // The oldest kernels are dropped when the transactions use too much memory.
+    {
+        RecentMWEBTxCache cache(1000, 2 * tx_bytes);
+        cache.Put(kernels[0], txs[0]);
+        cache.Put(kernels[1], txs[1]);
+        BOOST_CHECK_EQUAL(cache.Size(), 2U);
+        BOOST_CHECK_GE(cache.DynamicMemoryUsage(), 2 * tx_bytes);
+        cache.Put(kernels[2], txs[2]);
+        BOOST_CHECK_EQUAL(cache.Size(), 2U);
+        BOOST_CHECK(!cache.Cached(kernels[0]));
+        BOOST_CHECK(cache.Cached(kernels[1]));
+        BOOST_CHECK(cache.Cached(kernels[2]));
+
+        BOOST_CHECK(cache.EvictOldest());
+        BOOST_CHECK(!cache.Cached(kernels[1]));
+        BOOST_CHECK(cache.EvictOldest());
+        BOOST_CHECK(!cache.EvictOldest());
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
+        BOOST_CHECK_EQUAL(cache.DynamicMemoryUsage(), 0U);
+    }
+
+    // A transaction that is too large on its own is not kept.
+    {
+        RecentMWEBTxCache cache(1000, tx_bytes - 1);
+        cache.Put(kernels[0], txs[0]);
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
+        BOOST_CHECK_EQUAL(cache.DynamicMemoryUsage(), 0U);
+    }
+
+    // A transaction is counted once, however many of its kernels are cached.
+    {
+        const CTransactionRef aggregate = WrapMWEBTx(Aggregation::Aggregate({
+            txs[0]->mweb_tx.m_transaction,
+            txs[1]->mweb_tx.m_transaction
+        }));
+        const size_t aggregate_bytes = RecursiveDynamicUsage(aggregate);
+        BOOST_REQUIRE_GT(aggregate_bytes, tx_bytes);
+
+        RecentMWEBTxCache cache(1000, aggregate_bytes);
+        cache.Put(kernels[0], aggregate);
+        cache.Put(kernels[1], aggregate);
+        BOOST_CHECK_EQUAL(cache.Size(), 2U);
+        BOOST_CHECK(cache.Get(kernels[0]) == aggregate);
+        BOOST_CHECK(cache.Get(kernels[1]) == aggregate);
+        BOOST_CHECK_LT(cache.DynamicMemoryUsage(), 2 * aggregate_bytes);
+
+        // Putting a kernel again neither counts its transaction twice nor
+        // makes the kernel newer.
+        cache.Put(kernels[0], aggregate);
+        BOOST_CHECK_EQUAL(cache.Size(), 2U);
+
+        // The aggregate's memory is only given back with its last kernel, so
+        // making room for another transaction drops both.
+        cache.Put(kernels[2], txs[2]);
+        BOOST_CHECK_EQUAL(cache.Size(), 1U);
+        BOOST_CHECK(cache.Get(kernels[2]) == txs[2]);
+
+        // A kernel can be moved to another transaction.
+        cache.Put(kernels[2], txs[0]);
+        BOOST_CHECK_EQUAL(cache.Size(), 1U);
+        BOOST_CHECK(cache.Get(kernels[2]) == txs[0]);
+        BOOST_CHECK_GE(cache.DynamicMemoryUsage(), tx_bytes);
+        BOOST_CHECK_LT(cache.DynamicMemoryUsage(), 2 * tx_bytes);
+
+        cache.Clear();
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
+        BOOST_CHECK_EQUAL(cache.DynamicMemoryUsage(), 0U);
+    }
+}
+
+// Mined transactions kept for reorg replay count towards the mempool's memory
+// usage, and are the first thing to go when the mempool is over its limit.
+BOOST_AUTO_TEST_CASE(MWEBRecentTxCacheCountsTowardsMempoolUsage)
+{
+    const test::Tx mined = test::Tx::CreatePegIn(10'000);
+    const test::Tx unconfirmed = test::Tx::CreatePegIn(5'000);
+    const CTransactionRef mined_tx = WrapMWEBTx(mined.GetTransaction());
+    const CTransactionRef unconfirmed_tx = WrapMWEBTx(unconfirmed.GetTransaction());
+    const CBlock block = BuildMWEBBlock(mined.GetTransaction());
+    const mw::Hash mined_kernel = *mined_tx->mweb_tx.GetKernelIDs().begin();
+
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+    pool.addUnchecked(entry.FromTx(unconfirmed_tx));
+    pool.addUnchecked(entry.FromTx(mined_tx));
+
+    pool.removeForBlock(block, 1, nullptr);
+    BOOST_CHECK(!pool.exists(mined_tx->GetHash()));
+    BOOST_CHECK(pool.recentTxsByKernel.Cached(mined_kernel));
+    const size_t cache_usage = pool.recentTxsByKernel.DynamicMemoryUsage();
+    BOOST_CHECK_GE(cache_usage, RecursiveDynamicUsage(mined_tx));
+    const size_t usage_with_cache = pool.DynamicMemoryUsage();
+    pool.recentTxsByKernel.Clear();
+    BOOST_CHECK_EQUAL(pool.DynamicMemoryUsage(), usage_with_cache - cache_usage);
+    pool.recentTxsByKernel.Put(mined_kernel, mined_tx);
+    BOOST_CHECK_EQUAL(pool.DynamicMemoryUsage(), usage_with_cache);
+
+    // Trimming takes the memory of the mined transaction back first.
+    pool.TrimToSize(usage_with_cache - 1);
+    BOOST_CHECK(!pool.recentTxsByKernel.Cached(mined_kernel));
+    BOOST_CHECK(pool.exists(unconfirmed_tx->GetHash()));
+    BOOST_CHECK_EQUAL(pool.DynamicMemoryUsage(), usage_with_cache - cache_usage);
+    BOOST_CHECK(pool.GetMinFee(1) == CFeeRate(0));
+
+    // Only then are unconfirmed transactions evicted.
+    pool.TrimToSize(pool.DynamicMemoryUsage() - 1);
+    BOOST_CHECK(!pool.exists(unconfirmed_tx->GetHash()));
+
+    // Clearing the mempool clears the cache.
+    pool.addUnchecked(entry.FromTx(mined_tx));
+    pool.removeForBlock(block, 1, nullptr);
+    BOOST_CHECK(pool.recentTxsByKernel.Cached(mined_kernel));
+    pool.clear();
+    BOOST_CHECK(!pool.recentTxsByKernel.Cached(mined_kernel));
+    BOOST_CHECK_EQUAL(pool.recentTxsByKernel.DynamicMemoryUsage(), 0U);
+}
+
+// A reorg can return a confirmed transaction to a mempool that already holds a full
+// ancestor-limit chain built on top of it. Entries pushed over the ancestor limits are evicted.
+BOOST_AUTO_TEST_CASE(UpdateTransactionsFromBlockEnforcesAncestorLimits)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+
+    CMutableTransaction parent;
+    parent.vin.resize(1);
+    parent.vin[0].scriptSig = CScript() << OP_11;
+    parent.vout.resize(1);
+    parent.vout[0].scriptPubKey = CScript() << OP_11 << OP_EQUAL;
+    parent.vout[0].nValue = 10 * COIN;
+
+    // 25 chained transactions, within the limits while the parent is confirmed.
+    std::vector<uint256> chain;
+    uint256 prev = parent.GetHash();
+    for (int i = 0; i < 25; ++i) {
+        CMutableTransaction tx;
+        tx.vin.resize(1);
+        tx.vin[0].prevout = COutPoint(prev, 0);
+        tx.vin[0].scriptSig = CScript() << OP_11;
+        tx.vout.resize(1);
+        tx.vout[0].scriptPubKey = CScript() << OP_11 << OP_EQUAL;
+        tx.vout[0].nValue = 10 * COIN - (i + 1) * 1000;
+        pool.addUnchecked(entry.Fee(1000).FromTx(tx));
+        prev = tx.GetHash();
+        chain.push_back(prev);
+    }
+
+    // The parent is disconnected and re-added.
+    pool.addUnchecked(entry.Fee(1000).FromTx(parent));
+    BOOST_CHECK_EQUAL(pool.size(), 26U);
+
+    // The last transaction of the chain now has 26 ancestors (itself included).
+    pool.UpdateTransactionsFromBlock({parent.GetHash()}, /* ancestor_size_limit */ 1000000, /* ancestor_count_limit */ 25);
+    BOOST_CHECK_EQUAL(pool.size(), 25U);
+    BOOST_CHECK(pool.exists(parent.GetHash()));
+    BOOST_CHECK(pool.exists(chain[23]));
+    BOOST_CHECK(!pool.exists(chain[24]));
+}
+
+// A reorg can remove the block that created an MWEB output without the creating
+// transaction returning to the mempool. Spends of such outputs can never be mined,
+// so they are evicted together with their descendants.
+BOOST_AUTO_TEST_CASE(MWEBRemoveForReorgEvictsSpendsOfMissingOutputs)
+{
+    // Created by a transaction that is neither in the mempool nor in the chain.
+    const test::Tx vanished = test::Tx::CreatePegIn(10'000);
+    const test::Tx orphaned = test::TxBuilder()
+        .AddInput(vanished.GetOutputs().front())
+        .AddOutput(9'000)
+        .AddPlainKernel(1'000)
+        .Build();
+    const test::Tx orphaned_child = test::TxBuilder()
+        .AddInput(orphaned.GetOutputs().front())
+        .AddOutput(8'000)
+        .AddPlainKernel(1'000)
+        .Build();
+
+    // A spend whose parent is still in the mempool is unaffected.
+    const test::Tx parent = test::Tx::CreatePegIn(20'000);
+    const test::Tx child = test::TxBuilder()
+        .AddInput(parent.GetOutputs().front())
+        .AddOutput(19'000)
+        .AddPlainKernel(1'000)
+        .Build();
+
+    const CTransactionRef orphaned_tx = WrapMWEBTx(orphaned.GetTransaction());
+    const CTransactionRef orphaned_child_tx = WrapMWEBTx(orphaned_child.GetTransaction());
+    const CTransactionRef parent_tx = WrapMWEBTx(parent.GetTransaction());
+    const CTransactionRef child_tx = WrapMWEBTx(child.GetTransaction());
+
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+    pool.addUnchecked(entry.FromTx(orphaned_tx));
+    pool.addUnchecked(entry.FromTx(orphaned_child_tx));
+    pool.addUnchecked(entry.FromTx(parent_tx));
+    pool.addUnchecked(entry.FromTx(child_tx));
+    BOOST_CHECK(!pool.CheckMWEBInputsForReorg(*orphaned_tx, ::ChainstateActive().CoinsTip()));
+    BOOST_CHECK(pool.CheckMWEBInputsForReorg(*orphaned_child_tx, ::ChainstateActive().CoinsTip()));
+    BOOST_CHECK(pool.CheckMWEBInputsForReorg(*child_tx, ::ChainstateActive().CoinsTip()));
+
+    pool.removeForReorg(&::ChainstateActive().CoinsTip(), ::ChainActive().Height() + 1,
+                        CoinbaseMaturityActivationHeight(::ChainActive().Tip(), ::Params().GetConsensus()),
+                        STANDARD_LOCKTIME_VERIFY_FLAGS);
+
+    BOOST_CHECK(!pool.exists(orphaned_tx->GetHash()));
+    BOOST_CHECK(!pool.exists(orphaned_child_tx->GetHash()));
+    BOOST_CHECK(pool.exists(parent_tx->GetHash()));
+    BOOST_CHECK(pool.exists(child_tx->GetHash()));
+    BOOST_CHECK_EQUAL(pool.size(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(MWEBRemoveForBlockSupportsCutThrough)
 {
     const test::Tx funding = test::Tx::CreatePegIn(10'000);
@@ -830,6 +1078,180 @@ BOOST_AUTO_TEST_CASE(MempoolAncestorIndexingTest)
     pool.addUnchecked(entry.Fee(5000LL).FromTx(tx8));
     sortedOrder.insert(sortedOrder.end()-1, tx8.GetHash().ToString());
     CheckSort<ancestor_score>(pool, sortedOrder);
+}
+
+static CTransactionRef CanonicalTestTx(const CAmount value)
+{
+    CMutableTransaction tx;
+    tx.vout.resize(1);
+    tx.vout[0].scriptPubKey = CScript() << OP_11 << OP_EQUAL;
+    tx.vout[0].nValue = value;
+    return MakeTransactionRef(std::move(tx));
+}
+
+static CTransactionRef MWEBTransferTestTx()
+{
+    return WrapMWEBTx(test::TxBuilder().AddInput(10 * COIN).AddOutput(9 * COIN).AddPlainKernel(COIN).Build().GetTransaction());
+}
+
+// The miner only selects a package whose fees cover its MWEB charge plus the
+// canonical fee floor, and stops at the first package that does not. The
+// ancestor score must therefore rank by the fee left after the MWEB charge.
+BOOST_AUTO_TEST_CASE(MempoolAncestorScoreMWEBFeeTest)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+    const CompareTxMemPoolEntryByAncestorFee compare;
+    const CFeeRate min_fee{20000};
+
+    // A canonical transaction paying exactly the mining floor.
+    const CTransactionRef canonical = CanonicalTestTx(1 * COIN);
+    const CAmount canonical_fee = min_fee.GetFee(GetVirtualTransactionSize(*canonical));
+    pool.addUnchecked(entry.Fee(canonical_fee).FromTx(canonical));
+
+    // A canonical transaction paying nothing.
+    const CTransactionRef low_fee = CanonicalTestTx(2 * COIN);
+    pool.addUnchecked(entry.Fee(0).FromTx(low_fee));
+
+    // A hybrid with a higher gross fee rate than the canonical transaction,
+    // but one litoshi short of the floor once its MWEB charge is deducted.
+    CMutableTransaction hybrid_mtx;
+    hybrid_mtx.vout.resize(1);
+    hybrid_mtx.vout[0].scriptPubKey = CScript() << OP_11 << OP_EQUAL;
+    hybrid_mtx.vout[0].nValue = 3 * COIN;
+    hybrid_mtx.mweb_tx = MWEB::Tx{test::TxBuilder().AddPeginKernel(10 * COIN).AddOutput(10 * COIN).Build().GetTransaction()};
+    const CTransactionRef hybrid = MakeTransactionRef(hybrid_mtx);
+    const uint64_t hybrid_weight = hybrid->mweb_tx.GetMWEBWeight();
+    BOOST_REQUIRE(!hybrid->IsMWEBOnly());
+    BOOST_REQUIRE_GT(hybrid_weight, 0U);
+    const CAmount hybrid_fee = min_fee.GetTotalFee(GetVirtualTransactionSize(*hybrid), hybrid_weight) - 1;
+    pool.addUnchecked(entry.Fee(hybrid_fee).FromTx(hybrid));
+
+    // Zero-size MWEB transfers paying their MWEB charge exactly, with a
+    // surplus, and with a one litoshi deficit.
+    std::vector<CTransactionRef> transfers{MWEBTransferTestTx(), MWEBTransferTestTx(), MWEBTransferTestTx()};
+    std::sort(transfers.begin(), transfers.end(), [](const CTransactionRef& a, const CTransactionRef& b) { return a->GetHash() < b->GetHash(); });
+    const CTransactionRef exact = transfers[0];
+    const CTransactionRef surplus = transfers[1];
+    const CTransactionRef deficit = transfers[2];
+    const CAmount transfer_charge = CFeeRate{0}.GetTotalFee(0, exact->mweb_tx.GetMWEBWeight());
+    BOOST_REQUIRE_GT(transfer_charge, 1);
+    // Without canonical inputs or outputs they have no sigops and no size.
+    pool.addUnchecked(entry.Fee(transfer_charge).SigOpsCost(0).FromTx(exact));
+    pool.addUnchecked(entry.Fee(transfer_charge + 1).SigOpsCost(0).FromTx(surplus));
+    pool.addUnchecked(entry.Fee(transfer_charge - 1).SigOpsCost(0).FromTx(deficit));
+
+    const auto hybrid_it = pool.mapTx.find(hybrid->GetHash());
+    const auto canonical_it = pool.mapTx.find(canonical->GetHash());
+    BOOST_REQUIRE(hybrid_it != pool.mapTx.end() && canonical_it != pool.mapTx.end());
+    BOOST_CHECK_EQUAL(pool.mapTx.find(exact->GetHash())->GetTxSize(), 0U);
+
+    // The hybrid really does have the higher gross fee rate, and really is
+    // below the miner's floor while the canonical transaction is not.
+    BOOST_CHECK_GT(double(hybrid_it->GetModifiedFee()) * canonical_it->GetTxSize(), double(canonical_it->GetModifiedFee()) * hybrid_it->GetTxSize());
+    BOOST_CHECK_LT(hybrid_it->GetModFeesWithAncestors(), min_fee.GetTotalFee(hybrid_it->GetSizeWithAncestors(), hybrid_it->GetMWEBWeightWithAncestors()));
+    BOOST_CHECK_GE(canonical_it->GetModFeesWithAncestors(), min_fee.GetTotalFee(canonical_it->GetSizeWithAncestors(), canonical_it->GetMWEBWeightWithAncestors()));
+
+    // Zero-size entries that cover their charge precede every finite rate (the
+    // two tie, so the txid orders them), and the deficit sorts last.
+    const std::vector<CTransactionRef> expected{exact, surplus, canonical, hybrid, low_fee, deficit};
+    const auto& order = pool.mapTx.get<ancestor_score>();
+    BOOST_REQUIRE_EQUAL(order.size(), expected.size());
+    size_t index = 0;
+    for (const CTxMemPoolEntry& e : order) {
+        BOOST_CHECK(e.GetTx().GetHash() == expected[index++]->GetHash());
+    }
+
+    // The comparator is a strict weak ordering over all pairs.
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto a = pool.mapTx.find(expected[i]->GetHash());
+        BOOST_CHECK(!compare(*a, *a));
+        for (size_t j = 0; j < expected.size(); ++j) {
+            const auto b = pool.mapTx.find(expected[j]->GetHash());
+            BOOST_CHECK_EQUAL(compare(*a, *b), i < j);
+        }
+    }
+
+    // Every entry at or above the floor precedes every entry below it, so the
+    // miner can stop at the first entry below the floor.
+    bool below_floor = false;
+    for (const CTxMemPoolEntry& e : order) {
+        const bool meets_floor = e.GetModFeesWithAncestors() >= min_fee.GetTotalFee(e.GetSizeWithAncestors(), e.GetMWEBWeightWithAncestors());
+        BOOST_CHECK(!(below_floor && meets_floor));
+        below_floor = below_floor || !meets_floor;
+    }
+}
+
+// MWEB weight must count as virtual size when ranking entries for eviction and
+// relay: a zero-vsize MWEB-only transaction paying only its flat MWEB fee is
+// evicted before a transaction whose fee rate over (vsize + MWEB weight) is
+// higher, and the rolling minimum fee its eviction raises then applies to MWEB
+// weight too, so the evicted transaction cannot simply be resubmitted.
+BOOST_AUTO_TEST_CASE(MempoolSizeTrimmingPricesMWEBWeight)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+
+    const CTransactionRef cheap = MWEBTransferTestTx();
+    const uint64_t cheap_weight = cheap->mweb_tx.GetMWEBWeight();
+    const CAmount flat_fee = CFeeRate{0}.GetTotalFee(0, cheap_weight);
+    pool.addUnchecked(entry.Fee(flat_fee).SigOpsCost(0).FromTx(cheap));
+    BOOST_REQUIRE_EQUAL(pool.mapTx.find(cheap->GetHash())->GetTxSize(), 0U);
+
+    // Pays 10x the default minimum relay fee rate.
+    const CTransactionRef high_fee = CanonicalTestTx(1 * COIN);
+    pool.addUnchecked(entry.Fee(CFeeRate{10000}.GetFee(GetVirtualTransactionSize(*high_fee))).SigOpsCost(4).FromTx(high_fee));
+
+    // The zero-vsize entry is the lowest scoring entry for eviction and relay.
+    BOOST_CHECK(pool.mapTx.get<descendant_score>().begin()->GetTx().GetHash() == cheap->GetHash());
+    BOOST_CHECK(CompareTxMemPoolEntryByScore()(*pool.mapTx.find(high_fee->GetHash()), *pool.mapTx.find(cheap->GetHash())));
+    BOOST_CHECK(pool.CompareDepthAndScore(high_fee->GetHash(), cheap->GetHash()));
+
+    pool.TrimToSize(pool.DynamicMemoryUsage() - 1);
+    BOOST_CHECK(!pool.exists(cheap->GetHash()));
+    BOOST_CHECK(pool.exists(high_fee->GetHash()));
+
+    // Its eviction raises the rolling minimum, and that minimum is now owed on
+    // MWEB weight: the evicted transaction's flat fee no longer gets it in.
+    const CFeeRate min_fee = pool.GetMinFee(1);
+    BOOST_CHECK(min_fee > CFeeRate{DEFAULT_MIN_RELAY_TX_FEE});
+    BOOST_CHECK_GT(GetMWEBAdmissionFee(min_fee, cheap_weight), flat_fee);
+    BOOST_CHECK_EQUAL(GetMWEBAdmissionFee(CFeeRate{DEFAULT_MIN_RELAY_TX_FEE}, cheap_weight), flat_fee);
+}
+
+// Extreme negative prioritisation stays below ordinary candidates even after
+// subtracting MWEB charges.
+BOOST_AUTO_TEST_CASE(MempoolAncestorScoreExtremeNegativePriority)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    TestMemPoolEntryHelper entry;
+    const CompareTxMemPoolEntryByAncestorFee compare;
+
+    const CTransactionRef canonical = CanonicalTestTx(1 * COIN);
+    CMutableTransaction hybrid_mtx;
+    hybrid_mtx.vout.resize(1);
+    hybrid_mtx.vout[0].scriptPubKey = CScript() << OP_11 << OP_EQUAL;
+    hybrid_mtx.vout[0].nValue = 3 * COIN;
+    hybrid_mtx.mweb_tx = MWEB::Tx{test::TxBuilder().AddPeginKernel(10 * COIN).AddOutput(10 * COIN).Build().GetTransaction()};
+    const CTransactionRef hybrid = MakeTransactionRef(hybrid_mtx);
+    const CTransactionRef pure = MWEBTransferTestTx();
+
+    pool.addUnchecked(entry.Fee(0).FromTx(canonical));
+    pool.addUnchecked(entry.Fee(0).FromTx(hybrid));
+    pool.addUnchecked(entry.Fee(0).SigOpsCost(0).FromTx(pure));
+    pool.PrioritiseTransaction(hybrid->GetHash(), std::numeric_limits<CAmount>::min());
+    pool.PrioritiseTransaction(pure->GetHash(), std::numeric_limits<CAmount>::min());
+
+    const auto canonical_it = pool.mapTx.find(canonical->GetHash());
+    const auto hybrid_it = pool.mapTx.find(hybrid->GetHash());
+    const auto pure_it = pool.mapTx.find(pure->GetHash());
+    BOOST_CHECK(compare(*canonical_it, *hybrid_it));
+    BOOST_CHECK(compare(*hybrid_it, *pure_it));
+    BOOST_CHECK(compare(*canonical_it, *pure_it));
+    BOOST_CHECK(pool.mapTx.get<ancestor_score>().begin()->GetTx().GetHash() == canonical->GetHash());
 }
 
 

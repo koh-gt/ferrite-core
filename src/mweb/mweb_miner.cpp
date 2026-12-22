@@ -8,6 +8,8 @@
 #include <key_io.h>
 #include <miner.h>
 
+#include <boost/functional/hash.hpp>
+
 using namespace MWEB;
 
 void Miner::NewBlock(const uint64_t nHeight)
@@ -70,6 +72,14 @@ bool Miner::AddMWEBTransaction(CTxMemPool::txiter iter)
     for (const PegOutCoin& pegout : pegouts) {
         CAmount amount(pegout.GetAmount());
         assert(MoneyRange(amount));
+
+        // A pegout to a pegin script would make the HogEx (and the whole block)
+        // consensus-invalid. The mempool rejects these, but skip the transaction
+        // here too so one can never break TestBlockValidity for every template.
+        if (pegout.GetScriptPubKey().IsMWEBPegin()) {
+            LogPrintf("Peg-out to pegin script\n");
+            return false;
+        }
 
         vout.push_back(CTxOut{amount, pegout.GetScriptPubKey()});
 

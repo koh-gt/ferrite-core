@@ -39,9 +39,7 @@
 static constexpr int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
 static constexpr int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
-/** How long to cache transactions in mapRelay for normal relay */
-static constexpr std::chrono::seconds RELAY_TX_CACHE_TIME = std::chrono::minutes{15};
-/** How long a transaction has to be in the mempool before it can unconditionally be relayed (even when not in mapRelay). */
+/** How long a transaction has to be in the mempool before it can unconditionally be relayed. */
 static constexpr std::chrono::seconds UNCONDITIONAL_RELAY_DELAY = std::chrono::minutes{2};
 /** Headers download timeout expressed in microseconds
  *  Timeout = base + per_header * (expected number of headers) */
@@ -171,6 +169,11 @@ struct COrphanTx {
     NodeId fromPeer;
     int64_t nTimeExpire;
     size_t list_pos;
+    //! The first input found missing when the transaction was last validated.
+    //! While that output is still unavailable, a reconsideration cannot
+    //! succeed and can be skipped without repeating the validation work up to
+    //! that input.
+    Optional<OutputIndex> first_missing_input;
 };
 
 /** Guards orphan transactions and extra txs for compact blocks */
@@ -268,12 +271,6 @@ namespace {
 
     /** When our tip was last updated. */
     std::atomic<int64_t> g_last_tip_update(0);
-
-    /** Relay map (txid or wtxid -> CTransactionRef) */
-    typedef std::map<uint256, CTransactionRef> MapRelay;
-    MapRelay mapRelay GUARDED_BY(cs_main);
-    /** Expiration-time ordered list of (expire time, relay map entry) pairs. */
-    std::deque<std::pair<int64_t, MapRelay::iterator>> vRelayExpiration GUARDED_BY(cs_main);
 
     struct IteratorComparator
     {
@@ -464,6 +461,15 @@ static CNodeState *State(NodeId pnode) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     return &it->second;
 }
 
+/** A getcfilters request that has filters left to send. */
+struct CFiltersRequest {
+    BlockFilterType m_filter_type;
+    /** Height of the next block to send the filter of */
+    int m_next_height;
+    /** Last block to send the filter of */
+    const CBlockIndex* m_stop_index;
+};
+
 /**
  * Data structure for an individual peer. This struct is not protected by
  * cs_main since it does not contain validation-critical data.
@@ -492,6 +498,11 @@ struct Peer {
     Mutex m_getdata_requests_mutex;
     /** Work queue of items requested by this peer **/
     std::deque<CInv> m_getdata_requests GUARDED_BY(m_getdata_requests_mutex);
+
+    /** Protects m_cfilters_request **/
+    Mutex m_cfilters_request_mutex;
+    /** The getcfilters request of this peer that we have not sent all filters for yet, if any **/
+    Optional<CFiltersRequest> m_cfilters_request GUARDED_BY(m_cfilters_request_mutex);
 
     /** Number of addresses that can be processed from this peer. Start at 1 to
      *  permit self-announcement. */
@@ -733,11 +744,26 @@ static void MaybeSetPeerAsAnnouncingHeaderAndIDs(NodeId nodeid, CConnman& connma
         return;
     }
     if (nodestate->fProvidesHeaderAndIDs) {
+        int num_outbound_hb_peers = 0;
         for (std::list<NodeId>::iterator it = lNodesAnnouncingHeaderAndIDs.begin(); it != lNodesAnnouncingHeaderAndIDs.end(); it++) {
             if (*it == nodeid) {
                 lNodesAnnouncingHeaderAndIDs.erase(it);
                 lNodesAnnouncingHeaderAndIDs.push_back(nodeid);
                 return;
+            }
+            CNodeState *state = State(*it);
+            if (state != nullptr && !state->m_is_inbound) ++num_outbound_hb_peers;
+        }
+        if (nodestate->m_is_inbound) {
+            // If we're adding an inbound HB peer, make sure we're not removing
+            // our last outbound HB peer in the process.
+            if (lNodesAnnouncingHeaderAndIDs.size() >= 3 && num_outbound_hb_peers == 1) {
+                CNodeState *remove_node = State(lNodesAnnouncingHeaderAndIDs.front());
+                if (remove_node != nullptr && !remove_node->m_is_inbound) {
+                    // Put the HB outbound peer in the second slot, so that it
+                    // doesn't get removed.
+                    std::swap(lNodesAnnouncingHeaderAndIDs.front(), *std::next(lNodesAnnouncingHeaderAndIDs.begin()));
+                }
             }
         }
         connman.ForNode(nodeid, [&connman](CNode* pfrom) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
@@ -1038,7 +1064,9 @@ static void AddToCompactExtraTransactions(const CTransactionRef& tx) EXCLUSIVE_L
         return;
     if (!vExtraTxnForCompact.size())
         vExtraTxnForCompact.resize(max_extra_txn);
-    vExtraTxnForCompact[vExtraTxnForCompactIt] = std::make_pair(tx->GetWitnessHash(), tx);
+    // Compact block short IDs are computed from in-block witness hashes, which
+    // exclude any attached MWEB payload.
+    vExtraTxnForCompact[vExtraTxnForCompactIt] = std::make_pair(tx->GetBlockWitnessHash(), tx);
     vExtraTxnForCompactIt = (vExtraTxnForCompactIt + 1) % max_extra_txn;
 }
 
@@ -1062,7 +1090,7 @@ bool AddOrphanTx(const CTransactionRef& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRE
         return false;
     }
 
-    auto ret = mapOrphanTransactions.emplace(hash, COrphanTx{tx, peer, GetTime() + ORPHAN_TX_EXPIRE_TIME, g_orphan_list.size()});
+    auto ret = mapOrphanTransactions.emplace(hash, COrphanTx{tx, peer, GetTime() + ORPHAN_TX_EXPIRE_TIME, g_orphan_list.size(), nullopt});
     assert(ret.second);
     g_orphan_list.push_back(ret.first);
     // Allow for lookups in the orphan pool by wtxid, as well as txid
@@ -1193,10 +1221,16 @@ bool PeerManager::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidationSt
         // header, however, so accepting bad MWEB bodies from compact-block
         // peers without penalty permits their expensive validation to be
         // replayed indefinitely.
+        // The MWEB body travels verbatim in the cmpctblock message, so MWEB
+        // failures found while connecting the body are the relayer's data too
+        // ("mweb-connect-failed-<consensus error>"). The bare
+        // "mweb-connect-failed" reason is a local (system) error, not peer
+        // misbehavior.
         if (!via_compact_block ||
             state.GetRejectReason() == "bad-blk-mweb" ||
             state.GetRejectReason() == "bad-mweb-empty-pegout" ||
-            state.GetRejectReason() == "bad-mweb-empty-extradata") {
+            state.GetRejectReason() == "bad-mweb-empty-extradata" ||
+            state.GetRejectReason().rfind("mweb-connect-failed-", 0) == 0) {
             Misbehaving(nodeid, 100, message);
             return true;
         }
@@ -1571,10 +1605,14 @@ bool static AlreadyHaveTx(const GenTxid& gtxid, const CTxMemPool& mempool) EXCLU
 }
 
 /**
- * Return true when a transaction's txid/wtxid can identify a different MWEB
- * relay payload. MWEB data and the HogEx marker are excluded from both hashes.
- * A pegin with its required MWEB body stripped must also be classified here,
- * even though HasMWEBTx() is false for that invalid relay variant.
+ * Return true when one of a transaction's identifiers (txid or wtxid) can
+ * identify a different MWEB relay payload. The wtxid of a transaction with an
+ * attached MWEB payload commits to that payload, but its txid does not (for a
+ * pure MWEB transaction it is the hash of the first kernel), and the HogEx
+ * marker is excluded from both hashes. A pegin with its required MWEB body
+ * stripped must also be classified here, even though HasMWEBTx() is false for
+ * that invalid relay variant: its identifiers match the valid pegin's txid
+ * and in-block witness hash.
  */
 bool static HasUncommittedMWEBPayload(const CTransaction& tx)
 {
@@ -2102,13 +2140,13 @@ static CTransactionRef FindTxForGetData(const CTxMemPool& mempool, const CNode& 
 
     {
         LOCK(cs_main);
-        // Otherwise, the transaction must have been announced recently.
-        if (State(peer.GetId())->m_recently_announced_invs.contains(gtxid.GetHash())) {
-            // If it was, it can be relayed from either the mempool...
-            if (txinfo.tx) return std::move(txinfo.tx);
-            // ... or the relay pool.
-            auto mi = mapRelay.find(gtxid.GetHash());
-            if (mi != mapRelay.end()) return mi->second;
+        // Otherwise, the transaction must still be in the mempool and have
+        // been announced recently. Serving relayed transactions from the
+        // mempool only keeps the memory they occupy bounded by -maxmempool:
+        // a separate relay pool would keep every announced transaction
+        // referenced, and thus allocated, even after the mempool evicted it.
+        if (txinfo.tx && State(peer.GetId())->m_recently_announced_invs.contains(gtxid.GetHash())) {
+            return std::move(txinfo.tx);
         }
     }
 
@@ -2446,6 +2484,42 @@ void PeerManager::ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHe
  *                                  may be added to if accepting an orphan causes its children to be
  *                                  reconsidered.
  */
+/** Whether the previous output (canonical or MWEB) an input spends is
+ * available from the mempool or the active chainstate. May err on the
+ * side of "available"; a false positive only costs a validation attempt. */
+static bool InputAvailable(const CTxMemPool& mempool, const OutputIndex& index) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+
+    if (index.type() == typeid(mw::Hash)) {
+        const mw::Hash& output_id = boost::get<mw::Hash>(index);
+        if (WITH_LOCK(mempool.cs, return mempool.mapTxOutputs_MWEB.count(output_id) > 0)) return true;
+    } else {
+        const COutPoint& outpoint = boost::get<COutPoint>(index);
+        if (const CTransactionRef ptx = mempool.get(outpoint.hash)) {
+            // The parent's presence is not enough: mempool admission treats
+            // an out-of-range output index as a missing input, and treating
+            // it as available here would leave the orphan with no cached
+            // missing input, re-buying the full validation on every retry.
+            if (outpoint.n < ptx->vout.size()) return true;
+        }
+    }
+    return ::ChainstateActive().CoinsTip().HaveCoin(index);
+}
+
+/** The first of the transaction's inputs whose previous output is
+ * unavailable, if any. */
+static Optional<OutputIndex> FirstMissingInput(const CTxMemPool& mempool, const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+
+    for (const CTxInput& input : tx.GetInputs()) {
+        OutputIndex index = input.GetIndex();
+        if (!InputAvailable(mempool, index)) return index;
+    }
+    return nullopt;
+}
+
 void PeerManager::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
 {
     AssertLockHeld(cs_main);
@@ -2457,6 +2531,11 @@ void PeerManager::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
 
         auto orphan_it = mapOrphanTransactions.find(orphanHash);
         if (orphan_it == mapOrphanTransactions.end()) continue;
+
+        // While the input that last made this transaction an orphan is still
+        // unavailable, a reconsideration cannot succeed: skip it with one
+        // lookup instead of repeating the validation work up to that input.
+        if (orphan_it->second.first_missing_input && !InputAvailable(m_mempool, *orphan_it->second.first_missing_input)) continue;
 
         const CTransactionRef porphanTx = orphan_it->second.tx;
         TxValidationState state;
@@ -2525,6 +2604,17 @@ void PeerManager::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
                 }
             }
             EraseOrphanTx(orphanHash);
+            break;
+        } else {
+            // Still missing inputs: keep the orphan for when another parent
+            // arrives, but record which input is missing so reconsiderations
+            // are skipped until that one shows up, and stop here anyway. Each
+            // revalidation repeats the work up to the missing input, so
+            // processing the rest of the work set now would let a peer buy up
+            // to a hundred validations, with cs_main held, for one cheap
+            // parent. The remaining entries stay queued and are handled
+            // before this peer's next message.
+            orphan_it->second.first_missing_input = FirstMissingInput(m_mempool, *porphanTx);
             break;
         }
     }
@@ -2600,16 +2690,58 @@ static bool PrepareBlockFilterRequest(CNode& peer, const CChainParams& chain_par
 }
 
 /**
+ * Send the filters of a peer's pending getcfilters request, for as long as the
+ * peer's send buffer has room for them.
+ *
+ * A request can cover MAX_GETCFILTERS_SIZE filters, and the size of a filter
+ * is up to whoever fills the block. Filters that do not fit in the send buffer
+ * are sent by later calls, once the peer has read the ones sent before.
+ *
+ * @param[in]   node            The peer that sent the request
+ * @param[in]   peer            The peer's request state
+ * @param[in]   connman         The connection manager
+ */
+static void SendCFilters(CNode& node, Peer& peer, CConnman& connman) EXCLUSIVE_LOCKS_REQUIRED(peer.m_cfilters_request_mutex)
+{
+    AssertLockHeld(peer.m_cfilters_request_mutex);
+
+    while (peer.m_cfilters_request && !node.fPauseSend) {
+        CFiltersRequest& request = *peer.m_cfilters_request;
+        const CBlockIndex* block_index = request.m_stop_index->GetAncestor(request.m_next_height);
+        BlockFilterIndex* filter_index = GetBlockFilterIndex(request.m_filter_type);
+
+        BlockFilter filter;
+        if (!filter_index || !filter_index->LookupFilter(block_index, filter)) {
+            LogPrint(BCLog::NET, "Failed to find block filter in index: filter_type=%s, block_hash=%s\n",
+                         BlockFilterTypeName(request.m_filter_type), block_index->GetBlockHash().ToString());
+            peer.m_cfilters_request = nullopt;
+            return;
+        }
+
+        CSerializedNetMsg msg = CNetMsgMaker(node.GetCommonVersion())
+            .Make(NetMsgType::CFILTER, filter);
+        connman.PushMessage(&node, std::move(msg));
+
+        if (block_index == request.m_stop_index) {
+            peer.m_cfilters_request = nullopt;
+        } else {
+            ++request.m_next_height;
+        }
+    }
+}
+
+/**
  * Handle a cfilters request.
  *
  * May disconnect from the peer in the case of a bad request.
  *
- * @param[in]   peer            The peer that we received the request from
+ * @param[in]   node            The peer that we received the request from
+ * @param[in]   peer            The peer's request state
  * @param[in]   vRecv           The raw message received
  * @param[in]   chain_params    Chain parameters
  * @param[in]   connman         Pointer to the connection manager
  */
-static void ProcessGetCFilters(CNode& peer, CDataStream& vRecv, const CChainParams& chain_params,
+static void ProcessGetCFilters(CNode& node, Peer& peer, CDataStream& vRecv, const CChainParams& chain_params,
                                CConnman& connman)
 {
     uint8_t filter_type_ser;
@@ -2622,23 +2754,23 @@ static void ProcessGetCFilters(CNode& peer, CDataStream& vRecv, const CChainPara
 
     const CBlockIndex* stop_index;
     BlockFilterIndex* filter_index;
-    if (!PrepareBlockFilterRequest(peer, chain_params, filter_type, start_height, stop_hash,
+    if (!PrepareBlockFilterRequest(node, chain_params, filter_type, start_height, stop_hash,
                                    MAX_GETCFILTERS_SIZE, stop_index, filter_index)) {
         return;
     }
 
-    std::vector<BlockFilter> filters;
-    if (!filter_index->LookupFilterRange(start_height, stop_index, filters)) {
+    // The index holds the filters of a block's ancestors before it holds the
+    // block's own. Do not start on a range that it cannot serve all of.
+    uint256 stop_filter_header;
+    if (!filter_index->LookupFilterHeader(stop_index, stop_filter_header)) {
         LogPrint(BCLog::NET, "Failed to find block filter in index: filter_type=%s, start_height=%d, stop_hash=%s\n",
                      BlockFilterTypeName(filter_type), start_height, stop_hash.ToString());
         return;
     }
 
-    for (const auto& filter : filters) {
-        CSerializedNetMsg msg = CNetMsgMaker(peer.GetCommonVersion())
-            .Make(NetMsgType::CFILTER, filter);
-        connman.PushMessage(&peer, std::move(msg));
-    }
+    LOCK(peer.m_cfilters_request_mutex);
+    peer.m_cfilters_request = CFiltersRequest{filter_type, static_cast<int>(start_height), stop_index};
+    SendCFilters(node, peer, connman);
 }
 
 /**
@@ -2745,6 +2877,24 @@ static void ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv, const CChainPar
               stop_index->GetBlockHash(),
               headers);
     connman.PushMessage(&peer, std::move(msg));
+}
+
+void PeerManager::ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool source_recorded)
+{
+    bool fNewBlock = false;
+    m_chainman.ProcessNewBlock(m_chainparams, pblock, fForceProcessing, &fNewBlock);
+    if (fNewBlock) {
+        pfrom.nLastBlockTime = GetTime();
+    } else if (source_recorded) {
+        // This copy was not stored, so the source recorded for it has nothing
+        // left to answer for. A source left by an earlier delivery is kept: it
+        // names the peer whose copy is on disk, and that copy can still fail
+        // when it connects, as an MWEB body that passed the stateless checks
+        // can. Erasing it here would let any later copy of the block, the
+        // sender's own included, clear that peer before its data is validated.
+        LOCK(cs_main);
+        mapBlockSource.erase(pblock->GetHash());
+    }
 }
 
 void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDataStream& vRecv,
@@ -3518,7 +3668,16 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         }
 
         m_txrequest.ReceivedResponse(pfrom.GetId(), txid);
-        if (tx.HasWitness()) m_txrequest.ReceivedResponse(pfrom.GetId(), wtxid);
+        if (wtxid != txid) m_txrequest.ReceivedResponse(pfrom.GetId(), wtxid);
+        if (tx.HasMWEBTx()) {
+            // The relay wtxid commits to the attached MWEB payload, but peers
+            // that strip or alter the payload (or that compute wtxids without
+            // it) announce under the in-block witness hash. Treat this
+            // transaction as the response to such a request too, so a wrong
+            // payload cannot stall other announcements of that hash until the
+            // request timeout.
+            m_txrequest.ReceivedResponse(pfrom.GetId(), tx.GetBlockWitnessHash());
+        }
 
         // We do the AlreadyHaveTx() check using wtxid, rather than txid - in the
         // absence of witness malleation, this is strictly better, because the
@@ -3613,17 +3772,35 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     pfrom.AddKnownTx(parent_txid);
                     if (!AlreadyHaveTx(gtxid, m_mempool)) AddTxAnnouncement(pfrom, gtxid, current_time);
                 }
-                AddOrphanTx(ptx, pfrom.GetId());
+                // An orphan whose identifiers don't commit to its MWEB payload
+                // must not be kept: a missing-inputs variant of a valid
+                // transaction shares that transaction's txid (and, for a pegin
+                // with its MWEB body stripped, its in-block witness hash), and
+                // a parked variant would make AlreadyHaveTx() treat the valid
+                // transaction as known, censoring it until the orphan expires.
+                if (HasUncommittedMWEBPayload(tx)) {
+                    LogPrint(BCLog::MEMPOOL, "not keeping orphan with uncommitted MWEB payload %s\n", tx.GetHash().ToString());
+                    m_txrequest.ForgetTxHash(tx.GetHash());
+                    m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+                } else {
+                    if (AddOrphanTx(ptx, pfrom.GetId())) {
+                        // Skip reconsiderations until the missing input shows up.
+                        const auto orphan_it = mapOrphanTransactions.find(tx.GetHash());
+                        if (orphan_it != mapOrphanTransactions.end()) {
+                            orphan_it->second.first_missing_input = FirstMissingInput(m_mempool, tx);
+                        }
+                    }
 
-                // Once added to the orphan pool, a tx is considered AlreadyHave, and we shouldn't request it anymore.
-                m_txrequest.ForgetTxHash(tx.GetHash());
-                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+                    // Once added to the orphan pool, a tx is considered AlreadyHave, and we shouldn't request it anymore.
+                    m_txrequest.ForgetTxHash(tx.GetHash());
+                    m_txrequest.ForgetTxHash(tx.GetWitnessHash());
 
-                // DoS prevention: do not allow mapOrphanTransactions to grow unbounded (see CVE-2012-3789)
-                unsigned int nMaxOrphanTx = (unsigned int)std::max((int64_t)0, gArgs.GetArg("-maxorphantx", DEFAULT_MAX_ORPHAN_TRANSACTIONS));
-                unsigned int nEvicted = LimitOrphanTxSize(nMaxOrphanTx);
-                if (nEvicted > 0) {
-                    LogPrint(BCLog::MEMPOOL, "mapOrphan overflow, removed %u tx\n", nEvicted);
+                    // DoS prevention: do not allow mapOrphanTransactions to grow unbounded (see CVE-2012-3789)
+                    unsigned int nMaxOrphanTx = (unsigned int)std::max((int64_t)0, gArgs.GetArg("-maxorphantx", DEFAULT_MAX_ORPHAN_TRANSACTIONS));
+                    unsigned int nEvicted = LimitOrphanTxSize(nMaxOrphanTx);
+                    if (nEvicted > 0) {
+                        LogPrint(BCLog::MEMPOOL, "mapOrphan overflow, removed %u tx\n", nEvicted);
+                    }
                 }
             } else {
                 LogPrint(BCLog::MEMPOOL, "not keeping orphan with rejected parents %s\n",tx.GetHash().ToString());
@@ -3633,8 +3810,13 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 // regardless of what witness is provided, we will not accept
                 // this, so we don't need to allow for redownload of this txid
                 // from any of our non-wtxidrelay peers.
-                recentRejects->insert(tx.GetHash());
-                recentRejects->insert(tx.GetWitnessHash());
+                // MWEB: Identifiers that don't commit to the MWEB payload must
+                // not be added to the reject filter: they are shared with valid
+                // payloads, which caching would censor.
+                if (!HasUncommittedMWEBPayload(tx)) {
+                    recentRejects->insert(tx.GetHash());
+                    recentRejects->insert(tx.GetWitnessHash());
+                }
                 m_txrequest.ForgetTxHash(tx.GetHash());
                 m_txrequest.ForgetTxHash(tx.GetWitnessHash());
             }
@@ -3918,11 +4100,11 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         if (fBlockReconstructed) {
             // If we got here, we were able to optimistically reconstruct a
             // block that is in flight from some other peer.
+            bool source_recorded;
             {
                 LOCK(cs_main);
-                mapBlockSource.emplace(pblock->GetHash(), std::make_pair(pfrom.GetId(), false));
+                source_recorded = mapBlockSource.emplace(pblock->GetHash(), std::make_pair(pfrom.GetId(), false)).second;
             }
-            bool fNewBlock = false;
             // Setting fForceProcessing to true means that we bypass some of
             // our anti-DoS protections in AcceptBlock, which filters
             // unrequested blocks that might be trying to waste our resources
@@ -3932,13 +4114,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             // we have a chain with at least nMinimumChainWork), and we ignore
             // compact blocks with less work than our tip, it is safe to treat
             // reconstructed compact blocks as having been requested.
-            m_chainman.ProcessNewBlock(m_chainparams, pblock, /*fForceProcessing=*/true, &fNewBlock);
-            if (fNewBlock) {
-                pfrom.nLastBlockTime = GetTime();
-            } else {
-                LOCK(cs_main);
-                mapBlockSource.erase(pblock->GetHash());
-            }
+            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, source_recorded);
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
             if (CanClearOtherPeersRequests(*pindex)) {
                 // Clear download state for this block, which is in
@@ -3964,6 +4140,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
 
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
         bool fBlockRead = false;
+        bool source_recorded = false;
         {
             LOCK(cs_main);
 
@@ -4011,24 +4188,17 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 // BIP 152 permits peers to relay compact blocks after validating
                 // the header only; we should not punish peers if the block turns
                 // out to be invalid.
-                mapBlockSource.emplace(resp.blockhash, std::make_pair(pfrom.GetId(), false));
+                source_recorded = mapBlockSource.emplace(resp.blockhash, std::make_pair(pfrom.GetId(), false)).second;
             }
         } // Don't hold cs_main when we call into ProcessNewBlock
         if (fBlockRead) {
-            bool fNewBlock = false;
             // Since we requested this block (it was in mapBlocksInFlight), force it to be processed,
             // even if it would not be a candidate for new tip (missing previous block, chain not long enough, etc)
             // This bypasses some anti-DoS logic in AcceptBlock (eg to prevent
             // disk-space attacks), but this should be safe due to the
             // protections in the compact block handler -- see related comment
             // in compact block optimistic reconstruction handling.
-            m_chainman.ProcessNewBlock(m_chainparams, pblock, /*fForceProcessing=*/true, &fNewBlock);
-            if (fNewBlock) {
-                pfrom.nLastBlockTime = GetTime();
-            } else {
-                LOCK(cs_main);
-                mapBlockSource.erase(pblock->GetHash());
-            }
+            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, source_recorded);
         }
         return;
     }
@@ -4073,24 +4243,34 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
 
         bool forceProcessing = false;
         const uint256 hash(pblock->GetHash());
+        bool source_recorded = false;
         {
             LOCK(cs_main);
+            const CBlockIndex* prev_block = LookupBlockIndex(pblock->hashPrevBlock);
+
+            // Check for possible mutations of the block's uncommitted bytes
+            // before this peer is recorded as the block's source: a mutated
+            // copy of a block an honest peer delivered earlier must be
+            // attributed to the peer who sent the mutated copy, not to
+            // whichever peer mapBlockSource still records for the hash.
+            // This can only be done when the parent is known, so the
+            // deployment status of the commitments can be determined.
+            if (prev_block && IsBlockMutated(*pblock, m_chainparams.GetConsensus(), prev_block)) {
+                LogPrint(BCLog::NET, "Received mutated block from peer=%d\n", pfrom.GetId());
+                MarkBlockAsReceived(hash, pfrom.GetId());
+                Misbehaving(pfrom.GetId(), 100, "mutated block");
+                return;
+            }
+
             // Also always process if we requested the block explicitly, as we may
             // need it even though it is not a candidate for a new best tip.
             forceProcessing |= MarkBlockAsReceived(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
             // cs_main in ProcessNewBlock is fine.
-            mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true));
+            source_recorded = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        bool fNewBlock = false;
-        m_chainman.ProcessNewBlock(m_chainparams, pblock, forceProcessing, &fNewBlock);
-        if (fNewBlock) {
-            pfrom.nLastBlockTime = GetTime();
-        } else {
-            LOCK(cs_main);
-            mapBlockSource.erase(pblock->GetHash());
-        }
+        ProcessBlock(pfrom, pblock, forceProcessing, source_recorded);
         return;
     }
 
@@ -4308,7 +4488,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
     }
 
     if (msg_type == NetMsgType::GETCFILTERS) {
-        ProcessGetCFilters(pfrom, vRecv, m_chainparams, m_connman);
+        ProcessGetCFilters(pfrom, *peer, vRecv, m_chainparams, m_connman);
         return;
     }
 
@@ -4407,6 +4587,13 @@ bool PeerManager::ProcessMessages(CNode* pfrom, std::atomic<bool>& interruptMsgP
     }
 
     {
+        LOCK(peer->m_cfilters_request_mutex);
+        if (peer->m_cfilters_request) {
+            SendCFilters(*pfrom, *peer, m_connman);
+        }
+    }
+
+    {
         LOCK2(cs_main, g_cs_orphans);
         if (!peer->m_orphan_work_set.empty()) {
             ProcessOrphanTx(peer->m_orphan_work_set);
@@ -4421,6 +4608,13 @@ bool PeerManager::ProcessMessages(CNode* pfrom, std::atomic<bool>& interruptMsgP
     {
         LOCK(peer->m_getdata_requests_mutex);
         if (!peer->m_getdata_requests.empty()) return true;
+    }
+
+    // Do not take another request from the peer while filters it asked for
+    // are waiting for room in its send buffer.
+    {
+        LOCK(peer->m_cfilters_request_mutex);
+        if (peer->m_cfilters_request) return true;
     }
 
     {
@@ -4439,7 +4633,7 @@ bool PeerManager::ProcessMessages(CNode* pfrom, std::atomic<bool>& interruptMsgP
             return false;
         // Just take one message
         msgs.splice(msgs.begin(), pfrom->vProcessMsg, pfrom->vProcessMsg.begin());
-        pfrom->nProcessQueueSize -= msgs.front().m_raw_message_size;
+        pfrom->nProcessQueueSize -= msgs.front().GetMemoryUsage();
         pfrom->fPauseRecv = pfrom->nProcessQueueSize > m_connman.GetReceiveFloodSize();
         fMoreWork = !pfrom->vProcessMsg.empty();
     }
@@ -4959,7 +5153,7 @@ bool PeerManager::SendMessages(CNode* pto)
                         CInv inv(state.m_wtxid_relay ? MSG_WTX : MSG_TX, hash);
                         pto->m_tx_relay->setInventoryTxToSend.erase(hash);
                         // Don't send transactions that peers will not put into their mempool
-                        if (txinfo.fee < filterrate.GetTotalFee(txinfo.vsize, txinfo.mweb_weight)) {
+                        if (txinfo.fee < filterrate.GetFee(txinfo.vsize) + GetMWEBAdmissionFee(filterrate, txinfo.mweb_weight)) {
                             continue;
                         }
                         if (pto->m_tx_relay->pfilter) {
@@ -5018,9 +5212,8 @@ bool PeerManager::SendMessages(CNode* pto)
                             continue;
                         }
                         auto txid = txinfo.tx->GetHash();
-                        auto wtxid = txinfo.tx->GetWitnessHash();
                         // Peer told you to not send transactions at that feerate? Don't bother sending it.
-                        if (txinfo.fee < filterrate.GetTotalFee(txinfo.vsize, txinfo.mweb_weight)) {
+                        if (txinfo.fee < filterrate.GetFee(txinfo.vsize) + GetMWEBAdmissionFee(filterrate, txinfo.mweb_weight)) {
                             continue;
                         }
                         if (pto->m_tx_relay->pfilter && !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;
@@ -5028,24 +5221,6 @@ bool PeerManager::SendMessages(CNode* pto)
                         State(pto->GetId())->m_recently_announced_invs.insert(hash);
                         vInv.push_back(inv);
                         nRelayedTransactions++;
-                        {
-                            // Expire old relay messages
-                            while (!vRelayExpiration.empty() && vRelayExpiration.front().first < count_microseconds(current_time))
-                            {
-                                mapRelay.erase(vRelayExpiration.front().second);
-                                vRelayExpiration.pop_front();
-                            }
-
-                            auto ret = mapRelay.emplace(txid, std::move(txinfo.tx));
-                            if (ret.second) {
-                                vRelayExpiration.emplace_back(count_microseconds(current_time + std::chrono::microseconds{RELAY_TX_CACHE_TIME}), ret.first);
-                            }
-                            // Add wtxid-based lookup into mapRelay as well, so that peers can request by wtxid
-                            auto ret2 = mapRelay.emplace(wtxid, ret.first->second);
-                            if (ret2.second) {
-                                vRelayExpiration.emplace_back(count_microseconds(current_time + std::chrono::microseconds{RELAY_TX_CACHE_TIME}), ret2.first);
-                            }
-                        }
                         if (vInv.size() == MAX_INV_SZ) {
                             m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::INV, vInv));
                             vInv.clear();
