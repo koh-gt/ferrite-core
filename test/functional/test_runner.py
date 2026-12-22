@@ -285,6 +285,7 @@ BASE_SCRIPTS = [
     'mweb_p2p.py',
     'mweb_p2p_mutated_compactblock.py',
     'mweb_p2p_mutated_compactblock_inflight.py',
+    'mweb_p2p_mutated_block_redownload.py',
     'mweb_p2p_mutated_block_submitblock.py',
     'mweb_p2p_mutated_block_unlinked_dup.py',
     'mweb_p2p_large_block.py',
