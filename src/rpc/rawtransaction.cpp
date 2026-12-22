@@ -554,7 +554,7 @@ static RPCHelpMan decodescript()
                         {
                             {RPCResult::Type::STR, "address", "ferrite address"},
                         }},
-                        {RPCResult::Type::STR, "p2sh", "address of P2SH script wrapping this redeem script (not returned if the script is already a P2SH)"},
+                        {RPCResult::Type::STR, "p2sh", "address of P2SH script wrapping this redeem script (not returned if the script is already a P2SH, or a witness program of version 1 or higher, whose rules do not protect coins inside a P2SH)"},
                         {RPCResult::Type::OBJ, "segwit", "Result of a witness script public key wrapping this redeem script (not returned if the script is a P2SH or witness)",
                         {
                             {RPCResult::Type::STR, "asm", "String representation of the script public key"},
@@ -589,6 +589,14 @@ static RPCHelpMan decodescript()
 
     UniValue type;
     type = find_value(r, "type");
+
+    // A witness program of version 1 or higher (Taproot, P2MR) keeps its rules only as a native output. Inside a P2SH it
+    // is a plain redeem script that needs no signature, so no address is offered that would leave coins unprotected.
+    int witness_version{0};
+    std::vector<unsigned char> witness_program;
+    if (script.IsWitnessProgram(witness_version, witness_program) && witness_version != 0) {
+        return r;
+    }
 
     if (type.isStr() && type.get_str() != "scripthash") {
         // P2SH cannot be wrapped in a P2SH. If this script is already a P2SH,

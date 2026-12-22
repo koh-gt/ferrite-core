@@ -370,6 +370,8 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(decoded['addresses'], [address])
         assert_equal(decoded['reqSigs'], 1)
         assert 'segwit' not in decoded
+        # In a P2SH the P2MR rules do not protect the coins, so no such address is offered.
+        assert 'p2sh' not in decoded
         assert_equal(node.decodescript(self.v2_31.hex())['type'], 'witness_unknown')
         assert_equal(node.decodescript(CScript([OP_2, bytes(33)]).hex())['type'], 'witness_unknown')
         assert 'witness_v1_taproot, witness_v2_p2mr, witness_mweb_pegin' in node.help('decodescript')
