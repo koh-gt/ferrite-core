@@ -1739,6 +1739,18 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
         // recorded from the block itself. A stored transaction that merely
         // shares its ID is not confirmed by it.
         if (confirmed_output_ids.count(output.GetOutputID()) == 0) {
+            // The record of the coin's spend can have the hash that the coin's entry needs: the wallet had the transaction
+            // that paid the coin when it recorded the spend, and does not have it any more (removeprunedfunds). The coin
+            // would then not be added, and the spend would get this block. So the spend is recorded again under a hash of
+            // its own. If no block holds it now, the block that holds it will record it.
+            boost::optional<CWalletTx::Confirmation> spend_confirm;
+            const uint256 entry_hash(output.GetOutputID().vec());
+            const auto entry = mapWallet.find(entry_hash);
+            if (entry != mapWallet.end() && entry->second.IsPartialMWEB() && entry->second.mweb_wtx_info->spent_input) {
+                if (entry->second.isConfirmed()) spend_confirm = entry->second.m_confirm;
+                WalletBatch batch(*database, /* flush_on_close */ false);
+                ErasePartialMWEBSpend(entry_hash, batch);
+            }
             AddToWallet(
                 MakeTransactionRef(),
                 boost::make_optional<MWEB::WalletTxInfo>(mweb_coin),
@@ -1746,6 +1758,15 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
                 nullptr,
                 /* fFlushOnClose */ false
             );
+            if (spend_confirm) {
+                AddToWallet(
+                    MakeTransactionRef(),
+                    MWEB::WalletTxInfo::SpendWithOwnHash(output.GetOutputID()),
+                    *spend_confirm,
+                    nullptr,
+                    /* fFlushOnClose */ false
+                );
+            }
         }
     }
 

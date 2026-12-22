@@ -665,6 +665,45 @@ BOOST_AUTO_TEST_CASE(CoinsOfAnUnminedMWEBPartAreUnspentAgain)
     BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_untrusted_pending, 0);
 }
 
+// The payment that created a coin was removed from the wallet, and the record of the coin's spend, which the wallet wrote
+// while it had the payment, stayed. When the blocks are connected again, the coin and its spend have an entry each, and
+// each names the block that holds it.
+BOOST_AUTO_TEST_CASE(CoinOfARemovedPaymentIsFoundBesideItsSpend)
+{
+    static constexpr CAmount RECEIVE_AMOUNT{5 * COIN};
+    static constexpr CAmount FEE{10000};
+    const StealthAddress address = NewMWEBAddress();
+    const test::Tx funding = test::TxBuilder()
+        .AddPeginKernel(RECEIVE_AMOUNT)
+        .AddOutput(RECEIVE_AMOUNT, SecretKey::Random(), address)
+        .Build();
+    const test::TxOutput& coin = funding.GetOutputs().front();
+    const mw::Hash output_id = coin.GetOutput().GetOutputID();
+    SaveMWEBCoin(output_id, RECEIVE_AMOUNT, address);
+    BOOST_REQUIRE(m_wallet.AddToWallet(MakeTransactionRef(), boost::make_optional<MWEB::WalletTxInfo>(output_id), Unconfirmed()));
+
+    Connect(BlockWith({}, funding.GetTransaction()));
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, RECEIVE_AMOUNT);
+
+    const test::Tx spend = test::TxBuilder().AddInput(coin).AddPegoutKernel(RECEIVE_AMOUNT - FEE, FEE).Build();
+    const CBlock block = BlockWith({}, spend.GetTransaction());
+    m_wallet.blockConnected(block, m_tip_height + 2);
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, 0);
+    {
+        LOCK(m_wallet.cs_wallet);
+        size_t records{0};
+        for (const auto& entry : m_wallet.mapWallet) {
+            if (!entry.second.IsPartialMWEB() || !entry.second.mweb_wtx_info->spent_input) continue;
+            ++records;
+            BOOST_CHECK_EQUAL(entry.second.m_confirm.hashBlock, block.GetHash());
+        }
+        BOOST_CHECK_EQUAL(records, 1U);
+    }
+
+    m_wallet.blockDisconnected(block, m_tip_height + 2);
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, RECEIVE_AMOUNT);
+}
+
 // A fully mined MWEB transaction is confirmed as a whole, without a separate receive row.
 BOOST_AUTO_TEST_CASE(FullyMinedMWEBTransactionIsConfirmedOnce)
 {
