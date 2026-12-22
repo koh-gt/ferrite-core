@@ -448,6 +448,13 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
 // send buffer has room. The rest follow as the peer reads what it was sent.
 BOOST_FIXTURE_TEST_CASE(getcfilters_waits_for_send_buffer, TestChain100Setup)
 {
+    // The chain of the test setup is as long as a coinbase takes to mature, which is 10 blocks here. Make it
+    // longer, so that the request below asks for more than 50 filters.
+    const CScript coinbase_script = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    for (int i = 0; i < 50; ++i) {
+        CreateAndProcessBlock({}, coinbase_script);
+    }
+
     BOOST_REQUIRE(InitBlockFilterIndex(BlockFilterType::BASIC, 1 << 20, /* f_memory */ true));
     BlockFilterIndex* filter_index = GetBlockFilterIndex(BlockFilterType::BASIC);
     BOOST_REQUIRE(filter_index != nullptr);
