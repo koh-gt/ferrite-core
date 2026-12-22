@@ -170,6 +170,7 @@ BASE_SCRIPTS = [
     'rpc_fundrawtransaction_mweb.py',
     'rpc_rawtransaction_mweb.py',
     'rpc_users.py',
+    'rpc_shared_password.py',
     'rpc_whitelist.py',
     'feature_proxy.py',
     'feature_torcontrol_line_count.py',
