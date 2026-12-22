@@ -624,6 +624,21 @@ BOOST_FIXTURE_TEST_CASE(balance_poll_before_first_block, RegTestingSetup)
     BOOST_CHECK(block_hash == genesis);
 }
 
+/** A new transaction of a wallet that has not been given a block yet cannot be paid for: nothing of the wallet is
+ *  confirmed, and its payment is not in the memory pool. The attempt ends with that answer. */
+BOOST_FIXTURE_TEST_CASE(new_transaction_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    CTransactionRef tx;
+    CAmount fee;
+    int change_pos = -1;
+    bilingual_str error;
+    CCoinControl coin_control;
+    FeeCalculation fee_calc;
+    BOOST_CHECK(!before.wallet->CreateTransaction({{CScript() << OP_TRUE, 1 * COIN, false}}, tx, fee, change_pos, error, coin_control, fee_calc));
+    BOOST_CHECK_EQUAL(error.original, "Insufficient funds");
+}
+
 static int64_t AddTx(ChainstateManager& chainman, CWallet& wallet, uint32_t lockTime, int64_t mockTime, int64_t blockTime)
 {
     CMutableTransaction tx;

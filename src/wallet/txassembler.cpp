@@ -615,7 +615,7 @@ uint32_t TxAssembler::GetLocktimeForNewTransaction() const
     // enough, that fee sniping isn't a problem yet, but by implementing a fix
     // now we ensure code won't be written that makes assumptions about
     // nLockTime that preclude a fix later.
-    if (IsCurrentForAntiFeeSniping(m_wallet.chain(), m_wallet.GetLastBlockHash())) {
+    if (m_wallet.HasLastBlock() && IsCurrentForAntiFeeSniping(m_wallet.chain(), m_wallet.GetLastBlockHash())) {
         locktime = m_wallet.GetLastBlockHeight();
 
         // Secondly occasionally randomly pick a nLockTime even further back, so
@@ -628,6 +628,8 @@ uint32_t TxAssembler::GetLocktimeForNewTransaction() const
         // If our chain is lagging behind, we can't discourage fee sniping nor help
         // the privacy of high-latency transactions. To avoid leaking a potentially
         // unique "nLockTime fingerprint", set nLockTime to a constant.
+        // A wallet that has not been given a block yet (CWallet::HasLastBlock())
+        // lags behind by the whole chain.
         locktime = 0;
     }
     assert(locktime < LOCKTIME_THRESHOLD);
