@@ -12,6 +12,7 @@
 #include <qt/optionsdialog.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
+#include <qt/psbtoperationsdialog.h>
 #include <qt/qvalidatedlineedit.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendcoinsentry.h>
@@ -25,6 +26,7 @@
 #include <qt/walletview.h>
 #include <consensus/consensus.h>
 #include <key_io.h>
+#include <psbt.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
@@ -51,6 +53,8 @@
 #include <QDataWidgetMapper>
 #include <QDir>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QTimer>
 #include <QTranslator>
@@ -76,6 +80,30 @@ void ConfirmSend(QString* text = nullptr, bool cancel = false)
         }
     });
 }
+
+//! While it lives, takes every message box with this text off the screen as soon as it is there, without an answer: as
+//! when the program ends while the box is open.
+class LeaveUnanswered
+{
+public:
+    explicit LeaveUnanswered(const QString& text)
+    {
+        QObject::connect(&m_timer, &QTimer::timeout, [this, text] {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                QMessageBox* const box{qobject_cast<QMessageBox*>(widget)};
+                if (!box || !box->isVisible() || !(box->text() + box->informativeText()).contains(text)) continue;
+                ++m_times;
+                box->hide();
+            }
+        });
+        m_timer.start(1);
+    }
+    int times() const { return m_times; }
+
+private:
+    QTimer m_timer;
+    int m_times{0};
+};
 
 //! Send coins to address and return txid.
 uint256 SendCoins(CWallet& wallet, SendCoinsDialog& sendCoinsDialog, const CTxDestination& address, CAmount amount, bool rbf)
@@ -247,6 +275,8 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(transactionTableModel->rowCount({}), 15);
     uint256 txid1 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 5 * COIN, false /* rbf */);
     uint256 txid2 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 10 * COIN, true /* rbf */);
+    // The list hears of a new transaction through a queued connection, so let the event loop deliver it.
+    qApp->processEvents();
     QCOMPARE(transactionTableModel->rowCount({}), 17);
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
@@ -710,6 +740,211 @@ void TestUnsignedPaymentToMWEB(interfaces::Node& node)
     QVERIFY(transparent_payment.getWtx());
     QVERIFY(!transparent_payment.getWtx()->HasMWEBTx());
 }
+
+//! A wallet with five coinbase outputs to spend, and what the GUI needs to work with it. Its one key has an entry in the
+//! address book.
+struct SpendingWallet {
+    TestChain100Setup test;
+    std::shared_ptr<CWallet> wallet;
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    std::unique_ptr<OptionsModel> options_model;
+    std::unique_ptr<ClientModel> client_model;
+    std::unique_ptr<WalletModel> model;
+
+    explicit SpendingWallet(interfaces::Node& node)
+    {
+        // TestChain100Setup makes COINBASE_MATURITY (10) blocks: five more, and the first five can be spent.
+        for (int i = 0; i < 5; ++i) {
+            test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        }
+        node.setContext(&test.m_node);
+        wallet = std::make_shared<CWallet>(node.context()->chain.get(), "", CreateMockWalletDatabase());
+        bool first_run;
+        wallet->LoadWallet(first_run);
+        {
+            auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+            LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+            wallet->SetAddressBook(PKHash(test.coinbaseKey.GetPubKey()), "own", "receive");
+            spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+            wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        options_model = MakeUnique<OptionsModel>();
+        client_model = MakeUnique<ClientModel>(node, options_model.get());
+        AddWallet(wallet);
+        model = MakeUnique<WalletModel>(interfaces::MakeWallet(wallet), *client_model, platform_style.get());
+        RemoveWallet(wallet, nullopt);
+    }
+};
+
+//! With "Subtract fee from amount" the send dialog asks the user to confirm the amounts that the transaction pays, less
+//! the fee, whatever the change address is and whoever the recipient is.
+void TestConfirmedAmounts(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    const auto new_address = [] {
+        CKey key;
+        key.MakeNewKey(true);
+        return CTxDestination(PKHash(key.GetPubKey()));
+    };
+    // An address of the wallet without an entry in its address book, as one that another copy of the wallet gave out.
+    CKey own_key;
+    own_key.MakeNewKey(true);
+    {
+        auto spk_man = w.wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(w.wallet->cs_wallet, spk_man->cs_KeyStore);
+        QVERIFY(spk_man->AddKeyPubKey(own_key, own_key.GetPubKey()));
+    }
+    const CTxDestination own_unlisted{PKHash(own_key.GetPubKey())};
+    const CTxDestination own_listed{PKHash(w.test.coinbaseKey.GetPubKey())};
+
+    struct Payment {
+        const char* what;
+        std::vector<CTxDestination> to; //!< the recipients, with the fee taken off the first one's amount
+        CTxDestination change;          //!< the change address the user typed; CNoDestination for none
+    };
+    const std::vector<Payment> payments{
+        {"change to an address of another wallet", {new_address()}, new_address()},
+        {"change to a listed address of the wallet", {new_address()}, own_listed},
+        {"two recipients, change to an address of another wallet", {new_address(), new_address()}, new_address()},
+        {"payment to an address of the wallet that is not listed", {own_unlisted}, new_address()},
+        {"that, and another recipient", {own_unlisted, new_address()}, new_address()},
+    };
+    for (const Payment& payment : payments) {
+        // The wallet puts the change at a random place: go on until it was once before the recipients and once after.
+        bool change_first{false};
+        bool change_last{false};
+        for (int tries = 0; tries < 500 && !(change_first && change_last); ++tries) {
+            QList<SendCoinsRecipient> recipients;
+            for (size_t n = 0; n < payment.to.size(); ++n) {
+                // Different amounts, so that a mix-up shows.
+                SendCoinsRecipient recipient(QString::fromStdString(EncodeDestination(payment.to[n])), "", CAmount(n + 3) * COIN, "");
+                recipient.type = SendCoinsRecipient::REGULAR;
+                recipient.fSubtractFeeFromAmount = n == 0;
+                recipients.push_back(recipient);
+            }
+            CCoinControl coin_control;
+            coin_control.destChange = payment.change;
+            WalletModelTransaction transaction(recipients);
+            QVERIFY2(w.model->prepareTransaction(transaction, coin_control).status == WalletModel::OK, payment.what);
+            const std::vector<CTxOut>& outputs = transaction.getWtx()->vout;
+            QCOMPARE(outputs.size(), payment.to.size() + 1);
+            const QList<SendCoinsRecipient> shown = transaction.getRecipients();
+            CAmount total{0};
+            for (size_t n = 0; n < payment.to.size(); ++n) {
+                const CScript script{GetScriptForDestination(payment.to[n])};
+                const auto paid = std::find_if(outputs.begin(), outputs.end(), [&](const CTxOut& out) { return out.scriptPubKey == script; });
+                QVERIFY2(paid != outputs.end(), payment.what);
+                QVERIFY2(shown[int(n)].amount == paid->nValue, payment.what);
+                total += paid->nValue;
+            }
+            QVERIFY2(transaction.getTotalTransactionAmount() == total, payment.what);
+            QVERIFY2(shown[0].amount == 3 * COIN - transaction.getTransactionFee(), payment.what);
+            const CScript change_script{GetScriptForDestination(payment.change)};
+            change_first |= outputs.front().scriptPubKey == change_script;
+            change_last |= outputs.back().scriptPubKey == change_script;
+        }
+        QVERIFY2(change_first && change_last, payment.what);
+    }
+}
+
+//! The PSBT window opens a PSBT that spends a coin the program knows nothing about, for example the input of another
+//! participant of a joint payment, and says that it cannot work out the fee.
+void TestPSBTWithUnknownCoin(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint(InsecureRand256(), 0));
+    tx.vout.emplace_back(COIN, GetScriptForDestination(PKHash(w.test.coinbaseKey.GetPubKey())));
+    PSBTOperationsDialog dialog(nullptr, w.model.get(), w.client_model.get());
+    dialog.openWithPSBT(PartiallySignedTransaction(tx));
+    const QTextEdit* const description{dialog.findChild<QTextEdit*>("transactionDescription")};
+    QVERIFY(description);
+    const QString text{description->toPlainText()};
+    QVERIFY(text.contains("Unable to calculate transaction fee or total transaction amount."));
+    QVERIFY(text.contains("Transaction has 1 unsigned inputs."));
+}
+
+//! The send page handles no event of the program while it is being made: whatever waits, a click for example, would
+//! find a wallet's page that is only half made. A new entry is scrolled into view all the same.
+void TestSendPageRunsNoEventLoop()
+{
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    bool handled{false};
+    QObject context;
+    QTimer::singleShot(0, &context, [&handled] { handled = true; });
+    SendCoinsDialog dialog(platform_style.get());
+    QVERIFY(!handled);
+
+    dialog.resize(600, 300);
+    dialog.show();
+    const QScrollArea* const area{dialog.findChild<QScrollArea*>("scrollArea")};
+    QVERIFY(area);
+    const QScrollBar* const bar{area->verticalScrollBar()};
+    // Each call handles the events that wait at its start. The page needs a few of them to make room for an entry.
+    const auto settle = [] { for (int i = 0; i < 20; ++i) QCoreApplication::processEvents(); };
+    enum { AT_REST, AFTER_ANOTHER_ENTRY, SCROLL_AREA_BEHIND };
+    for (const int state : {AT_REST, AFTER_ANOTHER_ENTRY, SCROLL_AREA_BEHIND}) {
+        for (int n = 0; n < 3; ++n) {
+            settle();
+            const int maximum{bar->maximum()};
+            handled = false;
+            QTimer::singleShot(0, &context, [&handled] { handled = true; });
+            // The scroll area has yet to look at the size of its contents, for an earlier change: it does so before the
+            // new entry is there, and once more afterwards.
+            if (state == SCROLL_AREA_BEHIND) QCoreApplication::postEvent(area->viewport(), new QEvent(QEvent::LayoutRequest));
+            if (state == AFTER_ANOTHER_ENTRY) QVERIFY(dialog.addEntry());
+            const SendCoinsEntry* const entry{dialog.addEntry()};
+            QVERIFY(entry);
+            QVERIFY(!handled);
+            settle();
+            QVERIFY(handled);
+            QVERIFY(bar->maximum() > maximum);
+            QCOMPARE(bar->value(), bar->maximum());
+            QVERIFY(!entry->visibleRegion().isEmpty());
+        }
+    }
+}
+
+//! The end of the program is no answer to "Reset Options": the options stay as they are.
+void TestResetWithoutAnswer(interfaces::Node& node)
+{
+    QSettings settings;
+    settings.setValue("aSettingOfTheUser", 7);
+    OptionsModel options_model;
+    options_model.setNode(node);
+    OptionsDialog dialog(nullptr, true /* enableWallet */);
+    dialog.setModel(&options_model);
+    const LeaveUnanswered question("Do you want to proceed?");
+    dialog.findChild<QPushButton*>("resetButton")->click();
+    QCOMPARE(question.times(), 1);
+    QCOMPARE(settings.value("aSettingOfTheUser").toInt(), 7);
+    settings.remove("aSettingOfTheUser");
+}
+
+//! Nor is it an answer to the box that offers to save the PSBT of an unsigned payment: the page goes on, so that the
+//! program can end in order, and the PSBT is in the clipboard.
+void TestUnsignedPaymentWithoutAnswer(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    w.wallet->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    SendCoinsDialog dialog(w.platform_style.get());
+    dialog.setModel(w.model.get());
+    // The change goes to the wallet's own address: without private keys it makes no new one.
+    dialog.findChild<QLineEdit*>("lineEditCoinControlChange")->setText(QString::fromStdString(EncodeDestination(PKHash(w.test.coinbaseKey.GetPubKey()))));
+    dialog.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
+    CKey payee;
+    payee.MakeNewKey(true);
+    const LeaveUnanswered question("The PSBT has been copied to the clipboard.");
+    SendCoins(*w.wallet, dialog, PKHash(payee.GetPubKey()), COIN, false /* rbf */);
+    QCOMPARE(question.times(), 1);
+    PartiallySignedTransaction psbt;
+    std::string error;
+    QVERIFY2(DecodeBase64PSBT(psbt, QApplication::clipboard()->text().toStdString(), error), error.c_str());
+    QCOMPARE(psbt.tx->vout.size(), size_t{2});
+}
 } // namespace
 
 void WalletTests::walletTests()
@@ -1020,6 +1255,36 @@ void WalletTests::noWatchOnlyNoColumn()
     QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
     QVERIFY(!overview.shown("labelWatchHidden"));
     QCOMPARE(overview.text("labelBalance"), overview.amount(overview.model->wallet().getBalance()));
+}
+
+void WalletTests::confirmedAmountsArePaid()
+{
+    if (SkipOnMacMinimal()) return;
+    TestConfirmedAmounts(m_node);
+}
+
+void WalletTests::psbtWithUnknownCoin()
+{
+    if (SkipOnMacMinimal()) return;
+    TestPSBTWithUnknownCoin(m_node);
+}
+
+void WalletTests::sendPageRunsNoEventLoop()
+{
+    if (SkipOnMacMinimal()) return;
+    TestSendPageRunsNoEventLoop();
+}
+
+void WalletTests::resetWithoutAnswer()
+{
+    if (SkipOnMacMinimal()) return;
+    TestResetWithoutAnswer(m_node);
+}
+
+void WalletTests::unsignedPaymentWithoutAnswer()
+{
+    if (SkipOnMacMinimal()) return;
+    TestUnsignedPaymentWithoutAnswer(m_node);
 }
 
 //! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;

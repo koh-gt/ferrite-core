@@ -399,6 +399,9 @@ void FextMessageModel::applyRecordChange(const opreturn::RecordChange& change)
     // Removed heights: the next REFRESH drops their rows and reads them again.
     if ((change.kinds & opreturn::RecordChange::ROWS_REMOVED) && change.removed.lo <= change.removed.hi) addRemoved({change.removed});
     if ((change.kinds & opreturn::RecordChange::ROWS_UPDATED) && change.updated.lo <= change.updated.hi) {
+        // A rule that needs to know who paid, or the fee, held back the rows of these heights until now
+        // (fext::PassesRules): the next REFRESH reads the heights again, and those that pass come in.
+        if (fext::NeedsCoins(m_filter)) addRemoved({change.updated});
         // Rows got the coins their transactions spend: their cells are read again.
         ++m_update_count;
         m_updates.emplace_back(m_update_count, change.updated);
@@ -1821,14 +1824,18 @@ void FextMessageModel::setUnreadCounting(bool counting, int32_t seen_tip)
 void FextMessageModel::countNewRows(const FextJobResult& result)
 {
     if (!m_unread.counting() || m_unread_start_pending || !result.visibility) return;
-    // The cells the result has: those of its newest new rows (at most NEWEST_ROWS_READ of them).
+    // The cells the result has: those of its newest rows (at most NEWEST_ROWS_READ of them).
     std::map<RowKey, const FextRowData*> cells;
     for (const auto& row : result.rows) {
         if (row.second.read == FextRowData::Read::LOADED) cells.emplace(row.first, &row.second);
     }
     bool changed{false};
+    // While a rule needs to know who paid, or the fee, a message comes later than its block, once the index has looked
+    // that up (fext::PassesRules). So a row that comes at a height the count has accounted for may be new too; its id
+    // tells whether it was counted, or seen, before.
+    const int32_t accounted{fext::NeedsCoins(m_filter) ? m_unread.seenTip() : m_unread.tip()};
     for (const RowKey& key : result.keys) {
-        if (key.height <= m_unread.tip()) continue;
+        if (key.height <= accounted) continue;
         const auto cell = cells.find(key);
         if (cell == cells.end()) {
             changed |= m_unread.confirmedArrived(nullptr);

@@ -10,6 +10,7 @@ void FextUnreadCount::start(int32_t seen_tip, const std::vector<MessageId>& seen
 {
     reset();
     m_counting = true;
+    m_seen_tip = seen_tip;
     m_tip = seen_tip;
     m_known.insert(seen_unconfirmed.begin(), seen_unconfirmed.end());
 }
@@ -17,6 +18,7 @@ void FextUnreadCount::start(int32_t seen_tip, const std::vector<MessageId>& seen
 void FextUnreadCount::reset()
 {
     m_counting = false;
+    m_seen_tip = -1;
     m_tip = -1;
     m_known.clear();
     m_count = 0;

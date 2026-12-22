@@ -259,7 +259,7 @@ struct FextJobResult {
     opreturn::RowKey anchor;
     //! FIND of a block or a date: the height found.
     int32_t found_height{-1};
-    //! ROWS: each key's row. REFRESH: the rows of its newest new keys (at most NEWEST_ROWS_READ).
+    //! ROWS: each key's row. REFRESH: the rows of the newest keys it read (at most NEWEST_ROWS_READ).
     std::vector<std::pair<opreturn::RowKey, FextRowData>> rows;
     //! REFRESH: the job read up to the newest row, so `unconfirmed` is the list of unconfirmed rows to show (empty
     //! while the unconfirmed list is off).

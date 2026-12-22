@@ -29,6 +29,10 @@
 #include <QTimer>
 #include <QtGlobal>
 
+#ifndef WIN32
+#include <sys/resource.h>
+#endif
+
 class FextPage;
 
 QT_BEGIN_NAMESPACE
@@ -64,6 +68,11 @@ void AddMessageRun(FakeRecord& record, int32_t from, int32_t to);
 
 //! An unconfirmed transaction of the list with one output of `text`, first seen at 1,800,000,000.
 opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text);
+
+//! The same facts before the index has looked up the coins that the transaction spends: neither payer nor fee known.
+opreturn::TxBrief CoinsToCome(opreturn::TxBrief tx);
+//! Tells the page, as the record's worker does, that the coins spent by the transactions of these heights are known.
+void NotifyCoinsFound(FakeRecord& record, opreturn::HeightRange heights);
 
 //! A change of the index, as the record's worker would send it.
 opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added = {0, -1}, opreturn::HeightRange removed = {0, -1});
@@ -364,6 +373,26 @@ private:
     mutable std::mutex m_mutex;
     QStringList m_messages;
 };
+
+#ifndef WIN32
+/**
+ * While it lives, no file of the program can grow beyond this number of bytes. A write past them fails, as on a disk
+ * that is full, and it fails late: when the file's buffer is written out.
+ */
+class FileSizeLimit
+{
+public:
+    explicit FileSizeLimit(rlim_t bytes);
+    ~FileSizeLimit();
+    FileSizeLimit(const FileSizeLimit&) = delete;
+    FileSizeLimit& operator=(const FileSizeLimit&) = delete;
+
+private:
+    //! What the signal of a write past the limit did before; it would end the program.
+    void (*m_old_action)(int);
+    struct rlimit m_old_limit;
+};
+#endif
 
 /**
  * While it lives, answers every message box that shows: clicks its button with this text, or, for an empty text or a

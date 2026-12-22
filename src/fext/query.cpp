@@ -126,18 +126,33 @@ bool PaidBelow(const opreturn::TxBrief& tx, int64_t min_fee_rate)
     return fee * 1000 < rate * tx.vsize;
 }
 
-bool PaidBy(const opreturn::RowView& row, const CScript& script)
+bool PaidBy(const opreturn::TxBrief& tx, const CScript& script)
 {
-    return row.tx.paid_by_kind == opreturn::PaidByKind::SCRIPT && row.tx.paid_by == script;
+    return tx.paid_by_kind == opreturn::PaidByKind::SCRIPT && tx.paid_by == script;
+}
+
+bool AwaitsCoins(const opreturn::TxBrief& tx)
+{
+    return tx.paid_by_kind == opreturn::PaidByKind::PENDING || (tx.tx_flags & opreturn::TX_SPENT_PENDING);
+}
+
+bool NeedsCoins(const RowFilter& filter)
+{
+    return filter.min_fee_rate > 0 || filter.paid_by || (filter.moderation && !filter.moderation->muted.empty());
 }
 
 bool PassesRules(const opreturn::RowView& row, const RowFilter& filter)
 {
     if (filter.hide_binary && IsBinary(row)) return false;
-    if (PaidBelow(row.tx, filter.min_fee_rate)) return false;
-    if (filter.paid_by && !PaidBy(row, *filter.paid_by)) return false;
+    const opreturn::TxBrief* tx{&row.tx};
+    if (AwaitsCoins(*tx) && NeedsCoins(filter)) {
+        tx = filter.looked_up ? filter.looked_up(row.tx.txid) : nullptr;
+        if (!tx) return false;
+    }
+    if (PaidBelow(*tx, filter.min_fee_rate)) return false;
+    if (filter.paid_by && !PaidBy(*tx, *filter.paid_by)) return false;
     if (const ModerationSet* const moderation{filter.moderation.get()}) {
-        if (row.tx.paid_by_kind == opreturn::PaidByKind::SCRIPT && moderation->muted.count(row.tx.paid_by)) return false;
+        if (tx->paid_by_kind == opreturn::PaidByKind::SCRIPT && moderation->muted.count(tx->paid_by)) return false;
         if (moderation->hidden.count(COutPoint(row.tx.txid, row.vout))) return false;
     }
     return true;

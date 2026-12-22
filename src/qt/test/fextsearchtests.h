@@ -44,6 +44,7 @@ private Q_SLOTS:
     void newSearchForgetsTheJumpOnItsWay();
     void foundRowIsTheTransactions();
     void paidBySearch();
+    void paidBySearchTakesNewMessages();
     void dateJump();
     void blockJump();
     void goToTransactionOffered();

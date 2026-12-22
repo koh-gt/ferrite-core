@@ -5,16 +5,19 @@
 #include <fext/query.h>
 
 #include <amount.h>
+#include <fext/moderation.h>
 #include <fext/text.h>
 #include <interfaces/opreturn.h>
 #include <opreturn/format.h>
 #include <opreturn/options.h>
 #include <opreturn/record.h>
 #include <opreturn/script.h>
+#include <primitives/transaction.h>
 #include <script/script.h>
 #include <sync.h>
 #include <test/util/opreturn.h>
 #include <test/util/setup_common.h>
+#include <uint256.h>
 #include <util/system.h>
 #include <validation.h>
 #include <validationinterface.h>
@@ -286,8 +289,69 @@ BOOST_AUTO_TEST_CASE(rules)
                                             opreturn::PaidByKind::COINBASE, opreturn::PaidByKind::HOGEX}) {
         TxBrief tx = PaidWith(payer);
         tx.paid_by_kind = kind;
-        BOOST_CHECK(!PaidBy(RowOf(TextScript("a"), tx), payer));
+        BOOST_CHECK(!PaidBy(tx, payer));
     }
+}
+
+//! The rows of a new block come before the index has looked up the coins that its transactions spend. Until it has, a
+//! rule that needs them (a muted payer, a minimum fee rate, a search by payer) holds the rows back; no other rule does.
+BOOST_AUTO_TEST_CASE(rows_wait_for_their_coins)
+{
+    const CScript payer = CScript() << OP_TRUE;
+    TxBrief waiting = PaidWith(CScript());
+    waiting.paid_by_kind = opreturn::PaidByKind::PENDING;
+    waiting.tx_flags = opreturn::TX_SPENT_PENDING;
+    // The payer is known and a coin of another input is not, so the fee is not known yet.
+    TxBrief fee_waits = PaidWith(payer);
+    fee_waits.tx_flags = opreturn::TX_SPENT_PENDING;
+    // Looked up, and not there: nothing more will be known of it.
+    TxBrief unavailable = waiting;
+    unavailable.paid_by_kind = opreturn::PaidByKind::UNAVAILABLE;
+    unavailable.tx_flags = 0;
+    BOOST_CHECK(AwaitsCoins(waiting));
+    BOOST_CHECK(AwaitsCoins(fee_waits));
+    BOOST_CHECK(!AwaitsCoins(unavailable));
+    BOOST_CHECK(!AwaitsCoins(PaidWith(payer, 1000, 200)));
+
+    RowFilter plain;
+    plain.ascii_only = true;
+    const auto hides_a_message = std::make_shared<ModerationSet>();
+    hides_a_message->hidden.insert(COutPoint(uint256::ONE, 0));
+    plain.moderation = hides_a_message;
+    BOOST_CHECK(!NeedsCoins(plain));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), waiting), plain));
+
+    RowFilter mutes;
+    const auto mutes_a_payer = std::make_shared<ModerationSet>();
+    mutes_a_payer->muted.insert(payer);
+    mutes.moderation = mutes_a_payer;
+    RowFilter fee;
+    fee.min_fee_rate = 1;
+    RowFilter search;
+    search.paid_by = payer;
+    for (const RowFilter& filter : {mutes, fee, search}) {
+        BOOST_CHECK(NeedsCoins(filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), waiting), filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), fee_waits), filter));
+    }
+    // What the caller knows of the transaction meanwhile decides instead; the filter asks for no other transaction.
+    const TxBrief known = PaidWith(payer, 1000, 200);
+    for (RowFilter filter : {mutes, fee, search}) {
+        TxBrief other = waiting;
+        other.txid = uint256::ONE;
+        filter.looked_up = [&](const uint256& txid) { return txid == waiting.txid ? &known : nullptr; };
+        BOOST_CHECK_EQUAL(PassesRules(RowOf(TextScript("a"), waiting), filter), PassesRules(RowOf(TextScript("a"), known), filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), other), filter));
+        // The index's own look-up counts once it is made.
+        BOOST_CHECK_EQUAL(PassesRules(RowOf(TextScript("a"), unavailable), filter), !filter.paid_by);
+    }
+    // Once looked up, each rule decides as it always did: what is not available hides nothing.
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), unavailable), mutes));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), unavailable), fee));
+    BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), unavailable), search));
+    BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), mutes));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), fee));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), search));
 }
 
 BOOST_AUTO_TEST_CASE(scan_order_and_slices)

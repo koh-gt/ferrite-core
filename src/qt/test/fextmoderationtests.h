@@ -44,6 +44,9 @@ private Q_SLOTS:
     void keysOfHiding();
     void hideTextCatchesLookAlikes();
     void muteDialogPlain();
+    void mutedPayerNeverShows();
+    void handOverWhileAPayerIsMuted();
+    void feeRateWaitsForTheFee();
     void rowMenuHides();
     void rowMenuHidesTheText();
     void rowMenuMutesThePayer();
@@ -57,6 +60,7 @@ private Q_SLOTS:
     void filesOwnerOnly();
     void damagedListsSetAside();
     void listsLeftAlone();
+    void fullDiskKeepsTheLists();
     void keyKeptAndChecked();
     void fullListRefuses();
     void dialogsArePlain();
