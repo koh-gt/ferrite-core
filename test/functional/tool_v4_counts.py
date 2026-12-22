@@ -1371,9 +1371,15 @@ class CountScriptsTest(BitcoinTestFramework):
                 return None
             proxy = RpcProxy(self.rpc_port)
             proxy.on_request = on_request
+            # The script must be started with SIGINT at its default effect. A shell without job control starts a
+            # background command with SIGINT ignored, every program started from there inherits that, and the
+            # script would then run on after the signal below. A signal that this process catches is back at its
+            # default in a program it starts, so the test catches SIGINT while it starts the script.
+            inherited = signal.signal(signal.SIGINT, signal.default_int_handler)
             p = subprocess.Popen([sys.executable, "-I", self.script(name), "--regtest", "--datadir", self.nodes[0].datadir,
                                   "--rpcurl", proxy.url(), "--batch", "10"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
+            signal.signal(signal.SIGINT, inherited)
             assert reached.wait(60)
             p.send_signal(signal.SIGINT)
             out, err = p.communicate(timeout=60)
