@@ -26,4 +26,5 @@ void CCoinControl::SetNull()
     fPegIn = false;
     fPegOut = false;
     m_allow_mweb_tx = true;
+    m_allow_pegin_scripts = false;
 }
