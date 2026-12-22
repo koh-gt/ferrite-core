@@ -68,7 +68,7 @@ enum class JoiningType : uint8_t {
     DUAL_JOINING = 2,
     LEFT_JOINING = 3,
     RIGHT_JOINING = 4,
-    TRANSPARENT = 5,
+    TRANSPARENT_JOINING = 5,
 };
 
 static constexpr uint32_t GRAPHEME_BREAK_MASK{0x0f};

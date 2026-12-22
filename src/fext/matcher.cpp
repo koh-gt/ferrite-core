@@ -250,7 +250,7 @@ enum class NodeKind : uint8_t {
     CLASS,     //!< a class
     ASSERT,    //!< an anchor or word boundary
     CONCAT,    //!< its children one after the other; without children it matches the empty text (`()`, `a|`)
-    ALTERNATE, //!< one of its children
+    ALTERNATION, //!< one of its children
     REPEAT,    //!< its one child, from `min` to `max` times (or more when `unbounded`)
 };
 
@@ -429,13 +429,13 @@ private:
         return true;
     }
 
-    //! The node of a finished group: its alternative, or an ALTERNATE of its alternatives.
+    //! The node of a finished group: its alternative, or an ALTERNATION of its alternatives.
     size_t FinishGroup(Frame& frame)
     {
         EndAlternative(frame);
         if (frame.alternatives.size() == 1) return frame.alternatives[0];
         Node node;
-        node.kind = NodeKind::ALTERNATE;
+        node.kind = NodeKind::ALTERNATION;
         node.children = frame.alternatives;
         return AddNode(std::move(node));
     }
@@ -840,7 +840,7 @@ bool CountInstructions(Tree& tree, size_t max_program, std::vector<uint64_t>& si
             node.children.erase(std::remove_if(node.children.begin(), node.children.end(), [&](size_t child) { return sizes[child] == 0; }), node.children.end());
             for (const size_t child : node.children) size = std::min(size + sizes[child], too_large);
             break;
-        case NodeKind::ALTERNATE:
+        case NodeKind::ALTERNATION:
             for (const size_t child : node.children) size = std::min(size + sizes[child], too_large);
             size += 2 * (node.children.size() - 1);
             break;
@@ -910,7 +910,7 @@ std::vector<Pattern::Instruction> EmitProgram(const Tree& tree, const std::vecto
             }
             break;
         }
-        case NodeKind::ALTERNATE: {
+        case NodeKind::ALTERNATION: {
             // SPLIT to this branch or the next; the branch; JMP to the end. The last branch has neither.
             uint32_t next = at;
             for (size_t k = 0; k < node.children.size(); ++k) {
