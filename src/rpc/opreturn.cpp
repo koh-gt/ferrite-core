@@ -217,7 +217,9 @@ RPCHelpMan getopreturninfo()
                 {RPCResult::Type::NUM, "floor", /* optional */ true, strprintf("Outputs below this height were removed to "
                     "stay under %s; omitted when nothing was removed", OptionName(Option::MAX_SIZE))},
                 {RPCResult::Type::NUM, "backfill_height", /* optional */ true, strprintf("The next height %s will read from "
-                    "the blocks on disk; omitted when nothing is left to read", noun)},
+                    "the blocks on disk; omitted when nothing is left to read. On a node that does not prune it stands "
+                    "still while \"initialblockdownload\" is true: the older blocks are read once the node's initial "
+                    "block download is over", noun)},
                 {RPCResult::Type::ARR, "gaps", strprintf("The newest height ranges, at most %d, in height order, from "
                     "height 0 up to the tip, that %s does not cover", MAX_ANSWER_GAPS, noun),
                     {

@@ -115,7 +115,7 @@ newest first, while it has nothing newer to write. `getopreturninfo` says which 
 | State | Meaning |
 |---|---|
 | `running` | nothing is left to read: every height from its floor up to its tip is covered, or is a gap that will not fill by itself |
-| `backfilling` | older blocks are still being read; `backfill_height` is the next height it reads |
+| `backfilling` | older blocks are still being read; `backfill_height` is the next height it reads. On a node that does not prune, the index reads no older block while the node is in its initial block download (`initialblockdownload` true): the node keeps every block, so they can wait, and `backfill_height` stands still until the download is over. A node is in that state from its start at least until its best block is less than a day old (`-maxtipage`), so also after a long pause, and for as long as it has no peers to catch up from |
 | `paused_low_disk` | the disk has too little free space (less than the node needs plus 1 GiB); the index writes nothing, its tip stays behind the node's, and it looks again every ten seconds. What it wrote stays readable, with one exception: when the newest block the index has recorded leaves the active chain while it is paused, the index cannot follow that reorganisation, and `listopreturns`, `searchopreturns`, `getblockopreturns` and `gettxopreturns` fail with -1 "The chain changed while reading, try again", for every block and transaction, until there is space again |
 | `failed` | it stopped because of an error, which `error` names. The calls that read outputs fail with -1 until it runs again (see [When the index fails](#when-the-index-fails)). The node goes on without it, and ferrited and ferrite-qt set the node's warning ("The OP_RETURN index has failed and is no longer updated. See getopreturninfo.") |
 | `opening`, `off`, `stopping`, `stopped` | seen in ferrite-qt-fext, whose tab can switch the index off and on while the program runs |
@@ -127,7 +127,7 @@ A height from 0 up to the index's tip whose outputs the index does not hold is i
 
 | Reason | Meaning | Can it be covered later |
 |---|---|---|
-| `pending` | not read yet | yes: the index reads it in this run |
+| `pending` | not read yet | yes: the index reads it in this run; on a node that does not prune, once the node's initial block download is over (see the state `backfilling`) |
 | `pruned` | the block was deleted before the index read it | only after `-reindex`, which downloads the blocks again |
 | `unreadable` | the block could not be read from disk, or failed its check | at the next start, if the read then succeeds |
 | `skipped` | left unread because the index tracks too many separate ranges (10,000; only odd patterns of pruning get there) | after a restart |
