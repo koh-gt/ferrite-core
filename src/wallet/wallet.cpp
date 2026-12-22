@@ -1193,6 +1193,19 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const boost::optional<MWEB::
             fUpdated = true;
         }
 
+        // MWEB: A block holds a transaction without its MWEB part, so a wallet that saw it only there lacks that part. Take
+        // it when the whole transaction arrives and no block holds it any longer. While a block does, the hash says nothing
+        // about the MWEB part, and the block has shown the coins already.
+        if (!wtx.isConfirmed() && tx->HasMWEBTx() && !wtx.tx->IsNull() && !wtx.tx->HasMWEBTx()) {
+            mweb_wallet->RewindOutputs(*tx);
+            wtx.SetTx(tx);
+            for (const mw::Hash& spent_id : tx->mweb_tx.GetSpentIDs()) {
+                AddToSpends(spent_id, hash);
+            }
+            AddMWEBOrigins(wtx);
+            fUpdated = true;
+        }
+
         // MWEB: If we have only a partial transaction, and tx is not partial, replace it.
         if (wtx.tx->IsNull() && !tx->IsNull()) {
             wtx.SetTx(tx);

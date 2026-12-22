@@ -704,6 +704,30 @@ BOOST_AUTO_TEST_CASE(CoinOfARemovedPaymentIsFoundBesideItsSpend)
     BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, RECEIVE_AMOUNT);
 }
 
+// A block holds a payment without its MWEB part. When the payment leaves the block and is relayed again, the wallet has
+// all of it: the MWEB coin that it creates is pending.
+BOOST_AUTO_TEST_CASE(RelayedTransactionGetsItsMWEBPartBack)
+{
+    static constexpr CAmount RECEIVE_AMOUNT{4 * COIN};
+    const StealthAddress address = NewMWEBAddress();
+    const test::Tx receive_tx = test::TxBuilder()
+        .AddPeginKernel(RECEIVE_AMOUNT)
+        .AddOutput(RECEIVE_AMOUNT, SecretKey::Random(), address)
+        .Build();
+    const mw::Hash output_id = receive_tx.GetOutputs().front().GetOutput().GetOutputID();
+    SaveMWEBCoin(output_id, RECEIVE_AMOUNT, address);
+
+    CMutableTransaction pegin = MWEBOnly(receive_tx.GetTransaction());
+    pegin.vin.emplace_back(COutPoint{m_tip_hash, 0});
+    pegin.vout.emplace_back(RECEIVE_AMOUNT, GetScriptForPegin(receive_tx.GetKernels().front().GetKernelID()));
+    CMutableTransaction canonical = pegin;
+    canonical.mweb_tx = MWEB::Tx{};
+    AddWalletTx(canonical, Unconfirmed());
+    CWalletTx& wtx = AddWalletTx(pegin, Unconfirmed(), /* in_mempool */ true);
+    BOOST_CHECK(wtx.tx->HasMWEBTx());
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_untrusted_pending, RECEIVE_AMOUNT);
+}
+
 // A fully mined MWEB transaction is confirmed as a whole, without a separate receive row.
 BOOST_AUTO_TEST_CASE(FullyMinedMWEBTransactionIsConfirmedOnce)
 {
