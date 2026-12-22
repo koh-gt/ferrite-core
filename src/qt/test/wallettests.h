@@ -31,6 +31,7 @@ private Q_SLOTS:
     void hintWhenHidden();
     void watchOnlyWalletUnchanged();
     void noWatchOnlyNoColumn();
+    void confirmedAmountsArePaid();
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();

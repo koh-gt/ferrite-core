@@ -708,6 +708,115 @@ void TestUnsignedPaymentToMWEB(interfaces::Node& node)
     QVERIFY(transparent_payment.getWtx());
     QVERIFY(!transparent_payment.getWtx()->HasMWEBTx());
 }
+
+//! A wallet with five coinbase outputs to spend, and what the GUI needs to work with it. Its one key has an entry in the
+//! address book.
+struct SpendingWallet {
+    TestChain100Setup test;
+    std::shared_ptr<CWallet> wallet;
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    std::unique_ptr<OptionsModel> options_model;
+    std::unique_ptr<ClientModel> client_model;
+    std::unique_ptr<WalletModel> model;
+
+    explicit SpendingWallet(interfaces::Node& node)
+    {
+        // TestChain100Setup makes COINBASE_MATURITY (10) blocks: five more, and the first five can be spent.
+        for (int i = 0; i < 5; ++i) {
+            test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        }
+        node.setContext(&test.m_node);
+        wallet = std::make_shared<CWallet>(node.context()->chain.get(), "", CreateMockWalletDatabase());
+        bool first_run;
+        wallet->LoadWallet(first_run);
+        {
+            auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+            LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+            wallet->SetAddressBook(PKHash(test.coinbaseKey.GetPubKey()), "own", "receive");
+            spk_man->AddKeyPubKey(test.coinbaseKey, test.coinbaseKey.GetPubKey());
+            wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock, 0 /* block height */, {} /* max height */, reserver, true /* fUpdate */);
+        options_model = MakeUnique<OptionsModel>();
+        client_model = MakeUnique<ClientModel>(node, options_model.get());
+        AddWallet(wallet);
+        model = MakeUnique<WalletModel>(interfaces::MakeWallet(wallet), *client_model, platform_style.get());
+        RemoveWallet(wallet, nullopt);
+    }
+};
+
+//! With "Subtract fee from amount" the send dialog asks the user to confirm the amounts that the transaction pays, less
+//! the fee, whatever the change address is and whoever the recipient is.
+void TestConfirmedAmounts(interfaces::Node& node)
+{
+    SpendingWallet w(node);
+    const auto new_address = [] {
+        CKey key;
+        key.MakeNewKey(true);
+        return CTxDestination(PKHash(key.GetPubKey()));
+    };
+    // An address of the wallet without an entry in its address book, as one that another copy of the wallet gave out.
+    CKey own_key;
+    own_key.MakeNewKey(true);
+    {
+        auto spk_man = w.wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(w.wallet->cs_wallet, spk_man->cs_KeyStore);
+        QVERIFY(spk_man->AddKeyPubKey(own_key, own_key.GetPubKey()));
+    }
+    const CTxDestination own_unlisted{PKHash(own_key.GetPubKey())};
+    const CTxDestination own_listed{PKHash(w.test.coinbaseKey.GetPubKey())};
+
+    struct Payment {
+        const char* what;
+        std::vector<CTxDestination> to; //!< the recipients, with the fee taken off the first one's amount
+        CTxDestination change;          //!< the change address the user typed; CNoDestination for none
+    };
+    const std::vector<Payment> payments{
+        {"change to an address of another wallet", {new_address()}, new_address()},
+        {"change to a listed address of the wallet", {new_address()}, own_listed},
+        {"two recipients, change to an address of another wallet", {new_address(), new_address()}, new_address()},
+        {"payment to an address of the wallet that is not listed", {own_unlisted}, new_address()},
+        {"that, and another recipient", {own_unlisted, new_address()}, new_address()},
+    };
+    for (const Payment& payment : payments) {
+        // The wallet puts the change at a random place: go on until it was once before the recipients and once after.
+        bool change_first{false};
+        bool change_last{false};
+        for (int tries = 0; tries < 500 && !(change_first && change_last); ++tries) {
+            QList<SendCoinsRecipient> recipients;
+            for (size_t n = 0; n < payment.to.size(); ++n) {
+                // Different amounts, so that a mix-up shows.
+                SendCoinsRecipient recipient(QString::fromStdString(EncodeDestination(payment.to[n])), "", CAmount(n + 3) * COIN, "");
+                recipient.type = SendCoinsRecipient::REGULAR;
+                recipient.fSubtractFeeFromAmount = n == 0;
+                recipients.push_back(recipient);
+            }
+            CCoinControl coin_control;
+            coin_control.destChange = payment.change;
+            WalletModelTransaction transaction(recipients);
+            QVERIFY2(w.model->prepareTransaction(transaction, coin_control).status == WalletModel::OK, payment.what);
+            const std::vector<CTxOut>& outputs = transaction.getWtx()->vout;
+            QCOMPARE(outputs.size(), payment.to.size() + 1);
+            const QList<SendCoinsRecipient> shown = transaction.getRecipients();
+            CAmount total{0};
+            for (size_t n = 0; n < payment.to.size(); ++n) {
+                const CScript script{GetScriptForDestination(payment.to[n])};
+                const auto paid = std::find_if(outputs.begin(), outputs.end(), [&](const CTxOut& out) { return out.scriptPubKey == script; });
+                QVERIFY2(paid != outputs.end(), payment.what);
+                QVERIFY2(shown[int(n)].amount == paid->nValue, payment.what);
+                total += paid->nValue;
+            }
+            QVERIFY2(transaction.getTotalTransactionAmount() == total, payment.what);
+            QVERIFY2(shown[0].amount == 3 * COIN - transaction.getTransactionFee(), payment.what);
+            const CScript change_script{GetScriptForDestination(payment.change)};
+            change_first |= outputs.front().scriptPubKey == change_script;
+            change_last |= outputs.back().scriptPubKey == change_script;
+        }
+        QVERIFY2(change_first && change_last, payment.what);
+    }
+}
 } // namespace
 
 void WalletTests::walletTests()
@@ -937,6 +1046,12 @@ void WalletTests::noWatchOnlyNoColumn()
     QCOMPARE(overview.shownWatchOnlyColumn(), QStringList{});
     QVERIFY(!overview.shown("labelWatchHidden"));
     QCOMPARE(overview.text("labelBalance"), overview.amount(overview.model->wallet().getBalance()));
+}
+
+void WalletTests::confirmedAmountsArePaid()
+{
+    if (SkipOnMacMinimal()) return;
+    TestConfirmedAmounts(m_node);
 }
 
 //! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;
