@@ -38,7 +38,9 @@
 #include <qt/receiverequestdialog.h>
 
 #include <algorithm>
+#include <future>
 #include <memory>
+#include <thread>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -1085,4 +1087,102 @@ void WalletTests::transactionsTabUnchanged()
 void WalletTests::unsignedPaymentToMWEB()
 {
     TestUnsignedPaymentToMWEB(m_node);
+}
+
+//! The wallet erases an entry, as removeprunedfunds does, while the transaction list shows it. The list hears of that
+//! through a queued call, so the entry's row stays for a moment. Until the call has run, the row's details say that
+//! the transaction is no longer in the wallet, its hex is empty, and its ID, tooltip and copied text come from what
+//! the list kept; nothing reads the erased entry. Then the row goes.
+void WalletTests::entryRemovedWhileListed()
+{
+    if (SkipOnMacMinimal()) return;
+    WatchOnlyChain chain{m_node};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {})};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, chain.platform_style.get()};
+    RemoveWallet(wallet, nullopt);
+    const TransactionTableModel& list{*wallet_model.getTransactionTableModel()};
+    const int rows{list.rowCount({})};
+    QVERIFY(rows > 0);
+    const QModelIndex row{list.index(0, TransactionTableModel::ToAddress)};
+    const QString id{row.data(TransactionTableModel::TxHashRole).toString()};
+    const uint256 txid{uint256S(id.toStdString())};
+    const QString gone{"This transaction is no longer in the wallet."};
+    // While the wallet has the entry, the details are those of the transaction.
+    const QString details{row.data(TransactionTableModel::LongDescriptionRole).toString()};
+    QVERIFY(details.contains(id));
+    QVERIFY(!details.contains(gone));
+    QVERIFY(!row.data(TransactionTableModel::TxHexRole).toString().isEmpty());
+    const QString tooltip{row.data(Qt::ToolTipRole).toString()};
+    const QString copied{row.data(TransactionTableModel::TxPlainTextRole).toString()};
+    {
+        LOCK(wallet->cs_wallet);
+        std::vector<uint256> erase{txid};
+        std::vector<uint256> erased;
+        QCOMPARE(wallet->ZapSelectTx(erase, erased), DBErrors::LOAD_OK);
+        QCOMPARE(erased.size(), size_t{1});
+    }
+    // The list has not handled the notification yet: the row is still there.
+    QCOMPARE(list.rowCount({}), rows);
+    QCOMPARE(row.data(TransactionTableModel::LongDescriptionRole).toString(), "<html>" + gone + "</html>");
+    QVERIFY(row.data(TransactionTableModel::TxHexRole).toString().isEmpty());
+    QCOMPARE(row.data(TransactionTableModel::TxHashRole).toString(), id);
+    QCOMPARE(row.data(Qt::ToolTipRole).toString(), tooltip);
+    QCOMPARE(row.data(TransactionTableModel::TxPlainTextRole).toString(), copied);
+    QCoreApplication::processEvents();
+    QVERIFY(list.rowCount({}) < rows);
+    QVERIFY(!FindTx(list, txid).isValid());
+}
+
+//! The rows of the transaction list are read for the first time while another thread holds the wallet's lock, as a
+//! rescan or a block being connected does. The list cannot read their status then, and shows each row as an
+//! unconfirmed transaction, its amount in brackets, until it gets the lock: then the rows show their own status.
+void WalletTests::statusWhileWalletIsBusy()
+{
+    if (SkipOnMacMinimal()) return;
+    WatchOnlyChain chain{m_node};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {})};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, chain.platform_style.get()};
+    RemoveWallet(wallet, nullopt);
+    const TransactionTableModel& list{*wallet_model.getTransactionTableModel()};
+    const int rows{list.rowCount({})};
+    QVERIFY(rows > 0);
+    const auto status = [&](int row) { return list.index(row, TransactionTableModel::Status).data(TransactionTableModel::StatusRole).toInt(); };
+    const auto amount = [&](int row) { return list.index(row, TransactionTableModel::Amount).data().toString(); };
+    const auto tooltip = [&](int row) { return list.index(row, TransactionTableModel::Status).data(Qt::ToolTipRole).toString(); };
+    std::vector<int> busy_status;
+    QStringList busy_amounts;
+    QStringList busy_tooltips;
+    {
+        // Another thread holds the wallet's lock while this one reads every row for the first time.
+        std::promise<void> held;
+        std::promise<void> release;
+        std::thread holder([&] {
+            LOCK(wallet->cs_wallet);
+            held.set_value();
+            release.get_future().wait();
+        });
+        held.get_future().wait();
+        for (int row = 0; row < rows; ++row) {
+            busy_status.push_back(status(row));
+            busy_amounts << amount(row);
+            busy_tooltips << tooltip(row);
+        }
+        release.set_value();
+        holder.join();
+    }
+    for (int row = 0; row < rows; ++row) {
+        QCOMPARE(busy_status[size_t(row)], int(WalletTxStatus::Unconfirmed));
+        QVERIFY2(busy_tooltips[row].startsWith("Unconfirmed"), qPrintable(busy_tooltips[row]));
+        // The chain's coinbases that pay this wallet are all mature: once read, each is confirmed and counts.
+        QCOMPARE(status(row), int(WalletTxStatus::Confirmed));
+        const QString counted{amount(row)};
+        QVERIFY2(!counted.startsWith('['), qPrintable(counted));
+        QCOMPARE(busy_amounts[row], "[" + counted + "]");
+    }
 }

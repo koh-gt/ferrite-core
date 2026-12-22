@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <future>
 #include <memory>
+#include <new>
 #include <stdint.h>
 #include <vector>
 
@@ -1278,6 +1279,32 @@ BOOST_AUTO_TEST_CASE(MWEBCoinEntryErasedWhileListed)
     BOOST_REQUIRE_EQUAL(wallet.mapWallet.count(entry_hash), 0U);
     BOOST_CHECK(!record.UpdateStatusIfNeeded(genesis_hash));
     BOOST_CHECK(record.GetTxString().empty());
+}
+
+// The transaction list of the GUI lists a record before it has read the record's status: it reads the status only
+// when it gets the wallet's lock (WalletTxRecord::UpdateStatusIfNeeded), and shows the status that a record starts
+// with until then. That is the status of an unconfirmed transaction, whatever the record's memory held before.
+BOOST_AUTO_TEST_CASE(TxRecordStatusStartsUnconfirmed)
+{
+    // Memory that was used before, as a stack or a heap in use is: every byte of it is set. The bytes are written
+    // through a volatile pointer, so that the compiler keeps the writes although an object is made there next.
+    alignas(WalletTxStatus) unsigned char memory[sizeof(WalletTxStatus)];
+    volatile unsigned char* const bytes = memory;
+    for (size_t i = 0; i < sizeof(memory); ++i) bytes[i] = 0xa5;
+
+    WalletTxStatus* const status = new (memory) WalletTxStatus;
+    BOOST_CHECK(status->status == WalletTxStatus::Unconfirmed);
+    BOOST_CHECK_EQUAL(status->depth, 0);
+    BOOST_CHECK_EQUAL(status->matures_in, 0);
+    BOOST_CHECK_EQUAL(status->open_for, 0);
+    // The two flags are compared as the bytes that hold them. A flag that was never set holds the memory's byte,
+    // which is neither true nor false, and code that tests such a flag may take it for either.
+    const auto byte_of = [](const bool& flag) { return int(*reinterpret_cast<const unsigned char*>(&flag)); };
+    BOOST_CHECK_EQUAL(byte_of(status->countsForBalance), 0);
+    BOOST_CHECK_EQUAL(byte_of(status->needsUpdate), 0);
+    BOOST_CHECK(status->sortKey.empty());
+    BOOST_CHECK(status->m_cur_block_hash.IsNull());
+    status->~WalletTxStatus();
 }
 
 // A wallet file that holds both the entry for a coin and the confirmed transaction that creates it, as earlier
