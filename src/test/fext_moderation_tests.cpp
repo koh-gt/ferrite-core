@@ -14,6 +14,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -369,16 +370,19 @@ BOOST_AUTO_TEST_CASE(scan_with_the_lists)
     RowFilter filter;
     filter.moderation = set;
     filter.hide_repeated = true;
+    // Time for every row: what the scans find must not depend on how fast the computer is.
+    ScanRequest request;
+    request.slice = std::chrono::minutes{1};
     MetTexts met;
-    ScanResult result{Scan(record, ScanRequest{}, filter, nullptr, &met)};
+    ScanResult result{Scan(record, request, filter, nullptr, &met)};
     BOOST_REQUIRE_EQUAL(result.found.size(), 2U);
     BOOST_CHECK(result.found[0] == (RowKey{5, 0}));
     BOOST_CHECK(result.found[1] == (RowKey{4, 0}));
     // Read again (a list read anew): the same rows, the copy shown stays the one met first.
-    result = Scan(record, ScanRequest{}, filter, nullptr, &met);
+    result = Scan(record, request, filter, nullptr, &met);
     BOOST_CHECK_EQUAL(result.found.size(), 2U);
     filter.ascii_only = true;
-    result = Scan(record, ScanRequest{}, filter, nullptr, &met);
+    result = Scan(record, request, filter, nullptr, &met);
     BOOST_REQUIRE_EQUAL(result.found.size(), 1U);
     BOOST_CHECK(result.found[0] == (RowKey{5, 0}));
 
