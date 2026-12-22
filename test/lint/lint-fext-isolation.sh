@@ -118,7 +118,7 @@ plain_blob() {
         src/qt/bitcoin.cpp) echo 9089550cd432bbf8b40c05a1c4074f92b1798519 ;;
         src/qt/bitcoingui.cpp) echo 06896f6326535a957790b6fe7f842072dbffb6c8 ;;
         src/qt/utilitydialog.cpp) echo 92dfcb57af39eab97b940ba2dc725848ffb0bf7e ;;
-        src/qt/sendcoinsdialog.cpp) echo 3c97f37f7b8a338974bfded54fe5976754ec30d7 ;;
+        src/qt/sendcoinsdialog.cpp) echo bd1133dbc38df0a8cb82a01b679ab44470e5db19 ;;
     esac
 }
 

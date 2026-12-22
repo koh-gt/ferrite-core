@@ -555,10 +555,14 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     entry->clear();
     entry->setFocus();
     ui->scrollAreaWidgetContents->resize(ui->scrollAreaWidgetContents->sizeHint());
-    qApp->processEvents();
-    QScrollBar* bar = ui->scrollArea->verticalScrollBar();
-    if(bar)
-        bar->setSliderPosition(bar->maximum());
+    // Scroll down to the new entry once the layout has made room for it, which it does when control is back in the
+    // event loop. Do not run the event loop here for that (processEvents()): the constructor calls this function, so
+    // clicks and other events that wait would be handled while the wallet's page is only half made. A click on another
+    // tab could show such a page, and closing the wallet could delete it while it is still being made.
+    QTimer::singleShot(0, this, [this] {
+        QScrollBar* bar = ui->scrollArea->verticalScrollBar();
+        if (bar) bar->setSliderPosition(bar->maximum());
+    });
 
     updateTabsAndLabels();
     return entry;

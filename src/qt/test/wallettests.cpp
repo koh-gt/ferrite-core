@@ -51,6 +51,8 @@
 #include <QDataWidgetMapper>
 #include <QDir>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QTimer>
 #include <QTranslator>
@@ -247,6 +249,8 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(transactionTableModel->rowCount({}), 15);
     uint256 txid1 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 5 * COIN, false /* rbf */);
     uint256 txid2 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 10 * COIN, true /* rbf */);
+    // The list hears of a new transaction through a queued connection, so let the event loop deliver it.
+    qApp->processEvents();
     QCOMPARE(transactionTableModel->rowCount({}), 17);
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
@@ -836,6 +840,34 @@ void TestPSBTWithUnknownCoin(interfaces::Node& node)
     QVERIFY(text.contains("Unable to calculate transaction fee or total transaction amount."));
     QVERIFY(text.contains("Transaction has 1 unsigned inputs."));
 }
+
+//! The send page handles no event of the program while it is being made: whatever waits, a click for example, would
+//! find a wallet's page that is only half made. A new entry is scrolled into view all the same.
+void TestSendPageRunsNoEventLoop()
+{
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    bool handled{false};
+    QObject context;
+    QTimer::singleShot(0, &context, [&handled] { handled = true; });
+    SendCoinsDialog dialog(platform_style.get());
+    QVERIFY(!handled);
+
+    dialog.resize(600, 300);
+    dialog.show();
+    const QScrollArea* const area{dialog.findChild<QScrollArea*>("scrollArea")};
+    QVERIFY(area);
+    for (int entries = 2; entries <= 8; ++entries) {
+        handled = false;
+        QTimer::singleShot(0, &context, [&handled] { handled = true; });
+        SendCoinsEntry* const entry{dialog.addEntry()};
+        QVERIFY(entry);
+        QVERIFY(!handled);
+        QTRY_VERIFY(handled);
+        QTRY_COMPARE(area->verticalScrollBar()->value(), area->verticalScrollBar()->maximum());
+        QTRY_VERIFY(!entry->visibleRegion().isEmpty());
+    }
+    QVERIFY(area->verticalScrollBar()->maximum() > 0);
+}
 } // namespace
 
 void WalletTests::walletTests()
@@ -1077,6 +1109,12 @@ void WalletTests::psbtWithUnknownCoin()
 {
     if (SkipOnMacMinimal()) return;
     TestPSBTWithUnknownCoin(m_node);
+}
+
+void WalletTests::sendPageRunsNoEventLoop()
+{
+    if (SkipOnMacMinimal()) return;
+    TestSendPageRunsNoEventLoop();
 }
 
 //! The check box on the Wallet tab of the Options dialog reads and writes the option: it shows the stored value;

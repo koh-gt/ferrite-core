@@ -33,6 +33,7 @@ private Q_SLOTS:
     void noWatchOnlyNoColumn();
     void confirmedAmountsArePaid();
     void psbtWithUnknownCoin();
+    void sendPageRunsNoEventLoop();
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();
