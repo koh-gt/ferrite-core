@@ -386,10 +386,11 @@ Then, after every answer it has stored, it holds every matching output of the ch
 place where that answer ended, each once, and nothing else, apart from the heights it was told were gaps. An answer
 can end inside a block, so the newest block the follower holds may lack its last outputs until a later answer brings
 them: it is whole once an answer's `range.to` is above its height, or is its height in an answer with `more` false
-and no `waiting`. A row it holds never changes. When blocks leave the chain, the next call fails with -5, and the
-follower goes back to the newest block that it holds whole and that is still on the chain, and deletes what it
-stored above that block. It never goes back to the newest block it has stored outputs of: an answer can end inside a
-block, so it may hold that block in part.
+and no `waiting`. For a follower that passes no `to_height`, as the reference reader, every answer with `more` false
+and no `waiting` ends at the end of a block: the reader prints its balances then. A row it holds never changes. When
+blocks leave the chain, the next call fails with -5, and the follower goes back to the newest block that it holds
+whole and that is still on the chain, and deletes what it stored above that block. It never goes back to the newest
+block it has stored outputs of: an answer can end inside a block, so it may hold that block in part.
 
 So an indexer keeps, with each stored operation, its height, and can undo every operation above a height: it either
 keeps an undo record per block, or replays the operations it kept from the start. After the recovery, the outputs

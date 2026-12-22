@@ -1216,8 +1216,9 @@ UniValue BehindAnswer(const Visibility& v, const CursorCheck& check, bool search
  * there is nothing further down. Order "asc": the page's position when it dealt with a height; otherwise the cursor
  * that was passed (so that a cursor inside a block that is pending again is handed back as it was, and the block's
  * first rows are not delivered twice), or without one the position before from_height, at most the snapshot's tip;
- * none when that would be height -1. False when the active chain lacks the block it names, which the tip check made
- * in the same hold rules out.
+ * none when that would be height -1. False when the active chain lacks the block it names. For a position at or
+ * below the snapshot's tip the tip check made in the same hold rules that out; a cursor that is handed back can
+ * stand above that tip, and is checked here.
  */
 bool NextCursor(const ListArgs& args, const CursorCheck& check, const Page& page, const Visibility& v,
                 const CChain& chain, Optional<Cursor>& next) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -1228,6 +1229,14 @@ bool NextCursor(const ListArgs& args, const CursorCheck& check, const Page& page
     } else if (page.dealt) {
         position = page.position;
     } else if (check.passed) {
+        // The cursor was checked in the call's first hold of cs_main. Its block can lie above the snapshot's tip (a
+        // block that left the chain and is back, which the index has not written again yet), where the tip check of
+        // this hold says nothing about it. If it has left the chain since, the answer would hand back a cursor that
+        // is not of the active chain, with "more" false and no "waiting": a follower would read that as "nothing is
+        // left up to the tip" while it holds a part of that block. The build is dropped instead, and the next one
+        // finds the cursor's block off the chain.
+        const CBlockIndex* const passed = chain[check.passed->height];
+        if (!passed || passed->GetBlockHash() != check.passed->block_hash) return false;
         next = check.passed;
         return true;
     } else {

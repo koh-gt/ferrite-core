@@ -333,9 +333,9 @@ $ ferrite-cli listopreturns asc "" 1
 ```
 
 Every answer is true of the active chain at one moment, up to `tip`: the call reads with one snapshot of the index,
-and checks at its end that the index's tip block is on the active chain. If the chain changed while it read and the
-index has not followed yet, it waits for the index and reads once more, and then fails with -1 "The chain changed
-while reading, try again".
+and checks at its end that the index's tip block is on the active chain, and the block of a cursor that it hands
+back as it was given. If the chain changed while it read and the index has not followed yet, it waits for the index
+and reads once more, and then fails with -1 "The chain changed while reading, try again".
 
 ### Pages for people: newest first
 
@@ -423,9 +423,9 @@ So the newest block a follower holds outputs of can lack its last outputs until 
 service that acts on whole blocks, for example one that closes a block's balance, waits until an answer's `range.to`
 is above that block's height, or is that height in an answer with `more` false and no `waiting`: such an answer ends
 at the end of the block at its `range.to`. The follower then holds the whole block, for as long as it does not
-delete it after error -5. An answer without `range` dealt with no height and is no such sign: its `next` stands
-where the cursor it was given stood, which can be inside a block, for example when `to_height` lies below that
-block.
+delete it after error -5. An answer without `range` dealt with no height: its `next` stands where the cursor it was
+given stood. For a follower that never passes `to_height`, that is the end of a block whenever the answer has `more`
+false and no `waiting`; with a `to_height` below the cursor's block it can be inside that block.
 
 This holds across new blocks, restarts of the node, `-reindex`, `-reindex-chainstate`, `-opreturnreindex`, an index
 still reading older blocks, and reorganisations, which are reported by error -5 and never passed over silently. No

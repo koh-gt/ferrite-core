@@ -1021,11 +1021,12 @@ private:
         if (answer.exists("next")) m_cursor = answer["next"];
         // What the documents tell a service that acts on whole blocks: an answer that has a "range" ends in the block
         // at its "range.to" or at that block's end, so every block below it is whole; and at that block's end when the
-        // answer has neither "more" nor "waiting". An answer without "range" is no such sign: it hands back the
-        // position it was given, which can be inside a block (bounds_and_clamping).
+        // answer has neither "more" nor "waiting". An answer without "range" hands back the position it was given,
+        // which can be inside a block when to_height lies below it (bounds_and_clamping). This follower never passes
+        // to_height: every answer it gets with neither "more" nor "waiting" ends at the end of a block.
         Cursor next;
-        if (!answer.exists("range") || !answer.exists("next") || !DecodeCursor(answer["next"].get_str(), next)) return;
-        BOOST_CHECK_EQUAL(next.height, answer["range"]["to"].get_int());
+        if (!answer.exists("next") || !DecodeCursor(answer["next"].get_str(), next)) return;
+        if (answer.exists("range")) BOOST_CHECK_EQUAL(next.height, answer["range"]["to"].get_int());
         if (!answer["more"].get_bool() && !answer.exists("waiting")) BOOST_CHECK_EQUAL(next.row, CURSOR_ROW_ASC_DONE);
     }
 
@@ -2057,6 +2058,40 @@ BOOST_FIXTURE_TEST_CASE(follow_block_back_before_recovery, ChainSetup)
         BOOST_CHECK(NextOf(follower.Run()) == (Cursor{false, 43, CURSOR_ROW_ASC_DONE, HashAt(43)}));
         follower.Check("the block came back before the follower's next call");
     }
+}
+
+BOOST_FIXTURE_TEST_CASE(cursor_above_tip_leaves_during_call, ChainSetup)
+{
+    // A follower's cursor stands inside block 40, and the index's tip is block 39: the block left the active chain and
+    // is back, and the index has not written it again yet. The answer hands the cursor back and waits for height 40.
+    // When the block leaves the chain again between the call's two holds of cs_main, the tip check does not see it,
+    // as the block lies above the index's tip. An answer that handed the cursor back then would have "more" false and
+    // no "waiting", as one that has nothing left to read: a follower that takes that for "I hold everything up to the
+    // tip" would act on a part of block 40. The call drops that build, and its next build finds the cursor's block
+    // off the chain: error -5.
+    for (uint32_t n = 0; n < 3; ++n) Message({40, n}, "three");
+    index.Show({{0, 40}});
+    const CBlockIndex* const block = Tip();
+    BOOST_REQUIRE_EQUAL(block->nHeight, 40);
+    const UniValue first = List(ListParams("asc", NullUniValue, UniValue(2), UniValue(40)));
+    BOOST_REQUIRE(first["more"].get_bool());
+    BOOST_CHECK(NextOf(first) == (Cursor{false, 40, 1, HashAt(40)}));
+    const UniValue inside = first["next"];
+    Erase(40, 40);
+    index.Show({{0, 39}});
+    const UniValue waits = List(ListParams("asc", inside, UniValue(1000), UniValue(40)));
+    BOOST_CHECK_EQUAL(waits["rows"].size(), 0U);
+    BOOST_CHECK_EQUAL(waits["waiting"].write(), "{\"reason\":\"pending\",\"height\":40}");
+    BOOST_CHECK_EQUAL(waits["next"].get_str(), inside.get_str());
+    size_t hooked = 0;
+    index.BeforeGetRemovals([&] {
+        if (hooked++ == 0) Invalidate(block);
+    });
+    const Thrown left = Catch([&] { List(ListParams("asc", inside, UniValue(1000), UniValue(40))); });
+    index.BeforeGetRemovals(nullptr);
+    BOOST_CHECK_EQUAL(hooked, 1U);
+    BOOST_CHECK_EQUAL(left.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(left.message, "Cursor block is not in the active chain");
 }
 
 BOOST_FIXTURE_TEST_CASE(follow_from_above_tip, ChainSetup)
