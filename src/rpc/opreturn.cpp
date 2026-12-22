@@ -2495,9 +2495,14 @@ std::string MempoolDescription()
         "listopreturns then has its outputs, with the same txid and vout, under \"blockhash\".\n" +
         strprintf("The list keeps up to %d transactions, %d OP_RETURN outputs and %d MiB of scripts, and up to %d transactions,\n",
                   MEMPOOL_MAX_TXS, MEMPOOL_MAX_OUTPUTS, MEMPOOL_MAX_BYTES >> 20, MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN) +
-        strprintf("%d outputs and %d MiB more while new ones wait for their coins to be looked up. When it is full, the\n",
+        strprintf("%d outputs and %d MiB more while new ones wait for their coins to be looked up. After each look-up the\n",
                   MEMPOOL_MAX_NEW_OUTPUTS, MEMPOOL_MAX_NEW_BYTES >> 20) +
-        "transactions that pay the lowest fee rates leave it (\"full\") or are not taken, and \"dropped\" counts them;\n"
+        "transactions that pay the lowest fee rates leave a full list (\"full\"), one whose fee is not known first and one\n" +
+        strprintf("that a block already holds last. While %d wait for their look-up, a further arrival is kept by its txid only,\n",
+                  MEMPOOL_MAX_NEW) +
+        strprintf("up to %d of them, and taken when there is room; an arrival beyond that, or one that would take the list above\n",
+                  MEMPOOL_MAX_LATER) +
+        "its limits, is not taken, whatever it pays. \"dropped\" counts those that left as \"full\" and those not taken;\n"
         "listopreturns has their outputs once they are mined.\n" +
         strprintf("It keeps the first %d bytes of each script; gettxopreturns returns the whole transaction.\n", SCRIPT_HEAD_SIZE) +
         strprintf("It answers whatever the state of %s, also while that has failed.\n", noun) +

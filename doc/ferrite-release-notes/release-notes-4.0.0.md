@@ -558,7 +558,8 @@ itself has no FEXT tab and is unchanged by it.
   newer version is left as it is. The tab's settings are kept with ferrite-qt's.
 * **Known limits.** The tab's own texts are in English in this release. The list of unconfirmed messages holds at most
   1,000 transactions, and 356 more while their coins are looked up; when it is full, the transactions that pay the
-  lowest fee rates are left out until they are mined. The hidden and muted lists hold at most 20,000 messages, 10,000
+  lowest fee rates are left out until they are mined, and so are further ones, whatever they pay, while more arrive
+  at once than it can look up. The hidden and muted lists hold at most 20,000 messages, 10,000
   payers and 10,000 texts. Hiding by text counts texts that differ only in letter case, white space, marks such as
   accents and vowel signs, or invisible, control, direction and private-use characters as the same, so in writing
   systems whose letters carry such marks two different words can count as the same text, and hiding one hides the

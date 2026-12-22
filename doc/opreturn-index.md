@@ -979,9 +979,16 @@ their order. The list is off with `-opreturnmempool=0`, until it has started, an
 has switched it off.
 
 The list keeps up to 1000 transactions, 4000 OP_RETURN outputs and 8 MiB of scripts, and up to 356 transactions,
-1024 outputs and 4 MiB more while new ones wait for their coins to be looked up. When it is full, the transactions
-that pay the lowest fee rates leave it ("full") or are not taken, and `dropped` counts them; their outputs reach
-`listopreturns` once they are mined.
+1024 outputs and 4 MiB more while new ones wait for their coins to be looked up. After each look-up the transactions
+that were looked up are brought back under the first three limits: those that pay the lowest fee rates leave the
+list ("full"), one whose fee is not known before the others, and one that a block already holds ("confirming") only
+when no other is left to leave. The fee of a transaction with more than 64 inputs is never known: the list looks up
+only the coin of its first input, so its rows have `paid_by` and no `fee`. A new transaction is not chosen to
+leave, and what a new one pays plays no part in whether the list takes it. While 256 wait for their look-up, the
+list keeps only the txid of a further arrival, of up to 1000 of them, and takes those when there is room and the
+mempool still holds them. An arrival beyond those 1000, and one with which the list would hold more than 5024 outputs
+or 12 MiB of scripts, is not taken, whatever it pays. `dropped` counts the transactions that left as "full" and those
+that were not taken; their outputs reach `listopreturns` once they are mined.
 
 Limits and costs: an answer to a `since` above 0 holds at most `count` outputs and 1000 removals, and ends before a
 transaction whose outputs would take it above 1048576 bytes of scripts, counted before hex: the paying script of each
