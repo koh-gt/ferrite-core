@@ -576,7 +576,10 @@ class TestNode():
 
     def num_test_p2p_connections(self):
         """Return number of test framework p2p connections to the node."""
-        return len([peer for peer in self.getpeerinfo() if peer['subver'] == MY_SUBVERSION])
+        # getpeerinfo gives a peer's subversion as text, and MY_SUBVERSION is a bytes object. Compared as they
+        # are, the two are never equal: the count was always 0, and disconnect_p2ps() below, which waits for
+        # this count to reach 0, did not wait until the node had dropped the connections.
+        return len([peer for peer in self.getpeerinfo() if peer['subver'] == MY_SUBVERSION.decode("utf-8")])
 
     def disconnect_p2ps(self):
         """Close all p2p connections to the node."""
