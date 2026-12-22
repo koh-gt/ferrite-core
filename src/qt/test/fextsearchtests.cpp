@@ -841,6 +841,35 @@ void FextSearchTests::paidBySearch()
     QCOMPARE(Listed(f), expected);
 }
 
+//! While a search by payer is on, a new message of that payer comes in when the index has looked up who paid for it,
+//! which is a moment after the list hears of its block; one of another payer does not.
+void FextSearchTests::paidBySearchTakesNewMessages()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    const auto put_block = [&](int32_t height, bool coins_known) {
+        opreturn::TxBrief found{Brief(uint32_t(2 * height + 1), 1700000000 + uint32_t(height))};
+        found.paid_by = PayerScript(4242);
+        const opreturn::TxBrief other{Brief(uint32_t(2 * height + 2), 1700000000 + uint32_t(height))};
+        record.AddRow({height, 0}, Script(strprintf("paid by the payer %d", height)), coins_known ? found : CoinsToCome(found));
+        record.AddRow({height, 1}, Script(strprintf("paid by another %d", height)), coins_known ? other : CoinsToCome(other));
+        record.Show({{0, height}});
+    };
+    put_block(0, true);
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    Search(*f.page, Mode::PAID_BY, QString::fromStdString(HexStr(PayerScript(4242))));
+    QCOMPARE(Listed(f), QStringList{"paid by the payer 0"});
+    put_block(1, false);
+    record.Notify(Change(opreturn::RecordChange::ROWS_ADDED | opreturn::RecordChange::STATUS, {1, 1}));
+    QVERIFY(f.settle());
+    QCOMPARE(Listed(f), QStringList{"paid by the payer 0"});
+    put_block(1, true);
+    NotifyCoinsFound(record, {1, 1});
+    QVERIFY(f.settle());
+    QCOMPARE(Listed(f), (QStringList{"paid by the payer 0", "paid by the payer 1"}));
+}
+
 //! A date jumps to the first block with messages from that day on (local time), found by the loader through the
 //! index's block entries; the message there is selected. A date after the last message is said to be so.
 void FextSearchTests::dateJump()

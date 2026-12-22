@@ -112,6 +112,22 @@ FileSizeLimit::~FileSizeLimit()
 }
 #endif
 
+opreturn::TxBrief CoinsToCome(opreturn::TxBrief tx)
+{
+    tx.fee = -1;
+    tx.paid_by_kind = opreturn::PaidByKind::PENDING;
+    tx.paid_by.clear();
+    tx.tx_flags |= opreturn::TX_SPENT_PENDING;
+    return tx;
+}
+
+void NotifyCoinsFound(FakeRecord& record, opreturn::HeightRange heights)
+{
+    opreturn::RecordChange change{Change(opreturn::RecordChange::ROWS_UPDATED)};
+    change.updated = heights;
+    record.Notify(change);
+}
+
 opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added, opreturn::HeightRange removed)
 {
     opreturn::RecordChange change;

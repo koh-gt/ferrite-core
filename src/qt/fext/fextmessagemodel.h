@@ -78,7 +78,9 @@ struct FextItemKey;
  * the window was brought up to is not applied: a key may name another row by then (a block replaced under the same
  * keys), so the refresh comes first, and the cells or the growth are asked again once it has caught up.
  * ROWS_UPDATED marks the cached cells of its heights outdated: they show until they are read again, at once for the
- * rows of the screen and when they are painted for the others.
+ * rows of the screen and when they are painted for the others. While a rule needs to know who paid, or the fee
+ * (fext::NeedsCoins), the next REFRESH also reads those heights again, as it does heights with removed rows: the
+ * rule held the rows back until the index had looked that up.
  *
  * A failed read. A ROWS job's failed row says so in its row (Enter reads it again). A window job steps past a
  * height whose rows cannot be read and the list shows a failed row there. A window job that failed or gave up as a

@@ -69,6 +69,11 @@ void AddMessageRun(FakeRecord& record, int32_t from, int32_t to);
 //! An unconfirmed transaction of the list with one output of `text`, first seen at 1,800,000,000.
 opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text);
 
+//! The same facts before the index has looked up the coins that the transaction spends: neither payer nor fee known.
+opreturn::TxBrief CoinsToCome(opreturn::TxBrief tx);
+//! Tells the page, as the record's worker does, that the coins spent by the transactions of these heights are known.
+void NotifyCoinsFound(FakeRecord& record, opreturn::HeightRange heights);
+
 //! A change of the index, as the record's worker would send it.
 opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added = {0, -1}, opreturn::HeightRange removed = {0, -1});
 

@@ -265,6 +265,10 @@ without lists:
 A rule switched off, or a lower fee rate, shows the messages again as Undo does: the list keeps its place, its current
 row and its selected rows.
 
+The index looks up who paid for a new message, and its fee, a moment after the message arrives (later while the node
+catches up with the chain). While you mute a payer, hide messages by their fee rate or search by payer, a new message
+appears in the list, and counts on the tab's button, only then.
+
 **Hidden and muted…** in More lists what you hid and muted, in three tabs (Messages, Payers, Texts), with the date of
 each. Select entries and choose Show again or Unmute; here too the list keeps its place, its current row and its
 selected rows. The lists hold at most 20,000 messages, 10,000 payers and 10,000 texts; a full list takes no more until
