@@ -436,8 +436,11 @@ height when a later start of the node reads its block, a "skipped" height after 
 `-reindex`, a "trimmed" height after `-opreturnreindex` while its block is still on disk. A follower that wants those
 outputs keeps the gap ranges it was told of and reads them again now and then, for example hourly and after the node
 restarted. For a range from a to b it calls `listopreturns "desc" U 1000 a b`, with U the block hash of its newest
-stored row above b, and goes on with `next` while `more` is true. It stores the rows and replaces the range by the
-`gaps` of those answers, in one transaction. U ties the answers to the follower's own chain: the call fails with -5
+stored row above b, and goes on with `next` while `more` is true; while it has stored no row above b, it leaves the
+range for later. It stores the rows and replaces the range by the `gaps` of those answers, in one transaction. A row
+of order "desc" is not always final: its `paid_by` can be "pending" while the coins of its transaction are being
+looked up. The follower stores no row of the height of such a row and keeps that height in its list of ranges, so
+that it reads the height again a little later. U ties the answers to the follower's own chain: the call fails with -5
 when U has left the active chain, and the range is then tried again after the follower has recovered.
 
 ### Errors
