@@ -7,6 +7,7 @@
 #include <key.h>
 #include <mw/models/block/Block.h>
 #include <mw/models/block/Header.h>
+#include <mw/crypto/Blinds.h>
 #include <mw/models/wallet/Coin.h>
 #include <mweb/mweb_wallet.h>
 #include <script/standard.h>
@@ -747,6 +748,108 @@ BOOST_AUTO_TEST_CASE(DisconnectedPartialMWEBSpendIsErased)
     Connect(block);
     BOOST_CHECK(WITH_LOCK(m_wallet.cs_wallet, return m_wallet.IsSpent(output_id)));
     BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, 0);
+}
+
+// The cases MinedKernelDoesNotConfirmUnminedMWEBBody and UnminedMWEBBodyIsStrippedFromMinedCanonicalTransaction
+// with two valid MWEB transactions: each passes the checks that a node makes of a transaction on its own
+// (signatures, range proofs, the kernel sum and the stealth sum). A kernel commits to neither the inputs nor the
+// outputs of its transaction, so two valid transactions can share one; the wallet counts only the one that a block
+// holds.
+static mw::Transaction::CPtr SameKernelOtherOutput(const test::Tx& mined, const SecretKey& mined_sender, const SecretKey& other_sender, const test::TxOutput& other_output)
+{
+    const BlindingFactor kernel_offset = Blinds()
+        .Add(mined.GetKernelOffset())
+        .Sub(mined.GetOutputs().front().GetBlind())
+        .Add(other_output.GetBlind())
+        .Total();
+    const BlindingFactor stealth_offset = Blinds()
+        .Add(mined.GetStealthOffset())
+        .Sub(mined_sender)
+        .Add(other_sender)
+        .Total();
+    return mw::Transaction::Create(
+        kernel_offset,
+        stealth_offset,
+        mined.GetTransaction()->GetInputs(),
+        std::vector<Output>{other_output.GetOutput()},
+        mined.GetKernels()
+    );
+}
+
+// Two transactions inside MWEB with one input and one kernel: the wallet has the one that pays it, and the block
+// holds the other one.
+BOOST_AUTO_TEST_CASE(ValidTransactionSharingMinedKernelIsNotConfirmed)
+{
+    static constexpr CAmount AMOUNT{4 * COIN};
+    static constexpr CAmount FEE{10000};
+    const StealthAddress wallet_address = NewMWEBAddress();
+    const SecretKey mined_sender = SecretKey::Random();
+    const test::Tx mined_tx = test::TxBuilder()
+        .AddInput(AMOUNT + FEE)
+        .AddOutput(AMOUNT, mined_sender, NewMWEBAddress())
+        .AddPlainKernel(FEE)
+        .Build();
+    const SecretKey shown_sender = SecretKey::Random();
+    const test::TxOutput shown_output = test::TxOutput::Create(shown_sender, wallet_address, AMOUNT);
+    const mw::Transaction::CPtr shown_body = SameKernelOtherOutput(mined_tx, mined_sender, shown_sender, shown_output);
+
+    // Both are valid on their own, and they are two transactions with one kernel and one input.
+    BOOST_REQUIRE_NO_THROW(mined_tx.GetTransaction()->Validate());
+    BOOST_REQUIRE_NO_THROW(shown_body->Validate());
+    const MWEB::Tx mined_mweb{mined_tx.GetTransaction()};
+    const MWEB::Tx shown_mweb{shown_body};
+    BOOST_REQUIRE(mined_mweb.GetKernelIDs() == shown_mweb.GetKernelIDs());
+    BOOST_REQUIRE(mined_mweb.GetSpentIDs() == shown_mweb.GetSpentIDs());
+    BOOST_REQUIRE(mined_mweb.GetOutputIDs() != shown_mweb.GetOutputIDs());
+
+    SaveMWEBCoin(shown_output.GetOutputID(), AMOUNT, wallet_address);
+    CWalletTx& shown_wtx = AddWalletTx(MWEBOnly(shown_body), Unconfirmed(), /* in_mempool */ true);
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_untrusted_pending, AMOUNT);
+
+    Connect(BlockWith({}, mined_tx.GetTransaction()));
+
+    // The block does not hold the output that pays the wallet.
+    BOOST_CHECK(!shown_wtx.isConfirmed());
+    const CWallet::Balance balance = m_wallet.GetBalance();
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 0);
+}
+
+// A peg-in: both transactions have the same transparent part, and so the same transaction id.
+BOOST_AUTO_TEST_CASE(ValidPeginSharingMinedKernelIsNotCredited)
+{
+    static constexpr CAmount AMOUNT{4 * COIN};
+    const StealthAddress wallet_address = NewMWEBAddress();
+    const SecretKey mined_sender = SecretKey::Random();
+    const test::Tx mined_body = test::TxBuilder()
+        .AddPeginKernel(AMOUNT)
+        .AddOutput(AMOUNT, mined_sender, NewMWEBAddress())
+        .Build();
+    const SecretKey shown_sender = SecretKey::Random();
+    const test::TxOutput shown_output = test::TxOutput::Create(shown_sender, wallet_address, AMOUNT);
+    const mw::Transaction::CPtr shown_body = SameKernelOtherOutput(mined_body, mined_sender, shown_sender, shown_output);
+    BOOST_REQUIRE_NO_THROW(mined_body.GetTransaction()->Validate());
+    BOOST_REQUIRE_NO_THROW(shown_body->Validate());
+
+    CMutableTransaction canonical;
+    canonical.vin.emplace_back(COutPoint{m_tip_hash, 0});
+    canonical.vout.emplace_back(AMOUNT, GetScriptForPegin(mined_body.GetKernels().front().GetKernelID()));
+    CMutableTransaction shown = canonical;
+    shown.mweb_tx = MWEB::Tx{shown_body};
+    CMutableTransaction mined = canonical;
+    mined.mweb_tx = MWEB::Tx{mined_body.GetTransaction()};
+    BOOST_REQUIRE_EQUAL(MakeTransactionRef(shown)->GetHash(), MakeTransactionRef(mined)->GetHash());
+
+    SaveMWEBCoin(shown_output.GetOutputID(), AMOUNT, wallet_address);
+    AddWalletTx(shown, Unconfirmed(), /* in_mempool */ true);
+    BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_untrusted_pending, AMOUNT);
+
+    Connect(BlockWith({MakeTransactionRef(canonical)}, mined_body.GetTransaction()));
+
+    // The wallet's coin is not in the block: nothing may be counted as confirmed.
+    const CWallet::Balance balance = m_wallet.GetBalance();
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
