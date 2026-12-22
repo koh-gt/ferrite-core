@@ -29,6 +29,7 @@
 #include <QActionGroup>
 #include <QEventLoop>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QScopedPointer>
 #include <QTest>
 #include <QTextEdit>
@@ -88,7 +89,16 @@ void AppTests::appTests()
     m_app.requestInitialize();
     m_app.exec();
     m_app.requestShutdown();
+    // The notice that consoleTests() opened, and every other window, went without the user: one that still waited would
+    // keep the wallets loaded, and the program would not end.
+    QStringList windows;
+    for (const QWidget* window : QApplication::topLevelWidgets()) {
+        if (window->isVisible()) windows << window->metaObject()->className();
+    }
     m_app.exec();
+    // Later tests answer every message box that they find.
+    for (QWidget* window : QApplication::topLevelWidgets()) delete qobject_cast<QMessageBox*>(window);
+    QCOMPARE(windows, QStringList{"ShutdownWindow"});
 
     // Reset global state to avoid interfering with later tests.
     LogInstance().DisconnectTestLogger();
@@ -144,6 +154,11 @@ void AppTests::consoleTests(RPCConsole* console)
 {
     HandleCallback callback{"consoleTests", *this};
     TestRpcCommand(console);
+    // A notice that the user has not closed when the program ends (see appTests()).
+    QMessageBox* const notice = new QMessageBox(console);
+    notice->setText("A notice");
+    notice->open();
+    QVERIFY(QApplication::activeModalWidget() == notice);
 }
 
 //! Destructor to shut down after the last expected callback completes.

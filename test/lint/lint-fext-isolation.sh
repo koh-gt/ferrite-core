@@ -115,7 +115,7 @@ replaced_line() {
 # one of these files changes ferrite-qt, and records the file's new blob here on purpose.
 plain_blob() {
     case "$1" in
-        src/qt/bitcoin.cpp) echo 9089550cd432bbf8b40c05a1c4074f92b1798519 ;;
+        src/qt/bitcoin.cpp) echo ac8fa5e5edfc2e96b8c01ec46d4f2fea7d467f5f ;;
         src/qt/bitcoingui.cpp) echo 06896f6326535a957790b6fe7f842072dbffb6c8 ;;
         src/qt/utilitydialog.cpp) echo 92dfcb57af39eab97b940ba2dc725848ffb0bf7e ;;
         src/qt/sendcoinsdialog.cpp) echo be058d94bff50318d62f57c86b3157abb2ddb923 ;;
