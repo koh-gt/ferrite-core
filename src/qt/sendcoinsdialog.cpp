@@ -559,6 +559,10 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     // clicks and other events that wait would be handled while the wallet's page is only half made. A click on another
     // tab could show such a page, and closing the wallet could delete it while it is still being made.
     QTimer::singleShot(0, this, [this] {
+        // The entry is part of the page now, but the requests to make room for it can still wait behind this call, for
+        // example when another entry was added just before. Handle them first, and nothing else.
+        QCoreApplication::sendPostedEvents(ui->scrollAreaWidgetContents, QEvent::LayoutRequest);
+        QCoreApplication::sendPostedEvents(ui->scrollArea->viewport(), QEvent::LayoutRequest);
         QScrollBar* bar = ui->scrollArea->verticalScrollBar();
         if (bar) bar->setSliderPosition(bar->maximum());
     });

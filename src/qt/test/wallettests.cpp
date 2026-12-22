@@ -880,17 +880,30 @@ void TestSendPageRunsNoEventLoop()
     dialog.show();
     const QScrollArea* const area{dialog.findChild<QScrollArea*>("scrollArea")};
     QVERIFY(area);
-    for (int entries = 2; entries <= 8; ++entries) {
-        handled = false;
-        QTimer::singleShot(0, &context, [&handled] { handled = true; });
-        SendCoinsEntry* const entry{dialog.addEntry()};
-        QVERIFY(entry);
-        QVERIFY(!handled);
-        QTRY_VERIFY(handled);
-        QTRY_COMPARE(area->verticalScrollBar()->value(), area->verticalScrollBar()->maximum());
-        QTRY_VERIFY(!entry->visibleRegion().isEmpty());
+    const QScrollBar* const bar{area->verticalScrollBar()};
+    // Each call handles the events that wait at its start. The page needs a few of them to make room for an entry.
+    const auto settle = [] { for (int i = 0; i < 20; ++i) QCoreApplication::processEvents(); };
+    enum { AT_REST, AFTER_ANOTHER_ENTRY, SCROLL_AREA_BEHIND };
+    for (const int state : {AT_REST, AFTER_ANOTHER_ENTRY, SCROLL_AREA_BEHIND}) {
+        for (int n = 0; n < 3; ++n) {
+            settle();
+            const int maximum{bar->maximum()};
+            handled = false;
+            QTimer::singleShot(0, &context, [&handled] { handled = true; });
+            // The scroll area has yet to look at the size of its contents, for an earlier change: it does so before the
+            // new entry is there, and once more afterwards.
+            if (state == SCROLL_AREA_BEHIND) QCoreApplication::postEvent(area->viewport(), new QEvent(QEvent::LayoutRequest));
+            if (state == AFTER_ANOTHER_ENTRY) QVERIFY(dialog.addEntry());
+            const SendCoinsEntry* const entry{dialog.addEntry()};
+            QVERIFY(entry);
+            QVERIFY(!handled);
+            settle();
+            QVERIFY(handled);
+            QVERIFY(bar->maximum() > maximum);
+            QCOMPARE(bar->value(), bar->maximum());
+            QVERIFY(!entry->visibleRegion().isEmpty());
+        }
     }
-    QVERIFY(area->verticalScrollBar()->maximum() > 0);
 }
 
 //! The end of the program is no answer to "Reset Options": the options stay as they are.
