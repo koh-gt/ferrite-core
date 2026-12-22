@@ -19,7 +19,9 @@ the reader as that of its README, each with the -rpcwhitelist line printed there
   with every output of the block, both when it holds older blocks to go back to and when it holds none;
 - the reader: the same for fec20_reader.py, with three mints in one block read one at a time: it must count all
   three;
-- node restart: follow.py waits while the node is down and goes on afterwards.
+- node restart: follow.py waits while the node is down and goes on afterwards;
+- a reply cut short: the node stops while it sends a reply, so that the program gets only a part of it. The program
+  asks again, as it does while the node is down, and stores what came meanwhile.
 """
 from decimal import Decimal
 import hashlib
@@ -64,12 +66,16 @@ class RpcRelay:
     """Passes JSON-RPC requests on to a node's RPC port and the replies back. A test sets `before`, which is called
     with a request's method before the request is passed on, and `after`, which is called with the method and the
     node's reply before the reply is passed back: what they do happens between two calls of the program that uses
-    the relay. Both run on the relay's thread, so they call the node through a connection of their own."""
+    the relay. Both run on the relay's thread, so they call the node through a connection of their own. After
+    cut_next_reply() the relay sends the next reply as a node does that stops in the middle of it: its head, which
+    says how long the reply is, and only a part of its body."""
 
     def __init__(self, node_port):
         relay = self
         self.before = None
         self.after = None
+        self.cut_next = False
+        self.was_cut = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -95,11 +101,19 @@ class RpcRelay:
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(reply)))
                 self.end_headers()
+                if relay.cut_next:
+                    relay.cut_next = False
+                    relay.was_cut.set()
+                    reply = reply[:len(reply) // 2]
                 self.wfile.write(reply)
 
         self.server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def cut_next_reply(self):
+        self.was_cut.clear()
+        self.cut_next = True
 
     def stop(self):
         self.server.shutdown()
@@ -294,6 +308,7 @@ class OpReturnFollowTest(BitcoinTestFramework):
             self.test_part_of_a_block()
             self.test_reader()
             self.test_node_restart()
+            self.test_cut_reply()
         finally:
             # follow.py runs until it is stopped: one that a failed check left running must not outlive the test.
             for process in self.programs:
@@ -446,6 +461,22 @@ class OpReturnFollowTest(BitcoinTestFramework):
         self.wait_until(lambda: 'no answer from the node' in self.said(self.database))
         self.start_node(0)
         self.send_message('after the restart of the node')
+        self.mine()
+        self.wait_for_store(process, self.database, self.from_height)
+        self.stop_follow(process)
+
+    def test_cut_reply(self):
+        self.log.info("follow.py asks again after a reply of which it got only a part")
+        process = self.start_follow(self.database, self.from_height)
+        self.wait_for_store(process, self.database, self.from_height)
+        lines = len(self.said(self.database).splitlines())
+        self.relay.cut_next_reply()
+        assert self.relay.was_cut.wait(timeout=60)
+        # The program says that it got no answer and goes on. A program that ends here has written why.
+        self.wait_until(lambda: process.poll() is not None or
+                        'no answer from the node' in '\n'.join(self.said(self.database).splitlines()[lines:]))
+        assert_equal(process.poll(), None)
+        self.send_message('after the cut reply')
         self.mine()
         self.wait_for_store(process, self.database, self.from_height)
         self.stop_follow(process)

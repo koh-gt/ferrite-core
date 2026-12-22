@@ -1040,7 +1040,7 @@ def call(method, *params):
             response = connection.getresponse()
             status, body = response.status, response.read()
             connection.close()
-        except OSError:                                      # not running, or no cookie yet
+        except (OSError, http.client.HTTPException):         # not running, no cookie yet, or a reply cut short
             status, body = None, b""
         if status in (200, 404, 500) and body.startswith(b"{"):
             reply = json.loads(body)
@@ -1183,7 +1183,7 @@ restart the program reads the whole list again in one call, as it does after `re
 | error -1, -9, -20 or -28 | the index or the node cannot answer now (it is failed, starting, stopping, or busy with slow calls, or a read failed, or the chain changed while it read): it prints the message once and calls again a second later. -9 "Shutting down" comes only from `searchopreturns`, when the node begins to stop during a search: a client of that call needs it in this list. A failed index needs the operator: see [When the index fails](#when-the-index-fails) |
 | error -32601 | the node runs without the index: it stops |
 | any other error | it stops: the call was wrong (error -8 means a fault in the client) |
-| no connection, HTTP 401, or the node's work queue is full | the node is down, starting or busy, or wrote a new cookie: it tries again every second |
+| no connection, a reply that ends before it is complete, HTTP 401, or the node's work queue is full | the node is down, stopping, starting or busy, or wrote a new cookie: it tries again every second |
 | HTTP 403 | `-rpcwhitelist` refuses the call: it stops |
 | a gap | stores the range and goes on: the outputs of those heights are not known. A client that needs them reads them again as [Reading gaps again](#cursors-and-reorganisations) says; one that needs a complete history stops instead |
 | the program restarts | goes on from its stored cursor; reads the unconfirmed list from 0 |
@@ -1193,8 +1193,9 @@ restart the program reads the whole list again in one call, as it does after `re
 
 `test/functional/tool_opreturn_follow.py` takes the program out of this document and runs it as printed against a
 node on regtest: through new blocks, a reorganisation that moves a message into another block, a block that leaves
-the chain and is back before the program's next call while the program holds a part of it, a restart of the program
-and a restart of the node. After each, its table `output` holds exactly the OP_RETURN outputs of the active chain.
+the chain and is back before the program's next call while the program holds a part of it, a restart of the program,
+a restart of the node and a reply of which the program gets only a part. After each of them its table `output` holds
+exactly the OP_RETURN outputs of the active chain.
 
 ### From unconfirmed to confirmed
 
