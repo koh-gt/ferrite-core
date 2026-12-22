@@ -830,6 +830,18 @@ In these notes a transparent coin, input or address is one that is not in the MW
   `generatetoaddress` now refuse an MWEB address with error -5; use a transparent address. Known issue, not
   changed in this release: once MWEB is active, `generateblock` ends in an internal error for every address;
   use `generatetoaddress` or `generatetodescriptor`.
+* A wallet in the first moments after a start (Ferrite fix): at the first start of a data directory, and at a
+  start with `-reindex` or `-reindex-chainstate`, the wallet is loaded before the node has a block, and its
+  first block can reach it a moment after the node has finished starting. A program that read the wallet in
+  that moment stopped with "Assertion `m_last_block_processed_height >= 0' failed": ferrite-qt and
+  ferrite-qt-fext could stop right after such a start, most easily on a busy computer and with a wallet that
+  holds mined coins, and ferrited stopped when `rescanblockchain`, `importprivkey`, `importaddress` or
+  `importpubkey` with a rescan, `importmulti`, `importdescriptors`, `importwallet` or `importprunedfunds` was
+  called then. The wallet now answers in that moment: until its first block arrives none of its transactions
+  is confirmed, so the Overview tab shows no balance, and the Transactions list shows payments as unconfirmed
+  and mined coins as "Generated but not accepted". Both follow the blocks as they arrive, as they do during
+  any `-reindex`. The eight calls now first wait until the wallet has caught up with the node's blocks, as
+  most wallet calls already did.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
@@ -972,6 +984,11 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `getpeerinfo`: `network` is "onion" for a peer that comes through the listener for inbound Tor connections
   (was: "unroutable", as such peers came through the ordinary listener), and `ferrite-cli -netinfo` counts
   such peers in its "onion" column (was: not counted).
+* `rescanblockchain`, `importprivkey`, `importaddress`, `importpubkey`, `importwallet`, `importmulti`,
+  `importdescriptors`, `importprunedfunds`: each first waits until the wallet has caught up with the blocks
+  that the node had when it was called, as most wallet calls do (was: the node stopped when one of them was
+  called in the first moments after the first start of a data directory or after a start with `-reindex` or
+  `-reindex-chainstate`; see "A wallet in the first moments after a start" above).
 
 #### Other RPC changes
 * Every PSBT RPC (`decodepsbt`, `analyzepsbt`, `combinepsbt`, `finalizepsbt`, `joinpsbts`, `utxoupdatepsbt`,
