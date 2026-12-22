@@ -97,15 +97,19 @@ class RpcRelay:
                     return  # the node is down: the connection ends without a reply, as the node's own would
                 if relay.after:
                     relay.after(method, reply)
-                self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(reply)))
-                self.end_headers()
+                sent = reply
                 if relay.cut_next:
                     relay.cut_next = False
                     relay.was_cut.set()
-                    reply = reply[:len(reply) // 2]
-                self.wfile.write(reply)
+                    sent = reply[:len(reply) // 2]
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(sent)
+                except ConnectionError:
+                    pass  # the test stopped the program while it waited for this reply
 
         self.server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.server.server_address[1]
