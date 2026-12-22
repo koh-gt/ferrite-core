@@ -172,7 +172,8 @@ the index has not read yet is "confirming".
 The list of unconfirmed messages is kept in memory and starts again with each start of the program. It holds at most
 1,000 transactions, 4,000 OP_RETURN outputs and 8 MiB of their scripts, and up to 356 transactions, 1,024 outputs and
 4 MiB more while the coins of new ones are looked up. When it is full, the transactions that pay the lowest fee rates
-are left out, and a banner says how many; their messages appear once they are mined. A node started with
+are left out, and while more arrive at once than it can look up, further ones are left out whatever they pay; a
+banner says how many; their messages appear once they are mined. A node started with
 `-blocksonly` receives no unconfirmed transactions. Show unconfirmed messages (or `-opreturnmempool=0`) switches the
 list off.
 

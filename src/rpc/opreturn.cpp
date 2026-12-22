@@ -218,7 +218,9 @@ RPCHelpMan getopreturninfo()
                 {RPCResult::Type::NUM, "floor", /* optional */ true, strprintf("Outputs below this height were removed to "
                     "stay under %s; omitted when nothing was removed", OptionName(Option::MAX_SIZE))},
                 {RPCResult::Type::NUM, "backfill_height", /* optional */ true, strprintf("The next height %s will read from "
-                    "the blocks on disk; omitted when nothing is left to read", noun)},
+                    "the blocks on disk; omitted when nothing is left to read. On a node that does not prune it stands "
+                    "still while \"initialblockdownload\" is true: the older blocks are read once the node's initial "
+                    "block download is over", noun)},
                 {RPCResult::Type::ARR, "gaps", strprintf("The newest height ranges, at most %d, in height order, from "
                     "height 0 up to the tip, that %s does not cover", MAX_ANSWER_GAPS, noun),
                     {
@@ -1215,8 +1217,9 @@ UniValue BehindAnswer(const Visibility& v, const CursorCheck& check, bool search
  * there is nothing further down. Order "asc": the page's position when it dealt with a height; otherwise the cursor
  * that was passed (so that a cursor inside a block that is pending again is handed back as it was, and the block's
  * first rows are not delivered twice), or without one the position before from_height, at most the snapshot's tip;
- * none when that would be height -1. False when the active chain lacks the block it names, which the tip check made
- * in the same hold rules out.
+ * none when that would be height -1. False when the active chain lacks the block it names. For a position at or
+ * below the snapshot's tip the tip check made in the same hold rules that out; a cursor that is handed back can
+ * stand above that tip, and is checked here.
  */
 bool NextCursor(const ListArgs& args, const CursorCheck& check, const Page& page, const Visibility& v,
                 const CChain& chain, Optional<Cursor>& next) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -1227,6 +1230,14 @@ bool NextCursor(const ListArgs& args, const CursorCheck& check, const Page& page
     } else if (page.dealt) {
         position = page.position;
     } else if (check.passed) {
+        // The cursor was checked in the call's first hold of cs_main. Its block can lie above the snapshot's tip (a
+        // block that left the chain and is back, which the index has not written again yet), where the tip check of
+        // this hold says nothing about it. If it has left the chain since, the answer would hand back a cursor that
+        // is not of the active chain, with "more" false and no "waiting": a follower would read that as "nothing is
+        // left up to the tip" while it holds a part of that block. The build is dropped instead, and the next one
+        // finds the cursor's block off the chain.
+        const CBlockIndex* const passed = chain[check.passed->height];
+        if (!passed || passed->GetBlockHash() != check.passed->block_hash) return false;
         next = check.passed;
         return true;
     } else {
@@ -1494,8 +1505,9 @@ RPCResult PageResult(const std::string& rows, const std::vector<RPCResult>& coun
     std::vector<RPCResult> fields{
         {RPCResult::Type::OBJ, "tip", /* optional */ true, strprintf("The newest block %s has recorded. Outputs "
             "of later blocks are not in this answer. Omitted while it holds no block", noun), block},
-        {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer covers; omitted when "
-            "it covers none",
+        {RPCResult::Type::OBJ, "range", /* optional */ true, "The block heights this answer deals with; omitted when "
+            "it deals with none. The last of them in its direction can be dealt with in part: an answer can end inside "
+            "a block, and only \"next\" says where",
             {
                 {RPCResult::Type::NUM, "from", "The lowest height"},
                 {RPCResult::Type::NUM, "to", "The highest height"},
@@ -1543,11 +1555,14 @@ std::string ListDescription()
         "looked up (see \"waiting\"), so nothing is skipped and nothing it has returned changes later.\n"
         "To follow, call with order \"asc\" and no cursor, then keep calling with the same order and from_height and with\n"
         "the \"next\" of the answer before. from_height and to_height are not part of a cursor; they apply to each call.\n"
-        "A cursor names a block. Error -5 means that block is no longer on the active chain. Then call again with the\n"
-        "block hash of your newest stored output as the cursor and, while that also gives -5, with the hash of the next\n"
-        "older block you stored. When a call succeeds, drop what you stored above that block and go on from its answer.\n"
-        "If none is accepted, drop everything and start again without a cursor. A transaction that is mined again in\n"
-        "another block after a reorganisation is returned again, with the new block hash.\n"
+        "A cursor names a block. Error -5 means that block is no longer on the active chain. Then go back to a block that\n"
+        "you hold whole, by passing its hash as the cursor: a block hash means \"after all of that block\". An answer can\n"
+        "end inside a block, so you may hold the newest block you stored outputs of only in part: never pass its hash.\n"
+        "Call again with the hash of the newest block you stored below it and, while that also gives -5, with the hash of\n"
+        "the next older block you stored. When a call succeeds, drop what you stored above that block and go on from its\n"
+        "answer. If none is accepted, drop everything and start again without a cursor. What you dropped is returned\n"
+        "again while it is on the active chain, and a transaction that is mined again in another block after a\n"
+        "reorganisation is returned with the new block hash.\n"
         "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
 }
 
@@ -2056,7 +2071,9 @@ UniValue TxViewToUniv(const TxView& view, int verbosity, const Optional<TxPlace>
         answer.pushKV("blocktime", uint64_t(view.block_time));
         answer.pushKV("blockindex", uint64_t(view.key.txpos));
     }
-    answer.pushKV("version", view.version);
+    // The version is four bytes that the consensus rules read as an unsigned number, kept signed in memory: written
+    // as getrawtransaction and decoderawtransaction write it, so that a version above 2147483647 is not negative.
+    answer.pushKV("version", static_cast<int64_t>(static_cast<uint32_t>(view.version)));
     answer.pushKV("locktime", uint64_t(view.locktime));
     answer.pushKV("size", uint64_t(view.size));
     answer.pushKV("weight", uint64_t(view.weight));
@@ -2488,9 +2505,14 @@ std::string MempoolDescription()
         "listopreturns then has its outputs, with the same txid and vout, under \"blockhash\".\n" +
         strprintf("The list keeps up to %d transactions, %d OP_RETURN outputs and %d MiB of scripts, and up to %d transactions,\n",
                   MEMPOOL_MAX_TXS, MEMPOOL_MAX_OUTPUTS, MEMPOOL_MAX_BYTES >> 20, MEMPOOL_MAX_NEW + MEMPOOL_MAX_OWN) +
-        strprintf("%d outputs and %d MiB more while new ones wait for their coins to be looked up. When it is full, the\n",
+        strprintf("%d outputs and %d MiB more while new ones wait for their coins to be looked up. After each look-up the\n",
                   MEMPOOL_MAX_NEW_OUTPUTS, MEMPOOL_MAX_NEW_BYTES >> 20) +
-        "transactions that pay the lowest fee rates leave it (\"full\") or are not taken, and \"dropped\" counts them;\n"
+        "transactions that pay the lowest fee rates leave a full list (\"full\"), one whose fee is not known first and one\n" +
+        strprintf("that a block already holds last. While %d wait for their look-up, a further arrival is kept by its txid only,\n",
+                  MEMPOOL_MAX_NEW) +
+        strprintf("up to %d of them, and taken when there is room; an arrival beyond that, or one that would take the list above\n",
+                  MEMPOOL_MAX_LATER) +
+        "its limits, is not taken, whatever it pays. \"dropped\" counts those that left as \"full\" and those not taken;\n"
         "listopreturns has their outputs once they are mined.\n" +
         strprintf("It keeps the first %d bytes of each script; gettxopreturns returns the whole transaction.\n", SCRIPT_HEAD_SIZE) +
         strprintf("It answers whatever the state of %s, also while that has failed.\n", noun) +
@@ -2518,7 +2540,9 @@ RPCHelpMan getmempoolopreturns()
             "then hold only what its first %d bytes give. gettxopreturns returns all of it", SCRIPT_HEAD_SIZE, SCRIPT_HEAD_SIZE)},
     };
     Append(row, OutputResults());
-    Append(row, TxResults("not looked up yet; the row comes again when it is", "the node does not have the coin"));
+    Append(row, TxResults("not looked up yet; the row comes again when it is. It stays so for a transaction that a "
+                          "block held before its look-up, when that block leaves the chain while the transaction is "
+                          "confirming: gettxopreturns gives its payer and fee", "the node does not have the coin"));
     Append(row, {
         {RPCResult::Type::STR_HEX, "data", /* optional */ true, strprintf("(verbosity 1 and 2) The data: the bytes of every "
             "data push after OP_RETURN, joined; for a script that is not push-only, every byte after OP_RETURN. Only what "

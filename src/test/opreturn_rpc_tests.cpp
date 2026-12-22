@@ -881,6 +881,17 @@ struct ChainSetup : public TestChain100Setup {
         BlockValidationState state;
         BOOST_REQUIRE(InvalidateBlock(state, Params(), const_cast<CBlockIndex*>(index)));
     }
+
+    //! Makes a block that Invalidate marked valid again; the node then goes back to the chain with the most work.
+    void Reconsider(const CBlockIndex* index)
+    {
+        {
+            LOCK(cs_main);
+            ResetBlockFailureFlags(const_cast<CBlockIndex*>(index));
+        }
+        BlockValidationState state;
+        BOOST_REQUIRE(ActivateBestChain(state, Params()));
+    }
 };
 
 } // namespace
@@ -890,8 +901,8 @@ namespace {
 /**
  * A follower as the help of listopreturns tells one to work: order "asc", the same from_height on every call, the
  * `next` of the answer before; rows stored under (block hash, txid, vout) together with that `next`; after error -5,
- * calls with the block hashes of its stored rows, newest first, until one is accepted, and then drops the rows above
- * that block. It keeps the gaps it was told of.
+ * calls with the block hashes of its stored rows, newest first but never that of its newest stored block, until one
+ * is accepted, and then drops the rows above that block. It keeps the gaps it was told of.
  */
 class Follower
 {
@@ -911,11 +922,18 @@ public:
     {
         UniValue answer;
         const Thrown thrown = Catch([&] { answer = m_setup.List(ListParams("asc", m_cursor, UniValue(1000), UniValue(m_from))); });
-        if (thrown.code == RPC_INVALID_ADDRESS_OR_KEY) return Recover();
+        if (thrown.code == RPC_INVALID_ADDRESS_OR_KEY) {
+            if (m_between_calls) m_between_calls();
+            return Recover();
+        }
         BOOST_REQUIRE_MESSAGE(thrown.code == 0, thrown.message);
         Store(answer);
         return answer;
     }
+
+    //! What the test lets happen between a call that failed with error -5 and the follower's next call: a client
+    //! and the node do not act in step, so the chain can change again in between.
+    void BetweenCalls(std::function<void()> happens) { m_between_calls = std::move(happens); }
 
     //! Calls until an answer has "more" false; that answer.
     UniValue Run()
@@ -930,8 +948,8 @@ public:
 
     /**
      * Checks the follower's promise: every row it holds is of a block of the active chain at its height, none is held
-     * twice and none is pending, and it holds exactly the test's rows up to its cursor's position, but those at the
-     * heights of the gaps it was told of.
+     * twice and none is pending, and it holds exactly the test's rows from its from_height up to its cursor's
+     * position, but those at the heights of the gaps it was told of.
      */
     void Check(const std::string& step)
     {
@@ -945,6 +963,7 @@ public:
         }
         std::set<std::pair<int32_t, uint32_t>> expected;
         for (const auto& key : m_setup.m_rows) {
+            if (key.first < m_from) continue;
             if (!(RowKey{key.first, key.second} < RowKey{cursor.height, cursor.row}) &&
                 !(RowKey{key.first, key.second} == RowKey{cursor.height, cursor.row})) {
                 continue;
@@ -967,6 +986,9 @@ private:
         for (const Stored& row : m_rows) blocks.emplace_back(row.height, row.block);
         std::sort(blocks.begin(), blocks.end());
         blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+        // The newest stored block may be stored in part, since an answer can end inside a block, and a block hash
+        // as the cursor means "after all of that block": that block is never tried.
+        if (!blocks.empty()) blocks.pop_back();
         for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
             UniValue answer;
             const Thrown thrown = Catch([&] { answer = m_setup.List(ListParams("asc", UniValue(block->second), UniValue(1000), UniValue(m_from))); });
@@ -997,6 +1019,15 @@ private:
             m_gaps.push_back({gap["from"].get_int(), gap["to"].get_int(), GapKind::PRUNED});
         }
         if (answer.exists("next")) m_cursor = answer["next"];
+        // What the documents tell a service that acts on whole blocks: an answer that has a "range" ends in the block
+        // at its "range.to" or at that block's end, so every block below it is whole; and at that block's end when the
+        // answer has neither "more" nor "waiting". An answer without "range" hands back the position it was given,
+        // which can be inside a block when to_height lies below it (bounds_and_clamping). This follower never passes
+        // to_height: every answer it gets with neither "more" nor "waiting" ends at the end of a block.
+        Cursor next;
+        if (!answer.exists("next") || !DecodeCursor(answer["next"].get_str(), next)) return;
+        if (answer.exists("range")) BOOST_CHECK_EQUAL(next.height, answer["range"]["to"].get_int());
+        if (!answer["more"].get_bool() && !answer.exists("waiting")) BOOST_CHECK_EQUAL(next.row, CURSOR_ROW_ASC_DONE);
     }
 
     ChainSetup& m_setup;
@@ -1004,6 +1035,7 @@ private:
     UniValue m_cursor{""};
     std::vector<Stored> m_rows;
     std::vector<AnswerGap> m_gaps;
+    std::function<void()> m_between_calls;
 };
 
 //! Waits until `condition` holds, for at most 20 seconds; whether it does. For the real index's worker, which writes
@@ -1158,6 +1190,25 @@ BOOST_FIXTURE_TEST_CASE(bounds_and_clamping, ChainSetup)
     answer = List(ListParams("asc", UniValue(beyond), NullUniValue, NullUniValue, UniValue(25)));
     BOOST_CHECK_EQUAL(answer["rows"].size(), 0U);
     BOOST_CHECK_EQUAL(answer["next"].get_str(), beyond);
+    // The same for a cursor that stands inside a block beyond to_height. The answer has "more" false and no
+    // "waiting", as one that ends at the end of a block has, but no "range": it dealt with no height, so it does not
+    // say that the block its cursor stands in is whole. With to_height at that block, the answer deals with the rest
+    // of the block and says so.
+    Message({30, 1}, "bounded");
+    index.Show({{0, 40}});
+    const std::string inside = EncodeCursor({false, 30, 0, HashAt(30)});
+    answer = List(ListParams("asc", UniValue(inside), NullUniValue, NullUniValue, UniValue(25)));
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 0U);
+    BOOST_CHECK(!answer.exists("range"));
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(!answer.exists("waiting"));
+    BOOST_CHECK_EQUAL(answer["next"].get_str(), inside);
+    answer = List(ListParams("asc", UniValue(inside), NullUniValue, NullUniValue, UniValue(30)));
+    BOOST_CHECK(Keys(answer) == std::vector<std::string>{"30:1"});
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":30,\"to\":30}");
+    BOOST_CHECK(!answer["more"].get_bool());
+    BOOST_CHECK(!answer.exists("waiting"));
+    BOOST_CHECK(NextOf(answer) == (Cursor{false, 30, CURSOR_ROW_ASC_DONE, HashAt(30)}));
     // from_height above to_height is refused.
     BOOST_CHECK_EQUAL(ListError(ListParams("asc", NullUniValue, NullUniValue, UniValue(26), UniValue(25))).code, RPC_INVALID_PARAMETER);
 }
@@ -1842,8 +1893,12 @@ BOOST_FIXTURE_TEST_CASE(follow_cases, ChainSetup)
     BOOST_CHECK_EQUAL(answer["rows"].size(), 1000U);
     BOOST_CHECK(answer["more"].get_bool());
     BOOST_CHECK(NextOf(answer) == (Cursor{false, 43, 999, HashAt(43)}));
+    // "range" names height 43 although the answer holds only a part of that block: only "next" says where it ended.
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":43,\"to\":43}");
     follower.Check("page boundary inside a block, first page");
-    BOOST_CHECK_EQUAL(follower.Run()["rows"].size(), 500U);
+    answer = follower.Run();
+    BOOST_CHECK_EQUAL(answer["rows"].size(), 500U);
+    BOOST_CHECK_EQUAL(answer["range"].write(), "{\"from\":43,\"to\":43}");
     follower.Check("page boundary inside a block");
 
     // A block whose live write was dropped: 44 stays a hole while 45 is written. The follower waits at 44 and gets
@@ -1966,6 +2021,77 @@ BOOST_FIXTURE_TEST_CASE(follow_cases, ChainSetup)
     // A restart on the same chain: nothing changes for the cursor.
     BOOST_CHECK(follower.Run()["rows"].empty());
     follower.Check("restart");
+}
+
+BOOST_FIXTURE_TEST_CASE(follow_block_back_before_recovery, ChainSetup)
+{
+    // An answer ended inside block 43, at count, so the follower holds that block in part. The block leaves the
+    // active chain, the follower's next call fails with -5, and the block is on the chain again before the follower
+    // calls with a block hash. A block hash means "after all of that block": a follower that passed the hash of
+    // block 43, its newest stored block, would be answered, and the block's other rows would never reach it. The
+    // follower goes back to block 41, which it holds whole, and gets all of block 43 again.
+    Message({41, 0}, "below");
+    MineTo(43);
+    Align();
+    for (uint32_t n = 0; n < 1500; ++n) Message({43, n}, "many");
+    index.Show({{0, 43}});
+    const CBlockIndex* const block = Tip();
+    for (const int32_t from : {0, 43}) {
+        // From height 43 the follower holds rows of block 43 only: it has no whole block to go back to, and starts again.
+        Follower follower(*this, from);
+        const UniValue first = follower.Step();
+        BOOST_CHECK(first["more"].get_bool());
+        BOOST_CHECK_EQUAL(NextOf(first).height, 43);
+        BOOST_CHECK(NextOf(first).row != CURSOR_ROW_ASC_DONE);
+        follower.Check("an answer that ends inside a block");
+
+        Invalidate(block);
+        BOOST_REQUIRE_EQUAL(Tip()->nHeight, 42);
+        bool came_back{false};
+        follower.BetweenCalls([&] {
+            Reconsider(block);
+            came_back = true;
+        });
+        follower.Run();
+        BOOST_CHECK(came_back);
+        BOOST_REQUIRE(Tip() == block);
+        BOOST_CHECK(NextOf(follower.Run()) == (Cursor{false, 43, CURSOR_ROW_ASC_DONE, HashAt(43)}));
+        follower.Check("the block came back before the follower's next call");
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(cursor_above_tip_leaves_during_call, ChainSetup)
+{
+    // A follower's cursor stands inside block 40, and the index's tip is block 39: the block left the active chain and
+    // is back, and the index has not written it again yet. The answer hands the cursor back and waits for height 40.
+    // When the block leaves the chain again between the call's two holds of cs_main, the tip check does not see it,
+    // as the block lies above the index's tip. An answer that handed the cursor back then would have "more" false and
+    // no "waiting", as one that has nothing left to read: a follower that takes that for "I hold everything up to the
+    // tip" would act on a part of block 40. The call drops that build, and its next build finds the cursor's block
+    // off the chain: error -5.
+    for (uint32_t n = 0; n < 3; ++n) Message({40, n}, "three");
+    index.Show({{0, 40}});
+    const CBlockIndex* const block = Tip();
+    BOOST_REQUIRE_EQUAL(block->nHeight, 40);
+    const UniValue first = List(ListParams("asc", NullUniValue, UniValue(2), UniValue(40)));
+    BOOST_REQUIRE(first["more"].get_bool());
+    BOOST_CHECK(NextOf(first) == (Cursor{false, 40, 1, HashAt(40)}));
+    const UniValue inside = first["next"];
+    Erase(40, 40);
+    index.Show({{0, 39}});
+    const UniValue waits = List(ListParams("asc", inside, UniValue(1000), UniValue(40)));
+    BOOST_CHECK_EQUAL(waits["rows"].size(), 0U);
+    BOOST_CHECK_EQUAL(waits["waiting"].write(), "{\"reason\":\"pending\",\"height\":40}");
+    BOOST_CHECK_EQUAL(waits["next"].get_str(), inside.get_str());
+    size_t hooked = 0;
+    index.BeforeGetRemovals([&] {
+        if (hooked++ == 0) Invalidate(block);
+    });
+    const Thrown left = Catch([&] { List(ListParams("asc", inside, UniValue(1000), UniValue(40))); });
+    index.BeforeGetRemovals(nullptr);
+    BOOST_CHECK_EQUAL(hooked, 1U);
+    BOOST_CHECK_EQUAL(left.code, RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(left.message, "Cursor block is not in the active chain");
 }
 
 BOOST_FIXTURE_TEST_CASE(follow_from_above_tip, ChainSetup)
@@ -2742,6 +2868,28 @@ BOOST_FIXTURE_TEST_CASE(tx_fields, TxSetup)
     BOOST_CHECK_EQUAL(prevouts[1]["script_size"].get_int(), 1);
     BOOST_CHECK(prevouts[1]["coinbase"].get_bool());
     BOOST_CHECK(index.Requests().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(tx_version_is_unsigned, TxSetup)
+{
+    // A transaction's version is four bytes that the consensus rules read as an unsigned number, and the node's
+    // other calls (getrawtransaction, decoderawtransaction, getblock) print it so: a version whose highest bit is
+    // set is 2147483648 or more, never a negative number. gettxopreturns gives the number those calls give.
+    int32_t height{30};
+    for (const uint32_t version : {uint32_t{2}, uint32_t{0x7fffffff}, uint32_t{0x80000000}, uint32_t{0xffffffff}}) {
+        CMutableTransaction mtx = TxWith({TextOutput("version")});
+        mtx.nVersion = int32_t(version);
+        const CTransaction tx(mtx);
+        Confirm(ViewOf(tx, {}), height++);
+        const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+        BOOST_CHECK_EQUAL(answer["version"].get_int64(), int64_t{version});
+        // The same transaction as decoderawtransaction shows it, read from the hex that the call returned.
+        CMutableTransaction decoded;
+        BOOST_REQUIRE(DecodeHexTx(decoded, answer["hex"].get_str()));
+        UniValue shown(UniValue::VOBJ);
+        TxToUniv(CTransaction(decoded), uint256(), shown, /* include_hex */ false);
+        BOOST_CHECK_EQUAL(answer["version"].write(), shown["version"].write());
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(tx_hex_hashes_to_txid, TxSetup)

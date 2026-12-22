@@ -50,7 +50,9 @@ has no wallet; it follows node 0's chain.
 - follow_cases: a follower that works as the help of listopreturns says
   holds exactly the outputs of the active chain after new blocks, a page
   boundary inside a block, a reorganisation below its cursor (and a second
-  one), a start above the tip and restarts of the node;
+  one), a block that leaves the chain while the follower holds a part of
+  it and is back before the follower's next call, a start above the tip
+  and restarts of the node;
 - search_follow: a follower of searchopreturns with one filter, which works
   as one of listopreturns, holds exactly the matching outputs of the active
   chain after new blocks, page ends inside blocks and a reorganisation below
@@ -185,8 +187,8 @@ def opreturn_data(script_hex):
 class Follower:
     """A follower as the help of listopreturns says one works: order "asc", the same from_height on every call, the
     "next" of the answer before; rows kept under (block hash, txid, vout) with that "next"; after error -5, calls with
-    the block hashes of its stored rows, newest first, until one is accepted, dropping the rows above that block. It
-    keeps the gaps it was told of."""
+    the block hashes of its stored rows, newest first but never that of its newest stored block, until one is
+    accepted, dropping the rows above that block. It keeps the gaps it was told of."""
 
     def __init__(self, node, from_height=0, count=1000):
         self.node = node
@@ -210,7 +212,8 @@ class Follower:
         return page
 
     def recover(self):
-        for height, block in sorted({(r['height'], r['blockhash']) for r in self.rows.values()}, reverse=True):
+        # The newest stored block may be stored in part, since an answer can end inside a block: it is never tried.
+        for height, block in sorted({(r['height'], r['blockhash']) for r in self.rows.values()}, reverse=True)[1:]:
             try:
                 page = self.call(block)
             except JSONRPCException as e:
@@ -999,6 +1002,33 @@ class OpReturnRpcTest(BitcoinTestFramework):
         self.wait_for_index(node, node.getblockcount())
         follower.run(self)
         follower.check()
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+
+        self.log.info("... a block that leaves the chain while the follower holds a part of it, and is back before its next call")
+        for i in range(12):
+            self.send_message('part {}'.format(i).encode())
+        self.mine()
+        block = node.getbestblockhash()
+        # An answer of order "asc" ends before an output whose coins are still being looked up, which the index does
+        # after it has written the block: wait for that, so that the follower's next answer holds five of the block's
+        # outputs and ends inside the block.
+        self.wait_until(lambda: all(row['paid_by']['type'] != 'pending' for row in node.getblockopreturns(block)['rows']))
+        page = follower.step()
+        assert_equal((len(page['rows']), page['more'], page['rows'][-1]['blockhash']), (5, True, block))
+        self.disconnect_nodes(0, 1)
+        node.invalidateblock(block)
+        assert_raises_rpc_error(-5, 'Cursor block is not in the active chain', follower.call, follower.cursor)
+        node.reconsiderblock(block)
+        self.wait_for_index(node, node.getblockcount())
+        assert_equal(node.getbestblockhash(), block)
+        # The follower's newest stored block is this one, which it holds in part. A call with its hash is answered now,
+        # with what comes after the block: the follower never makes it, and gets all of the block again.
+        assert_equal(node.listopreturns('asc', block)['rows'], [])
+        follower.store(follower.recover())
+        follower.run(self)
+        follower.check()
+        assert_equal(len([key for key in follower.rows if key[0] == block]), 12)
         self.connect_nodes(0, 1)
         self.sync_blocks()
 
