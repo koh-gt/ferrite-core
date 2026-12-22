@@ -2444,6 +2444,11 @@ BOOST_FIXTURE_TEST_CASE(arrival_not_added_once_the_mempool_let_go, ListSetup)
     const CMutableTransaction kept = Message("kept");
     BOOST_REQUIRE(Submit(gone));
     BOOST_REQUIRE(Submit(kept));
+    // The node tells of each submission on its scheduler thread, a moment later. The list must not hear that here: a
+    // list that is told of the first transaction after the mempool let go of it takes it, as it takes whatever the
+    // node tells it of, and in this case no event of a block follows that would take it out again. So both
+    // notifications are let through before the list starts.
+    SyncWithValidationInterfaceQueue();
     CTxMemPool* const mempool = m_node.mempool.get();
     const CTransactionRef gone_ref = MakeTransactionRef(gone);
     auto made = std::make_shared<std::atomic<bool>>(false);
