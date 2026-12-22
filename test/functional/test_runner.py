@@ -187,6 +187,7 @@ BASE_SCRIPTS = [
     'p2p_addr_relay.py',
     'p2p_getaddr_caching.py',
     'p2p_getdata.py',
+    'p2p_unreadable_block.py',
     'p2p_addrfetch.py',
     'p2p_addr_selfannouncement.py',
     'rpc_net.py',

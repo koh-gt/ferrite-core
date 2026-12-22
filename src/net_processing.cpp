@@ -1681,6 +1681,18 @@ static void ActivateBestChainIfNeeded(const CChainParams& chainparams, const CIn
     }
 }
 
+/**
+ * The peer asked for a block that the node has stored and cannot read back: the block file is damaged, or an earlier
+ * version wrote the block in a form that cannot be read. The node goes on without it. Disconnecting the peer lets it ask
+ * another node for the block at once, where it would otherwise wait for this one.
+ */
+static void DisconnectForUnreadableBlock(CNode& peer, const CBlockIndex& index)
+{
+    LogPrintf("Error: Cannot read block %s (height %d) from disk, disconnecting peer=%d, which asked for it. If this happens again, restart with -reindex to repair the block files.\n",
+              index.GetBlockHash().ToString(), index.nHeight, peer.GetId());
+    peer.fDisconnect = true;
+}
+
 void static ProcessGetBlockData(CNode& pfrom, const CChainParams& chainparams, const CInv& inv, CConnman& connman)
 {
     bool send = false;
@@ -1742,15 +1754,18 @@ void static ProcessGetBlockData(CNode& pfrom, const CChainParams& chainparams, c
             // as the network format matches the format on disk
             std::vector<uint8_t> block_data;
             if (!ReadRawBlockFromDisk(block_data, pindex, chainparams.MessageStart())) {
-                assert(!"cannot load block from disk");
+                DisconnectForUnreadableBlock(pfrom, *pindex);
+                return;
             }
             connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::BLOCK, MakeSpan(block_data)));
             // Don't set pblock as we've sent the block
         } else {
             // Send block from disk
             std::shared_ptr<CBlock> pblockRead = std::make_shared<CBlock>();
-            if (!ReadBlockFromDisk(*pblockRead, pindex, consensusParams))
-                assert(!"cannot load block from disk");
+            if (!ReadBlockFromDisk(*pblockRead, pindex, consensusParams)) {
+                DisconnectForUnreadableBlock(pfrom, *pindex);
+                return;
+            }
             pblock = pblockRead;
         }
         if (pblock) {
@@ -3361,8 +3376,10 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
 
             if (pindex->nHeight >= ::ChainActive().Height() - MAX_BLOCKTXN_DEPTH) {
                 CBlock block;
-                bool ret = ReadBlockFromDisk(block, pindex, m_chainparams.GetConsensus());
-                assert(ret);
+                if (!ReadBlockFromDisk(block, pindex, m_chainparams.GetConsensus())) {
+                    DisconnectForUnreadableBlock(pfrom, *pindex);
+                    return;
+                }
 
                 SendBlockTransactions(pfrom, block, req);
                 return;
@@ -4835,10 +4852,13 @@ bool PeerManager::SendMessages(CNode* pto)
                     }
                     if (!fGotBlockFromCache) {
                         CBlock block;
-                        bool ret = ReadBlockFromDisk(block, pBestIndex, consensusParams);
-                        assert(ret);
-                        CBlockHeaderAndShortTxIDs cmpctblock(block, state.fWantsCmpctWitness);
-                        m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, cmpctblock));
+                        if (ReadBlockFromDisk(block, pBestIndex, consensusParams)) {
+                            CBlockHeaderAndShortTxIDs cmpctblock(block, state.fWantsCmpctWitness);
+                            m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, cmpctblock));
+                        } else {
+                            // The block cannot be read back (see DisconnectForUnreadableBlock()): announce its header.
+                            m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::HEADERS, vHeaders));
+                        }
                     }
                     state.pindexBestHeaderSent = pBestIndex;
                 } else if (state.fPreferHeaders) {
