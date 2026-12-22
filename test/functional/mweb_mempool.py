@@ -66,15 +66,12 @@ class MWEBMempoolTest(BitcoinTestFramework):
         self.sync_all()
         assert_equal([], node0.getrawmempool())
 
-        # node2 only holds MWEB coins, so paying a canonical script from it is a pegout.
+        # node2 only holds MWEB coins, so paying a canonical script from it is a pegout. The wallet refuses to pay a
+        # pegin script. mweb_mempool_block_rules.py tests that the mempool refuses such a pegout made elsewhere.
         pegin_script_addr = encode_segwit_address('rfec', 9, bytes(32))
-        with node2.assert_debug_log(expected_msgs=['mweb-pegout-pegin-script']):
-            bad_txid = node2.sendtoaddress(pegin_script_addr, 1)
+        assert_raises_rpc_error(-6, "Witness version 9 addresses are reserved for pegins and cannot be paid",
+                                node2.sendtoaddress, pegin_script_addr, 1)
         assert_equal([], node2.getrawmempool())
-        bad_hex = node2.gettransaction(bad_txid)['hex']
-        assert_raises_rpc_error(-26, "mweb-pegout-pegin-script", node0.sendrawtransaction, bad_hex)
-        assert_equal([], node0.getrawmempool())
-        node2.abandontransaction(bad_txid)
 
         self.log.info("Assert an otherwise identical pegout to a standard script is accepted and mined")
         pegout_txid = node2.sendtoaddress(node2.getnewaddress(address_type='bech32'), 1)
