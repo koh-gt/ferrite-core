@@ -2058,7 +2058,9 @@ UniValue TxViewToUniv(const TxView& view, int verbosity, const Optional<TxPlace>
         answer.pushKV("blocktime", uint64_t(view.block_time));
         answer.pushKV("blockindex", uint64_t(view.key.txpos));
     }
-    answer.pushKV("version", view.version);
+    // The version is four bytes that the consensus rules read as an unsigned number, kept signed in memory: written
+    // as getrawtransaction and decoderawtransaction write it, so that a version above 2147483647 is not negative.
+    answer.pushKV("version", static_cast<int64_t>(static_cast<uint32_t>(view.version)));
     answer.pushKV("locktime", uint64_t(view.locktime));
     answer.pushKV("size", uint64_t(view.size));
     answer.pushKV("weight", uint64_t(view.weight));

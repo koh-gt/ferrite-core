@@ -2804,6 +2804,28 @@ BOOST_FIXTURE_TEST_CASE(tx_fields, TxSetup)
     BOOST_CHECK(index.Requests().empty());
 }
 
+BOOST_FIXTURE_TEST_CASE(tx_version_is_unsigned, TxSetup)
+{
+    // A transaction's version is four bytes that the consensus rules read as an unsigned number, and the node's
+    // other calls (getrawtransaction, decoderawtransaction, getblock) print it so: a version whose highest bit is
+    // set is 2147483648 or more, never a negative number. gettxopreturns gives the number those calls give.
+    int32_t height{30};
+    for (const uint32_t version : {uint32_t{2}, uint32_t{0x7fffffff}, uint32_t{0x80000000}, uint32_t{0xffffffff}}) {
+        CMutableTransaction mtx = TxWith({TextOutput("version")});
+        mtx.nVersion = int32_t(version);
+        const CTransaction tx(mtx);
+        Confirm(ViewOf(tx, {}), height++);
+        const UniValue answer = Tx(tx.GetHash(), UniValue(2));
+        BOOST_CHECK_EQUAL(answer["version"].get_int64(), int64_t{version});
+        // The same transaction as decoderawtransaction shows it, read from the hex that the call returned.
+        CMutableTransaction decoded;
+        BOOST_REQUIRE(DecodeHexTx(decoded, answer["hex"].get_str()));
+        UniValue shown(UniValue::VOBJ);
+        TxToUniv(CTransaction(decoded), uint256(), shown, /* include_hex */ false);
+        BOOST_CHECK_EQUAL(answer["version"].write(), shown["version"].write());
+    }
+}
+
 BOOST_FIXTURE_TEST_CASE(tx_hex_hashes_to_txid, TxSetup)
 {
     // The hex of every kind of transaction hashes to its txid: inputs of each kind (their witnesses are not part of
