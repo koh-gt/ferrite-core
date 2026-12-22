@@ -48,6 +48,14 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds LONG_SLICE{60000};
 
+//! A request with time for every row. What a test finds must not depend on how fast the computer is.
+ScanRequest Unhurried()
+{
+    ScanRequest request;
+    request.slice = LONG_SLICE;
+    return request;
+}
+
 std::vector<unsigned char> Bytes(const std::string& text)
 {
     return std::vector<unsigned char>(text.begin(), text.end());
@@ -359,13 +367,13 @@ BOOST_AUTO_TEST_CASE(scan_order_and_slices)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest newest;
+    ScanRequest newest = Unhurried();
     // Newest first and oldest first, over every visible row, in slices of four rows found.
     newest.max_found = 4;
     size_t slices = 0;
     BOOST_CHECK_EQUAL(Keys(ScanAll(rows.record, newest, all, &slices)), Keys(Reversed(rows.all)));
     BOOST_CHECK_EQUAL(slices, 4U);
-    ScanRequest oldest;
+    ScanRequest oldest = Unhurried();
     oldest.from = opreturn::ROW_KEY_BEFORE_ALL;
     oldest.older = false;
     BOOST_CHECK_EQUAL(Keys(ScanAll(rows.record, oldest, all)), Keys(rows.all));
@@ -438,10 +446,9 @@ BOOST_AUTO_TEST_CASE(scan_text_search)
     record.AddRow({3, 3}, pushes);
     record.Show({{1, 3}});
 
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.from = opreturn::ROW_KEY_BEFORE_ALL;
     request.older = false;
-    request.slice = LONG_SLICE;
     RowFilter filter;
     filter.text = Needle("news");
     ScanResult result = Scan(record, request, filter);
@@ -489,8 +496,7 @@ BOOST_AUTO_TEST_CASE(scan_one_snapshot)
     rows.record.Show({{10, 14}});
     RowFilter filter;
     filter.text = Needle("news");
-    ScanRequest request;
-    request.slice = LONG_SLICE;
+    ScanRequest request = Unhurried();
     // Each read publishes a new snapshot, as a record that writes blocks meanwhile does.
     rows.record.BeforeRead([&](const VisibilityRef&) { rows.record.Show({{10, 14}}); });
     const VisibilityRef first = rows.record.getVisibility();
@@ -515,7 +521,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.max_found = 5;
     int reads = 0;
     rows.record.BeforeRead([&](const VisibilityRef&) {
@@ -546,7 +552,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     record.BeforeRead([&](const VisibilityRef&) {
         if (++reads == 2) record.RaiseRemovals();
     });
-    ScanRequest from_start;
+    ScanRequest from_start = Unhurried();
     BOOST_CHECK(Scan(record, from_start, filter).stale);
     record.BeforeRead(nullptr);
     record.Show({{5, 5}});
@@ -558,7 +564,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     rows.record.BeforeRead([&](const VisibilityRef&) {
         if (++reads == 1) rows.record.RaiseRemovals();
     });
-    result = Scan(rows.record, ScanRequest{}, all);
+    result = Scan(rows.record, Unhurried(), all);
     BOOST_CHECK(result.stale && !result.failed);
 
     // As the record does, the counter is raised, the rows are removed and the snapshot after the removal is
@@ -566,8 +572,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     // current snapshot then has the counter's value.
     {
         Rows raced_rows;
-        ScanRequest from_top;
-        from_top.slice = LONG_SLICE;
+        ScanRequest from_top = Unhurried();
         int n = 0;
         raced_rows.record.BeforeRead([&](const VisibilityRef&) {
             if (++n == 1) {
@@ -597,13 +602,13 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
         counted.Show({{1, 1}});
         RowFilter search;
         search.text = Needle("news");
-        ScanResult fresh = Scan(counted, ScanRequest{}, search);
+        ScanResult fresh = Scan(counted, Unhurried(), search);
         BOOST_CHECK(fresh.end && !fresh.stale);
         BOOST_CHECK_EQUAL(fresh.rows, 2U);
         BOOST_CHECK_EQUAL(fresh.searched_in_part, 1U);
         BOOST_CHECK_EQUAL(fresh.unreadable, 1U);
         counted.RaiseRemovals();
-        ScanRequest again;
+        ScanRequest again = Unhurried();
         again.visibility = fresh.visibility;
         const ScanResult stale = Scan(counted, again, search);
         BOOST_CHECK(stale.stale);
@@ -621,14 +626,14 @@ BOOST_AUTO_TEST_CASE(scan_removed_between_slices)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest first;
+    ScanRequest first = Unhurried();
     first.max_found = 3;
     const ScanResult one = Scan(rows.record, first, all);
     BOOST_CHECK_EQUAL(Keys(one.found), "(14,2)(14,1)(14,0)");
     BOOST_CHECK(!one.stale && !one.end);
     rows.record.RaiseRemovals();
     rows.record.Show({{10, 13}});
-    ScanRequest second;
+    ScanRequest second = Unhurried();
     second.from = one.next;
     second.visibility = one.visibility;
     const ScanResult two = Scan(rows.record, second, all);
@@ -660,8 +665,7 @@ BOOST_AUTO_TEST_CASE(scan_read_failures)
     rows.record.FailRow({12, 1});
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest request;
-    request.slice = LONG_SLICE;
+    ScanRequest request = Unhurried();
     ScanResult result = Scan(rows.record, request, all);
     BOOST_CHECK(result.failed);
     BOOST_CHECK(!result.stale && !result.end);
@@ -682,7 +686,7 @@ BOOST_AUTO_TEST_CASE(scan_read_failures)
     record.Show({{1, 1}});
     RowFilter filter;
     filter.text = Needle("news");
-    result = Scan(record, ScanRequest{}, filter);
+    result = Scan(record, Unhurried(), filter);
     BOOST_CHECK_EQUAL(Keys(result.found), "(1,2)(1,0)");
     BOOST_CHECK(result.end && !result.failed);
     BOOST_CHECK_EQUAL(result.unreadable, 1U);
@@ -712,7 +716,7 @@ BOOST_AUTO_TEST_CASE(scan_cancel)
     });
     RowFilter filter;
     filter.text = Needle("news");
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.from = opreturn::ROW_KEY_BEFORE_ALL;
     request.older = false;
     result = Scan(record, request, filter, &cancel);
@@ -772,7 +776,7 @@ BOOST_AUTO_TEST_CASE(scan_tells_how_far)
     }
     record.Show({{1, 3}});
     RowFilter all;
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.max_found = 2;
     ScanResult result = Scan(record, request, all);
     BOOST_CHECK(result.next == (RowKey{2, 0}));
