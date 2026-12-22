@@ -55,6 +55,8 @@ public:
     //! Returns wallet models currently open.
     std::vector<WalletModel*> getOpenWallets() const;
 
+    //! Returns the wallet's model, creating it if there is none. Returns nullptr instead of creating one once the
+    //! client model was deleted, which the program does when it starts to shut down.
     WalletModel* getOrCreateWallet(std::unique_ptr<interfaces::Wallet> wallet);
 
     //! Returns all wallet names in the wallet dir mapped to whether the wallet
@@ -73,7 +75,7 @@ Q_SIGNALS:
 private:
     QThread* const m_activity_thread;
     QObject* const m_activity_worker;
-    ClientModel& m_client_model;
+    ClientModel* m_client_model; //!< Null once it was deleted; guarded by m_mutex.
     interfaces::Node& m_node;
     const PlatformStyle* const m_platform_style;
     OptionsModel* const m_options_model;

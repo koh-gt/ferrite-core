@@ -63,6 +63,9 @@ WalletModel::~WalletModel()
 
 void WalletModel::startPollBalance()
 {
+    // The program may have begun to shut down since this call was queued.
+    if (!m_client_model) return;
+
     // This timer will be fired repeatedly to update the balance
     connect(timer, &QTimer::timeout, this, &WalletModel::pollBalanceChanged);
     timer->start(MODEL_UPDATE_DELAY);

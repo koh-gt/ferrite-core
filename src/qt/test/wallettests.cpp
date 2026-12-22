@@ -18,6 +18,7 @@
 #include <qt/transactionfilterproxy.h>
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
+#include <qt/walletcontroller.h>
 #include <qt/walletmodel.h>
 #include <mw/models/wallet/StealthAddress.h>
 #include <mw/models/crypto/PublicKey.h>
@@ -736,6 +737,39 @@ void WalletTests::opReturnOutputs()
     }
 #endif
     TestOpReturnOutputs(m_node);
+}
+
+//! The program deletes the client model when it starts to shut down, before it unloads the wallets. No wallet's model
+//! may use it from then on: neither that of a wallet loaded a moment before, which has no page yet, nor that of a
+//! wallet that finishes loading only then.
+void WalletTests::walletLoadedAtShutdown()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    m_node.setContext(&test.m_node);
+    const std::unique_ptr<interfaces::WalletClient> wallet_client{interfaces::MakeWalletClient(*test.m_node.chain, *test.m_node.args)};
+    test.m_node.wallet_client = wallet_client.get();
+    const auto load_wallet = [&](const std::string& name) {
+        auto wallet = std::make_shared<CWallet>(test.m_node.chain.get(), name, CreateMockWalletDatabase());
+        bool first_run;
+        wallet->LoadWallet(first_run);
+        return interfaces::MakeWallet(wallet);
+    };
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    OptionsModel options_model;
+    std::unique_ptr<ClientModel> client_model{new ClientModel{m_node, &options_model}};
+    WalletController controller{*client_model, platform_style.get(), nullptr};
+    QVERIFY(controller.getOrCreateWallet(load_wallet("before")));
+
+    client_model.reset();
+
+    // The model of a new wallet starts to poll the balance through a queued call.
+    QCoreApplication::processEvents();
+    const QList<QTimer*> timers{controller.findChildren<QTimer*>()};
+    QCOMPARE(timers.size(), 1);
+    QVERIFY(!timers[0]->isActive());
+    QVERIFY(!controller.getOrCreateWallet(load_wallet("after")));
+    QCOMPARE(controller.getOpenWallets().size(), size_t{1});
 }
 
 //! With a fresh settings store the option is off and is stored as off, and the Overview page of a wallet with private
