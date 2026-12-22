@@ -38,6 +38,11 @@ class MWEBWalletBumpFeeTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def wallet_state(self, wallet):
+        # A wallet hears of mempool changes from the node's notification thread, a moment after the call that made
+        # them has returned: after a bumpfee, for example, the replaced transaction still counts as in the mempool,
+        # and its change output is listed, until the wallet is told that it left. So every picture is taken once the
+        # notifications are delivered, and two pictures differ only by what a call between them changed.
+        self.nodes[0].syncwithvalidationinterfacequeue()
         return {
             'unspent': wallet.listunspent(minconf=0),
             'balances': wallet.getbalances()['mine'],
