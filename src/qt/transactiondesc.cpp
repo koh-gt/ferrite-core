@@ -84,6 +84,8 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
     bool inMempool;
     int numBlocks;
     interfaces::WalletTx wtx = wallet.getWalletTxDetails(rec->GetTxHash(), status, orderForm, inMempool, numBlocks);
+    // The wallet no longer has the entry: it removed it, and the list has not handled the notification of that yet.
+    if (!wtx.tx) return "<html>" + tr("This transaction is no longer in the wallet.") + "</html>";
 
     QString strHTML;
 

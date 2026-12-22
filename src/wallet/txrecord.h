@@ -22,6 +22,8 @@ struct PegoutIndex
 
 struct WalletTxStatus
 {
+    // The initial values are those of an unconfirmed transaction. The transaction list of the GUI shows them for a
+    // record whose status it has not read yet, because the wallet was busy (UpdateStatusIfNeeded()).
     enum Status {
         Confirmed, /**< Have 6 or more confirmations (normal tx) or fully mature (mined tx) **/
         /// Normal (sent/received) transactions
@@ -37,20 +39,20 @@ struct WalletTxStatus
     };
 
     /// Transaction counts towards available balance
-    bool countsForBalance;
+    bool countsForBalance{false};
     /// Sorting key based on status
     std::string sortKey;
 
     /** @name Generated (mined) transactions
        @{*/
-    int matures_in;
+    int matures_in{0};
     /**@}*/
 
     /** @name Reported status
        @{*/
-    Status status;
-    int64_t depth;
-    int64_t open_for; /**< Timestamp if status==OpenUntilDate, otherwise number
+    Status status{Unconfirmed};
+    int64_t depth{0};
+    int64_t open_for{0}; /**< Timestamp if status==OpenUntilDate, otherwise number
                       of additional blocks that need to be mined before
                       finalization */
     /**@}*/
@@ -58,7 +60,7 @@ struct WalletTxStatus
     /** Current block hash (to know whether cached status is still valid) */
     uint256 m_cur_block_hash{};
 
-    bool needsUpdate;
+    bool needsUpdate{false};
 };
 
 class WalletTxRecord

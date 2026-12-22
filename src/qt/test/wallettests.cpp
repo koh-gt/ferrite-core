@@ -38,7 +38,9 @@
 #include <qt/receiverequestdialog.h>
 
 #include <algorithm>
+#include <future>
 #include <memory>
+#include <thread>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -1085,4 +1087,83 @@ void WalletTests::transactionsTabUnchanged()
 void WalletTests::unsignedPaymentToMWEB()
 {
     TestUnsignedPaymentToMWEB(m_node);
+}
+
+//! The wallet erases an entry (removeprunedfunds) and the list, which learns of that through a queued call, still
+//! shows its rows: their details, tooltip and copied data say so little as there is to say, and read nothing of the
+//! erased entry. Once the call has run, the rows are gone.
+void WalletTests::entryRemovedWhileListed()
+{
+    if (SkipOnMacMinimal()) return;
+    WatchOnlyChain chain{m_node};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {})};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, chain.platform_style.get()};
+    RemoveWallet(wallet, nullopt);
+    const TransactionTableModel& list{*wallet_model.getTransactionTableModel()};
+    const int rows{list.rowCount({})};
+    QVERIFY(rows > 0);
+    const QModelIndex row{list.index(0, TransactionTableModel::ToAddress)};
+    const uint256 txid{uint256S(row.data(TransactionTableModel::TxHashRole).toString().toStdString())};
+    const QString gone{"This transaction is no longer in the wallet."};
+    QVERIFY(row.data(TransactionTableModel::LongDescriptionRole).toString().contains(QString::fromStdString(txid.ToString())));
+    QVERIFY(!row.data(TransactionTableModel::LongDescriptionRole).toString().contains(gone));
+    {
+        LOCK(wallet->cs_wallet);
+        std::vector<uint256> in{txid}, out;
+        QCOMPARE(wallet->ZapSelectTx(in, out), DBErrors::LOAD_OK);
+        QCOMPARE(out.size(), size_t{1});
+    }
+    QCOMPARE(list.rowCount({}), rows);
+    QVERIFY(row.data(TransactionTableModel::LongDescriptionRole).toString().contains(gone));
+    QVERIFY(row.data(TransactionTableModel::TxHexRole).toString().isEmpty());
+    QCOMPARE(row.data(TransactionTableModel::TxHashRole).toString(), QString::fromStdString(txid.ToString()));
+    row.data(Qt::ToolTipRole);
+    row.data(TransactionTableModel::TxPlainTextRole);
+    QCoreApplication::processEvents();
+    QCOMPARE(list.rowCount({}), rows - 1);
+    QVERIFY(!FindTx(list, txid).isValid());
+}
+
+//! The list is made while another thread holds the wallet's lock (a block is connected, a rescan runs): it cannot
+//! read the entries' status and shows them as unconfirmed, their amounts in brackets, until it can.
+void WalletTests::statusWhileWalletIsBusy()
+{
+    if (SkipOnMacMinimal()) return;
+    WatchOnlyChain chain{m_node};
+    const std::shared_ptr<CWallet> wallet{chain.MakeWallet(/*with_keys=*/true, {})};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    AddWallet(wallet);
+    WalletModel wallet_model{interfaces::MakeWallet(wallet), client_model, chain.platform_style.get()};
+    RemoveWallet(wallet, nullopt);
+    const TransactionTableModel& list{*wallet_model.getTransactionTableModel()};
+    const int rows{list.rowCount({})};
+    QVERIFY(rows > 0);
+    const auto status = [&](int row) { return list.index(row, TransactionTableModel::Status).data(TransactionTableModel::StatusRole).toInt(); };
+    const auto amount = [&](int row) { return list.index(row, TransactionTableModel::Amount).data().toString(); };
+    std::vector<int> busy_status;
+    QStringList busy_amounts;
+    {
+        std::promise<void> held, release;
+        std::thread holder([&] {
+            LOCK(wallet->cs_wallet);
+            held.set_value();
+            release.get_future().wait();
+        });
+        held.get_future().wait();
+        for (int row = 0; row < rows; ++row) {
+            busy_status.push_back(status(row));
+            busy_amounts << amount(row);
+        }
+        release.set_value();
+        holder.join();
+    }
+    for (int row = 0; row < rows; ++row) {
+        QCOMPARE(busy_status[size_t(row)], int(WalletTxStatus::Unconfirmed));
+        QCOMPARE(busy_amounts[row], "[" + amount(row).remove('[').remove(']') + "]");
+        QVERIFY(status(row) != int(WalletTxStatus::Unconfirmed));
+    }
 }

@@ -4045,6 +4045,7 @@ void FextViewTests::transactionShowsInputsAndOutputs()
     QCOMPARE(int(actions.transactionWindows().size()), 1);
 }
 
+
 //! The transaction view of each kind of transaction: a coinbase (no payer, its data as bytes, the witness
 //! commitment, no fee), the MWEB integrating transaction (no input paid; its first output holds the coins inside
 //! MWEB), a peg-in, a payer whose script has no address, and a coin still looked up, which the view reads again until
@@ -4477,12 +4478,17 @@ void FextViewTests::rowMenuAndCopy()
 
 namespace {
 
-//! The lines of a file.
-QStringList FileLines(const QString& path)
+//! A file's bytes; empty if it cannot be read.
+QByteArray FileBytes(const QString& path)
 {
     QFile file{path};
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    return QString::fromUtf8(file.readAll()).split('\n');
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+}
+
+//! The lines of a file, without the byte order mark that starts an export: QString::fromUtf8() drops it.
+QStringList FileLines(const QString& path)
+{
+    return QString::fromUtf8(FileBytes(path)).split('\n');
 }
 
 //! An export request of the messages `items` into `path`, with the texts of the program and a disk of `free` bytes.
@@ -4626,6 +4632,10 @@ void FextViewTests::exportFormulaGuard()
     const QStringList lines{FileLines(path)};
     QCOMPARE(lines.size(), int(texts.size()) + 2);
     QCOMPARE(lines[0], QString{"\"Block\",\"Time (UTC)\",\"Transaction ID\",\"Output\",\"Paid by\",\"Fee rate (atom/vB)\",\"Size (bytes)\",\"Text\",\"Hex\""});
+    // The byte order mark first, by which a spreadsheet knows that the file is UTF-8, and only there.
+    const QByteArray bytes{FileBytes(path)};
+    QVERIFY(bytes.startsWith("\xef\xbb\xbf\"Block\","));
+    QCOMPARE(bytes.count("\xef\xbb\xbf"), 1);
     QVERIFY(lines.back().isEmpty());
     const QString address{AddressOf(Brief(1, 0).paid_by)};
     QCOMPARE(lines[1], QString{"\"0\",\"2023-11-14T22:13:20Z\",\""} + fext::TxidText(Txid(1)) + "\",\"0\",\"" + address +

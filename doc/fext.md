@@ -338,7 +338,10 @@ choose, in the list's order.
 - **The file**: UTF-8, a line of column names, then a line per message: Block ("unconfirmed" for an unconfirmed
   message), Time (UTC) in ISO 8601, Transaction ID, Output, Paid by, Fee rate (atom/vB), Size (bytes), Text and Hex.
   Text is the message as the list shows it, on one line (line breaks as ↵), at most 65,536 characters; Hex is all of
-  its bytes. Every field is in quotes.
+  its bytes. Every field is in quotes. The file begins with a byte order mark (the bytes `EF BB BF`), by which a
+  spreadsheet knows that it is UTF-8. If your spreadsheet asks for the file's encoding, choose UTF-8: the quotes and
+  the apostrophes below protect you only then. A program that does not expect the mark sees it before the first
+  column name (in Python, open the file with the encoding `utf-8-sig`).
 - **Formula characters.** A spreadsheet may take a cell that begins with `=`, `+`, `-` or `@` (or their full-width
   forms) for a formula and run it. So FEXT puts an apostrophe:
   - at the start of a field whose first character other than white space is one of them, or that begins with a tab

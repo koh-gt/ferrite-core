@@ -312,11 +312,11 @@ FextExportResult WriteExport(interfaces::OpReturnRecord& record, const FextExpor
     const opreturn::VisibilityRef visibility{record.getVisibility()};
 
     // 1. Every message's size, for the estimate of the file.
-    std::string header;
+    std::string header{UTF8_BOM};
     for (size_t i = 0; i < request.columns.size(); ++i) header += (i > 0 ? "," : "") + CsvField(request.columns[i]);
     header += '\n';
     uint64_t estimate{header.size()};
-    // The least the file holds: the header and the hex of every message (two digits a byte).
+    // The least the file holds: its first line and the hex of every message (two digits a byte).
     uint64_t least{header.size()};
     for (const FextExportItem& item : request.items) {
         if (stopped()) return ended(Outcome::STOPPED);
