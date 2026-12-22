@@ -412,5 +412,52 @@ BOOST_AUTO_TEST_CASE(unicodepath)
     BOOST_CHECK(fs::exists(lockPath));
 }
 
+BOOST_AUTO_TEST_CASE(failed_open_closes_database)
+{
+    // A database whose files open but whose first read fails, here because its table file is damaged: the
+    // constructor throws. It must close the database first. The destructor of an object that was never made does
+    // not run, and a database left open would keep the lock of its directory for as long as the program runs: no
+    // later try in the same program could open the directory, or wipe it to build the database again.
+    const fs::path path = GetDataDir() / "dbwrapper_failed_open";
+    const char key = 'k';
+    const uint256 value = InsecureRand256();
+    {
+        CDBWrapper dbw(path, (1 << 20), false, false, true);
+        BOOST_REQUIRE(dbw.Write(key, value));
+    }
+    {
+        // When it opens again, the database moves what was written from its log into a table file.
+        CDBWrapper dbw(path, (1 << 20), false, false, true);
+        uint256 read;
+        BOOST_REQUIRE(dbw.Read(key, read));
+        BOOST_CHECK(read == value);
+    }
+    size_t damaged = 0;
+    for (fs::directory_iterator it(path); it != fs::directory_iterator(); ++it) {
+        if (it->path().extension() != ".ldb") continue;
+        // As long as it was, with nothing of a table in it.
+        const std::string zeros(fs::file_size(it->path()), '\0');
+        fsbridge::ofstream file(it->path(), std::ios_base::binary | std::ios_base::trunc);
+        file.write(zeros.data(), zeros.size());
+        ++damaged;
+    }
+    BOOST_REQUIRE(damaged > 0);
+
+    // The files open, and the read of the obfuscation key fails, with the error it always gave.
+    BOOST_CHECK_EXCEPTION(CDBWrapper(path, (1 << 20), false, false, true), dbwrapper_error, [](const dbwrapper_error& e) {
+        return std::string(e.what()).find("Fatal LevelDB error: Corruption") == 0;
+    });
+    // The directory is free: it can be wiped and opened, and the new database works.
+    {
+        std::unique_ptr<CDBWrapper> dbw;
+        BOOST_REQUIRE_NO_THROW(dbw = MakeUnique<CDBWrapper>(path, (1 << 20), false, /*fWipe=*/true, true));
+        uint256 read;
+        BOOST_CHECK(!dbw->Read(key, read));
+        BOOST_CHECK(dbw->Write(key, value));
+        BOOST_CHECK(dbw->Read(key, read));
+        BOOST_CHECK(read == value);
+    }
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()

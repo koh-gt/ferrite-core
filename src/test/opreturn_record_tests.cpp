@@ -3809,6 +3809,44 @@ BOOST_AUTO_TEST_CASE(rebuild_survives_failing_old_database)
     BOOST_CHECK(WaitUntilClosed(m_path));
 }
 
+BOOST_AUTO_TEST_CASE(rebuild_after_damaged_table_file)
+{
+    // A record whose database opens but cannot be read, here because its table file is damaged, fails at its start.
+    // A rebuild then deletes that database and makes a new one. For that the failed start must have closed the
+    // database: one left open would keep the lock of its directory for as long as the program runs, and nothing
+    // could be deleted.
+    std::shared_ptr<Record> record = Start();
+    Mine({Message({OpReturn("a")})});
+    Catch(*record);
+    record->stop();
+    // A second run: when it opens, the database moves what the first run wrote from its log into a table file.
+    record = Start();
+    record->stop();
+    size_t damaged = 0;
+    for (fs::directory_iterator it(m_path); it != fs::directory_iterator(); ++it) {
+        if (it->path().extension() != ".ldb") continue;
+        // As long as it was, with nothing of a table in it.
+        const std::string zeros(fs::file_size(it->path()), '\0');
+        std::ofstream file(it->path().string(), std::ios::binary | std::ios::trunc);
+        file.write(zeros.data(), zeros.size());
+        ++damaged;
+    }
+    BOOST_REQUIRE(damaged > 0);
+    record = Start();
+    BOOST_REQUIRE(record->getStatus().state == State::FAILED);
+    BOOST_CHECK(record->getStatus().reason == FailReason::OPEN_FAILED);
+    record->requestRebuild();
+    BOOST_REQUIRE(WaitUntil([&] {
+        const State state = record->getStatus().state;
+        return state == State::BACKFILLING || state == State::RUNNING;
+    }));
+    BOOST_CHECK_EQUAL(record->getStatus().rows, 0U);
+    const CBlockIndex* b = Mine({Message({OpReturn("b")})});
+    Catch(*record);
+    BOOST_CHECK_EQUAL(RowsAt(*record, b->nHeight).size(), 1U);
+    record->stop();
+}
+
 BOOST_AUTO_TEST_CASE(wait_follows_state_and_chain)
 {
     // A wait for the tip ends as soon as the record leaves RUNNING and BACKFILLING: when it is switched off, and when
