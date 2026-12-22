@@ -1542,11 +1542,14 @@ std::string ListDescription()
         "looked up (see \"waiting\"), so nothing is skipped and nothing it has returned changes later.\n"
         "To follow, call with order \"asc\" and no cursor, then keep calling with the same order and from_height and with\n"
         "the \"next\" of the answer before. from_height and to_height are not part of a cursor; they apply to each call.\n"
-        "A cursor names a block. Error -5 means that block is no longer on the active chain. Then call again with the\n"
-        "block hash of your newest stored output as the cursor and, while that also gives -5, with the hash of the next\n"
-        "older block you stored. When a call succeeds, drop what you stored above that block and go on from its answer.\n"
-        "If none is accepted, drop everything and start again without a cursor. A transaction that is mined again in\n"
-        "another block after a reorganisation is returned again, with the new block hash.\n"
+        "A cursor names a block. Error -5 means that block is no longer on the active chain. Then go back to a block that\n"
+        "you hold whole, by passing its hash as the cursor: a block hash means \"after all of that block\". An answer can\n"
+        "end inside a block, so you may hold the newest block you stored outputs of only in part: never pass its hash.\n"
+        "Call again with the hash of the newest block you stored below it and, while that also gives -5, with the hash of\n"
+        "the next older block you stored. When a call succeeds, drop what you stored above that block and go on from its\n"
+        "answer. If none is accepted, drop everything and start again without a cursor. What you dropped is returned\n"
+        "again while it is on the active chain, and a transaction that is mined again in another block after a\n"
+        "reorganisation is returned with the new block hash.\n"
         "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
 }
 

@@ -368,10 +368,16 @@ error message:
 Cursor block is not in the active chain
 ```
 
-The follower then calls again with the block hash of its newest stored output as the cursor and, while that also
-gives -5, with the hash of the next older block it stored; a call that fails with -1, -20 or -28 (or, for
-`searchopreturns`, -9) is made again later. Here block 103 had left the chain, and the follower's newest stored
-output before it was in block 102:
+The follower then goes back to a block that it holds whole, by passing that block's hash as the cursor: a block
+hash means "after all of that block". An answer can end inside a block (at `count`, at the byte limit, or before an
+output whose coins are still being looked up; an answer of `searchopreturns` also at `maxscan` and at its time
+limit), so the newest block the follower has stored outputs of may be stored only in part. The follower never passes
+that block's hash: the block can be on the active chain again by the time of the call, and the call would then
+succeed and pass over the rest of the block's outputs for good. Every block it stored below its newest one is whole.
+So it calls with the hash of the newest block it stored below its newest one and, while that also gives -5, with the
+hash of the next older block it stored; a call that fails with -1, -20 or -28 (or, for `searchopreturns`, -9) is
+made again later. Here the follower's newest stored outputs were in blocks 103 and 102, and block 103 had left the
+chain, so it called with the hash of block 102:
 
 ```sh
 $ ferrite-cli listopreturns asc 9b4f44a337323f73bf2fceaf94b27233a81a5609fb4849821462dcfd2a1230f3 1000 0 null 0
@@ -389,11 +395,12 @@ $ ferrite-cli listopreturns asc 9b4f44a337323f73bf2fceaf94b27233a81a5609fb484982
 }
 ```
 
-When a call succeeds, the follower deletes what it stored above that block and stores the answer, in one transaction.
-If no stored block is accepted, it deletes everything and starts again without a cursor. It never compares hashes
-itself between calls: a second reorganisation in between would go unnoticed. A transaction mined again in another
-block after a reorganisation is returned again, under the new block's hash; a service that must not act twice on a
-message compares txid and vout.
+When a call succeeds, the follower deletes what it stored above that block, the outputs of its newest block among
+them, and stores the answer, in one transaction. If no block is accepted, or it has stored outputs of one block only,
+it deletes everything and starts again without a cursor. It never compares hashes itself between calls: a second
+reorganisation in between would go unnoticed. What it deleted is returned again while it is on the active chain: the
+outputs of a block that stayed, under the same block hash, and a transaction mined again in another block after a
+reorganisation, under the new block's hash. A service that must not act twice on a message compares txid and vout.
 
 **The guarantee.** A follower that calls with order "asc", the same `from_height` on every call and the `next` of the
 answer before, that recovers from error -5 as just described, and that stores each answer's rows together with its
@@ -1077,9 +1084,10 @@ class Confirmed:
         return call("listopreturns", "asc", cursor, COUNT, FROM_HEIGHT)
 
     def recover(self):
-        """The cursor's block left the active chain: go on after the newest stored block that is still on it."""
+        """The cursor's block left the active chain: go on after the newest stored block that is whole and still on
+        it. An answer can end inside a block, so the newest stored block may be stored in part: it is never tried."""
         stored = self.db.execute("SELECT DISTINCT height, blockhash FROM output ORDER BY height DESC").fetchall()
-        for height, blockhash in stored:
+        for height, blockhash in stored[1:]:
             try:
                 return self.page(blockhash), blockhash, height
             except RpcError as e:
@@ -1171,7 +1179,7 @@ restart the program reads the whole list again in one call, as it does after `re
 | an answer has `more` true | calls again at once |
 | an answer has `waiting`, or `more` false | calls again a second later. A notification of `-zmqpubhashblock` or `-zmqpubsequence`, or a new `sequence` in `getopreturninfo`, may bring the call forward, but does not replace the one-second timer: the list of unconfirmed outputs shows a change up to 250 milliseconds after the event, and a fee or payer that becomes known, "full", "confirmed", "mined" and "gone" come without a notification |
 | an answer of order "asc" has no `next` | makes the same call again: it keeps its cursor |
-| error -5 | the cursor's block left the active chain: it calls with the block hashes of its stored outputs, newest first, until one is accepted, then deletes what it stored above that block in the same transaction as the new answer; if none is accepted, it deletes everything and starts again |
+| error -5 | the cursor's block left the active chain: it calls with the block hashes of its stored outputs, newest first, until one is accepted, but never with that of its newest stored block, which it may hold in part; then it deletes what it stored above the accepted block in the same transaction as the new answer; if none is accepted, it deletes everything and starts again |
 | error -1, -9, -20 or -28 | the index or the node cannot answer now (it is failed, starting, stopping, or busy with slow calls, or a read failed, or the chain changed while it read): it prints the message once and calls again a second later. -9 "Shutting down" comes only from `searchopreturns`, when the node begins to stop during a search: a client of that call needs it in this list. A failed index needs the operator: see [When the index fails](#when-the-index-fails) |
 | error -32601 | the node runs without the index: it stops |
 | any other error | it stops: the call was wrong (error -8 means a fault in the client) |
@@ -1183,9 +1191,10 @@ restart the program reads the whole list again in one call, as it does after `re
 | the index is rebuilt (`-opreturnreindex`) | the answers wait with `waiting` "pending" until the index has read the heights after the cursor again, then go on |
 | an answer to a `since` above 0 with `resync` true or another `epoch` than the answer before | forgets the copy of the unconfirmed list and calls with 0, which returns the whole list in one answer. An answer to `since` 0, the program's first among them, is always complete and starts the copy, whatever its `epoch` |
 
-The program was run as written against a node on regtest, through new blocks, a reorganisation that moved two
-messages into other blocks, a restart of the program and a restart of the node, and its table `output` held exactly
-the OP_RETURN outputs of the active chain.
+`test/functional/tool_opreturn_follow.py` takes the program out of this document and runs it as printed against a
+node on regtest: through new blocks, a reorganisation that moves a message into another block, a block that leaves
+the chain and is back before the program's next call while the program holds a part of it, a restart of the program
+and a restart of the node. After each, its table `output` holds exactly the OP_RETURN outputs of the active chain.
 
 ### From unconfirmed to confirmed
 
@@ -1205,10 +1214,11 @@ holds it. To show each output once and count it once:
   disappear for that moment keeps the removed entry until the follower has stored the same txid and vout.
 - **A removal "mined"** means the index had not recorded the block 30 seconds later; the output reaches the
   follower if and when it does.
-- **After a reorganisation** the follower deletes what it stored above the fork, and the list takes the transactions
-  of the old blocks back as new "unconfirmed" entries if the mempool takes them back. A transaction that a block of
-  the new branch holds comes again through the follower, under that block's hash: a service that must not act twice
-  compares txid and vout before it acts.
+- **After a reorganisation** the follower deletes what it stored above the block it goes back to, which lies at or
+  below the fork, and the list takes the transactions of the old blocks back as new "unconfirmed" entries if the
+  mempool takes them back. The outputs of the blocks that stayed come again through the follower as they were, and a
+  transaction that a block of the new branch holds comes again under that block's hash: a service that must not act
+  twice compares txid and vout before it acts.
 
 ## Rules for clients
 

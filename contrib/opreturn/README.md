@@ -71,6 +71,8 @@ leaves the old state or the new one, never a mix.
 
 - **A reorganisation**: the call fails with -5; the reader calls with the block hashes of the candidates it keeps,
   newest first, until the node accepts one, drops the candidates above it, and applies the rest again from the first.
+  It never calls with the hash of the newest block it keeps candidates of: a page can end inside a block, so it may
+  keep that block in part, and the node's answer to a block hash goes on after all of that block.
 - **A restart of the reader**: it reads its state file, applies the candidates again and goes on from its cursor.
 - **A restart of the node, `-reindex`, a rebuilt index**: the calls fail with -28 (or -9, when the node begins to stop
   during a search), or the answers wait, until the node and the index have caught up again; the reader waits with
@@ -95,3 +97,7 @@ transaction, which changes nothing for this reader, as none of several operation
 signature hash type of the first input, which the reader does not check; that the HogEx, which holds the data sent
 out of MWEB by every peg-out of a block, is one transaction like any other (the test's wallet cannot send data out of
 MWEB); and that operations at every height count (every operation of the test is above height 200).
+
+`test/functional/tool_opreturn_follow.py` runs the reader as the service account above, with three mints in one block
+read one at a time: the block leaves the chain while the reader keeps a part of it and is back before the reader's
+next call, and the reader must count all three mints.

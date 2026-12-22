@@ -150,8 +150,8 @@ and did not match there: none here. `more` is true because `count` was 1: the ne
 The fields an indexer uses from each row are `txid`, `vout`, `height`, `blockhash`, `blockindex`, `flags`,
 `script_size`, `data_size`, `data`, `opreturns` and `paid_by`, and from each answer `gaps` and `partial`. A row of
 order "asc" never changes once returned: its `paid_by` is never "pending", and a reorganisation that removes its
-block is reported by error -5, after which the follower deletes what it stored above the fork (see
-[Finality and reorganisations](#finality-and-reorganisations)).
+block is reported by error -5, after which the follower goes back to a block it holds whole and deletes what it
+stored above that block (see [Finality and reorganisations](#finality-and-reorganisations)).
 
 ## Who sent it
 
@@ -379,13 +379,15 @@ things:
 
 Then, after every answer it has stored, it holds every matching output of the chain of its cursor's block, each
 once, and nothing else, apart from the heights it was told were gaps. A row it holds never changes. When blocks leave
-the chain, the next call fails with -5 and the follower deletes what it stored above the newest block still on the
-chain.
+the chain, the next call fails with -5, and the follower goes back to the newest block that it holds whole and that
+is still on the chain, and deletes what it stored above that block. It never goes back to the newest block it has
+stored outputs of: an answer can end inside a block, so it may hold that block in part.
 
 So an indexer keeps, with each stored operation, its height, and can undo every operation above a height: it either
-keeps an undo record per block, or replays the operations it kept from the start. After the recovery, the
-transactions of the removed blocks that a block of the new branch holds come again, under that block's hash and
-perhaps in another order, and are applied again in their new place.
+keeps an undo record per block, or replays the operations it kept from the start. After the recovery, the outputs
+of the blocks that are still on the chain come again as they were, and the transactions of the removed blocks that a
+block of the new branch holds come again, under that block's hash and perhaps in another order, and are applied
+again in their new place.
 
 How many confirmations to wait before a balance counts is the indexer's choice, and the node does not make it. An
 indexer that wants N confirmations reads the tip's height from `getopreturninfo` and passes

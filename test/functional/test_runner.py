@@ -332,6 +332,7 @@ BASE_SCRIPTS = [
     'feature_opreturn_logs.py',
     'rpc_opreturn.py',
     'tool_opreturn_reader.py',
+    'tool_opreturn_follow.py',
     'p2p_dos_header_tree.py',
     'p2p_unrequested_blocks.py',
     'p2p_blockfilters.py',

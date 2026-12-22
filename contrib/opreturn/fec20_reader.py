@@ -683,7 +683,8 @@ class ChainChanged(Exception):
 class Reader:
     """Follows searchopreturns with FILTER in order "asc", as doc/opreturn-index.md says a follower does: the same
     filter and from_height on every call, the "next" of the answer before, and after error -5 the block hashes of the
-    kept operations, newest first. The state changes only in memory here; the caller saves it."""
+    kept operations, newest first, but never that of the newest kept block. The state changes only in memory here;
+    the caller saves it."""
 
     def __init__(self, node, state, page_size):
         self.node, self.state, self.page_size = node, state, page_size
@@ -694,10 +695,13 @@ class Reader:
                               None, 1)
 
     def recover(self):
-        """The cursor's block left the active chain: go on after the newest kept block that is still on it. Returns
-        the answer, the cursor that gave it and the height up to which the kept operations stay (-1: none)."""
+        """The cursor's block left the active chain: go on after the newest kept block that is whole and still on it.
+        A block hash as the cursor means "after all of that block", and a page can end inside a block, so the newest
+        kept block may be kept in part: it is never tried. If it were, and it were on the chain again by now, the
+        node would answer, and the block's other operations would never be read. Returns the answer, the cursor that
+        gave it and the height up to which the kept operations stay (-1: none)."""
         blocks = sorted({(op["height"], op["blockhash"]) for op in self.state["operations"]}, reverse=True)
-        for height, blockhash in blocks:
+        for height, blockhash in blocks[1:]:
             try:
                 return self.search(blockhash), blockhash, height
             except RpcError as e:
