@@ -490,7 +490,7 @@ blocks are valid.
   still stop the node until the block files are repaired with `-reindex`.
 * Block templates (Litecoin Core and Ferrite): a transaction that no block can hold could enter the mempool, and while
   one was there `getblocktemplate` and the generate calls failed. The mempool now refuses such transactions, the block
-  assembler passes them over, and the wallet does not make them.
+  assembler passes over one that pegs out to a pegin script, and the wallet does not make them.
 * Block templates after a block with MWEB transactions (Ferrite fix): while certain transactions waited,
   `getblocktemplate` failed with `bad-txns-inputs-missingorspent` until one of them was gone. Every transaction in the
   mempool now counts exactly the unconfirmed transactions that it depends on.
@@ -498,26 +498,39 @@ blocks are valid.
   with MWEB transactions was replaced by another one. The mempool now holds one transaction per MWEB kernel and per
   MWEB output, and a transaction of a replaced block comes back after the transactions that it depends on.
 * Block download (Ferrite fix): after it had discarded a bad copy of a block, a node could fail to ask its connected
-  peers for the block again, and stay behind until it found a new peer or was restarted. It now asks them again.
+  peers for the block again, and stay behind until it found a new peer or was restarted. It now asks them again. A
+  peer that sent a bad copy and stays connected (one added with `addnode` or `connect` or with the noban permission,
+  or one whose copy came as a compact block) is asked again after a minute; the node asks its other peers meanwhile.
 * MWEB payments in the wallet (Litecoin Core): the wallet now counts a transaction as confirmed only when a block holds
   all of it, its MWEB part included, and counts each MWEB coin once. Before, it could show a payment as confirmed that
   no block holds. **Run `rescanblockchain` once after the upgrade if the wallet has received MWEB payments:** the
   rescan corrects an entry that an earlier version confirmed by mistake. If the wallet file cannot be written while a
   block corrects an entry, for example because the disk is full, the node now stops; before, it ignored the error.
-* Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more
-  witness items than a valid block can hold, a long list is read in time proportional to its length, a peer cannot
-  choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused headers leave
-  no line in `debug.log` unless the log category is on (a header of a fork below the last checkpoint still does).
+* Restored wallets (Ferrite fix): a coin that the wallet found in a block did not mark the key of its address as used,
+  so the key pool did not move past it. A wallet restored from its seed could then hand out an address that had
+  received coins already, and found the coins beyond its first key pool only with further rescans (with the change
+  above, not even then). The key is now marked, as for a payment that the wallet sees in the mempool.
+* Passphrase change (Ferrite fix): after `walletpassphrasechange` on an unlocked wallet with MWEB keys, the next MWEB
+  key that the wallet derived, for an MWEB address or when a payment to one of its addresses arrived, stopped the
+  node. The wallet now loads its MWEB keys again.
+* `sethdseed` with `newkeypool` false (Ferrite fix): in a wallet with MWEB keys that has a seed, the MWEB addresses that
+  the wallet handed out next combined keys of the old and the new seed, and it could not spend coins sent to them.
+  Such a call is now refused; with a new key pool, `sethdseed` works as before.
+* Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more than
+  about twice the witness items that a valid block can hold, a long list is read in time proportional to its length, a
+  peer cannot choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused
+  headers leave no line of their own in `debug.log` unless the log category is on (a header of a fork below the last
+  checkpoint still does).
 * MWEB transactions in a full mempool (Litecoin Core): their MWEB weight now counts like virtual bytes when the
   mempool ranks transactions and when its minimum fee rises, so transactions that are only MWEB data cannot push
-  fee-paying transactions out of a full mempool. While the mempool minimum is above the relay minimum, the wallet pays
-  that rate for MWEB weight too.
+  transactions that pay a higher fee rate out of a full mempool. While the mempool minimum is above the relay minimum,
+  the wallet pays that rate for MWEB weight too.
 * Coins paid to an MWEB key (Litecoin Core): a transparent output that pays the spend key of one of the wallet's MWEB
   addresses no longer counts as the wallet's. No address that the wallet gave out leads to such an output; a balance
   that held one becomes smaller after the upgrade.
-* Copies of a block with other MWEB data (Litecoin Core): such a copy is blamed on the peer that sent it, never on the
-  peer that sent the real block. The signatures and range proofs of a block's MWEB data are checked once, after the data
-  is tied to the block's header.
+* Copies of a block with other MWEB data (Litecoin Core and Ferrite): such a copy is blamed on the peer that sent it,
+  not on the peer that sent the real block, also when MWEB data is attached to one of its transactions. The signatures
+  and range proofs of a block's MWEB data are checked once, after the data is tied to the block's header.
 * The MWEB state on disk (Litecoin Core): a write that fails or falls short now stops the node with an error. Before, it
   could leave a coin database that was marked consistent without the change.
 * MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
@@ -776,6 +789,9 @@ The problem that "Restoring a wallet that holds MWEB coins" in the v3.3.0 releas
 "A wallet restored from its seed" below.
 
 In these notes a transparent coin, input or address is one that is not in the MWEB.
+* Peg-outs (Litecoin Core): a payment to a transparent address that the transparent coins do not cover is a peg-out. It
+  is now paid from MWEB coins alone when they suffice, and transparent coins are added only when they do not: a
+  transparent input of a peg-out shares its kernel, which links it in public to the peg-out's amount and recipient.
 * Sending (Ferrite fix): a transaction that spends MWEB coins together with transparent coins pays the fee of
   its transparent part from the transparent coins. Where those coins were worth less than that share of the
   fee, creating the transaction stopped the node. This could happen in `sendtoaddress`, `sendmany` and the
@@ -967,10 +983,11 @@ A wallet can also hold transactions of these kinds from an earlier version:
 v3.3.0 has these limits too, and this release removes none of them. No coins are lost in any of these cases, but a
 wallet can fail to show them, or lists a payment with a wrong amount.
 * A new seed in a wallet that has one: after `sethdseed` the wallet no longer recognises the MWEB addresses that it
-  gave out before. It does not show later payments to them, not even after a rescan. Its transparent addresses and the
-  MWEB coins that it holds already are not affected. To see such payments, make a second wallet that is blank, give it
-  the earlier seed with `sethdseed`, and call `rescanblockchain`. `dumpwallet` lists the earlier seed with
-  `inactivehdseed=1`.
+  gave out before. It does not show later payments to them, not even after a rescan, nor payments in blocks that it
+  has not processed yet, and `listreceivedbyaddress` no longer lists what these addresses received. Its transparent
+  addresses and the MWEB coins that it holds already are not affected. To see such payments, make a second wallet that
+  is blank, give it the earlier seed with `sethdseed`, and call `rescanblockchain`. `dumpwallet` lists the earlier
+  seed with `inactivehdseed=1`.
 * `importwallet` takes only the transparent coins of a dumped wallet and gives no warning about its MWEB coins. To
   restore a wallet with MWEB coins from a dump, make a blank wallet, give it the seed of the dump (the line with
   `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
@@ -1179,6 +1196,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   with a segmentation fault).
 
 #### Other RPC changes
+* `sethdseed` with `newkeypool` false now fails with error -4 for a wallet with MWEB keys that has a seed, as
+  "Security Updates" explains.
 * `decodescript` no longer returns `p2sh` for a witness program of version 1 or higher (Taproot, P2MR, MWEB and unknown
   versions). The rules of these versions hold only for native outputs: coins sent to a P2SH address of such a script
   are not protected by them. Do not use an address that an earlier version returned there. Nodes do not relay a spend
@@ -1191,9 +1210,10 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * For a block or transaction that holds one of the unusual MWEB kernels described under Security Updates, the hex now
   includes the kernel's empty field and `size` grows by one byte per such field; block hashes, txids, kernel IDs,
   `strippedsize`, `vsize` and `weight` do not change.
-* `getrawtransaction`, `decoderawtransaction`, `getrawmempool`, `getmempoolentry`: the `hash` or `wtxid` of a
-  transaction with MWEB data that is not in a block now covers its MWEB data, so it differs from the value that earlier
-  versions give (Litecoin Core). The txid does not change, nor does the hash of a transaction in a block. Nodes of
+* `getrawtransaction`, `decoderawtransaction` and `gettransaction` with `verbose`: the `hash` of a transaction with
+  MWEB data that is not in a block now covers its MWEB data, so it differs from the value that earlier versions give
+  (Litecoin Core). The `wtxid` of `getrawmempool` and `getmempoolentry` leaves the MWEB data out, as before, so it is
+  not the same as that `hash`. The txid does not change, nor does the hash of a transaction in a block. Nodes of
   different versions announce such a transaction under different hashes, so a node can download it once from every
   peer of the other version that announces it.
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
