@@ -24,6 +24,8 @@ two ways in which that could happen, and how often the block is requested:
 3. A peer that the node does not disconnect (noban permission) sends the
    changed copy each time. The node must not ask it again at once, but only
    after a block interval, and take the block when the peer has it.
+4. The same with a copy that the node refuses as soon as it arrives, because
+   its coinbase witness does not match the block's witness commitment.
 
 In all parts the node's tip is more than 20 minutes old, so that the node
 does not fetch the blocks of a new header at once: only the regular block
@@ -33,7 +35,7 @@ download, which works from the last common block, asks for blocks.
 import copy
 
 from test_framework.fec_util import setup_mweb_chain
-from test_framework.messages import CBlock, CBlockHeader, FromHex, msg_block, msg_headers
+from test_framework.messages import CBlock, CBlockHeader, CTxInWitness, FromHex, msg_block, msg_headers
 from test_framework.p2p import P2PDataStore, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
@@ -68,6 +70,18 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         inputs[0].commitment, inputs[1].commitment = inputs[1].commitment, inputs[0].commitment
         for mweb_input in inputs:
             mweb_input.rehash()
+        mutated.rehash()
+        assert_equal(mutated.sha256, block.sha256)
+        return mutated
+
+    def witness_mutated_copy(self, block):
+        """A copy of the block with the same hash whose coinbase witness does not match the block's witness commitment."""
+        mutated = copy.deepcopy(block)
+        coinbase = mutated.vtx[0]
+        if not coinbase.wit.vtxinwit:
+            coinbase.wit.vtxinwit = [CTxInWitness()]
+        coinbase.wit.vtxinwit[0].scriptWitness.stack = [b'\x01' * 32]
+        coinbase.rehash()
         mutated.rehash()
         assert_equal(mutated.sha256, block.sha256)
         return mutated
@@ -107,6 +121,7 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         self.test_request_ended(node, miner_node, miner)
         self.test_copy_stored_unchecked(node, miner_node, miner)
         self.test_peer_that_stays(node, miner_node, miner)
+        self.test_copy_refused_on_arrival(node, miner_node, miner)
 
     def test_request_ended(self, node, miner_node, miner):
         self.log.info("Part 1: mine a parent with two MWEB inputs, a child and a grandchild")
@@ -224,6 +239,35 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
             for _ in range(10):
                 peer.sync_with_ping()
             assert_equal(peer.getdata_requests.count(parent.sha256), requests)
+        self.wait_until(lambda: node.getbestblockhash() == child.hash)
+
+    def test_copy_refused_on_arrival(self, node, miner_node, miner):
+        self.log.info("Part 4: mine two blocks")
+        tip = miner_node.getbestblockhash()
+        assert_equal(node.getbestblockhash(), tip)
+        parent, child = [self.get_block(h) for h in miner_node.generatetoaddress(2, miner.getnewaddress())]
+        self.make_tip_old()
+        now = node.getblockheader(tip)['time'] + OLD_TIP_AGE
+
+        self.log.info("A peer that is never disconnected sends a copy of the first that the node refuses when it arrives")
+        peer = node.add_p2p_connection(P2PDataStore())
+        peer_id = max(info['id'] for info in node.getpeerinfo())
+        with node.assert_debug_log(expected_msgs=["Received mutated block from peer=%d" % peer_id]):
+            self.serve(peer, [self.witness_mutated_copy(parent), child])
+            peer.wait_until(lambda: peer.getdata_requests.count(child.sha256) == 1)
+            peer.sync_with_ping()
+        assert_equal(node.getbestblockhash(), tip)
+
+        self.log.info("It is not asked for the block again before a block interval has passed")
+        node.setmocktime(now + BLOCK_INTERVAL - 1)
+        for _ in range(10):
+            peer.sync_with_ping()
+        assert_equal(peer.getdata_requests.count(parent.sha256), 1)
+
+        self.log.info("Then it is asked again and sends the right copy")
+        peer.block_store[parent.sha256] = parent
+        node.setmocktime(now + BLOCK_INTERVAL)
+        peer.wait_until(lambda: peer.getdata_requests.count(parent.sha256) == 2)
         self.wait_until(lambda: node.getbestblockhash() == child.hash)
 
 

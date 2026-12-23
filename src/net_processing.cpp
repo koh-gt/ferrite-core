@@ -4310,6 +4310,10 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 LogPrint(BCLog::NET, "Received mutated block from peer=%d\n", pfrom.GetId());
                 MarkBlockAsReceived(hash, pfrom.GetId());
                 Misbehaving(pfrom.GetId(), 100, "mutated block");
+                // A peer that stays (noban permission, or connected by hand) is not asked for blocks before a block
+                // interval has passed, as after a copy that fails when the block connects (FindNextBlocksToDownload).
+                // Otherwise the node would ask it again at once, and no other peer.
+                if (CNodeState* source = State(pfrom.GetId())) source->m_refused_copy_time = GetTime();
                 return;
             }
 
