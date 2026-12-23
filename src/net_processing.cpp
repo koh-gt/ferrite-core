@@ -822,9 +822,9 @@ static void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vec
     assert(state != nullptr);
 
     // A peer whose copy of a block was refused is disconnected, unless it was connected by hand or has the noban
-    // permission. One that stays is not asked for blocks before a block interval has passed: it may send the same copy
-    // again, and every copy is downloaded, written to disk and tried. Without the pause the node would ask again at once
-    // each time.
+    // permission, or the copy came as a compact block, which is not punished. One that stays is not asked for blocks
+    // before a block interval has passed: it may send the same copy again, and every copy is downloaded and tried.
+    // Without the pause the node would ask again at once each time, and no other peer.
     if (state->m_refused_copy_time != 0 && GetTime() < state->m_refused_copy_time + consensusParams.nPowTargetSpacing) return;
 
     // Make sure pindexBestKnownBlock is up to date, we'll need it.
@@ -1588,8 +1588,11 @@ void PeerManager::BlockChecked(const CBlock& block, const BlockValidationState& 
     if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
         const CBlockIndex* pindex = LookupBlockIndex(hash);
         if (pindex != nullptr && !::ChainActive().Contains(pindex)) StepLastCommonBlocksBelow(*pindex);
-        // Only a copy that came in full counts: the node put a compact block together itself, partly from its mempool.
-        if (it != mapBlockSource.end() && it->second.second) {
+        // A compact copy counts as well. Such a copy is not punished (MaybePunishNodeForBlock), so its sender stays
+        // connected in any case. What makes it fail here came from that peer: the transactions taken from the mempool
+        // have the wtxids that the peer listed (their MWEB data is left out), and a wrong one changes the merkle root,
+        // which ends the reconstruction before this point (READ_STATUS_FAILED).
+        if (it != mapBlockSource.end()) {
             if (CNodeState* source = State(it->second.first)) source->m_refused_copy_time = GetTime();
         }
     }
@@ -4077,6 +4080,8 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
                     MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                    // A peer that stays (noban permission, or connected by hand) is paused as after a refused copy.
+                    nodestate->m_refused_copy_time = GetTime();
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
                     return;
                 } else if (status == READ_STATUS_FAILED) {
@@ -4206,6 +4211,8 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn);
             if (status == READ_STATUS_INVALID) {
                 MarkBlockAsReceived(resp.blockhash, pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                // A peer that stays (noban permission, or connected by hand) is paused as after a refused copy.
+                if (CNodeState* state = State(pfrom.GetId())) state->m_refused_copy_time = GetTime();
                 Misbehaving(pfrom.GetId(), 100, "invalid compact block/non-matching block transactions");
                 return;
             } else if (status == READ_STATUS_FAILED) {

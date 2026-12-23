@@ -26,6 +26,10 @@ two ways in which that could happen, and how often the block is requested:
    after a block interval, and take the block when the peer has it.
 4. The same with a copy that the node refuses as soon as it arrives, because
    its coinbase witness does not match the block's witness commitment.
+5. A peer that answers each request for a block with a compact block made
+   from such a copy. A compact copy is not punished, so the peer stays even
+   without the noban permission. The node must not ask it again at once, and
+   must take the block from another peer that has it.
 
 In all parts the node's tip is more than 20 minutes old, so that the node
 does not fetch the blocks of a new header at once: only the regular block
@@ -35,7 +39,17 @@ download, which works from the last common block, asks for blocks.
 import copy
 
 from test_framework.fec_util import setup_mweb_chain
-from test_framework.messages import CBlock, CBlockHeader, CTxInWitness, FromHex, msg_block, msg_headers
+from test_framework.messages import (
+    CBlock,
+    CBlockHeader,
+    CTxInWitness,
+    FromHex,
+    HeaderAndShortIDs,
+    msg_block,
+    msg_cmpctblock,
+    msg_headers,
+    msg_sendcmpct,
+)
 from test_framework.p2p import P2PDataStore, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
@@ -43,6 +57,27 @@ from test_framework.util import assert_equal
 BLOCK_INTERVAL = 60
 # The node fetches the blocks of a new header at once while its tip is younger than 20 block intervals.
 OLD_TIP_AGE = 25 * BLOCK_INTERVAL
+
+
+class CompactCopyPeer(P2PInterface):
+    """Answers each request for one block with a compact block made from a changed copy of it, in which every
+    transaction is included. It sends the other blocks it has in full."""
+
+    def __init__(self, changed_copy, blocks):
+        super().__init__()
+        self.changed_copy = changed_copy
+        self.blocks = {block.sha256: block for block in blocks}
+        self.compact_copies_sent = 0
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.changed_copy.sha256:
+                compact = HeaderAndShortIDs()
+                compact.initialize_from_block(self.changed_copy, prefill_list=list(range(len(self.changed_copy.vtx))), version=3)
+                self.send_message(msg_cmpctblock(compact.to_p2p(), version=3))
+                self.compact_copies_sent += 1
+            elif inv.hash in self.blocks:
+                self.send_message(msg_block(self.blocks[inv.hash]))
 
 
 class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
@@ -122,6 +157,7 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         self.test_copy_stored_unchecked(node, miner_node, miner)
         self.test_peer_that_stays(node, miner_node, miner)
         self.test_copy_refused_on_arrival(node, miner_node, miner)
+        self.test_compact_copy(node, miner_node, miner)
 
     def test_request_ended(self, node, miner_node, miner):
         self.log.info("Part 1: mine a parent with two MWEB inputs, a child and a grandchild")
@@ -269,6 +305,31 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         node.setmocktime(now + BLOCK_INTERVAL)
         peer.wait_until(lambda: peer.getdata_requests.count(parent.sha256) == 2)
         self.wait_until(lambda: node.getbestblockhash() == child.hash)
+
+    def test_compact_copy(self, node, miner_node, miner):
+        self.log.info("Part 5: mine two blocks")
+        tip = miner_node.getbestblockhash()
+        assert_equal(node.getbestblockhash(), tip)
+        parent, child = [self.get_block(h) for h in miner_node.generatetoaddress(2, miner.getnewaddress())]
+        self.make_tip_old()
+
+        self.log.info("A peer answers each request for the first with a compact block made from a copy whose coinbase "
+                      "witness is changed")
+        compact_peer = node.add_p2p_connection(CompactCopyPeer(self.witness_mutated_copy(parent), [child]))
+        compact_peer.send_and_ping(msg_sendcmpct(announce=False, version=3))
+        with node.assert_debug_log(expected_msgs=["bad-witness-merkle-match"]):
+            compact_peer.send_message(msg_headers([CBlockHeader(parent), CBlockHeader(child)]))
+            compact_peer.wait_until(lambda: compact_peer.compact_copies_sent >= 1)
+            compact_peer.sync_with_ping()
+        assert_equal(node.getbestblockhash(), tip)
+
+        self.log.info("Another peer has both blocks: the node takes them from it at once")
+        honest_peer = node.add_p2p_connection(P2PDataStore())
+        self.serve(honest_peer, [parent, child])
+        self.wait_until(lambda: node.getbestblockhash() == child.hash, timeout=30)
+        assert compact_peer.is_connected
+        compact_peer.sync_with_ping()
+        assert_equal(compact_peer.compact_copies_sent, 1)
 
 
 if __name__ == '__main__':
