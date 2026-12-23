@@ -167,11 +167,15 @@ class MWEBWalletRestoreTest(BitcoinTestFramework):
         for address in used + taken:
             assert_equal(wallet.getaddressinfo(address)['ismine'], True)
         # Derived from the seed: the first key pool of each chain (and the MWEB keys for change and peg-ins before
-        # it), and the first key after those of the dump. Each is stored with its own path.
+        # it), and keys after those of the dump: one for the address of each chain taken above, and for MWEB one more
+        # for each of the four MWEB addresses of the original wallet that received a coin (10, 3, 2 and 5). The rescan
+        # of importwallet finds those coins, their keys are used, and the key pool is topped up after the dump's keys.
+        # Each key is stored with its own path.
         _, keys = self.dumped_key_indexes(wallet, 'dumped.dump')
         assert_equal(keys['external'], set(range(key_pool)) | {max(original_keys['external']) + 1})
         assert_equal(keys['internal'], set(range(key_pool)) | {max(original_keys['internal']) + 1})
-        assert_equal(keys['mweb'], set(range(2 + key_pool)) | {max(original_keys['mweb']) + 1})
+        after_dump = max(original_keys['mweb']) + 1
+        assert_equal(keys['mweb'], set(range(2 + key_pool)) | set(range(after_dump, after_dump + 4 + 1)))
 
         self.log.info("It is loaded again without a warning, and receives and spends MWEB coins")
         wallet.unloadwallet()
