@@ -544,11 +544,18 @@ $ ferrite-cli searchopreturns '{"text":"Hello"}' asc "" 10 0 null 0
 }
 ```
 
-Order `"asc"` follows as `listopreturns` does: a follower with one filter, the same `from_height` and the `next` of
-the answer before gets every matching output once, and none of them changes later. Its page ends before a block the
-index has not read and before an output whose transaction still has a coin to look up, whether that output would
-match or not. The loop of [the complete client](#following-the-chain-and-the-mempool-a-complete-client) works
-unchanged with `searchopreturns` and one filter that never changes.
+To follow in order `"asc"`, keep the same filter and `from_height` and pass back `next` as in
+[the complete client](#following-the-chain-and-the-mempool-a-complete-client). A page ends before a block the
+index has yet to read or an output whose transaction still has a coin to look up, even if it would fail the filter.
+
+**Check `partial` on every page**, including an empty one. Suppose the only occurrence of `hello` is near the end
+of a 70,000-byte message. A search for `{"text":"hello"}` can return no rows and `partial: 1`. The cursor advances
+past that output. A later page with `partial: 0` tells you only about that page.
+
+If you need to check every byte, start a separate `listopreturns` scan at the beginning of the range with
+verbosity 1. Follow its own cursors, decode each row's `data` from hex and apply the filter locally. Keep track
+of gaps and `waiting` as above. Increasing the verbosity of `searchopreturns` only changes what it returns
+for matches. It does not extend the search.
 
 Its errors are those of `listopreturns`, and:
 
