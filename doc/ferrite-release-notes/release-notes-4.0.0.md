@@ -480,11 +480,8 @@ blocks are valid.
   peer asks another node, and keeps running. Other uses of such a block, for example a reorganisation across it,
   still stop the node until the block files are repaired with `-reindex`.
 * Block templates (Litecoin Core and Ferrite): a transaction that no block can hold could enter the mempool, and while
-  one was there `getblocktemplate` and the generate calls failed. The mempool now refuses a pegout to a script of the
-  pegin form (reject reason `mweb-pegout-pegin-script`), the block assembler passes such a transaction over, and the
-  wallet does not pay a witness version 9 address with a program of 32 bytes. Networks that accept non-standard
-  transactions, such as testnet, also refuse a kernel that sets the pegout or the extra data feature and leaves the
-  field empty.
+  one was there `getblocktemplate` and the generate calls failed. The mempool now refuses such transactions, the block
+  assembler passes them over, and the wallet does not make them.
 * Block templates after a block with MWEB transactions (Ferrite fix): while certain transactions waited,
   `getblocktemplate` failed with `bad-txns-inputs-missingorspent` until one of them was gone. Every transaction in the
   mempool now counts exactly the unconfirmed transactions that it depends on.
@@ -502,6 +499,13 @@ blocks are valid.
   witness items than a valid block can hold, a long list is read in time proportional to its length, a peer cannot
   choose MWEB hashes that slow down the node's tables, and refused headers and unbalanced MWEB transactions leave no
   line in `debug.log` unless the log category is on.
+* MWEB transactions in a full mempool (Litecoin Core): their MWEB weight now counts like virtual bytes when the
+  mempool ranks transactions and when its minimum fee rises, so transactions that are only MWEB data cannot push
+  fee-paying transactions out of a full mempool. While the mempool minimum is above the relay minimum, the wallet pays
+  that rate for MWEB weight too.
+* Coins paid to an MWEB key (Litecoin Core): a transparent output that pays the spend key of one of the wallet's MWEB
+  addresses no longer counts as the wallet's. No address that the wallet gave out leads to such an output; a balance
+  that held one becomes smaller after the upgrade.
 * Copies of a block with other MWEB data (Litecoin Core): such a copy is blamed on the peer that sent it, never on the
   peer that sent the real block. The signatures and range proofs of a block's MWEB data are checked once, after the data
   is tied to the block's header.
@@ -665,8 +669,9 @@ from the built-in defaults. Compared with the file that v3.3.0 and earlier versi
 > * Files written by earlier versions (since v2.1.1) contain an `rpcuser` and an `rpcpassword` line with the same
 >   values on every install. Remove both lines (`ferrite-cli` then uses the cookie file), or replace them with your own
 >   `rpcauth` line. Do it while the node is stopped, because `ferrite-cli stop` reads the same file. Until then the
->   node shows a warning, also in the `warnings` field of `getnetworkinfo`, `getblockchaininfo` and `getmininginfo`,
->   which monitoring may report, and answers the RPC requests of a web browser with HTTP status 403.
+>   node shows a warning at every start, also in the `warnings` field of `getnetworkinfo`, `getblockchaininfo` and
+>   `getmininginfo` (where a later warning can take its place; debug.log keeps it), which monitoring may report, and
+>   answers the RPC requests of a web browser with HTTP status 403.
 > * Depending on the version that wrote them, these files also set `daemon=1`, `server=1`, `txindex=1`, `listen=1`,
 >   `upnp=1`, `rpcallowip=127.0.0.1`, `rpcthreads=32` and `maxconnections=500` (since v2.1.1), `prune=0` (since
 >   v2.1.2), `blockfilterindex=basic` and `maxtxfee=1000` (since v3.1.2), and `datacarriersize=10000` (v3.2.0 and
@@ -964,9 +969,9 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   payment was sent: `getbalance`, `getbalances`, `listunspent` and `listreceivedbyaddress` show it, but
   `listtransactions`, `listsinceblock` and `getreceivedbyaddress` do not. A service that takes deposits at MWEB
   addresses should look for them with `listunspent`.
-* A wallet that gave out more MWEB addresses than its key pool holds (1,000 by default) and is restored from its seed:
-  one `rescanblockchain` finds the MWEB coins at the first of these addresses only. Repeat the call until the balance
-  no longer changes.
+* A wallet restored from its seed finds its MWEB coins with one `rescanblockchain`, as long as no more MWEB addresses
+  in a row went without a coin than its key pool holds (1,000 by default). For a longer gap, unlock the wallet, call
+  `keypoolrefill` with a larger number, and call `rescanblockchain` again.
 * `importmulti` of a descriptor that names a key of the same wallet with a key origin, as a multisig descriptor can:
   when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
   descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
@@ -1130,8 +1135,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   creates one of its outputs. `mweb-output-already-known`: one of its outputs is unspent in the chain already. Only
   where non-standard transactions are accepted: `bad-mweb-empty-pegout` and `bad-mweb-empty-extradata`.
 * `sendtoaddress`, `sendmany`, `send`: a payment to a witness version 9 address with a program of 32 bytes gives
-  "Witness version 9 addresses are reserved for pegins and cannot be paid", with error -6, or -4 from `send` (was: the
-  txid of a transaction that no block can hold). `fundrawtransaction`, `walletcreatefundedpsbt`, and `send` with `psbt`
+  "Witness version 9 addresses are reserved for pegins and cannot be paid", with error -6, or -4 from `send`.
+  `fundrawtransaction`, `walletcreatefundedpsbt`, and `send` with `psbt`
   true or `add_to_wallet` false take such a recipient as before, and refuse the address only for the change (-4).
 * `getmempoolinfo`: `usage` counts the MWEB data of transactions, and so does the limit `-maxmempool` (was: not
   counted). A mempool full of MWEB transactions therefore holds fewer of them than before.
@@ -1169,8 +1174,12 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   `walletprocesspsbt`) now returns error -22 "TX decode failed Input specifies output index that does not exist:
   iostream error" for a PSBT input that refers to an output its non-witness UTXO does not have.
 * For a block or transaction that holds one of the unusual MWEB kernels described under Security Updates, the hex now
-  includes the kernel's empty field and `size` grows by one byte per such field; hashes, kernel IDs, `strippedsize`,
-  `vsize` and `weight` do not change.
+  includes the kernel's empty field and `size` grows by one byte per such field; block hashes, txids, kernel IDs,
+  `strippedsize`, `vsize` and `weight` do not change.
+* `getrawtransaction`, `decoderawtransaction`, `getrawmempool`, `getmempoolentry`: the `hash` or `wtxid` of a
+  transaction with MWEB data that is not in a block now covers its MWEB data, so it differs from the value that earlier
+  versions give (Litecoin Core). The txid does not change, nor does the hash of a transaction in a block. Nodes of
+  different versions announce such a transaction under different hashes and download it from each other twice.
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
   these keys are not counted in `getwalletinfo` "keypoolsize".
 * The RPC server (Bitcoin Core #30675 for the first part): replies above about 20 KB no longer wait about 40 ms on a
