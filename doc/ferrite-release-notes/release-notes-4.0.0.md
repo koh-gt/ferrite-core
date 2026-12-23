@@ -70,7 +70,8 @@ data directories" below lists other lines worth removing.
 
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
-version restored from its seed or that shares its seed with another wallet. A transaction that an earlier version made
+version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB payments in
+the wallet" under Security Updates). A transaction that an earlier version made
 but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
 transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless
 you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on,
@@ -180,9 +181,10 @@ points before block 1,250,000:
   network) is a P2MR output; one with a program of another length stays spendable by anyone.
 * Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it reveals,
   also when the tree has a single leaf: such a tree is as safe as its leaf. Only leaves of version 0xc0 are run: a
-  leaf of another version lets anyone who knows it spend the output, so do not use one. Use a new P2MR address for
-  every payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
-  `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
+  leaf of another version, or one with an `OP_SUCCESSx` opcode, lets anyone who knows it spend the output, so do not
+  use one. Use a new P2MR address for every payment you receive (see "P2MR outputs"). The wallet of this release does
+  not create P2MR addresses. `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not
+  protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
   a payment that spends it earlier is refused.
@@ -489,8 +491,8 @@ blocks are valid.
   peer asks another node, and keeps running. Other uses of such a block, for example a reorganisation across it,
   still stop the node until the block files are repaired with `-reindex`.
 * Block templates (Litecoin Core and Ferrite): a transaction that no block can hold could enter the mempool, and while
-  one was there `getblocktemplate` and the generate calls failed. The mempool now refuses such transactions, the block
-  assembler passes over one that pegs out to a pegin script, and the wallet does not make them.
+  one was there `getblocktemplate` and the generate calls failed. The mempool now refuses such transactions, and the
+  wallet does not make them.
 * Block templates after a block with MWEB transactions (Ferrite fix): while certain transactions waited,
   `getblocktemplate` failed with `bad-txns-inputs-missingorspent` until one of them was gone. Every transaction in the
   mempool now counts exactly the unconfirmed transactions that it depends on.
@@ -499,28 +501,35 @@ blocks are valid.
   MWEB output, and a transaction of a replaced block comes back after the transactions that it depends on.
 * Block download (Ferrite fix): after it had discarded a bad copy of a block, a node could fail to ask its connected
   peers for the block again, and stay behind until it found a new peer or was restarted. It now asks them again. A
-  peer that sent a bad copy and stays connected (one added with `addnode` or `connect` or with the noban permission,
-  or one whose copy came as a compact block) is asked again after a minute; the node asks its other peers meanwhile.
+  peer that sent a bad copy and stays connected is, as a rule, asked again only after a minute; the node asks its other
+  peers meanwhile.
 * MWEB payments in the wallet (Litecoin Core): the wallet now counts a transaction as confirmed only when a block holds
   all of it, its MWEB part included, and counts each MWEB coin once. Before, it could show a payment as confirmed that
   no block holds. **Run `rescanblockchain` once after the upgrade if the wallet has received MWEB payments:** the
-  rescan corrects an entry that an earlier version confirmed by mistake. If the wallet file cannot be written while a
+  rescan corrects an entry that an earlier version confirmed by mistake. On a pruned node, give the call the
+  `pruneheight` of `getblockchaininfo` as its start height; older payments can be corrected only after `-reindex`,
+  which downloads the chain again. If the wallet file cannot be written while a
   block corrects an entry, for example because the disk is full, the node now stops; before, it ignored the error.
 * Restored wallets (Ferrite fix): a coin that the wallet found in a block did not mark the key of its address as used,
   so the key pool did not move past it. A wallet restored from its seed could then hand out an address that had
-  received coins already, and found the coins beyond its first key pool only with further rescans (with the change
-  above, not even then). The key is now marked, as for a payment that the wallet sees in the mempool.
+  received coins already, and found the coins beyond its first key pool only with further rescans. The key is now
+  marked, as for a payment that the wallet sees in the mempool. For a wallet that an earlier version restored, one
+  `rescanblockchain` with this version does it.
 * Passphrase change (Ferrite fix): after `walletpassphrasechange` on an unlocked wallet with MWEB keys, the next MWEB
-  key that the wallet derived, for an MWEB address or when a payment to one of its addresses arrived, stopped the
-  node. The wallet now loads its MWEB keys again.
+  key that the wallet derived, for an MWEB address or when it refilled its key pool, stopped the node. The wallet now
+  loads its MWEB keys again.
 * `sethdseed` with `newkeypool` false (Ferrite fix): in a wallet with MWEB keys that has a seed, the MWEB addresses that
   the wallet handed out next combined keys of the old and the new seed, and it could not spend coins sent to them.
-  Such a call is now refused; with a new key pool, `sethdseed` works as before.
+  Such a call is now refused; with a new key pool, `sethdseed` works as before. An upgrade does not repair a wallet in
+  which an earlier version made such a call: its key pool still holds those keys, and `getaddressinfo` of a new MWEB
+  address then shows another `hdseedid` than `getwalletinfo`. Before it gives out another MWEB address, unlock it, call
+  `sethdseed` once more without arguments, and make a new backup. Coins already sent to such an address cannot be spent
+  with this version; keep the wallet file, which holds their keys.
 * Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more than
   about twice the witness items that a valid block can hold, a long list is read in time proportional to its length, a
   peer cannot choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused
   headers leave no line of their own in `debug.log` unless the log category is on (a header of a fork below the last
-  checkpoint still does).
+  checkpoint still does). Refused copies of a block do not make the block files grow.
 * MWEB transactions in a full mempool (Litecoin Core): their MWEB weight now counts like virtual bytes when the
   mempool ranks transactions and when its minimum fee rises, so transactions that are only MWEB data cannot push
   transactions that pay a higher fee rate out of a full mempool. While the mempool minimum is above the relay minimum,
@@ -576,7 +585,8 @@ blocks are valid.
   connection, as an overlong line already did, so that such replies cannot make the node's memory use grow without
   bound.
 
-> An upgrade does not repair an MWEB block of the kind above that an earlier version already stored. A node holding
+> An upgrade does not repair an MWEB block of the kind described under "MWEB blocks" above that an earlier version
+> already stored. A node holding
 one may refuse to start, stop later when it reads that block, or read the block wrongly without reporting an error,
 so a log without errors does not show that a node holds none. Starting the node once with `-reindex` after upgrading
 repairs it: the node then downloads that block and every later one again from peers that run v4.0.0. `-reindex`
@@ -993,8 +1003,8 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
 * A payment to an MWEB address that the wallet first sees in a block, for example because the node was off when the
   payment was sent: `getbalance`, `getbalances`, `listunspent` and `listreceivedbyaddress` show it, but
-  `listtransactions`, `listsinceblock` and `getreceivedbyaddress` do not. A service that takes deposits at MWEB
-  addresses should look for them with `listunspent`.
+  `listtransactions` and `listsinceblock` do not. `getreceivedbyaddress` and `getreceivedbylabel` never count MWEB
+  payments. A service that takes deposits at MWEB addresses should look for them with `listunspent`.
 * A wallet restored from its seed finds its MWEB coins with one `rescanblockchain` if it gave out fewer MWEB addresses
   than its key pool holds (1,000 by default). A wallet that gave out more: unlock it, call `keypoolrefill` with at
   least the number of MWEB addresses that it gave out, and then call `rescanblockchain` once, still unlocked.
@@ -1002,12 +1012,14 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
   descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
   described for `importwallet`.
-* A pegout to an address of the same wallet: `gettransaction` of the last transaction of its block (the HogEx) shows the
-  amount as received, and a wallet that was not loaded when the block came also lists it as received, beside the pegout
-  itself. The balance is right.
+* A pegout to an address of the same wallet: `listtransactions`, `listsinceblock` and `gettransaction` of the last
+  transaction of its block (the HogEx) show the amount as received once more, beside the pegout itself; ferrite-qt,
+  `listwallettransactions` and `listreceivedbyaddress` do so only in a wallet that was not loaded when the block came.
+  The balance is right.
 * A payment from transparent coins into MWEB that the wallet knows only from a block, such as one that another wallet with
-  the same seed made: the transaction lists show about twice the amount that it took from the transparent coins. The
-  balance is right.
+  the same seed made: ferrite-qt and `listwallettransactions` show about twice the amount that it took from the
+  transparent coins; `listtransactions` and `listsinceblock` do not list it, and `gettransaction` shows the whole amount
+  as the fee. The balance is right.
 * Coin control in ferrite-qt: a payment from MWEB coins chosen by hand to two or more transparent addresses gets too
   low a fee. Nodes can refuse it although the wallet lists it as sent. Pay one transparent address at a time, or do
   not choose the coins. `abandontransaction` frees the coins of such a payment.
@@ -1045,22 +1057,21 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   until then.
 
 ### Network
-* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
-  connections that come through Tor, so that it can tell them from local connections, and the onion service
-  that `-listenonion` creates forwards to that port. That port was the P2P port, which the node binds first,
-  so, on Linux at least, this listener was never bound: every start with the default settings logged "Unable to bind to
-  127.0.0.1:9574 on this computer. Ferrite Core is probably already running.", and connections through Tor
-  arrived at the ordinary listener, where the node could not tell them from local connections. The port is
-  now the P2P port plus one: 127.0.0.1:9575 on the main network, 19575 on testnet and 19445 on regtest
-  (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
-  shows peers that come through Tor with the network "onion". If another program uses that port, choose
-  another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
-  peers connect to (the P2P port). `doc/tor.md` of v2.0.0 to v3.3.0 gave port 9333, on which a Ferrite node does not
-  listen by default, so a torrc written from it did not reach the node: both numbers of its line change, to
-  `HiddenServicePort 9574 127.0.0.1:9575` (testnet: `HiddenServicePort 19574 127.0.0.1:19575`), as `doc/tor.md` now
-  says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary listener where the node listens
-  there (the default `-port`, and no `-bind` to other addresses only), but the node does not know these peers as Tor
-  peers; otherwise change it to 9575.
+* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for connections
+  that come through Tor, so that it can tell them from local connections, and the onion service that `-listenonion`
+  creates forwards to that port. That port was the P2P port, which the node binds first, so, on Linux at least, this
+  listener was never bound: every start with the default settings logged "Unable to bind to 127.0.0.1:9574 on this
+  computer. Ferrite Core is probably already running.", and connections through Tor arrived at the ordinary listener,
+  where the node could not tell them from local connections. The port is now the P2P port plus one: 127.0.0.1:9575 on
+  the main network, 19575 on testnet and 19445 on regtest (signet keeps 39574). The node logs "Bound to
+  127.0.0.1:9575" in place of that line, and `getpeerinfo` shows peers that come through Tor with the network "onion".
+  If another program uses that port, choose another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC
+  ports, and the port that Tor peers connect to (the P2P port). `doc/tor.md` of v2.0.0 to v3.3.0 gave port 9333, on
+  which a Ferrite node does not listen by default, so a torrc written from it did not reach the node: both numbers of
+  its line change, to `HiddenServicePort 9574 127.0.0.1:9575` (testnet: `HiddenServicePort 19574 127.0.0.1:19575`), as
+  `doc/tor.md` now says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary listener where the
+  node listens there (the default `-port`, and no `-bind` or `-whitebind` to other addresses only), but the node does
+  not know these peers as Tor peers; otherwise change it to 9575.
 * `peers.dat` (Bitcoin Core #26909): the file is now written from one serialization for its data and its checksum.
   Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
   it started without known peers.
@@ -1200,10 +1211,10 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   "Security Updates" explains.
 * `decodescript` no longer returns `p2sh` for a witness program of version 1 or higher (Taproot, P2MR, MWEB and unknown
   versions). The rules of these versions hold only for native outputs: coins sent to a P2SH address of such a script
-  are not protected by them. Do not use an address that an earlier version returned there. Nodes do not relay a spend
-  of coins that were sent to one, and anyone who sees such a spend can take the coins instead: to move them to an
-  ordinary address of your wallet (not to a `fec1z` address before `p2mr` is active), give the spend only to a miner
-  that you trust, to put into a block.
+  are not protected by them. Do not use an address that an earlier version returned there. Coins that were sent to
+  one are not safe: whoever knows the script, for example from its native address, can take them. Nodes do not relay a
+  spend of them, so to move them to an ordinary address of your wallet (not to a `fec1z` address before `p2mr` is
+  active), give the spend only to a miner that you trust, to put into a block.
 * Every PSBT RPC (`decodepsbt`, `analyzepsbt`, `combinepsbt`, `finalizepsbt`, `joinpsbts`, `utxoupdatepsbt`,
   `walletprocesspsbt`) now returns error -22 "TX decode failed Input specifies output index that does not exist:
   iostream error" for a PSBT input that refers to an output its non-witness UTXO does not have.
