@@ -65,7 +65,9 @@ jobs:
             mweb_basic.py mweb_dbcrash.py mweb_duplicate_pegin.py mweb_kernel_activation.py mweb_kernel_roundtrip.py \
             mweb_mempool.py mweb_mempool_block_rules.py mweb_mining.py mweb_newpowvalidblock.py mweb_p2p.py \
             mweb_p2p_large_block.py mweb_p2p_mutated_block_redownload.py mweb_p2p_mutated_block_submitblock.py \
-            mweb_p2p_mutated_block_unlinked_dup.py mweb_p2p_mutated_compactblock.py \
+            mweb_p2p_mutated_block_unlinked_dup.py mweb_p2p_mutated_block_attribution.py \
+            mweb_p2p_mutated_block_duplicate.py p2p_mutated_blocks.py mweb_rewind_activation.py \
+            mweb_p2p_mutated_compactblock.py \
             mweb_p2p_mutated_compactblock_inflight.py mweb_pegout_all.py \
             mweb_pre_activation_hogex_marker.py mweb_reorg.py mweb_wallet_basic.py mweb_weight.py \
             mweb_wtxid_recentrejects.py feature_generated_config.py mempool_datacarrier.py tool_v4_counts.py \
@@ -83,6 +85,7 @@ jobs:
             mweb_wallet_bumpfee.py mweb_wallet_pegin_address.py mweb_wallet_pegin_dust.py mweb_wallet_removeprunedfunds.py \
             mweb_wallet_rescan_conflict.py mweb_wallet_two_spends.py mweb_wallet_receipt_replaced.py \
             mweb_wallet_spend_dropped.py mweb_wallet_input_limit.py mweb_wallet_restore.py \
+            mweb_wallet_restore_keypool.py \
             mweb_wallet_change_type.py rpc_fundrawtransaction_mweb.py rpc_rawtransaction_mweb.py wallet_bumpfee.py \
             wallet_importprunedfunds.py feature_opreturn_backfill.py feature_opreturn_index.py \
             feature_opreturn_logs.py feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py \
