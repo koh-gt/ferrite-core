@@ -167,7 +167,8 @@ points before block 1,250,000:
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
   (`"active": true` under `softforks`, `p2mr` of `getblockchaininfo`): anyone can spend such outputs until then. The
   wallet of v4.0.0 refuses to pay to them; wallets of earlier versions and other software pay to them without a
-  warning.
+  warning. After activation, too, only a `fec1z` address with a program of 32 bytes (63 characters on the main
+  network) is a P2MR output; one with a program of another length stays spendable by anyone.
 * Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it
   reveals, also when the tree has a single leaf: such a tree is as safe as its leaf. Use a new P2MR address for every
   payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
@@ -184,7 +185,8 @@ points before block 1,250,000:
 * Until `p2mr` is active, the wallet refuses to pay to a `fec1z` address (witness version 2), to use one as the
   change address, or to peg out to one from MWEB, with the message "Witness version 2 outputs can be spent by anyone
   until the p2mr soft fork is active". The send dialog of ferrite-qt shows it. Once `p2mr` is active, the wallet
-  pays to such addresses; it does not create them.
+  pays to such addresses; it does not create them. It then also pays a `fec1z` address whose program is not 32 bytes
+  long, which is not a P2MR output: check an address that you did not make yourself.
 * Once `coinbasematurity` is active, coinbase rewards created under the rule show as immature until they have 101
   confirmations (11 before), in the balances, the transaction list, `listunspent` and coin selection.
 * Nothing else changes for wallets. The wallet creates the same address types as before, none of them a P2MR
@@ -254,7 +256,9 @@ of a tree of scripts, built as in Taproot but with no key path: every spend reve
 path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses
 start with `fec1z` (testnet `tfec1z`, regtest `rfec1z`), and RPC results show such outputs with the new type
 `witness_v2_p2mr`. Versions 0.12.0 and 0.12.1 of the BIP let a spend of a tree whose only leaf is its root (depth
-zero) succeed without running that leaf; version 0.13.0, and this release, run it like any other.
+zero) succeed without running that leaf; version 0.13.0, and this release, run it like any other. BIP 360 is still
+a draft. Blocks made by v4.0.0 signal for the rules of version 0.13.0 from block 1,300,000; if the BIP changes again
+before then, only a new release can follow it.
 
 BIP 360 was called P2QRH in its earlier versions, and the v3.3 release notes announced it as "post-quantum (P2QRH)
 outputs". What v4.0.0 brings is the first step that BIP 360 describes: P2MR outputs, which resist long-exposure attacks
@@ -941,7 +945,8 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   "Reset Options" asked for confirmation, it reset the options, and if it was stopped while the box was open that
   offers to save the PSBT of an unsigned payment, it aborted. If it was stopped while a wallet was being loaded, opened
   or created, or a moment later, it could crash, or wait until the user closed a box. It now ends in order in all these
-  cases, and a question that was not answered changes nothing.
+  cases, and a question that was not answered changes nothing. On Windows and macOS, a file chooser of the system
+  that is open still keeps the program from ending until it is closed.
 * Unloading a wallet (Ferrite fix): `unloadwallet` could crash ferrite-qt when it came right after the start of the
   program, or right after `createwallet` or `loadwallet`, because the program removed the wallet while it was still
   making its page. It now completes the page first.
