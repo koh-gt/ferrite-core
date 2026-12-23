@@ -314,6 +314,7 @@ BASE_SCRIPTS = [
     'mweb_wallet_receipt_replaced.py',
     'mweb_wallet_spend_dropped.py',
     'mweb_wallet_restore.py',
+    'mweb_wallet_restore_keypool.py',
     'mweb_wallet_change_type.py',
     'mweb_wallet_upgrade.py',
     'wallet_listwallettransactions.py',
