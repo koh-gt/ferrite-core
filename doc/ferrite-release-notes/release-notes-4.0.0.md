@@ -1163,7 +1163,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 #### Other RPC changes
 * `decodescript` no longer returns `p2sh` for a witness program of version 1 or higher (Taproot, P2MR, MWEB and unknown
   versions). The rules of these versions hold only for native outputs: coins sent to a P2SH address of such a script
-  are not protected by them. Do not use an address that an earlier version returned there.
+  are not protected by them. Do not use an address that an earlier version returned there, and move any coins that
+  were sent to one to a native address.
 * Every PSBT RPC (`decodepsbt`, `analyzepsbt`, `combinepsbt`, `finalizepsbt`, `joinpsbts`, `utxoupdatepsbt`,
   `walletprocesspsbt`) now returns error -22 "TX decode failed Input specifies output index that does not exist:
   iostream error" for a PSBT input that refers to an output its non-witness UTXO does not have.
