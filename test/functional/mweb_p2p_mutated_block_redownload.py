@@ -434,6 +434,8 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         txid = miner_node.sendrawtransaction(miner.signrawtransactionwithwallet(raw)['hex'])
         tx = FromHex(CTransaction(), miner_node.getrawtransaction(txid))
         block = self.get_block(miner_node.generatetoaddress(1, miner.getnewaddress())[0])
+        for block_tx in block.vtx:
+            block_tx.rehash()
         tx_index = [t.hash for t in block.vtx].index(txid)
         assert block.vtx[-1].hogex and 0 < tx_index < len(block.vtx) - 1
         # A recent tip: the node takes a compact block that announces the next block.
