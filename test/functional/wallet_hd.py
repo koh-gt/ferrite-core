@@ -14,6 +14,9 @@ from test_framework.util import (
 )
 
 
+KEEP_POOL_ERROR = "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet"
+
+
 class WalletHDTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
@@ -140,39 +143,141 @@ class WalletHDTest(BitcoinTestFramework):
             assert_equal(keypath[0:7], "m/0'/1'")
 
         if not self.options.descriptors:
-            self.test_seed_replacement_rejected()
+            # Generate a new HD seed on node 1 and make sure it is set
+            orig_masterkeyid = self.nodes[1].getwalletinfo()['hdseedid']
+            self.nodes[1].sethdseed()
+            new_masterkeyid = self.nodes[1].getwalletinfo()['hdseedid']
+            assert orig_masterkeyid != new_masterkeyid
+            addr = self.nodes[1].getnewaddress()
+            # Make sure the new address is the first from the keypool
+            assert_equal(self.nodes[1].getaddressinfo(addr)['hdkeypath'], 'm/0\'/0\'/0\'')
+            self.nodes[1].keypoolrefill(1)  # Fill keypool with 1 key
 
-    # MWEB-enabled legacy wallets reject rotation without altering their seed or keypool,
-    # while blank wallets may still initialize a generated or supplied seed.
-    def test_seed_replacement_rejected(self):
-        wallet = self.nodes[1]
-        seed = self.nodes[0].dumpprivkey(self.nodes[0].getnewaddress())
-        error = "Cannot replace the HD seed of an MWEB-enabled wallet"
-        assert_raises_rpc_error(-1, 'sethdseed', wallet.sethdseed, False, seed, 0)
-        # An empty keypool reports the current time as its oldest key, so fill it
-        # before taking the snapshot the rejected calls are compared against.
-        wallet.keypoolrefill()
-        original_info = wallet.getwalletinfo()
-        for params in ((), (False,), (True, seed), (False, seed)):
-            assert_raises_rpc_error(-4, error, wallet.sethdseed, *params)
-            assert_equal(wallet.getwalletinfo(), original_info)
+            # A wallet with MWEB keys does not keep its key pool with a new seed: its MWEB addresses would combine a key
+            # of the old seed with the scan key of the new one, and it could not spend coins sent to them. The call
+            # changes nothing.
+            new_seed = self.nodes[0].dumpprivkey(self.nodes[0].getnewaddress())
+            self.nodes[1].keypoolrefill()
+            wallet_info = self.nodes[1].getwalletinfo()
+            for params in ((False,), (False, new_seed)):
+                assert_raises_rpc_error(-4, KEEP_POOL_ERROR, self.nodes[1].sethdseed, *params)
+                assert_equal(self.nodes[1].getwalletinfo(), wallet_info)
 
-        for name, params in (("generated_seed", ()), ("supplied_seed", (True, seed))):
-            wallet.createwallet(wallet_name=name, blank=True, descriptors=False, load_on_startup=True)
-            blank = wallet.get_wallet_rpc(name)
-            assert "hdseedid" not in blank.getwalletinfo()
-            assert_raises_rpc_error(-1, "JSON value is not a boolean as expected", blank.sethdseed, "Not_bool")
-            assert_raises_rpc_error(-1, "JSON value is not a string as expected", blank.sethdseed, False, True)
-            assert_raises_rpc_error(-5, "Invalid private key", blank.sethdseed, False, "not_wif")
-            blank.sethdseed(*params)
-            address = blank.getnewaddress()
-            seed_id = blank.getwalletinfo()['hdseedid']
-            assert_equal(blank.getaddressinfo(address)['hdseedid'], seed_id)
-            assert_raises_rpc_error(-4, error, blank.sethdseed)
-            self.restart_node(1)
-            blank = self.nodes[1].get_wallet_rpc(name)
-            assert_equal(blank.getwalletinfo()['hdseedid'], seed_id)
-            assert blank.getaddressinfo(address)['ismine']
+            # Sethdseed parameter validity
+            assert_raises_rpc_error(-1, 'sethdseed', self.nodes[0].sethdseed, False, new_seed, 0)
+            assert_raises_rpc_error(-5, "Invalid private key", self.nodes[1].sethdseed, True, "not_wif")
+            assert_raises_rpc_error(-1, "JSON value is not a boolean as expected", self.nodes[1].sethdseed, "Not_bool")
+            assert_raises_rpc_error(-1, "JSON value is not a string as expected", self.nodes[1].sethdseed, True, True)
+            assert_raises_rpc_error(-5, "Already have this key", self.nodes[1].sethdseed, True, self.nodes[1].dumpprivkey(self.nodes[1].getnewaddress()))
+
+            self.log.info('Test sethdseed restoring with keys outside of the initial keypool')
+            self.nodes[0].generate(10)
+            # Restart node 1 with keypool of 3 and a different wallet
+            self.nodes[1].createwallet(wallet_name='origin', blank=True)
+            self.restart_node(1, extra_args=['-keypool=3', '-wallet=origin'])
+            self.connect_nodes(0, 1)
+
+            # sethdseed restoring and seeing txs to addresses out of the keypool
+            origin_rpc = self.nodes[1].get_wallet_rpc('origin')
+            seed = self.nodes[0].dumpprivkey(self.nodes[0].getnewaddress())
+            origin_rpc.sethdseed(True, seed)
+
+            self.nodes[1].createwallet(wallet_name='restore', blank=True)
+            restore_rpc = self.nodes[1].get_wallet_rpc('restore')
+            restore_rpc.sethdseed(True, seed)  # Set to be the same seed as origin_rpc
+            restore_rpc.sethdseed(True)  # Rotate to a new seed, making original `seed` inactive
+
+            self.nodes[1].createwallet(wallet_name='restore2', blank=True)
+            restore2_rpc = self.nodes[1].get_wallet_rpc('restore2')
+            restore2_rpc.sethdseed(True, seed)  # Set to be the same seed as origin_rpc
+            restore2_rpc.sethdseed(True)  # Rotate to a new seed, making original `seed` inactive
+
+            # Check persistence of inactive seed by reloading restore. restore2 is still loaded to test the case where the wallet is not reloaded
+            restore_rpc.unloadwallet()
+            self.nodes[1].loadwallet('restore')
+            restore_rpc = self.nodes[1].get_wallet_rpc('restore')
+
+            # Empty origin keypool and get an address that is beyond the initial keypool
+            origin_rpc.getnewaddress()
+            origin_rpc.getnewaddress()
+            last_addr = origin_rpc.getnewaddress()  # Last address of initial keypool
+            addr = origin_rpc.getnewaddress()  # First address beyond initial keypool
+
+            # Check that the restored seed has last_addr but does not have addr
+            info = restore_rpc.getaddressinfo(last_addr)
+            assert_equal(info['ismine'], True)
+            info = restore_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], False)
+            info = restore2_rpc.getaddressinfo(last_addr)
+            assert_equal(info['ismine'], True)
+            info = restore2_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], False)
+            # Check that the origin seed has addr
+            info = origin_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], True)
+
+            # Send a transaction to addr, which is out of the initial keypool.
+            # The wallet that has set a new seed (restore_rpc) should not detect this transaction.
+            txid = self.nodes[0].sendtoaddress(addr, 1)
+            origin_rpc.sendrawtransaction(self.nodes[0].gettransaction(txid)['hex'])
+            self.nodes[0].generate(1)
+            self.sync_blocks()
+            origin_rpc.gettransaction(txid)
+            assert_raises_rpc_error(-5, 'Invalid or non-wallet transaction id', restore_rpc.gettransaction, txid)
+            out_of_kp_txid = txid
+
+            # Send a transaction to last_addr, which is in the initial keypool.
+            # The wallet that has set a new seed (restore_rpc) should detect this transaction and generate 3 new keys from the initial seed.
+            # The previous transaction (out_of_kp_txid) should still not be detected as a rescan is required.
+            txid = self.nodes[0].sendtoaddress(last_addr, 1)
+            origin_rpc.sendrawtransaction(self.nodes[0].gettransaction(txid)['hex'])
+            self.nodes[0].generate(1)
+            self.sync_blocks()
+            origin_rpc.gettransaction(txid)
+            restore_rpc.gettransaction(txid)
+            assert_raises_rpc_error(-5, 'Invalid or non-wallet transaction id', restore_rpc.gettransaction, out_of_kp_txid)
+            restore2_rpc.gettransaction(txid)
+            assert_raises_rpc_error(-5, 'Invalid or non-wallet transaction id', restore2_rpc.gettransaction, out_of_kp_txid)
+
+            # After rescanning, restore_rpc should now see out_of_kp_txid and generate an additional key.
+            # addr should now be part of restore_rpc and be ismine
+            restore_rpc.rescanblockchain()
+            restore_rpc.gettransaction(out_of_kp_txid)
+            info = restore_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], True)
+            restore2_rpc.rescanblockchain()
+            restore2_rpc.gettransaction(out_of_kp_txid)
+            info = restore2_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], True)
+
+            # Check again that 3 keys were derived.
+            # Empty keypool and get an address that is beyond the initial keypool
+            origin_rpc.getnewaddress()
+            origin_rpc.getnewaddress()
+            last_addr = origin_rpc.getnewaddress()
+            addr = origin_rpc.getnewaddress()
+
+            # Check that the restored seed has last_addr but does not have addr
+            info = restore_rpc.getaddressinfo(last_addr)
+            assert_equal(info['ismine'], True)
+            info = restore_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], False)
+            info = restore2_rpc.getaddressinfo(last_addr)
+            assert_equal(info['ismine'], True)
+            info = restore2_rpc.getaddressinfo(addr)
+            assert_equal(info['ismine'], False)
+
+            self.log.info('Test that a blank wallet takes its first seed with either value of newkeypool')
+            for name, params in (("first_seed_kept_pool", (False, seed)), ("first_seed_new_pool", (True,))):
+                self.nodes[1].createwallet(wallet_name=name, blank=True)
+                blank = self.nodes[1].get_wallet_rpc(name)
+                assert "hdseedid" not in blank.getwalletinfo()
+                blank.sethdseed(*params)
+                address = blank.getnewaddress(address_type='mweb')
+                assert_equal(blank.getaddressinfo(address)['ismine'], True)
+                # With a seed it is a wallet with MWEB keys like any other: a new seed needs a new key pool.
+                assert_raises_rpc_error(-4, KEEP_POOL_ERROR, blank.sethdseed, False)
+                blank.sethdseed()
 
 
 if __name__ == '__main__':

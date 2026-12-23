@@ -88,8 +88,9 @@ class NotificationsTest(BitcoinTestFramework):
 
             # Conflicting transactions tests. Give node 0 a wallet with the same
             # seed as node 1, generate spends from it, and check notifications
-            # triggered by node 1. An MWEB-enabled wallet cannot replace its HD
-            # seed, so the seed is set on a blank wallet.
+            # triggered by node 1. A wallet with MWEB keys that gets another
+            # seed no longer knows its old MWEB addresses, so the seed is set
+            # on a blank wallet.
             self.log.info("test -walletnotify with conflicting transactions")
             self.nodes[0].createwallet(wallet_name="shared_seed", blank=True)
             wallet0 = self.nodes[0].get_wallet_rpc("shared_seed")

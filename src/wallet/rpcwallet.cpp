@@ -4442,7 +4442,7 @@ static RPCHelpMan sethdseed()
                     {"newkeypool", RPCArg::Type::BOOL, /* default */ "true", "Whether to flush old unused addresses, including change addresses, from the keypool and regenerate it.\n"
                                          "If true, the next address from getnewaddress and change address from getrawchangeaddress will be from this new seed.\n"
                                          "If false, addresses (including change addresses if the wallet already had HD Chain Split enabled) from the existing\n"
-                                         "keypool will be used until it has been depleted."},
+                                         "keypool will be used until it has been depleted. A wallet with MWEB keys that has a seed already must use true."},
                     {"seed", RPCArg::Type::STR, /* default */ "random seed", "The WIF private key to use as the new HD seed.\n"
                                          "The seed value can be retrieved using the dumpwallet command. It is the private key marked hdseed=1"},
                 },
@@ -4477,6 +4477,15 @@ static RPCHelpMan sethdseed()
     bool flush_key_pool = true;
     if (!request.params[0].isNull()) {
         flush_key_pool = request.params[0].get_bool();
+    }
+
+    // The key pool of a wallet with MWEB keys holds MWEB keys of the old seed. An MWEB address is made from such a key
+    // and the scan key, which comes from the current seed, while the key that spends a coin of the address is derived
+    // from the current seed at the key's index. Kept with a new seed, the pool would hand out addresses whose coins the
+    // wallet counts but cannot spend.
+    if (!flush_key_pool && spk_man.IsHDEnabled() && pwallet->CanSupportFeature(FEATURE_MWEB)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet: "
+                                             "coins sent to its next MWEB addresses could not be spent. Use newkeypool true");
     }
 
     CPubKey master_pub_key;
