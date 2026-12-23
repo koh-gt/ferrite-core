@@ -63,6 +63,7 @@ class MWEBWalletPassphraseChangeTest(BitcoinTestFramework):
         wallet.walletlock()
         wallet.walletpassphrasechange('second', 'third')
         assert_equal(wallet.getwalletinfo()['unlocked_until'], 0)
+        assert_raises_rpc_error(-13, "Please enter the wallet passphrase", wallet.dumpprivkey, wallet.getnewaddress())
         wallet.walletpassphrase('third', 600)
         self.receive_and_spend(wallet)
 

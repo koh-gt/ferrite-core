@@ -156,12 +156,15 @@ class WalletHDTest(BitcoinTestFramework):
             # A wallet with MWEB keys does not keep its key pool with a new seed: its MWEB addresses would combine a key
             # of the old seed with the scan key of the new one, and it could not spend coins sent to them. The call
             # changes nothing.
-            new_seed = self.nodes[0].dumpprivkey(self.nodes[0].getnewaddress())
+            new_seed_address = self.nodes[0].getnewaddress()
+            new_seed = self.nodes[0].dumpprivkey(new_seed_address)
             self.nodes[1].keypoolrefill()
             wallet_info = self.nodes[1].getwalletinfo()
             for params in ((False,), (False, new_seed)):
                 assert_raises_rpc_error(-4, KEEP_POOL_ERROR, self.nodes[1].sethdseed, *params)
                 assert_equal(self.nodes[1].getwalletinfo(), wallet_info)
+            # The refused calls wrote no key: the wallet does not know the key that would have been the seed.
+            assert_equal(self.nodes[1].getaddressinfo(new_seed_address)['ismine'], False)
 
             # Sethdseed parameter validity
             assert_raises_rpc_error(-1, 'sethdseed', self.nodes[0].sethdseed, False, new_seed, 0)

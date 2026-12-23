@@ -4436,6 +4436,7 @@ static RPCHelpMan sethdseed()
     return RPCHelpMan{"sethdseed",
                 "\nSet or generate a new HD wallet seed. Non-HD wallets will not be upgraded to being a HD wallet. Wallets that are already\n"
                 "HD will have a new HD seed set so that new keys added to the keypool will be derived from this new seed.\n"
+                "A wallet with MWEB keys no longer recognizes payments to the MWEB addresses that it gave out before the new seed.\n"
                 "\nNote that you will need to MAKE A NEW BACKUP of your wallet after setting the HD wallet seed." +
         HELP_REQUIRING_PASSPHRASE,
                 {
@@ -4449,7 +4450,6 @@ static RPCHelpMan sethdseed()
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
                     HelpExampleCli("sethdseed", "")
-            + HelpExampleCli("sethdseed", "false")
             + HelpExampleCli("sethdseed", "true \"wifkey\"")
             + HelpExampleRpc("sethdseed", "true, \"wifkey\"")
                 },
@@ -4485,7 +4485,8 @@ static RPCHelpMan sethdseed()
     // wallet counts but cannot spend.
     if (!flush_key_pool && spk_man.IsHDEnabled() && pwallet->CanSupportFeature(FEATURE_MWEB)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet: "
-                                             "coins sent to its next MWEB addresses could not be spent. Use newkeypool true");
+                                             "coins sent to its next MWEB addresses could not be spent. Use newkeypool true; the "
+                                             "wallet then no longer recognizes the MWEB addresses that it gave out before");
     }
 
     CPubKey master_pub_key;
