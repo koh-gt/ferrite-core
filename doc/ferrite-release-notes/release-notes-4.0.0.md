@@ -155,6 +155,7 @@ points before block 1,250,000:
 * **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 6
   for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the warning in the
   `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks) later.
+  The field holds one text: once both bits count as active there, it names only bit 7, and debug.log names each.
   Older versions do not know about the 504 locked-in windows: the warning appears about two weeks before the rule
   applies, while v4.0.0 shows the soft fork as `locked_in` with its `activation_height`. Upgrade when you see it.
 * **Monitoring.** `ferrite-cli getblockchaininfo` shows, under `softforks`, `coinbasematurity` and `p2mr` with the
@@ -232,8 +233,8 @@ If Ferrite Core 4.0.0 shows no such warning, there is nothing to do. A node that
 soft fork became active never shows it.
 
 What the warning does not do:
-- It does not check the blocks again and it does not change the chain. Until you restart with `-reindex`, the
-  node keeps the chain it has.
+- It does not check the blocks again and it does not change the chain. Until you restart with `-reindex`, or a
+  chain that keeps the new rules has more work, the node keeps the chain it has.
 - It does not say that a block is invalid. It says that some blocks were never checked against the new rules by
   this node. Usually they are all valid, and `-reindex` ends on the same chain.
 - It does not stop the node, the wallet or mining. A miner should not mine on a node that shows it.
@@ -476,8 +477,10 @@ blocks are valid.
 * Wallet (from Bitcoin Core #23304): a legacy wallet that has been moved to a new HD seed with `sethdseed` could stop
   the node when it received a payment to some keys of its earlier seed. Such payments are now recorded normally. The
   wallet also derives the next keys of an earlier seed when an encrypted wallet is unlocked or its key pool is refilled,
-  so later payments to them are no longer missed, and keys it derives for an earlier seed after the wallet is loaded
-  again get the right derivation path. It no longer records MWEB keys of its current seed under an earlier seed.
+  so later payments to them are no longer missed while the node runs. After a restart with the wallet locked, a payment
+  to the next address of an earlier seed can still need `rescanblockchain`. Keys it derives for an earlier seed after
+  the wallet is loaded again get the right derivation path. It no longer records MWEB keys of its current seed under
+  an earlier seed.
 * PSBT (Bitcoin Core #29855): a malformed PSBT could stop the node in one of the PSBT RPCs. Such a PSBT is now
   rejected when it is decoded.
 * Block index (Bitcoin Core #35070): a block waiting for the data of an earlier block could be recorded twice as
@@ -957,9 +960,10 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
   shows peers that come through Tor with the network "onion". If another program uses that port, choose
   another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
-  peers connect to (the P2P port). A torrc written by hand that forwards to 127.0.0.1:9574, as `doc/tor.md`
-  said before, keeps working as before, through the ordinary listener; for the node to know these peers as
-  Tor peers, forward to 127.0.0.1:9575 (testnet: 19575), as `doc/tor.md` now says.
+  peers connect to (the P2P port). `doc/tor.md` of v3.3.0 and earlier gave port 9333, on which a Ferrite node does
+  not listen by default, so a torrc written from it did not reach the node: forward to 127.0.0.1:9575 (testnet:
+  19575), as `doc/tor.md` now says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary
+  listener, but the node does not know these peers as Tor peers.
 * `peers.dat` (Bitcoin Core #26909): the file is now written from one serialization for its data and its checksum.
   Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
   it started without known peers.
