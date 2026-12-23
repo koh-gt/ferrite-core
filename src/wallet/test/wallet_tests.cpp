@@ -25,6 +25,7 @@
 #include <validation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/test/wallet_test_fixture.h>
+#include <wallet/txlist.h>
 #include <wallet/txrecord.h>
 
 #include <boost/test/unit_test.hpp>
@@ -405,6 +406,222 @@ BOOST_FIXTURE_TEST_CASE(coinbase_maturity_with_rule, CoinbaseMaturityTestingSetu
 {
     // The deployment applies from height 0: mature after 101 confirmations.
     CheckWalletCoinbaseMaturity(*m_node.chain, COINBASE_MATURITY_EXTENDED + 1);
+}
+
+/** A wallet as it is between its load on a chain without a tip (the first start of a data directory, a start with
+ *  -reindex) and the arrival of its first block: it has no last block, and its transactions are unconfirmed, as
+ *  LoadToWallet() makes every transaction whose block is not in the active chain. The wallet holds a coinbase and a
+ *  payment that spends it; both pay a key of the wallet. */
+struct WalletBeforeFirstBlock {
+    std::shared_ptr<CWallet> wallet;
+    std::unique_ptr<interfaces::Wallet> wallet_interface;
+    uint256 coinbase_hash;
+    uint256 payment_hash;
+
+    explicit WalletBeforeFirstBlock(interfaces::Chain& chain)
+        : wallet(std::make_shared<CWallet>(&chain, "", CreateMockWalletDatabase())),
+          wallet_interface(interfaces::MakeWallet(wallet))
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        const CScript own_script = GetScriptForRawPubKey(key.GetPubKey());
+        {
+            auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+            LOCK2(wallet->cs_wallet, spk_man->cs_KeyStore);
+            BOOST_REQUIRE(spk_man->AddKeyPubKey(key, key.GetPubKey()));
+        }
+
+        CMutableTransaction coinbase;
+        coinbase.vin.resize(1);
+        coinbase.vout.emplace_back(50 * COIN, own_script);
+        BOOST_REQUIRE(CTransaction(coinbase).IsCoinBase());
+        coinbase_hash = coinbase.GetHash();
+        CMutableTransaction payment;
+        payment.vin.emplace_back(COutPoint(coinbase_hash, 0));
+        payment.vout.emplace_back(40 * COIN, own_script);
+        payment.vout.emplace_back(9 * COIN, CScript() << OP_TRUE);
+        payment_hash = payment.GetHash();
+
+        // The wallet file says that both are in a block, which the node does not have in its chain.
+        LOCK(wallet->cs_wallet);
+        for (const CMutableTransaction& tx : {coinbase, payment}) {
+            BOOST_REQUIRE(wallet->LoadToWallet(tx.GetHash(), [&](CWalletTx& wtx, bool) {
+                wtx.SetTx(MakeTransactionRef(tx));
+                wtx.m_confirm = {CWalletTx::Status::CONFIRMED, 7, uint256S("07"), 0};
+                return true;
+            }));
+            BOOST_REQUIRE(wallet->mapWallet.at(tx.GetHash()).isUnconfirmed());
+        }
+        BOOST_REQUIRE(!wallet->HasLastBlock());
+    }
+};
+
+/** Depth, maturity, balances, coins and the transaction list of a wallet that has not been given a block yet: every
+ *  one of them answers, nothing is in a block, and the coinbase counts as created in the first block, which the
+ *  wallet still awaits. With the first block the answers are those of a wallet that has a block. */
+static void CheckCoinbaseBeforeFirstBlock(interfaces::Chain& chain, int maturity_confirmations)
+{
+    WalletBeforeFirstBlock before(chain);
+    CWallet& wallet = *before.wallet;
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    {
+        LOCK(wallet.cs_wallet);
+        const CWalletTx& coinbase = wallet.mapWallet.at(before.coinbase_hash);
+        const CWalletTx& payment = wallet.mapWallet.at(before.payment_hash);
+        BOOST_CHECK_EQUAL(coinbase.GetDepthInMainChain(), 0);
+        BOOST_CHECK(!coinbase.IsInMainChain());
+        BOOST_CHECK_EQUAL(coinbase.GetCoinbaseMaturityConfirmations(), maturity_confirmations);
+        BOOST_CHECK_EQUAL(coinbase.GetBlocksToMaturity(), maturity_confirmations);
+        BOOST_CHECK(coinbase.IsImmature());
+        BOOST_CHECK(!coinbase.IsTrusted());
+        BOOST_CHECK_EQUAL(coinbase.GetCredit(ISMINE_ALL), 0);
+        BOOST_CHECK_EQUAL(coinbase.GetAvailableCredit(), 0);
+        // The immature balance counts the coinbases of the chain only.
+        BOOST_CHECK_EQUAL(coinbase.GetImmatureCredit(), 0);
+        BOOST_CHECK_EQUAL(payment.GetDepthInMainChain(), 0);
+        BOOST_CHECK_EQUAL(payment.GetBlocksToMaturity(), 0);
+        BOOST_CHECK(!payment.IsTrusted());
+
+        std::vector<COutputCoin> coins;
+        wallet.AvailableCoins(coins, /* fOnlySafe */ false);
+        BOOST_CHECK(coins.empty());
+        BOOST_CHECK(wallet.ListCoins().empty());
+        BOOST_CHECK_EQUAL(TxList(wallet).ListAll(ISMINE_ALL).size(), 2U);
+    }
+    const CWallet::Balance balance = wallet.GetBalance();
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_immature, 0);
+    BOOST_CHECK_EQUAL(wallet.GetAvailableBalance(), 0);
+    // What the GUI reads when it opens the wallet.
+    BOOST_CHECK_EQUAL(before.wallet_interface->getWalletTxs().size(), 2U);
+    BOOST_CHECK_EQUAL(before.wallet_interface->getWalletTx(before.coinbase_hash).size(), 1U);
+    const interfaces::WalletBalances gui_balances = before.wallet_interface->getBalances();
+    BOOST_CHECK_EQUAL(gui_balances.balance, 0);
+    BOOST_CHECK_EQUAL(gui_balances.unconfirmed_balance, 0);
+    BOOST_CHECK_EQUAL(gui_balances.immature_balance, 0);
+    BOOST_CHECK(before.wallet_interface->listCoins().empty());
+
+    // The first block, the genesis block, reaches the wallet. A coinbase outside the chain now counts as created
+    // in the block after it, and one in the genesis block has one confirmation.
+    LOCK(wallet.cs_wallet);
+    CWalletTx& coinbase = wallet.mapWallet.at(before.coinbase_hash);
+    wallet.SetLastBlockProcessed(0, genesis);
+    BOOST_CHECK(wallet.HasLastBlock());
+    BOOST_CHECK_EQUAL(coinbase.GetDepthInMainChain(), 0);
+    BOOST_CHECK_EQUAL(coinbase.GetBlocksToMaturity(), maturity_confirmations);
+    coinbase.m_confirm = {CWalletTx::Status::CONFIRMED, 0, genesis, 0};
+    BOOST_CHECK_EQUAL(coinbase.GetDepthInMainChain(), 1);
+    BOOST_CHECK_EQUAL(coinbase.GetBlocksToMaturity(), maturity_confirmations - 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(coinbase_before_first_block_without_rule, RegTestingSetup)
+{
+    CheckCoinbaseBeforeFirstBlock(*m_node.chain, COINBASE_MATURITY + 1);
+}
+
+BOOST_FIXTURE_TEST_CASE(coinbase_before_first_block_with_rule, CoinbaseMaturityTestingSetup)
+{
+    // The deployment applies from height 0, the height of the first block.
+    CheckCoinbaseBeforeFirstBlock(*m_node.chain, COINBASE_MATURITY_EXTENDED + 1);
+}
+
+/** A transaction that is marked as confirmed or as conflicted in a wallet that has no block. Loading on a chain
+ *  leaves no such transaction; a wallet without a chain, as the wallet tool makes, keeps the marks of its file. Such
+ *  a transaction is in no block of a chain that the wallet knows, and in conflict with none, until the wallet has a
+ *  block. */
+BOOST_FIXTURE_TEST_CASE(marked_transactions_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    CWallet& wallet = *before.wallet;
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    LOCK(wallet.cs_wallet);
+    CWalletTx& coinbase = wallet.mapWallet.at(before.coinbase_hash);
+    CWalletTx& payment = wallet.mapWallet.at(before.payment_hash);
+    coinbase.m_confirm = {CWalletTx::Status::CONFIRMED, 0, genesis, 0};
+    BOOST_CHECK_EQUAL(coinbase.GetDepthInMainChain(), 0);
+    BOOST_CHECK_EQUAL(coinbase.GetBlocksToMaturity(), COINBASE_MATURITY + 1);
+    payment.m_confirm = {CWalletTx::Status::CONFLICTED, 0, genesis, 0};
+    BOOST_CHECK_EQUAL(payment.GetDepthInMainChain(), 0);
+
+    wallet.SetLastBlockProcessed(0, genesis);
+    BOOST_CHECK_EQUAL(coinbase.GetDepthInMainChain(), 1);
+    BOOST_CHECK_EQUAL(coinbase.GetBlocksToMaturity(), COINBASE_MATURITY);
+    BOOST_CHECK_EQUAL(payment.GetDepthInMainChain(), -1);
+}
+
+/** The status of each listed transaction, which the GUI asks for as soon as the node's start-up has finished. That
+ *  can be before the wallet has been given a block: the status then says what the wallet knows, and it is worked out
+ *  again at the next call, by which time the wallet may have its block. */
+BOOST_FIXTURE_TEST_CASE(transaction_status_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    // The node's tip, which the GUI gives when it asks for a status.
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+
+    std::vector<WalletTxRecord> records = before.wallet_interface->getWalletTxs();
+    BOOST_REQUIRE_EQUAL(records.size(), 2U);
+    for (WalletTxRecord& record : records) {
+        const bool is_coinbase = record.GetTxHash() == before.coinbase_hash;
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+        BOOST_CHECK_EQUAL(record.status.depth, 0);
+        BOOST_CHECK(!record.status.countsForBalance);
+        // Coins that were generated in a block the wallet does not know, and a payment in no block.
+        BOOST_CHECK(record.status.status == (is_coinbase ? WalletTxStatus::NotAccepted : WalletTxStatus::Unconfirmed));
+        // The status is worked out again at the next call, although the node's tip is the same.
+        BOOST_CHECK(record.status.needsUpdate);
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+    }
+
+    // With the first block the status is final for that block.
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    for (WalletTxRecord& record : records) {
+        BOOST_CHECK(record.UpdateStatusIfNeeded(genesis));
+        BOOST_CHECK(!record.status.needsUpdate);
+        BOOST_CHECK(!record.UpdateStatusIfNeeded(genesis));
+    }
+}
+
+/** The details of a transaction, as the GUI shows them, of a wallet that has not been given a block yet: the height
+ *  of the wallet's last block is given as -1. */
+BOOST_FIXTURE_TEST_CASE(transaction_details_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    interfaces::WalletTxStatus status;
+    interfaces::WalletOrderForm order_form;
+    bool in_mempool = true;
+    int num_blocks = 0;
+    before.wallet_interface->getWalletTxDetails(before.coinbase_hash, status, order_form, in_mempool, num_blocks);
+    BOOST_CHECK_EQUAL(num_blocks, -1);
+    BOOST_CHECK(!in_mempool);
+    BOOST_CHECK_EQUAL(status.depth_in_main_chain, 0);
+    BOOST_CHECK(!status.is_in_main_chain);
+    BOOST_CHECK_EQUAL(status.blocks_to_maturity, COINBASE_MATURITY + 1);
+    BOOST_CHECK_EQUAL(status.coinbase_maturity_confirmations, COINBASE_MATURITY + 1);
+
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    before.wallet_interface->getWalletTxDetails(before.coinbase_hash, status, order_form, in_mempool, num_blocks);
+    BOOST_CHECK_EQUAL(num_blocks, 0);
+}
+
+/** The balances that the GUI polls come with the hash of the wallet's last block, by which the GUI knows when to
+ *  refresh what it shows. For a wallet that has not been given a block yet that hash is null. */
+BOOST_FIXTURE_TEST_CASE(balance_poll_before_first_block, RegTestingSetup)
+{
+    WalletBeforeFirstBlock before(*m_node.chain);
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    interfaces::WalletBalances balances;
+    uint256 block_hash = genesis;
+    BOOST_CHECK(before.wallet_interface->tryGetBalances(balances, block_hash));
+    BOOST_CHECK(block_hash.IsNull());
+    BOOST_CHECK_EQUAL(balances.balance, 0);
+    BOOST_CHECK_EQUAL(balances.unconfirmed_balance, 0);
+    BOOST_CHECK_EQUAL(balances.immature_balance, 0);
+
+    WITH_LOCK(before.wallet->cs_wallet, before.wallet->SetLastBlockProcessed(0, genesis));
+    BOOST_CHECK(before.wallet_interface->tryGetBalances(balances, block_hash));
+    BOOST_CHECK(block_hash == genesis);
 }
 
 static int64_t AddTx(ChainstateManager& chainman, CWallet& wallet, uint32_t lockTime, int64_t mockTime, int64_t blockTime)

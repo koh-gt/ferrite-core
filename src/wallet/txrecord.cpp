@@ -51,9 +51,15 @@ bool WalletTxRecord::UpdateStatusIfNeeded(const uint256& block_hash)
     }
     m_wtx = &it->second;
 
-    const int last_block_height = m_pWallet->GetLastBlockHeight();
+    // A wallet that was loaded while the node's chain had no tip has no last block until the first block reaches
+    // it (see CWallet::HasLastBlock()). The GUI can ask for the status in that time. The status then says what
+    // the wallet knows: no transaction is in a block, and the wallet is not up to date.
+    const bool has_block = m_pWallet->HasLastBlock();
+    const int last_block_height = has_block ? m_pWallet->GetLastBlockHeight() : -1;
     int64_t block_time = -1;
-    CHECK_NONFATAL(m_pWallet->chain().findBlock(m_pWallet->GetLastBlockHash(), interfaces::FoundBlock().time(block_time)));
+    if (has_block) {
+        CHECK_NONFATAL(m_pWallet->chain().findBlock(m_pWallet->GetLastBlockHash(), interfaces::FoundBlock().time(block_time)));
+    }
 
     // Sort order, unrecorded transactions sort to the top
     // Sub-components sorted with standard outputs first, MWEB outputs second, then MWEB pegouts third.
@@ -86,7 +92,7 @@ bool WalletTxRecord::UpdateStatusIfNeeded(const uint256& block_hash)
     }
 
     const int64_t time_since_epoch = (int64_t)duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-    const bool up_to_date = (time_since_epoch - block_time < MAX_BLOCK_TIME_GAP);
+    const bool up_to_date = has_block && (time_since_epoch - block_time < MAX_BLOCK_TIME_GAP);
     if (up_to_date && !m_wtx->IsFinal()) {
         if (m_wtx->tx->nLockTime < LOCKTIME_THRESHOLD) {
             status.status = WalletTxStatus::OpenUntilBlock;
@@ -122,7 +128,9 @@ bool WalletTxRecord::UpdateStatusIfNeeded(const uint256& block_hash)
         }
     }
 
-    status.needsUpdate = false;
+    // A status worked out without a block is worked out again at the next call: the wallet may have its first
+    // block by then, while block_hash, which the GUI takes from the node, is still the same.
+    status.needsUpdate = !has_block;
     return true;
 }
 

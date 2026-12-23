@@ -1429,13 +1429,31 @@ public:
     const CKeyingMaterial& GetEncryptionKey() const override;
     bool HasEncryptionKeys() const override;
 
-    /** Get last block processed height */
+    /**
+     * Whether the wallet has been given a block yet.
+     *
+     * A wallet that is loaded while the node's chain has no tip has none. That is the case at the first start of
+     * a data directory and at a start with -reindex or -reindex-chainstate. Its first block, the genesis block,
+     * reaches it as a notification on the scheduler thread, which can be some time after the node's start-up has
+     * finished and the GUI and the RPC server have begun to use the wallet. Until then the wallet knows no chain,
+     * and none of its transactions is in a block (LoadToWallet() made them unconfirmed).
+     *
+     * Code that can run in that time and can answer without a block asks this first. Code that needs the block
+     * waits for it with BlockUntilSyncedToCurrentChain(), as the RPCs that read the last block do.
+     */
+    bool HasLastBlock() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet)
+    {
+        AssertLockHeld(cs_wallet);
+        return m_last_block_processed_height >= 0;
+    }
+    /** Get last block processed height. The wallet must have a last block, see HasLastBlock(). */
     int GetLastBlockHeight() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet)
     {
         AssertLockHeld(cs_wallet);
         assert(m_last_block_processed_height >= 0);
         return m_last_block_processed_height;
     };
+    /** Get last block processed hash. The wallet must have a last block, see HasLastBlock(). */
     uint256 GetLastBlockHash() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet)
     {
         AssertLockHeld(cs_wallet);
