@@ -217,15 +217,18 @@ Ctrl+F goes to the search box. The box beside it chooses one of four kinds:
 - **Text** finds the messages whose text holds what you typed. Letter case and invisible characters do not count, and
   every white-space character counts as a space. Otherwise it compares characters exactly: letters that only look
   alike, such as a Latin "a" and a Cyrillic "а", are different, and two spaces do not match one. Of a long message
-  it reads the first 64 KiB, unless FEXT settings: Search whole messages is on (slower for very long messages).
+  it reads the data in the first 64 KiB of the output script. For a full search, open More, then FEXT settings,
+  and turn on **Search whole messages**. FEXT runs the text search again. This can take longer.
 - **Transaction ID** (64 hexadecimal digits) goes to that transaction's message. In Text, a typed or pasted
   transaction ID offers Go to transaction.
 - **Paid by** finds the messages that a coin of an address, or of a script in hexadecimal, paid for. An MWEB address
   pays for no message.
 - **Block or date** goes to a block height, or to the first block of a date such as 2026-11-14, in your time zone.
 
-Text and Paid by show only what they find. They begin with the newest messages and go further back as you scroll up;
-the line under the box tells how far back they have searched, with Stop. Transaction ID and Block or date show every
+Text and Paid by show only what they find. They begin with the newest messages. When the list fills, scroll up
+to search older messages. **Stop** keeps the results so far. Press Enter in the search box to start again.
+The line under the box says how far the search got and counts messages it read only in part or could not read.
+In either case a search can miss a match. Transaction ID and Block or date show every
 message, from the one they go to on. A search runs a moment after you stop typing, Enter runs it at once, and Esc
 empties the box.
 

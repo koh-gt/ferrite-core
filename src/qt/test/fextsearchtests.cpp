@@ -539,6 +539,43 @@ void FextSearchTests::problemColourStandsOut()
     }
 }
 
+//! The search can stop before the first read. Long notices must fit beside Stop on a narrow page.
+void FextSearchTests::searchStatusTransitions()
+{
+    QWidget parent;
+    FextStatusLine line{&parent};
+    FextMessageModel::Progress progress;
+    progress.growing = true;
+    line.showProgress(progress, -1);
+    QCOMPARE(line.text(), QStringLiteral("Searching…"));
+    QVERIFY(!line.stopButton()->isHidden());
+    progress.growing = false;
+    progress.stopped = true;
+    line.showProgress(progress, -1);
+    QCOMPARE(line.text(), QStringLiteral("Search stopped. 0 found."));
+    QVERIFY(line.stopButton()->isHidden());
+
+    progress.stopped = false;
+    progress.growing = true;
+    progress.oldest_height = 1000000;
+    progress.searched_in_part = 12;
+    progress.unreadable = 3;
+    line.showProgress(progress, -1);
+    QVERIFY(line.minimumSizeHint().width() < 640);
+    QVERIFY(!line.stopButton()->isHidden());
+    QVERIFY(!line.text().contains(QStringLiteral("Scroll up")));
+    progress.growing = false;
+    line.showProgress(progress, -1);
+    QVERIFY(line.text().endsWith(QStringLiteral("Scroll up to search older messages.")));
+    QVERIFY(line.stopButton()->isHidden());
+
+    progress.oldest_end = true;
+    progress.searched_in_part = 0;
+    line.showProgress(progress, -1);
+    QCOMPARE(line.text(), QStringLiteral("Partial results. 0 found. 3 messages could not be read."));
+    QCOMPARE(AccessibleName(line.findChild<QLabel*>()), line.text());
+}
+
 //! The line under the box: how far back a search has read, what it found, the long messages it read only in part,
 //! and, at the oldest end, that history before a block is missing on this computer.
 void FextSearchTests::progressSaysHowFar()
@@ -576,7 +613,7 @@ void FextSearchTests::progressSaysHowFar()
     const FextMessageModel::Progress progress{g.model().progress()};
     QVERIFY(!progress.oldest_end && !progress.growing && progress.oldest_height > 0);
     QCOMPARE(int64_t(progress.found), int64_t(9999 - progress.oldest_height + 1));
-    QCOMPARE(g.page->statusLine()->text(), QStringLiteral("Searched back to %1 (block %2): %3 found.")
+    QCOMPARE(g.page->statusLine()->text(), QStringLiteral("Searched back to %1 (block %2): %3 found. Scroll up to search older messages.")
                                                .arg(fext::DateText(1700000000 + int64_t(progress.oldest_height)), fext::NumberText(progress.oldest_height),
                                                     fext::NumberText(int64_t(progress.found))));
     QVERIFY(!g.page->statusLine()->stopButton()->isVisible());
@@ -597,7 +634,8 @@ void FextSearchTests::searchWholeMessages()
     QVERIFY(f.settle());
     Search(*f.page, Mode::TEXT, QStringLiteral("far needle"));
     QCOMPARE(Listed(f).size(), 0);
-    QCOMPARE(f.page->statusLine()->text(), QStringLiteral("Searched every message on this computer: 0 found. 1 long message was searched only in part."));
+    QCOMPARE(f.page->statusLine()->text(), QStringLiteral("Partial results. 0 found. 1 long message was searched only in part. "
+                                                         "To check long messages in full, turn on Search whole messages in FEXT settings."));
     // The setting, as the settings dialog stores it, applies to the search that runs.
     f.page->openSettings();
     FextSettingsDialog* const dialog{f.page->findChild<FextSettingsDialog*>()};

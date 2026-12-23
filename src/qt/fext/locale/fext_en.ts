@@ -1946,7 +1946,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextStatusLine</name>
     <message>
-        <location filename="../fextsearchbar.cpp" line="+22"/>
+        <location filename="../fextsearchbar.cpp" line="+24"/>
         <source>Search and hiding</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2021,8 +2021,18 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+5"/>
+        <location line="+2"/>
+        <source> To check long messages in full, turn on Search whole messages in FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>%1 found. No more messages on this computer before block %2.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Partial results. %1 found.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2033,6 +2043,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="+2"/>
         <source>Searched every message on this computer: %1 found.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Search stopped. %1 found.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2052,6 +2067,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+2"/>
+        <source> Scroll up to search older messages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
         <source>Searched back to %1 (block %2): %3 found.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2061,7 +2081,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+15"/>
+        <location line="+16"/>
         <source>A transaction ID has 64 hexadecimal digits.</source>
         <translation type="unfinished"></translation>
     </message>

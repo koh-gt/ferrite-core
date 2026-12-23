@@ -35,6 +35,7 @@ private Q_SLOTS:
     void newEpochStopsTheRunningJob();
     void typingAgainReplacesTheSearch();
     void stopEndsTheSearch();
+    void searchStatusTransitions();
     void stopStaysWhileTheSearchRuns();
     void problemColourStandsOut();
     void refreshUnderASearchReadsLittle();
