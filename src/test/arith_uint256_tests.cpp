@@ -362,6 +362,30 @@ BOOST_AUTO_TEST_CASE( divide )
     BOOST_CHECK_THROW(R2L / ZeroL, uint_error);
 }
 
+BOOST_AUTO_TEST_CASE(divide_one_word)
+{
+    // Move both operands up one word to compare with the multi-word path.
+    // Leave the top word of the numerator empty so that no bits are lost.
+    for (const auto& value : {ZeroL, OneL, R1L, R2L, MaxL}) {
+        const arith_uint256 numerator = value >> 32;
+        const auto check = [&](uint32_t d) {
+            const arith_uint256 divisor{d};
+            BOOST_CHECK(numerator / divisor == (numerator << 32) / (divisor << 32));
+        };
+        for (uint32_t d = 1; d <= 25; ++d) check(d);
+        for (uint32_t d : {600U, 1440U, 0x80000001U, 0xffffffffU}) check(d);
+    }
+
+    // Exercise all eight words, the 32/33-bit boundary and aliased operands.
+    BOOST_CHECK(R1L / 1440 == arith_uint256("00163e344087697b869cce63976a4071fad0255ed205588fda25586a7498c341"));
+    BOOST_CHECK(MaxL / 0xffffffffU == arith_uint256("0000000100000001000000010000000100000001000000010000000100000001"));
+    BOOST_CHECK(MaxL / 0x100000000ULL == MaxL >> 32);
+    BOOST_CHECK(MaxL / 0x100000001ULL == arith_uint256("00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff"));
+    arith_uint256 self{0xffffffffU};
+    self /= self;
+    BOOST_CHECK(self == OneL);
+}
+
 
 static bool almostEqual(double d1, double d2)
 {
