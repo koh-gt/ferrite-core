@@ -26,29 +26,42 @@ two ways in which that could happen, and how often the block is requested:
    after a block interval, and take the block when the peer has it.
 4. The same with a copy that the node refuses as soon as it arrives, because
    its coinbase witness does not match the block's witness commitment.
-5. A peer that answers each request for a block with a compact block made
-   from such a copy. A compact copy is not punished, so the peer stays even
-   without the noban permission. The node must not ask it again at once, and
+5. A peer without the noban permission that answers each request for a block
+   with a compact block made from such a copy. Such a compact copy is not
+   punished, so the peer stays. The node pauses it after its second refused
+   compact copy, not at once, because a third party can bring a wrong
+   transaction in among those that the node takes from its own pools. Then it
    must take the block from another peer that has it.
+6. A peer that stays (noban permission) and answers each request with a
+   compact block that cannot be read. The node must not ask it again at once.
+7. A copy of a transaction with the HogEx marker, which the node refuses. It
+   must not be taken for the transaction when the node puts a compact block
+   together: the node asks the peer for the transaction instead.
 
-In all parts the node's tip is more than 20 minutes old, so that the node
+Parts 1 to 6 keep the node's tip more than 20 minutes old, so that the node
 does not fetch the blocks of a new header at once: only the regular block
-download, which works from the last common block, asks for blocks.
+download, which works from the last common block, asks for blocks. Part 7
+needs a recent tip, because a compact block that announces a new block is
+only taken then.
 """
 
 import copy
+from decimal import Decimal
 
 from test_framework.fec_util import setup_mweb_chain
 from test_framework.messages import (
     CBlock,
     CBlockHeader,
+    CTransaction,
     CTxInWitness,
     FromHex,
     HeaderAndShortIDs,
     msg_block,
+    msg_blocktxn,
     msg_cmpctblock,
     msg_headers,
     msg_sendcmpct,
+    msg_tx,
 )
 from test_framework.p2p import P2PDataStore, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
@@ -78,6 +91,53 @@ class CompactCopyPeer(P2PInterface):
                 self.compact_copies_sent += 1
             elif inv.hash in self.blocks:
                 self.send_message(msg_block(self.blocks[inv.hash]))
+
+
+class UnreadableCompactPeer(P2PInterface):
+    """Answers each request for one block with a compact block that cannot be read (no transactions at all). It sends
+    the other blocks it has in full."""
+
+    def __init__(self, block, blocks):
+        super().__init__()
+        self.block = block
+        self.blocks = {b.sha256: b for b in blocks}
+        self.unreadable_sent = 0
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.block.sha256:
+                compact = HeaderAndShortIDs()
+                compact.header = CBlockHeader(self.block)
+                compact.mweb_block = self.block.mweb_block
+                self.send_message(msg_cmpctblock(compact.to_p2p(), version=3))
+                self.unreadable_sent += 1
+            elif inv.hash in self.blocks:
+                self.send_message(msg_block(self.blocks[inv.hash]))
+
+
+class CompactAnnouncer(P2PInterface):
+    """Announces a block as a compact block and answers the requests that follow: for transactions of it with
+    blocktxn, for the block with the block."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+        self.blocktxn_requests = []
+
+    def on_getblocktxn(self, message):
+        request = message.block_txn_request
+        if request.blockhash == self.block.sha256:
+            indexes = request.to_absolute()
+            self.blocktxn_requests.append(indexes)
+            answer = msg_blocktxn()
+            answer.block_transactions.blockhash = self.block.sha256
+            answer.block_transactions.transactions = [self.block.vtx[i] for i in indexes]
+            self.send_message(answer)
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.block.sha256:
+                self.send_message(msg_block(self.block))
 
 
 class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
@@ -157,7 +217,9 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         self.test_copy_stored_unchecked(node, miner_node, miner)
         self.test_peer_that_stays(node, miner_node, miner)
         self.test_copy_refused_on_arrival(node, miner_node, miner)
-        self.test_compact_copy(node, miner_node, miner)
+        self.test_compact_copy(miner_node, miner)
+        self.test_unreadable_compact_block(miner_node, miner)
+        self.test_marked_copy_in_extra_pool(miner_node, miner)
 
     def test_request_ended(self, node, miner_node, miner):
         self.log.info("Part 1: mine a parent with two MWEB inputs, a child and a grandchild")
@@ -306,8 +368,10 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         peer.wait_until(lambda: peer.getdata_requests.count(parent.sha256) == 2)
         self.wait_until(lambda: node.getbestblockhash() == child.hash)
 
-    def test_compact_copy(self, node, miner_node, miner):
-        self.log.info("Part 5: mine two blocks")
+    def test_compact_copy(self, miner_node, miner):
+        self.log.info("Part 5: restart the node without the noban permission, and mine two blocks")
+        self.restart_node(0)
+        node = self.nodes[0]
         tip = miner_node.getbestblockhash()
         assert_equal(node.getbestblockhash(), tip)
         parent, child = [self.get_block(h) for h in miner_node.generatetoaddress(2, miner.getnewaddress())]
@@ -319,7 +383,7 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         compact_peer.send_and_ping(msg_sendcmpct(announce=False, version=3))
         with node.assert_debug_log(expected_msgs=["bad-witness-merkle-match"]):
             compact_peer.send_message(msg_headers([CBlockHeader(parent), CBlockHeader(child)]))
-            compact_peer.wait_until(lambda: compact_peer.compact_copies_sent >= 1)
+            compact_peer.wait_until(lambda: compact_peer.compact_copies_sent >= 2)
             compact_peer.sync_with_ping()
         assert_equal(node.getbestblockhash(), tip)
 
@@ -327,9 +391,72 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         honest_peer = node.add_p2p_connection(P2PDataStore())
         self.serve(honest_peer, [parent, child])
         self.wait_until(lambda: node.getbestblockhash() == child.hash, timeout=30)
+        # Not punished, the first peer stays; it was paused after its second refused compact copy.
         assert compact_peer.is_connected
         compact_peer.sync_with_ping()
-        assert_equal(compact_peer.compact_copies_sent, 1)
+        assert_equal(compact_peer.compact_copies_sent, 2)
+
+    def test_unreadable_compact_block(self, miner_node, miner):
+        self.log.info("Part 6: restart the node with the noban permission, and mine two blocks")
+        self.restart_node(0, extra_args=['-checkblockindex=1', '-whitelist=noban@127.0.0.1'])
+        node = self.nodes[0]
+        tip = miner_node.getbestblockhash()
+        assert_equal(node.getbestblockhash(), tip)
+        parent, child = [self.get_block(h) for h in miner_node.generatetoaddress(2, miner.getnewaddress())]
+        self.make_tip_old()
+
+        self.log.info("A peer that stays answers each request for the first with a compact block that cannot be read")
+        bad_peer = node.add_p2p_connection(UnreadableCompactPeer(parent, [child]))
+        bad_peer.send_and_ping(msg_sendcmpct(announce=False, version=3))
+        with node.assert_debug_log(expected_msgs=["invalid compact block"]):
+            bad_peer.send_message(msg_headers([CBlockHeader(parent), CBlockHeader(child)]))
+            bad_peer.wait_until(lambda: bad_peer.unreadable_sent >= 1)
+            bad_peer.sync_with_ping()
+        assert_equal(node.getbestblockhash(), tip)
+
+        self.log.info("Another peer has both blocks: the node takes them from it at once")
+        honest_peer = node.add_p2p_connection(P2PDataStore())
+        self.serve(honest_peer, [parent, child])
+        self.wait_until(lambda: node.getbestblockhash() == child.hash, timeout=30)
+        assert bad_peer.is_connected
+        bad_peer.sync_with_ping()
+        assert_equal(bad_peer.unreadable_sent, 1)
+
+    def test_marked_copy_in_extra_pool(self, miner_node, miner):
+        node = self.nodes[0]
+        self.log.info("Part 7: a transaction that the node does not have, and a block that holds it")
+        tip = miner_node.getbestblockhash()
+        assert_equal(node.getbestblockhash(), tip)
+        # A transparent transaction: it spends one old coinbase output, so that no MWEB part goes into the block.
+        coin = next(u for u in miner.listunspent(200) if u['address'].startswith('rfec1q'))
+        raw = miner.createrawtransaction([{'txid': coin['txid'], 'vout': coin['vout']}],
+                                         {miner.getnewaddress('', 'bech32'): coin['amount'] - Decimal('0.001')})
+        txid = miner_node.sendrawtransaction(miner.signrawtransactionwithwallet(raw)['hex'])
+        tx = FromHex(CTransaction(), miner_node.getrawtransaction(txid))
+        block = self.get_block(miner_node.generatetoaddress(1, miner.getnewaddress())[0])
+        tx_index = [t.hash for t in block.vtx].index(txid)
+        assert block.vtx[-1].hogex and 0 < tx_index < len(block.vtx) - 1
+        # A recent tip: the node takes a compact block that announces the next block.
+        node.setmocktime(node.getblockheader(tip)['time'] + BLOCK_INTERVAL)
+
+        self.log.info("A peer sends a copy of the transaction with the HogEx marker, which the node refuses")
+        marker_peer = node.add_p2p_connection(P2PInterface())
+        marked = copy.deepcopy(tx)
+        marked.hogex = True
+        with node.assert_debug_log(expected_msgs=["hogex"]):
+            marker_peer.send_and_ping(msg_tx(marked))
+        assert txid not in node.getrawmempool()
+
+        self.log.info("A peer announces the block as a compact block that lists the transaction by its short ID")
+        announcer = node.add_p2p_connection(CompactAnnouncer(block))
+        announcer.send_and_ping(msg_sendcmpct(announce=False, version=3))
+        compact = HeaderAndShortIDs()
+        compact.initialize_from_block(block, prefill_list=[0, len(block.vtx) - 1], version=3)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["bad-hogex-position"]):
+            announcer.send_message(msg_cmpctblock(compact.to_p2p(), version=3))
+            self.wait_until(lambda: node.getbestblockhash() == block.hash, timeout=30)
+        # The node did not take the marked copy, but asked for the transaction.
+        assert_equal(announcer.blocktxn_requests, [[tx_index]])
 
 
 if __name__ == '__main__':

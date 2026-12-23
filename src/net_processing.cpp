@@ -313,8 +313,11 @@ struct CNodeState {
     uint256 hashLastUnknownBlock;
     //! The last full block we both have.
     const CBlockIndex *pindexLastCommonBlock;
-    //! When a full block that this peer sent was last refused as a changed copy (BLOCK_MUTATED), in seconds, or 0.
+    //! When this peer was last paused after a copy of a block from it was refused (see BlockChecked), or after it sent
+    //! a compact block that could not be read, in seconds, or 0.
     int64_t m_refused_copy_time{0};
+    //! The block of which a compact copy from this peer was refused last, if the peer has not been paused for it yet.
+    uint256 m_refused_compact_copy;
     //! The best header we have sent our peer.
     const CBlockIndex *pindexBestHeaderSent;
     //! Length of current-streak of unconnecting headers announcements
@@ -822,9 +825,10 @@ static void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vec
     assert(state != nullptr);
 
     // A peer whose copy of a block was refused is disconnected, unless it was connected by hand or has the noban
-    // permission, or the copy came as a compact block, which is not punished. One that stays is not asked for blocks
-    // before a block interval has passed: it may send the same copy again, and every copy is downloaded and tried.
-    // Without the pause the node would ask again at once each time, and no other peer.
+    // permission, or the copy came as a compact block whose MWEB data was not at fault, which is not punished. One that
+    // stays is paused (BlockChecked) and not asked for blocks before a block interval has passed: it may send the same
+    // copy again, and every copy is downloaded and tried. Without the pause the node would ask it again at once each
+    // time, and no other peer.
     if (state->m_refused_copy_time != 0 && GetTime() < state->m_refused_copy_time + consensusParams.nPowTargetSpacing) return;
 
     // Make sure pindexBestKnownBlock is up to date, we'll need it.
@@ -1101,6 +1105,10 @@ static void AddToCompactExtraTransactions(const CTransactionRef& tx) EXCLUSIVE_L
         return;
     if (!vExtraTxnForCompact.size())
         vExtraTxnForCompact.resize(max_extra_txn);
+    // The HogEx marker is covered by neither the txid nor the wtxid, so a marked copy of a transaction would be taken
+    // for the real one when a compact block is put together, and the block would be refused. No block's HogEx needs
+    // this pool: a compact block always holds it in full.
+    if (tx->IsHogEx()) return;
     // Compact block short IDs are computed from in-block witness hashes, which
     // exclude any attached MWEB payload.
     vExtraTxnForCompact[vExtraTxnForCompactIt] = std::make_pair(tx->GetBlockWitnessHash(), tx);
@@ -1585,15 +1593,29 @@ void PeerManager::BlockChecked(const CBlock& block, const BlockValidationState& 
     // disk for a while, as a block of a chain with no more work than the active one, and a peer's last common
     // block may have moved to it or past it. The block is still wanted, so let the download look at it again.
     // A block of the active chain has connected and keeps its data: nothing changes for a refused copy of one.
+    const CBlockIndex* pindex = LookupBlockIndex(hash);
     if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
-        const CBlockIndex* pindex = LookupBlockIndex(hash);
         if (pindex != nullptr && !::ChainActive().Contains(pindex)) StepLastCommonBlocksBelow(*pindex);
-        // A compact copy counts as well. Such a copy is not punished (MaybePunishNodeForBlock), so its sender stays
-        // connected in any case. What makes it fail here came from that peer: the transactions taken from the mempool
-        // have the wtxids that the peer listed (their MWEB data is left out), and a wrong one changes the merkle root,
-        // which ends the reconstruction before this point (READ_STATUS_FAILED).
-        if (it != mapBlockSource.end()) {
-            if (CNodeState* source = State(it->second.first)) source->m_refused_copy_time = GetTime();
+    }
+
+    // Pause the sender of a copy that was refused although the block is still wanted: one that failed for data which
+    // the block hash does not cover, or one that CheckBlock() refused, which leaves the block's entry as it was. Such
+    // a sender stays connected if it was connected by hand or has the noban permission, or if its copy came as a
+    // compact block whose MWEB data was not at fault, and without the pause the node would ask it again at once, and
+    // no other peer (FindNextBlocksToDownload).
+    // A compact copy is put together partly from transactions that the node already has, and a third party may have
+    // brought a wrong one in among them. So its sender is paused only when its second compact copy of the same block
+    // is refused as well: an honest peer answers the request that follows a refused copy with the full block.
+    const bool still_wanted{pindex != nullptr && pindex->IsValid(BLOCK_VALID_TREE) && !(pindex->nStatus & BLOCK_HAVE_DATA)};
+    if (state.IsInvalid() && it != mapBlockSource.end() &&
+        (state.GetResult() == BlockValidationResult::BLOCK_MUTATED || still_wanted)) {
+        if (CNodeState* source = State(it->second.first)) {
+            if (it->second.second || source->m_refused_compact_copy == hash) {
+                source->m_refused_copy_time = GetTime();
+                source->m_refused_compact_copy.SetNull();
+            } else {
+                source->m_refused_compact_copy = hash;
+            }
         }
     }
 

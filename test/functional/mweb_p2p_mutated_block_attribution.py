@@ -4,8 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """A connect-time MWEB mutation is blamed on the peer that supplied the body.
 
-A copy of a stored block with MWEB data attached to one of its transactions
-has the block's hash, txids and witness commitment. Such data is not allowed in
+A copy of a stored block with MWEB data attached to its coinbase has the
+block's hash, txids and witness commitment. Such data is not allowed in
 a block, so the copy is refused as soon as it arrives, and only its sender is
 blamed: not the honest peer whose body of the block is stored.
 
