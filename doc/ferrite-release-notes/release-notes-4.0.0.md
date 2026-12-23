@@ -118,7 +118,8 @@ What lock-in tells you, and what it does not:
 * If part of the hash rate still runs an older version when `coinbasematurity` applies, the chain can split at the
   first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below).
   Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work, and disconnect
-  the peers that send it; they show no warning about the other chain. Older nodes follow the chain with more work.
+  the peers that send it; as a rule they show no warning about the other chain. Older nodes follow the chain with more
+  work.
   The two chains differ for a few blocks if the large majority of the hash rate has upgraded, and for as long as it
   has not otherwise.
 
@@ -155,7 +156,9 @@ points before block 1,250,000:
 * **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 6
   for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the warning in the
   `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks) later.
-  The field holds one text: once both bits count as active there, it names only bit 7, and debug.log names each.
+  The field holds one text: once both bits count as active there, it names only bit 7. debug.log names a bit only in
+  the lines of the 40 blocks from the one that completes the window that locks it in, and not during the initial
+  block download.
   Older versions do not know about the 504 locked-in windows: the warning appears about two weeks before the rule
   applies, while v4.0.0 shows the soft fork as `locked_in` with its `activation_height`. Upgrade when you see it.
 * **Monitoring.** `ferrite-cli getblockchaininfo` shows, under `softforks`, `coinbasematurity` and `p2mr` with the
@@ -169,9 +172,10 @@ points before block 1,250,000:
   wallet of v4.0.0 refuses to pay to them; wallets of earlier versions and other software pay to them without a
   warning. After activation, too, only a `fec1z` address with a program of 32 bytes (63 characters on the main
   network) is a P2MR output; one with a program of another length stays spendable by anyone.
-* Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it
-  reveals, also when the tree has a single leaf: such a tree is as safe as its leaf. Use a new P2MR address for every
-  payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
+* Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it reveals,
+  also when the tree has a single leaf: such a tree is as safe as its leaf. Only leaves of version 0xc0 are run: a
+  leaf of another version lets anyone who knows it spend the output, so do not use one. Use a new P2MR address for
+  every payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
   `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
@@ -253,7 +257,8 @@ What the warning does not do:
 [BIP 360](https://github.com/bitcoin/bips/blob/0920e60638546bbb982dd5f2b7ad21a9f4617ea6/bip-0360.mediawiki),
 version 0.13.0. A P2MR output is a native SegWit output of witness version 2 whose 32-byte program is the Merkle root
 of a tree of scripts, built as in Taproot but with no key path: every spend reveals one leaf script and its Merkle
-path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot. Addresses
+path, and the leaf script is run. The leaves are tapscript (leaf version 0xc0), unchanged from Taproot; as in Taproot,
+a leaf of another version is not run, and the spend succeeds. Addresses
 start with `fec1z` (testnet `tfec1z`, regtest `rfec1z`), and RPC results show such outputs with the new type
 `witness_v2_p2mr`. Versions 0.12.0 and 0.12.1 of the BIP let a spend of a tree whose only leaf is its root (depth
 zero) succeed without running that leaf; version 0.13.0, and this release, run it like any other. BIP 360 is still
@@ -480,11 +485,11 @@ blocks are valid.
   whose amount is negative, which stands for a missing amount.
 * Wallet (from Bitcoin Core #23304): a legacy wallet that has been moved to a new HD seed with `sethdseed` could stop
   the node when it received a payment to some keys of its earlier seed. Such payments are now recorded normally. The
-  wallet also derives the next keys of an earlier seed when an encrypted wallet is unlocked or its key pool is refilled,
-  so later payments to them are no longer missed while the node runs. After a restart with the wallet locked, a payment
-  to the next address of an earlier seed can still need `rescanblockchain`. Keys it derives for an earlier seed after
-  the wallet is loaded again get the right derivation path. It no longer records MWEB keys of its current seed under
-  an earlier seed.
+  wallet also derives the next keys of an earlier seed when an encrypted wallet is unlocked or its key pool is
+  refilled, so later payments to them are no longer missed while the node runs. After a restart with the wallet
+  locked, a payment to the next address of an earlier seed can still need `rescanblockchain`, run while the wallet is
+  unlocked. Keys it derives for an earlier seed after the wallet is loaded again get the right derivation path. It no
+  longer records MWEB keys of its current seed under an earlier seed.
 * PSBT (Bitcoin Core #29855): a malformed PSBT could stop the node in one of the PSBT RPCs. Such a PSBT is now
   rejected when it is decoded.
 * Block index (Bitcoin Core #35070): a block waiting for the data of an earlier block could be recorded twice as
@@ -913,8 +918,9 @@ wallet can fail to show them.
   `getreceivedbyaddress` and `listreceivedbyaddress` do not. A service that takes deposits at MWEB addresses should
   look for them with `listunspent`.
 * A wallet that gave out more MWEB addresses than its key pool holds (1,000 by default) and is restored from its seed:
-  one `rescanblockchain` finds the MWEB coins at the first of these addresses only. Repeat the call until the balance
-  no longer changes.
+  one `rescanblockchain` finds the MWEB coins at the first of these addresses only. To find them all, unlock the
+  wallet, call `keypoolrefill` with at least the number of MWEB addresses that it gave out, and then
+  `rescanblockchain` once.
 * `importmulti` of a descriptor that names a key of the same wallet with a key origin, as a multisig descriptor can:
   when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
   descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
@@ -945,8 +951,9 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   "Reset Options" asked for confirmation, it reset the options, and if it was stopped while the box was open that
   offers to save the PSBT of an unsigned payment, it aborted. If it was stopped while a wallet was being loaded, opened
   or created, or a moment later, it could crash, or wait until the user closed a box. It now ends in order in all these
-  cases, and a question that was not answered changes nothing. On Windows and macOS, a file chooser of the system
-  that is open still keeps the program from ending until it is closed.
+  cases, and a question that was not answered changes nothing. A file chooser of the system that is open, as on
+  Windows and, with the system's Qt, on Linux desktops such as GNOME, still keeps the program from ending until it is
+  closed.
 * Unloading a wallet (Ferrite fix): `unloadwallet` could crash ferrite-qt when it came right after the start of the
   program, or right after `createwallet` or `loadwallet`, because the program removed the wallet while it was still
   making its page. It now completes the page first.
@@ -958,17 +965,19 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
 * Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
   connections that come through Tor, so that it can tell them from local connections, and the onion service
   that `-listenonion` creates forwards to that port. That port was the P2P port, which the node binds first,
-  so this listener was never bound: every start with the default settings logged "Unable to bind to
+  so, on Linux at least, this listener was never bound: every start with the default settings logged "Unable to bind to
   127.0.0.1:9574 on this computer. Ferrite Core is probably already running.", and connections through Tor
   arrived at the ordinary listener, where the node could not tell them from local connections. The port is
   now the P2P port plus one: 127.0.0.1:9575 on the main network, 19575 on testnet and 19445 on regtest
   (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
   shows peers that come through Tor with the network "onion". If another program uses that port, choose
   another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
-  peers connect to (the P2P port). `doc/tor.md` of v3.3.0 and earlier gave port 9333, on which a Ferrite node does
-  not listen by default, so a torrc written from it did not reach the node: forward to 127.0.0.1:9575 (testnet:
-  19575), as `doc/tor.md` now says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary
-  listener, but the node does not know these peers as Tor peers.
+  peers connect to (the P2P port). `doc/tor.md` of v2.0.0 to v3.3.0 gave port 9333, on which a Ferrite node does not
+  listen by default, so a torrc written from it did not reach the node: both numbers of its line change, to
+  `HiddenServicePort 9574 127.0.0.1:9575` (testnet: `HiddenServicePort 19574 127.0.0.1:19575`), as `doc/tor.md` now
+  says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary listener where the node listens
+  there (the default `-port`, and no `-bind` to other addresses only), but the node does not know these peers as Tor
+  peers; otherwise change it to 9575.
 * `peers.dat` (Bitcoin Core #26909): the file is now written from one serialization for its data and its checksum.
   Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
   it started without known peers.
