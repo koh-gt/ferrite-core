@@ -239,9 +239,9 @@ struct FextJobResult {
     opreturn::RowKey next;
     bool end{false};
     //! OLDER, NEWER and a REFRESH read newest first: the block time of the row at `next` (0 when the job decided
-    //! none), for the search's progress; and of the rows it decided, the long messages whose text it searched only in
-    //! part and those whose script it could not read for the search (fext::ScanResult).
+    //! none), for the search's progress.
     int64_t next_time{0};
+    //! REFRESH, OLDER, NEWER and CHECK: partial and failed script reads, including rechecks of earlier rows.
     uint64_t searched_in_part{0};
     uint64_t unreadable{0};
 

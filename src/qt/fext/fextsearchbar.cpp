@@ -420,9 +420,9 @@ void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, in
     // The messages the search could not look at in full, in sentences of their own after the main one.
     QString counts;
     if (progress.searched_in_part == 1) counts += tr(" 1 long message was searched only in part.");
-    if (progress.searched_in_part > 1) counts += tr(" %1 long messages were searched only in part.").arg(fext::NumberText(int64_t(progress.searched_in_part)));
+    if (progress.searched_in_part > 1) counts += tr(" %1 checks covered only the start of a long message.").arg(fext::NumberText(int64_t(progress.searched_in_part)));
     if (progress.unreadable == 1) counts += tr(" 1 message could not be read.");
-    if (progress.unreadable > 1) counts += tr(" %1 messages could not be read.").arg(fext::NumberText(int64_t(progress.unreadable)));
+    if (progress.unreadable > 1) counts += tr(" %1 message reads failed.").arg(fext::NumberText(int64_t(progress.unreadable)));
     if (progress.oldest_end && progress.searched_in_part > 0) {
         counts += tr(" To check long confirmed messages in full, turn on Search whole messages in FEXT settings.");
     }

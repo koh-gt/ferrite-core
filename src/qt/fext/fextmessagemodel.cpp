@@ -665,6 +665,7 @@ void FextMessageModel::applyRefresh(const FextJobResult& result)
         Q_EMIT windowChanged();
         return;
     }
+    noteSearched(result);
     if (counter_new) m_handled_removals = visibility->removals;
     int32_t reread_lo{MAX_HEIGHT};
     if (result.reread) {
@@ -742,8 +743,7 @@ void FextMessageModel::applyNewer(const FextJobResult& result)
     if (!m_initialized || m_newer_end || result.from != m_newer_pos) return;
     // The rows at and after a jump's anchor came: the window may grow at its oldest end now.
     m_newer_first = false;
-    m_searched_in_part += result.searched_in_part;
-    m_unreadable += result.unreadable;
+    noteSearched(result);
     const int32_t old_hi{m_newer_pos.height};
     m_newer_pos = result.next;
     if (result.failed) {
@@ -1496,7 +1496,8 @@ void FextMessageModel::applyCheck(const FextJobResult& result)
     std::sort(hidden.begin(), hidden.end());
     removeHidden(hidden);
     if (!m_check_out_screen && result.checked > 0) m_check_below = keys[std::min(result.checked, keys.size()) - 1];
-    if (!hidden.empty()) Q_EMIT progressChanged();
+    noteSearched(result);
+    if (!hidden.empty() || result.searched_in_part || result.unreadable) Q_EMIT progressChanged();
     requestCheck();
 }
 
@@ -1641,7 +1642,7 @@ void FextMessageModel::stopGrowing()
 
 void FextMessageModel::noteSearched(const FextJobResult& result)
 {
-    if (result.next_time > 0) m_older_time = result.next_time;
+    if ((result.from_newest || result.kind == FextJob::Kind::OLDER) && result.next_time > 0) m_older_time = result.next_time;
     m_searched_in_part += result.searched_in_part;
     m_unreadable += result.unreadable;
 }

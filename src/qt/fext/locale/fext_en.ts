@@ -2006,18 +2006,18 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+1"/>
-        <source> %1 long messages were searched only in part.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <location line="+1"/>
+        <location line="+2"/>
         <source> 1 message could not be read.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+1"/>
-        <source> %1 messages could not be read.</source>
+        <location line="-1"/>
+        <source> %1 checks covered only the start of a long message.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> %1 message reads failed.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

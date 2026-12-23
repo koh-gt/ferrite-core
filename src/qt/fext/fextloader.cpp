@@ -757,6 +757,13 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
                  const opreturn::VisibilityRef& visibility, FextJobResult& result, bool& stale)
 {
     std::vector<RowKey> found;
+    // A refresh can miss a match even when it returns no keys. Keep the counts for each range read.
+    const auto note_read = [&](const KeyRead& keys) {
+        stale = keys.stale;
+        result.failed = keys.failed;
+        result.searched_in_part += keys.searched_in_part;
+        result.unreadable += keys.unreadable;
+    };
     // The heights read, for the block hashes of step 4.
     std::vector<opreturn::HeightRange> read;
     // 1.
@@ -771,8 +778,7 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
         if (!job.read_newest) {
             // A window without its newest end reads again up to its newest read position only.
             KeyRead keys{ReadKeys(shared, record, visibility, result.reread_from, false, {0, job.newer_pos.height}, 0, job.filter)};
-            stale = keys.stale;
-            result.failed = keys.failed;
+            note_read(keys);
             found = std::move(keys.keys);
             result.failed_heights = std::move(keys.failed_heights);
             if (stale || result.failed) return;
@@ -786,8 +792,7 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
         range.hi = std::min(range.hi, read_below);
         for (const opreturn::HeightRange& shown : Shown(visibility, range)) {
             KeyRead keys{ReadKeys(shared, record, visibility, shown.lo > 0 ? After(shown.lo - 1) : opreturn::ROW_KEY_BEFORE_ALL, false, shown, 0, job.filter)};
-            stale = keys.stale;
-            result.failed = keys.failed;
+            note_read(keys);
             found.insert(found.end(), keys.keys.begin(), keys.keys.end());
             result.failed_heights.insert(result.failed_heights.end(), keys.failed_heights.begin(), keys.failed_heights.end());
             if (stale || result.failed) return;
@@ -799,8 +804,7 @@ void ReadChanges(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
     if (job.read_newest) {
         result.from = newest_from;
         KeyRead keys{ReadKeys(shared, record, visibility, newest_from, false, {0, std::numeric_limits<int32_t>::max()}, 0, job.filter)};
-        stale = keys.stale;
-        result.failed = keys.failed;
+        note_read(keys);
         result.next = keys.next;
         result.end = keys.end && !keys.failed;
         result.reached_newest = result.end;
@@ -915,7 +919,7 @@ FextJobResult ReadCheck(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
 {
     FextJobResult result;
     result.visibility = record.getVisibility();
-    // Where the text rules read the rest of a long script, and their counts (not used here).
+    // A new rule may check the text of a row for the first time, for example ASCII only in a payer search.
     fext::ScanResult reads;
     reads.visibility = result.visibility;
     std::vector<unsigned char> script;
@@ -938,6 +942,8 @@ FextJobResult ReadCheck(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
         ++result.checked;
         if (std::chrono::steady_clock::now() >= deadline) break;
     }
+    result.searched_in_part = reads.searched_in_part;
+    result.unreadable = reads.unreadable;
     result.gave_up = Stale(record, result.visibility);
     return result;
 }

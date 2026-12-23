@@ -43,6 +43,9 @@ private Q_SLOTS:
     void searchWholeMessages();
     void wholeMessagesWithAsciiOnly();
     void unconfirmedSearchLimit();
+    void searchDuringConfirmation();
+    void searchDuringReadFailure();
+    void asciiDuringPayerSearch();
     void transactionJump();
     void newSearchForgetsTheJumpOnItsWay();
     void foundRowIsTheTransactions();

@@ -226,10 +226,12 @@ Ctrl+F goes to the search box. The box beside it chooses one of four kinds:
 - **Block or date** goes to a block height, or to the first block of a date such as 2026-11-14, in your time zone.
 
 Text and Paid by show only what they find. They begin with the newest messages. When the list fills, scroll up
-to search older messages. **Stop** keeps the results so far. Press Enter in the search box to start again.
-The line under the box counts confirmed messages it checked only in part or could not read. It can miss a match
-in either case. For **unconfirmed messages**, only the first 4 KiB of each output script are available to search,
-even with **Search whole messages** on. If the line reports this limit, search again after confirmation.
+to search older messages. **Stop** keeps the results so far. The line under the box counts partial checks and
+failed reads of confirmed messages since the search started. Either can miss a match. FEXT can check a message
+again after a block changes or you change a hiding rule. Press Enter in the search box to start a fresh search.
+
+For **unconfirmed messages**, only the first 4 KiB of each output script are available to search, even with
+**Search whole messages** on. If the line reports this limit, search again after confirmation.
 
 The **Show only messages of plain ASCII text** rule uses the same limits as Text search. Changing **Search whole
 messages** applies this rule again to the list, including during a **Paid by** search.
