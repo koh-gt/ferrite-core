@@ -174,9 +174,10 @@ points before block 1,250,000:
   network) is a P2MR output; one with a program of another length stays spendable by anyone.
 * Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it reveals,
   also when the tree has a single leaf: such a tree is as safe as its leaf. Only leaves of version 0xc0 are run: a
-  leaf of another version lets anyone who knows it spend the output, so do not use one. Use a new P2MR address for
-  every payment you receive (see "P2MR outputs"). The wallet of this release does not create P2MR addresses.
-  `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not protect.
+  leaf of another version, or one with an `OP_SUCCESSx` opcode, lets anyone who knows it spend the output, so do not
+  use one. Use a new P2MR address for every payment you receive (see "P2MR outputs"). The wallet of this release does
+  not create P2MR addresses. `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not
+  protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
   a payment that spends it earlier is refused.
@@ -914,9 +915,9 @@ wallet can fail to show them.
   restore a wallet with MWEB coins from a dump, make a blank wallet, give it the seed of the dump (the line with
   `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
 * A payment to an MWEB address that the wallet first sees in a block, for example because the node was off when the
-  payment was sent: `getbalance`, `getbalances` and `listunspent` show it, but `listtransactions`, `listsinceblock`,
-  `getreceivedbyaddress` and `listreceivedbyaddress` do not. A service that takes deposits at MWEB addresses should
-  look for them with `listunspent`.
+  payment was sent: `getbalance`, `getbalances` and `listunspent` show it, but `listtransactions`, `listsinceblock`
+  and `listreceivedbyaddress` do not. `getreceivedbyaddress` and `getreceivedbylabel` never count MWEB payments. A
+  service that takes deposits at MWEB addresses should look for them with `listunspent`.
 * A wallet that gave out more MWEB addresses than its key pool holds (1,000 by default) and is restored from its seed:
   one `rescanblockchain` finds the MWEB coins at the first of these addresses only. To find them all, unlock the
   wallet, call `keypoolrefill` with at least the number of MWEB addresses that it gave out, and then
@@ -962,22 +963,21 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   until then.
 
 ### Network
-* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for
-  connections that come through Tor, so that it can tell them from local connections, and the onion service
-  that `-listenonion` creates forwards to that port. That port was the P2P port, which the node binds first,
-  so, on Linux at least, this listener was never bound: every start with the default settings logged "Unable to bind to
-  127.0.0.1:9574 on this computer. Ferrite Core is probably already running.", and connections through Tor
-  arrived at the ordinary listener, where the node could not tell them from local connections. The port is
-  now the P2P port plus one: 127.0.0.1:9575 on the main network, 19575 on testnet and 19445 on regtest
-  (signet keeps 39574). The node logs "Bound to 127.0.0.1:9575" in place of that line, and `getpeerinfo`
-  shows peers that come through Tor with the network "onion". If another program uses that port, choose
-  another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC ports, and the port that Tor
-  peers connect to (the P2P port). `doc/tor.md` of v2.0.0 to v3.3.0 gave port 9333, on which a Ferrite node does not
-  listen by default, so a torrc written from it did not reach the node: both numbers of its line change, to
-  `HiddenServicePort 9574 127.0.0.1:9575` (testnet: `HiddenServicePort 19574 127.0.0.1:19575`), as `doc/tor.md` now
-  says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary listener where the node listens
-  there (the default `-port`, and no `-bind` to other addresses only), but the node does not know these peers as Tor
-  peers; otherwise change it to 9575.
+* Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for connections
+  that come through Tor, so that it can tell them from local connections, and the onion service that `-listenonion`
+  creates forwards to that port. That port was the P2P port, which the node binds first, so, on Linux at least, this
+  listener was never bound: every start with the default settings logged "Unable to bind to 127.0.0.1:9574 on this
+  computer. Ferrite Core is probably already running.", and connections through Tor arrived at the ordinary listener,
+  where the node could not tell them from local connections. The port is now the P2P port plus one: 127.0.0.1:9575 on
+  the main network, 19575 on testnet and 19445 on regtest (signet keeps 39574). The node logs "Bound to
+  127.0.0.1:9575" in place of that line, and `getpeerinfo` shows peers that come through Tor with the network "onion".
+  If another program uses that port, choose another with `-bind=127.0.0.1:<port>=onion`. Not changed: the P2P and RPC
+  ports, and the port that Tor peers connect to (the P2P port). `doc/tor.md` of v2.0.0 to v3.3.0 gave port 9333, on
+  which a Ferrite node does not listen by default, so a torrc written from it did not reach the node: both numbers of
+  its line change, to `HiddenServicePort 9574 127.0.0.1:9575` (testnet: `HiddenServicePort 19574 127.0.0.1:19575`), as
+  `doc/tor.md` now says. A torrc that forwards to 127.0.0.1:9574 keeps working through the ordinary listener where the
+  node listens there (the default `-port`, and no `-bind` or `-whitebind` to other addresses only), but the node does
+  not know these peers as Tor peers; otherwise change it to 9575.
 * `peers.dat` (Bitcoin Core #26909): the file is now written from one serialization for its data and its checksum.
   Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
   it started without known peers.
