@@ -501,8 +501,8 @@ blocks are valid.
   block corrects an entry, for example because the disk is full, the node now stops; before, it ignored the error.
 * Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more
   witness items than a valid block can hold, a long list is read in time proportional to its length, a peer cannot
-  choose MWEB hashes that slow down the node's tables, and refused headers and unbalanced MWEB transactions leave no
-  line in `debug.log` unless the log category is on.
+  choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused headers leave
+  no line in `debug.log` unless the log category is on (a header of a fork below the last checkpoint still does).
 * MWEB transactions in a full mempool (Litecoin Core): their MWEB weight now counts like virtual bytes when the
   mempool ranks transactions and when its minimum fee rises, so transactions that are only MWEB data cannot push
   fee-paying transactions out of a full mempool. While the mempool minimum is above the relay minimum, the wallet pays
@@ -1184,7 +1184,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `getrawtransaction`, `decoderawtransaction`, `getrawmempool`, `getmempoolentry`: the `hash` or `wtxid` of a
   transaction with MWEB data that is not in a block now covers its MWEB data, so it differs from the value that earlier
   versions give (Litecoin Core). The txid does not change, nor does the hash of a transaction in a block. Nodes of
-  different versions announce such a transaction under different hashes and download it from each other twice.
+  different versions announce such a transaction under different hashes, so a node can download it once from every
+  peer of the other version that announces it.
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
   these keys are not counted in `getwalletinfo` "keypoolsize".
 * The RPC server (Bitcoin Core #30675 for the first part): replies above about 20 KB no longer wait about 40 ms on a
