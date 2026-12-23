@@ -635,7 +635,7 @@ void FextSearchTests::searchWholeMessages()
     Search(*f.page, Mode::TEXT, QStringLiteral("far needle"));
     QCOMPARE(Listed(f).size(), 0);
     QCOMPARE(f.page->statusLine()->text(), QStringLiteral("Partial results. 0 found. 1 long message was searched only in part. "
-                                                         "To check long messages in full, turn on Search whole messages in FEXT settings."));
+                                                         "To check long confirmed messages in full, turn on Search whole messages in FEXT settings."));
     // The setting, as the settings dialog stores it, applies to the search that runs.
     f.page->openSettings();
     FextSettingsDialog* const dialog{f.page->findChild<FextSettingsDialog*>()};
@@ -650,6 +650,71 @@ void FextSearchTests::searchWholeMessages()
     // Read back when a page is made.
     QSettings settings;
     QVERIFY(fext::ReadTabSettings(settings).search_whole);
+}
+
+//! The plain ASCII rule reads the same part of a confirmed message as text search, even in a search by payer.
+void FextSearchTests::wholeMessagesWithAsciiOnly()
+{
+    QSettings().setValue(QStringLiteral("fext/asciiOnly"), true);
+    PageFixture f(false);
+    opreturn::TxBrief tx{Brief(1, 1700000000)};
+    tx.paid_by = PayerScript(4242);
+    f.record->AddRow({0, 0}, Script(std::string(70000, 'a') + "\xc3\xa9"), tx);
+    AddMessage(*f.record, 1, 0, "another payer", 2);
+    f.record->Show({{0, 1}});
+    f.page->attachRecord(f.record);
+    QCOMPARE(Listed(f).size(), 2);
+    Search(*f.page, Mode::PAID_BY, QString::fromStdString(HexStr(tx.paid_by)));
+    QCOMPARE(Listed(f).size(), 1);
+    QVERIFY(f.page->statusLine()->text().contains(QStringLiteral("Search whole messages")));
+
+    f.page->openSettings();
+    FextSettingsDialog* const dialog{f.page->findChild<FextSettingsDialog*>()};
+    QVERIFY(dialog);
+    QCheckBox* const whole{dialog->findChild<QCheckBox*>(QStringLiteral("searchWhole"))};
+    QVERIFY(whole && !whole->isChecked());
+    whole->click();
+    QCOMPARE(Listed(f).size(), 0);
+    QVERIFY(f.page->searching());
+    QVERIFY(!f.page->statusLine()->text().contains(QStringLiteral("Search whole messages")));
+    QTest::keyClick(f.page->searchBar()->edit(), Qt::Key_Escape);
+    QCOMPARE(Listed(f), QStringList{QStringLiteral("another payer")});
+    whole->click();
+    QCOMPARE(Listed(f).size(), 2);
+    delete dialog;
+}
+
+//! Even whole-message search only has the head of an unconfirmed script. A missed match still needs a notice.
+void FextSearchTests::unconfirmedSearchLimit()
+{
+    QSettings().setValue(QStringLiteral("fext/searchWhole"), true);
+    PageFixture f(false);
+    AddMessage(*f.record, 0, 0, "a confirmed message", 1);
+    f.record->Show({{0, 0}});
+    f.record->SetMempool(true);
+    auto entry{Unconfirmed(2, std::string(5000, 'a') + " far needle")};
+    entry.outputs.front().script_prefix.resize(opreturn::SCRIPT_HEAD_SIZE);
+    f.record->PutUnconfirmed(entry);
+    f.record->PublishMempool();
+    f.page->attachRecord(f.record);
+    QVERIFY(f.settle());
+    // A payer search alone does not read the message text.
+    Search(*f.page, Mode::PAID_BY, QString::fromStdString(HexStr(PayerScript(2))));
+    QCOMPARE(Listed(f), QStringList{QStringLiteral("a confirmed message")});
+    QVERIFY(!f.page->statusLine()->text().contains(QStringLiteral("Partial results")));
+    Search(*f.page, Mode::TEXT, QStringLiteral("far needle"));
+    QCOMPARE(Listed(f).size(), 0);
+    const QString partial{QStringLiteral("Partial results. 0 found. Long unconfirmed messages can only be searched in part. "
+                                         "Search again after confirmation.")};
+    QCOMPARE(f.page->statusLine()->text(), partial);
+    // A refresh can reuse the decision about the long message. The notice goes away with that message.
+    f.record->PutUnconfirmed(Unconfirmed(3, "short"));
+    f.record->PublishMempool();
+    QVERIFY(f.settle());
+    QCOMPARE(f.page->statusLine()->text(), partial);
+    f.record->SetMempool(false);
+    QVERIFY(f.settle());
+    QCOMPARE(f.page->statusLine()->text(), QStringLiteral("Searched every message on this computer: 0 found."));
 }
 
 //! Transaction ID: the list is read around the transaction's message, which is selected and on the screen, also for

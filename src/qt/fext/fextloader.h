@@ -265,6 +265,7 @@ struct FextJobResult {
     //! while the unconfirmed list is off).
     bool reached_newest{false};
     std::vector<FextRowData> unconfirmed;
+    bool unconfirmed_partial{false}; //!< The filter had only the head of a long unconfirmed script to check.
 };
 
 using FextJobResultPtr = std::shared_ptr<const FextJobResult>;

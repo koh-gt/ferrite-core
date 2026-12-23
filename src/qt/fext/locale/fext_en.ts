@@ -1648,7 +1648,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+377"/>
+        <location line="+379"/>
         <source>Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to bring it under the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1886,7 +1886,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+3"/>
-        <source>Without it, a text search looks at the first 64 KiB of a long message</source>
+        <source>Check the full text of confirmed messages in searches and in the plain ASCII filter. When off, both check the first 64 KiB of the output script. Unconfirmed messages always have a 4 KiB limit.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2022,7 +2022,12 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+2"/>
-        <source> To check long messages in full, turn on Search whole messages in FEXT settings.</source>
+        <source> To check long confirmed messages in full, turn on Search whole messages in FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source> Long unconfirmed messages can only be searched in part. Search again after confirmation.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

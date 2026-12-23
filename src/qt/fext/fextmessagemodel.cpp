@@ -618,7 +618,7 @@ void FextMessageModel::applyNewWindow(const FextJobResult& result)
     std::sort(entries.begin(), entries.end());
     insertEntries(entries);
     rememberBlockHashes(result.block_hashes);
-    setUnconfirmed(result.unconfirmed);
+    setUnconfirmed(result.unconfirmed, result.unconfirmed_partial);
     if (!result.failed_heights.empty()) scheduleRetry();
     Q_EMIT windowChanged();
 }
@@ -635,7 +635,7 @@ void FextMessageModel::applyRefresh(const FextJobResult& result)
         // The index shows nothing (it was switched off, or stopped): the window is read again from the newest end
         // once it shows something. The unconfirmed rows stay: they do not depend on the index.
         resetWindow();
-        setUnconfirmed(result.unconfirmed);
+        setUnconfirmed(result.unconfirmed, result.unconfirmed_partial);
         return;
     }
     // The keys read: of the heights read again, and after the newest key; those of removed heights the window has
@@ -705,7 +705,7 @@ void FextMessageModel::applyRefresh(const FextJobResult& result)
     }
     rememberBlockHashes(result.block_hashes);
     // 4. The unconfirmed rows follow the newest confirmed one.
-    if (result.reached_newest) setUnconfirmed(result.unconfirmed);
+    if (result.reached_newest) setUnconfirmed(result.unconfirmed, result.unconfirmed_partial);
     enforceCap();
     if (!result.failed_heights.empty()) scheduleRetry();
     Q_EMIT windowChanged();
@@ -1147,6 +1147,7 @@ void FextMessageModel::clearWindow()
     m_growth_stopped = false;
     m_older_time = 0;
     m_searched_in_part = 0;
+    m_unconfirmed_partial = false;
     m_unreadable = 0;
     // A refresh out reads for the old window: what it was to read is not needed any more.
     m_removed_out.clear();
@@ -1248,7 +1249,7 @@ bool FextMessageModel::narrowFilter(const fext::RowFilter& filter)
         removeHidden(keys);
         if (shown.size() < m_unconfirmed.size()) {
             m_hiding_rows = true;
-            setUnconfirmed(std::move(shown));
+            setUnconfirmed(std::move(shown), m_unconfirmed_partial);
             m_hiding_rows = false;
         }
         check = !ids.empty();
@@ -1627,6 +1628,7 @@ FextMessageModel::Progress FextMessageModel::progress() const
     progress.growing = !progress.oldest_end && !m_growth_stopped && (!m_viewport_known || m_view_first < SCREENS_AHEAD * m_rows_per_screen);
     progress.stopped = m_growth_stopped;
     progress.searched_in_part = m_searched_in_part;
+    progress.unconfirmed_partial = m_unconfirmed_partial;
     progress.unreadable = m_unreadable;
     return progress;
 }
@@ -1735,8 +1737,10 @@ void FextMessageModel::enforceCap()
     Q_EMIT windowChanged();
 }
 
-void FextMessageModel::setUnconfirmed(std::vector<FextRowData> rows)
+void FextMessageModel::setUnconfirmed(std::vector<FextRowData> rows, bool partial)
 {
+    // A snapshot replaces the previous one, including a partial search that found no rows.
+    m_unconfirmed_partial = partial;
     // Rows are compared by transaction and output, so that only those that came or went are inserted or removed,
     // each run of neighbours with one signal.
     const auto id = [](const FextRowData& row) { return std::make_pair(row.txid, row.vout); };
@@ -1848,7 +1852,7 @@ void FextMessageModel::countNewRows(const FextJobResult& result)
 
 void FextMessageModel::setNewerEnd(bool reached)
 {
-    if (!reached && !m_unconfirmed.empty()) setUnconfirmed({});
+    if (!reached && (!m_unconfirmed.empty() || m_unconfirmed_partial)) setUnconfirmed({}, false);
     m_newer_end = reached;
 }
 

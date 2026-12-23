@@ -511,11 +511,13 @@ void FextPage::chooseSearchWhole(bool whole)
     QSettings settings;
     fext::WriteSearchWhole(settings, whole);
     showSettingsFacts();
-    // A text search that runs reads the messages again with the new limit.
-    if (m_searching && m_model->filter().text) {
+    // The plain ASCII rule uses the same limit, including in a search by payer.
+    if (m_searching && (m_model->filter().text || m_settings.ascii_only)) {
         fext::RowFilter filter{m_model->filter()};
         filter.whole_messages = whole;
         startSearch(filter);
+    } else if (m_settings.ascii_only) {
+        applyRules();
     }
 }
 

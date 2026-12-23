@@ -168,17 +168,24 @@ opreturn::RowView FilterView(const opreturn::MempoolEntry& entry, const opreturn
     return view;
 }
 
+struct UnconfirmedMatches {
+    std::vector<FextRowData> shown;
+    bool partial{false}; //!< The snapshot holds less than the search would need to check every output in full.
+};
+
 /**
  * The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order. The list
  * keeps the head of each script (at most SCRIPT_HEAD_SIZE bytes), and that is what the rules that read a message's
  * text read: a longer message is searched in part. A search that is cancelled counts as no match; the job is then
  * stopping. `met`: the texts met, for repeated texts.
  */
-std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel,
-                                         fext::MetTexts* met)
+UnconfirmedMatches UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel,
+                                   fext::MetTexts* met)
 {
-    std::vector<FextRowData> rows;
+    UnconfirmedMatches rows;
     for (const opreturn::MempoolOutput& output : entry.outputs) {
+        // Report the limit of this snapshot, even if no row matches. Never count or identify hidden messages.
+        if ((filter.text || filter.ascii_only) && output.script_prefix.size() < output.script_size) rows.partial = true;
         const opreturn::RowView view{FilterView(entry, output)};
         if (!fext::PassesRules(view, filter) || !fext::PassesHeadRules(view, filter, met)) continue;
         if (fext::MatchesText(output.script_prefix, output.flags, filter, &cancel) != fext::MatchResult::MATCH) continue;
@@ -194,7 +201,7 @@ std::vector<FextRowData> UnconfirmedRows(const opreturn::MempoolEntry& entry, co
         SetTransaction(data, entry.tx);
         SetMessage(data, output.script_prefix, output.script_size, output.flags);
         SetTextHash(data, output.script_prefix, output.flags, filter);
-        rows.push_back(std::move(data));
+        rows.shown.push_back(std::move(data));
     }
     return rows;
 }
@@ -283,7 +290,7 @@ struct FextLoader::Shared {
         uint64_t sequence{0};
         uint64_t generation{0};
         bool show{true};
-        std::vector<FextRowData> rows;
+        UnconfirmedMatches rows;
     };
     std::map<uint256, Decision> decisions;
     //! The epoch of the list that `decisions` are of.
@@ -639,15 +646,15 @@ bool FindStandingHeight(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
  * snapshot only, so they never outgrow what one snapshot holds. Costs a look-up of each transaction whose entry or
  * snapshot is new.
  */
-std::vector<FextRowData> DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
-                                           const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility,
-                                           const FextJob& job)
+UnconfirmedMatches DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
+                                     const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility,
+                                     const FextJob& job)
 {
     const fext::RowFilter& filter{job.filter};
-    std::vector<FextRowData> shown;
+    UnconfirmedMatches matches;
     if (!mempool) {
         shared.decisions.clear();
-        return shown;
+        return matches;
     }
     // Sequence numbers of another epoch (the list was switched off and on) say nothing of these entries, and rows
     // decided under the filter of another of the model's epochs (another search, other rules) may not pass this one.
@@ -677,11 +684,14 @@ std::vector<FextRowData> DecideUnconfirmed(FextLoader::Shared& shared, interface
             decision.sequence = entry->sequence;
             decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter, shared.abandon, MetFor(shared, filter));
         }
-        if (decision.show) shown.insert(shown.end(), decision.rows.begin(), decision.rows.end());
+        if (decision.show) {
+            matches.partial |= decision.rows.partial;
+            matches.shown.insert(matches.shown.end(), decision.rows.shown.begin(), decision.rows.shown.end());
+        }
         decisions.emplace(txid, std::move(decision));
     }
     shared.decisions = std::move(decisions);
-    return shown;
+    return matches;
 }
 
 //! A REFRESH while the index shows nothing (off, stopped, not open yet): nothing to read, and the newest end is reached.
@@ -849,7 +859,11 @@ FextJobResult ReadRefresh(FextLoader::Shared& shared, interfaces::OpReturnRecord
     } else {
         ReadChanges(shared, record, job, visibility, result, stale);
     }
-    if (result.reached_newest && !result.failed && !stale) result.unconfirmed = DecideUnconfirmed(shared, record, mempool, visibility, job);
+    if (result.reached_newest && !result.failed && !stale) {
+        UnconfirmedMatches matches{DecideUnconfirmed(shared, record, mempool, visibility, job)};
+        result.unconfirmed = std::move(matches.shown);
+        result.unconfirmed_partial = matches.partial;
+    }
     // After the last read and the last look-up: the whole job counts only if no row was removed meanwhile.
     result.gave_up = stale || Stale(record, visibility);
     return result;
@@ -972,7 +986,7 @@ FextJobResult::Found FindUnconfirmed(FextLoader::Shared& shared, const opreturn:
     for (const std::shared_ptr<const opreturn::MempoolEntry>& entry : mempool->entries) {
         if (entry->tx.txid != txid) continue;
         // Without the texts met: a find does not decide which copy of a text the list shows first.
-        return UnconfirmedRows(*entry, filter, shared.abandon, nullptr).empty() ? FextJobResult::Found::HIDDEN : FextJobResult::Found::UNCONFIRMED;
+        return UnconfirmedRows(*entry, filter, shared.abandon, nullptr).shown.empty() ? FextJobResult::Found::HIDDEN : FextJobResult::Found::UNCONFIRMED;
     }
     return FextJobResult::Found::NONE;
 }

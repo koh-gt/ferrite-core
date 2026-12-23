@@ -424,7 +424,10 @@ void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, in
     if (progress.unreadable == 1) counts += tr(" 1 message could not be read.");
     if (progress.unreadable > 1) counts += tr(" %1 messages could not be read.").arg(fext::NumberText(int64_t(progress.unreadable)));
     if (progress.oldest_end && progress.searched_in_part > 0) {
-        counts += tr(" To check long messages in full, turn on Search whole messages in FEXT settings.");
+        counts += tr(" To check long confirmed messages in full, turn on Search whole messages in FEXT settings.");
+    }
+    if (progress.unconfirmed_partial) {
+        counts += tr(" Long unconfirmed messages can only be searched in part. Search again after confirmation.");
     }
     const QString height{fext::NumberText(progress.oldest_height)};
     // A block time is known once the search decided a row there; until then the line names the block alone.
