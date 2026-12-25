@@ -4322,8 +4322,10 @@ bool ChainstateManager::ProcessNewBlockHeaders(const std::vector<CBlockHeader>& 
     AssertLockNotHeld(cs_main);
     std::vector<char> has_work(headers.size(), false);
     if (headers.size() >= MIN_HEADERS_FOR_THREADS) {
-        // Not for headers that are refused because the block before them is unknown, nor for those that the node has.
-        const bool worthwhile = WITH_LOCK(cs_main, return LookupBlockIndex(headers.front().hashPrevBlock) != nullptr &&
+        // Only in the initial sync: at other times a peer has no use for so many headers but to keep the node busy. And not
+        // for headers that are refused because the block before them is unknown, nor for those that the node has.
+        const bool worthwhile = WITH_LOCK(cs_main, return ::ChainstateActive().IsInitialBlockDownload() &&
+                                                           LookupBlockIndex(headers.front().hashPrevBlock) != nullptr &&
                                                            LookupBlockIndex(headers.back().GetHash()) == nullptr);
         if (worthwhile) has_work = FindHeadersWithWork(headers, chainparams.GetConsensus());
     }

@@ -1077,11 +1077,11 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   Before, a change between the two could leave a file that the node discarded at its next start after a crash, so that
   it started without known peers.
 * **Faster synchronisation** (Ferrite): a node that starts for the first time, or that was off for a while, catches up
-  faster. The proof of work of a block is computed once instead of up to four times, and long lists of headers are
-  checked on several threads. While more than 2048 blocks are missing, fewer than eight peers are asked for 128 blocks at
-  a time together, as many as eight peers; before, each was asked for 16. In a test with small blocks, a node got 625
-  blocks per second from one peer 200 ms away, instead of about 80. `-reindex`, `-loadblock` and building the transaction
-  index take less than half the time.
+  faster. The proof of work of a block is computed once instead of up to four times, and in the initial sync long lists
+  of headers are checked on several threads. While more than 2048 blocks are missing, a peer that sends its blocks within
+  half a second is asked for up to 128 at a time; before, every peer was asked for 16. In a test with small blocks and
+  peers 200 ms away, a node got 630 blocks per second from one peer instead of 78, and 1,850 from three instead of 235.
+  `-reindex`, `-loadblock` and building the transaction index take less than half the time.
 * Bans (Bitcoin Core #24168): a ban added while the ban list was being written could be lost at the next restart. It
   is now kept, and one thread at a time writes `banlist.dat`.
 * Headers (Bitcoin Core #24178): the node answers `getheaders` from every peer once its chain has the minimum chain
