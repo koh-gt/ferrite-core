@@ -4,7 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test decoding scripts via decodescript RPC command."""
 
+from test_framework.address import script_to_p2sh
 from test_framework.messages import CTransaction, sha256
+from test_framework.script import CScript, CScriptOp
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, hex_str_to_bytes
 
@@ -158,6 +160,19 @@ class DecodeScriptTest(BitcoinTestFramework):
         # segwit scripts do not work nested into each other.
         # a nested segwit script should not be returned in the results.
         assert 'segwit' not in rpc_result
+        # a witness program of version 0 keeps its rules inside a P2SH.
+        assert_equal(script_to_p2sh('0020' + p2wsh_p2pk_script_hash), rpc_result['p2sh'])
+
+        # 11) witness programs of version 1 and higher: Taproot, P2MR, a program without rules, and one of 20 bytes
+        # inside a P2SH the rules of these versions do not protect the coins, so no address of that kind is offered.
+        for version, program, output_type in ((1, p2wsh_p2pk_script_hash, 'witness_v1_taproot'), (2, p2wsh_p2pk_script_hash, 'witness_v2_p2mr'),
+                                              (3, p2wsh_p2pk_script_hash, 'witness_unknown'), (2, public_key_hash, 'witness_unknown')):
+            rpc_result = self.nodes[0].decodescript(CScript([CScriptOp.encode_op_n(version), hex_str_to_bytes(program)]).hex())
+            assert_equal(output_type, rpc_result['type'])
+            assert_equal('%d %s' % (version, program), rpc_result['asm'])
+            assert_equal(1, len(rpc_result['addresses']))
+            assert 'p2sh' not in rpc_result
+            assert 'segwit' not in rpc_result
 
     def decoderawtransaction_asm_sighashtype(self):
         """Test decoding scripts via RPC command "decoderawtransaction".

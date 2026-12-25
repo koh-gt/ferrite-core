@@ -31,7 +31,10 @@
  *  - only messages at heights above every height counted so far, or seen, count as confirmed: older history read
  *    later (a backfill, a gap filled) is not new, and a block that replaces one at the same height in a
  *    reorganisation is not counted again (a message only the replacing block holds is then not counted: the count
- *    never counts one twice, but may miss one there);
+ *    never counts one twice, but may miss one there). While a rule of the list needs to know who paid, or the fee, a
+ *    message comes into the list later than its block, once the index has looked that up (fext::PassesRules): then
+ *    every message at a height above those seen at the start counts when it comes, and its id keeps it from being
+ *    counted twice;
  *  - a trim removes old heights only, and changes nothing.
  * The count stops at MAX_COUNT ("99+"). A message whose row the list received without its cells (the list reads the
  * cells of at most the 256 newest rows of a refresh) cannot be checked against the ones counted: then the count is
@@ -61,9 +64,12 @@ public:
 
     //! The highest height the count has accounted for: confirmed rows above it are new.
     int32_t tip() const { return m_tip; }
+    //! The highest height seen at the start: a confirmed row at or below it is never new.
+    int32_t seenTip() const { return m_seen_tip; }
     /**
-     * A confirmed row the list received above tip(), with its message's id, or without (`id` null) when the list
-     * has no cells of the row. Returns whether the count or its mark changed.
+     * A confirmed row that may be new, with its message's id, or without (`id` null) when the list has no cells of
+     * the row: one the list received above tip(), or above seenTip() while rows come later than their blocks.
+     * Returns whether the count or its mark changed.
      */
     bool confirmedArrived(const MessageId* id);
     //! The list has every confirmed row up to `height`: rows at or below it are no longer new.
@@ -80,6 +86,7 @@ private:
     bool add(const MessageId& id);
 
     bool m_counting{false};
+    int32_t m_seen_tip{-1};
     int32_t m_tip{-1};
     std::set<MessageId> m_known;
     int m_count{0};

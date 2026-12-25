@@ -5,16 +5,19 @@
 #include <fext/query.h>
 
 #include <amount.h>
+#include <fext/moderation.h>
 #include <fext/text.h>
 #include <interfaces/opreturn.h>
 #include <opreturn/format.h>
 #include <opreturn/options.h>
 #include <opreturn/record.h>
 #include <opreturn/script.h>
+#include <primitives/transaction.h>
 #include <script/script.h>
 #include <sync.h>
 #include <test/util/opreturn.h>
 #include <test/util/setup_common.h>
+#include <uint256.h>
 #include <util/system.h>
 #include <validation.h>
 #include <validationinterface.h>
@@ -44,6 +47,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr std::chrono::milliseconds LONG_SLICE{60000};
+
+//! A request with time for every row. What a test finds must not depend on how fast the computer is.
+ScanRequest Unhurried()
+{
+    ScanRequest request;
+    request.slice = LONG_SLICE;
+    return request;
+}
 
 std::vector<unsigned char> Bytes(const std::string& text)
 {
@@ -286,8 +297,69 @@ BOOST_AUTO_TEST_CASE(rules)
                                             opreturn::PaidByKind::COINBASE, opreturn::PaidByKind::HOGEX}) {
         TxBrief tx = PaidWith(payer);
         tx.paid_by_kind = kind;
-        BOOST_CHECK(!PaidBy(RowOf(TextScript("a"), tx), payer));
+        BOOST_CHECK(!PaidBy(tx, payer));
     }
+}
+
+//! The rows of a new block come before the index has looked up the coins that its transactions spend. Until it has, a
+//! rule that needs them (a muted payer, a minimum fee rate, a search by payer) holds the rows back; no other rule does.
+BOOST_AUTO_TEST_CASE(rows_wait_for_their_coins)
+{
+    const CScript payer = CScript() << OP_TRUE;
+    TxBrief waiting = PaidWith(CScript());
+    waiting.paid_by_kind = opreturn::PaidByKind::PENDING;
+    waiting.tx_flags = opreturn::TX_SPENT_PENDING;
+    // The payer is known and a coin of another input is not, so the fee is not known yet.
+    TxBrief fee_waits = PaidWith(payer);
+    fee_waits.tx_flags = opreturn::TX_SPENT_PENDING;
+    // Looked up, and not there: nothing more will be known of it.
+    TxBrief unavailable = waiting;
+    unavailable.paid_by_kind = opreturn::PaidByKind::UNAVAILABLE;
+    unavailable.tx_flags = 0;
+    BOOST_CHECK(AwaitsCoins(waiting));
+    BOOST_CHECK(AwaitsCoins(fee_waits));
+    BOOST_CHECK(!AwaitsCoins(unavailable));
+    BOOST_CHECK(!AwaitsCoins(PaidWith(payer, 1000, 200)));
+
+    RowFilter plain;
+    plain.ascii_only = true;
+    const auto hides_a_message = std::make_shared<ModerationSet>();
+    hides_a_message->hidden.insert(COutPoint(uint256::ONE, 0));
+    plain.moderation = hides_a_message;
+    BOOST_CHECK(!NeedsCoins(plain));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), waiting), plain));
+
+    RowFilter mutes;
+    const auto mutes_a_payer = std::make_shared<ModerationSet>();
+    mutes_a_payer->muted.insert(payer);
+    mutes.moderation = mutes_a_payer;
+    RowFilter fee;
+    fee.min_fee_rate = 1;
+    RowFilter search;
+    search.paid_by = payer;
+    for (const RowFilter& filter : {mutes, fee, search}) {
+        BOOST_CHECK(NeedsCoins(filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), waiting), filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), fee_waits), filter));
+    }
+    // What the caller knows of the transaction meanwhile decides instead; the filter asks for no other transaction.
+    const TxBrief known = PaidWith(payer, 1000, 200);
+    for (RowFilter filter : {mutes, fee, search}) {
+        TxBrief other = waiting;
+        other.txid = uint256::ONE;
+        filter.looked_up = [&](const uint256& txid) { return txid == waiting.txid ? &known : nullptr; };
+        BOOST_CHECK_EQUAL(PassesRules(RowOf(TextScript("a"), waiting), filter), PassesRules(RowOf(TextScript("a"), known), filter));
+        BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), other), filter));
+        // The index's own look-up counts once it is made.
+        BOOST_CHECK_EQUAL(PassesRules(RowOf(TextScript("a"), unavailable), filter), !filter.paid_by);
+    }
+    // Once looked up, each rule decides as it always did: what is not available hides nothing.
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), unavailable), mutes));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), unavailable), fee));
+    BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), unavailable), search));
+    BOOST_CHECK(!PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), mutes));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), fee));
+    BOOST_CHECK(PassesRules(RowOf(TextScript("a"), PaidWith(payer, 1000, 200)), search));
 }
 
 BOOST_AUTO_TEST_CASE(scan_order_and_slices)
@@ -295,13 +367,13 @@ BOOST_AUTO_TEST_CASE(scan_order_and_slices)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest newest;
+    ScanRequest newest = Unhurried();
     // Newest first and oldest first, over every visible row, in slices of four rows found.
     newest.max_found = 4;
     size_t slices = 0;
     BOOST_CHECK_EQUAL(Keys(ScanAll(rows.record, newest, all, &slices)), Keys(Reversed(rows.all)));
     BOOST_CHECK_EQUAL(slices, 4U);
-    ScanRequest oldest;
+    ScanRequest oldest = Unhurried();
     oldest.from = opreturn::ROW_KEY_BEFORE_ALL;
     oldest.older = false;
     BOOST_CHECK_EQUAL(Keys(ScanAll(rows.record, oldest, all)), Keys(rows.all));
@@ -374,10 +446,9 @@ BOOST_AUTO_TEST_CASE(scan_text_search)
     record.AddRow({3, 3}, pushes);
     record.Show({{1, 3}});
 
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.from = opreturn::ROW_KEY_BEFORE_ALL;
     request.older = false;
-    request.slice = LONG_SLICE;
     RowFilter filter;
     filter.text = Needle("news");
     ScanResult result = Scan(record, request, filter);
@@ -425,8 +496,7 @@ BOOST_AUTO_TEST_CASE(scan_one_snapshot)
     rows.record.Show({{10, 14}});
     RowFilter filter;
     filter.text = Needle("news");
-    ScanRequest request;
-    request.slice = LONG_SLICE;
+    ScanRequest request = Unhurried();
     // Each read publishes a new snapshot, as a record that writes blocks meanwhile does.
     rows.record.BeforeRead([&](const VisibilityRef&) { rows.record.Show({{10, 14}}); });
     const VisibilityRef first = rows.record.getVisibility();
@@ -451,7 +521,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.max_found = 5;
     int reads = 0;
     rows.record.BeforeRead([&](const VisibilityRef&) {
@@ -482,7 +552,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     record.BeforeRead([&](const VisibilityRef&) {
         if (++reads == 2) record.RaiseRemovals();
     });
-    ScanRequest from_start;
+    ScanRequest from_start = Unhurried();
     BOOST_CHECK(Scan(record, from_start, filter).stale);
     record.BeforeRead(nullptr);
     record.Show({{5, 5}});
@@ -494,7 +564,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     rows.record.BeforeRead([&](const VisibilityRef&) {
         if (++reads == 1) rows.record.RaiseRemovals();
     });
-    result = Scan(rows.record, ScanRequest{}, all);
+    result = Scan(rows.record, Unhurried(), all);
     BOOST_CHECK(result.stale && !result.failed);
 
     // As the record does, the counter is raised, the rows are removed and the snapshot after the removal is
@@ -502,8 +572,7 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
     // current snapshot then has the counter's value.
     {
         Rows raced_rows;
-        ScanRequest from_top;
-        from_top.slice = LONG_SLICE;
+        ScanRequest from_top = Unhurried();
         int n = 0;
         raced_rows.record.BeforeRead([&](const VisibilityRef&) {
             if (++n == 1) {
@@ -533,13 +602,13 @@ BOOST_AUTO_TEST_CASE(scan_removed_rows)
         counted.Show({{1, 1}});
         RowFilter search;
         search.text = Needle("news");
-        ScanResult fresh = Scan(counted, ScanRequest{}, search);
+        ScanResult fresh = Scan(counted, Unhurried(), search);
         BOOST_CHECK(fresh.end && !fresh.stale);
         BOOST_CHECK_EQUAL(fresh.rows, 2U);
         BOOST_CHECK_EQUAL(fresh.searched_in_part, 1U);
         BOOST_CHECK_EQUAL(fresh.unreadable, 1U);
         counted.RaiseRemovals();
-        ScanRequest again;
+        ScanRequest again = Unhurried();
         again.visibility = fresh.visibility;
         const ScanResult stale = Scan(counted, again, search);
         BOOST_CHECK(stale.stale);
@@ -557,14 +626,14 @@ BOOST_AUTO_TEST_CASE(scan_removed_between_slices)
     Rows rows;
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest first;
+    ScanRequest first = Unhurried();
     first.max_found = 3;
     const ScanResult one = Scan(rows.record, first, all);
     BOOST_CHECK_EQUAL(Keys(one.found), "(14,2)(14,1)(14,0)");
     BOOST_CHECK(!one.stale && !one.end);
     rows.record.RaiseRemovals();
     rows.record.Show({{10, 13}});
-    ScanRequest second;
+    ScanRequest second = Unhurried();
     second.from = one.next;
     second.visibility = one.visibility;
     const ScanResult two = Scan(rows.record, second, all);
@@ -596,8 +665,7 @@ BOOST_AUTO_TEST_CASE(scan_read_failures)
     rows.record.FailRow({12, 1});
     RowFilter all;
     all.hide_binary = false;
-    ScanRequest request;
-    request.slice = LONG_SLICE;
+    ScanRequest request = Unhurried();
     ScanResult result = Scan(rows.record, request, all);
     BOOST_CHECK(result.failed);
     BOOST_CHECK(!result.stale && !result.end);
@@ -618,7 +686,7 @@ BOOST_AUTO_TEST_CASE(scan_read_failures)
     record.Show({{1, 1}});
     RowFilter filter;
     filter.text = Needle("news");
-    result = Scan(record, ScanRequest{}, filter);
+    result = Scan(record, Unhurried(), filter);
     BOOST_CHECK_EQUAL(Keys(result.found), "(1,2)(1,0)");
     BOOST_CHECK(result.end && !result.failed);
     BOOST_CHECK_EQUAL(result.unreadable, 1U);
@@ -648,7 +716,7 @@ BOOST_AUTO_TEST_CASE(scan_cancel)
     });
     RowFilter filter;
     filter.text = Needle("news");
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.from = opreturn::ROW_KEY_BEFORE_ALL;
     request.older = false;
     result = Scan(record, request, filter, &cancel);
@@ -708,7 +776,7 @@ BOOST_AUTO_TEST_CASE(scan_tells_how_far)
     }
     record.Show({{1, 3}});
     RowFilter all;
-    ScanRequest request;
+    ScanRequest request = Unhurried();
     request.max_found = 2;
     ScanResult result = Scan(record, request, all);
     BOOST_CHECK(result.next == (RowKey{2, 0}));
@@ -810,6 +878,67 @@ BOOST_FIXTURE_TEST_CASE(real_record, TestChain100Setup)
     holder.join();
     BOOST_CHECK(done_while_held);
     record->stop();
+}
+
+//! "Hide repeated texts" with the rules that read a message's text. Of the copies of a text, the first that a scan
+//! reads and shows stays the one shown. A copy that "ASCII only" hides, or that a text search does not find, is no
+//! text's first: it does not keep the copies read after it hidden, which would leave the text without a copy.
+BOOST_AUTO_TEST_CASE(scan_repeated_texts_with_text_rules)
+{
+    FakeRecord record;
+    // Each message is alone in a transaction of its own: the rule tells messages by their transaction and output.
+    const auto message = [&](int32_t height, const std::string& text) {
+        TxBrief tx;
+        tx.txid = uint256S(strprintf("%064x", height + 1));
+        tx.n_rows = 1;
+        record.AddRow({height, 0}, TextScript(text), tx);
+    };
+    // Three copies of one text, oldest first: plain; with a zero width space, so not plain ASCII; and a long one that
+    // is plain in the head of its script and not after it. They are one text for the rule: letter case, white space
+    // and invisible characters do not count, and of a long message only what is in the head counts.
+    message(0, "meet at the old mill");
+    message(1, "something else");
+    message(2, "Meet at the old\xE2\x80\x8B mill");
+    const std::string long_copy{"meet at the old mill" + std::string(5000, ' ') + "\xC3\xA9"};
+    BOOST_REQUIRE_GT(TextScript(long_copy).size(), opreturn::SCRIPT_HEAD_SIZE);
+    message(3, long_copy);
+    // Two copies of another text: the newer one has no space where the older one has one.
+    message(4, "see you at the bridge");
+    message(5, "see you at thebridge");
+    record.Show({{0, 5}});
+    const auto lists = std::make_shared<ModerationSet>();
+    lists->key = TextKey{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    ScanRequest newest_first;
+    newest_first.slice = LONG_SLICE;
+    RowFilter filter;
+    filter.moderation = lists;
+    filter.hide_repeated = true;
+    const auto shown = [&](MetTexts& met) { return Keys(Scan(record, newest_first, filter, nullptr, &met).found); };
+
+    // The rule alone: the newest copy of each text.
+    {
+        MetTexts met;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(3,0)(1,0)");
+    }
+    // With "ASCII only", which hides the two newer copies of the first text: its plain copy is shown, also when the
+    // rows are read again, and it stays the copy shown when "ASCII only" is switched off.
+    {
+        MetTexts met;
+        filter.ascii_only = true;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+        filter.ascii_only = false;
+        BOOST_CHECK_EQUAL(shown(met), "(5,0)(1,0)(0,0)");
+    }
+    // With a search for words that only the older copy of the second text has apart: that copy is found, and it stays
+    // the copy shown when the search has ended.
+    {
+        MetTexts met;
+        filter.text = Needle("the bridge");
+        BOOST_CHECK_EQUAL(shown(met), "(4,0)");
+        filter.text.reset();
+        BOOST_CHECK_EQUAL(shown(met), "(4,0)(3,0)(1,0)");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

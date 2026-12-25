@@ -3,15 +3,28 @@
 #include <chain.h>
 #include <consensus/validation.h>
 #include <mw/consensus/Amount.h>
+#include <mw/exceptions/ValidationException.h>
 #include <mw/node/BlockValidator.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <undo.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <validation.h>
 
 using namespace MWEB;
+
+// Converts an EConsensusError into a lowercase reject-reason suffix,
+// e.g. UTXO_MISSING -> "utxo-missing".
+static std::string ConsensusErrorRejectSuffix(const EConsensusError type)
+{
+    std::string str = ConsensusErrorString(type);
+    for (char& c : str) {
+        c = (c == '_') ? '-' : ToLower(c);
+    }
+    return str;
+}
 
 bool Node::CheckBlock(const CBlock& block, BlockValidationState& state)
 {
@@ -163,9 +176,14 @@ bool Node::ContextualCheckBlock(const CBlock& block, const Consensus::Params& co
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "extra-hogex-input", "HogEx contains unexpected input(s)");
     }
 
-    // Verify that the mw::Block is valid, and the pegins and pegouts all match.
+    // Verify that the mw::Block's structure is valid, and the pegins and
+    // pegouts all match. The body's signatures and range proofs are verified
+    // in ConnectBlock, once ApplyBlock has tied the body to the committed
+    // MWEB header and the UTXO set: the block hash does not commit to the
+    // input and output bytes, so before that binding an invented body could
+    // buy the expensive verification for free, repeatedly, per connection.
     if (!MWEB::Node::ValidateMWEBBlock(block)) {
-        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-blk-mweb", "BlockValidator::ValidateBlock failed");
+        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-blk-mweb", "BlockValidator::ValidateBlockStructure failed");
     }
 
     return true;
@@ -197,9 +215,9 @@ bool Node::ValidateMWEBBlock(const CBlock& block)
         hogex_pegouts.push_back(PegOutCoin(out.nValue, {pubkey.begin(), pubkey.end()}));
     }
 
-    // Call into the libmw context-free block validator to validate the TxBody,
-    // and verify that the pegins and pegouts all match.
-    return BlockValidator::ValidateBlock(block.mweb_block.m_block, block_pegins, hogex_pegouts);
+    // Call into the libmw context-free block validator to validate the TxBody's
+    // structure, and verify that the pegins and pegouts all match.
+    return BlockValidator::ValidateBlockStructure(block.mweb_block.m_block, block_pegins, hogex_pegouts);
 }
 
 bool Node::ConnectBlock(const CBlock& block, const Consensus::Params& consensus_params, const CBlockIndex* pindexPrev, CBlockUndo& blockundo, mw::CoinsViewCache& mweb_view, BlockValidationState& state)
@@ -272,12 +290,22 @@ bool Node::ConnectBlock(const CBlock& block, const Consensus::Params& consensus_
             !consensus_params.mweb_input_metadata_grandfather_blockhash.IsNull()
             && block.GetHash() == consensus_params.mweb_input_metadata_grandfather_blockhash;
 
+        // ApplyBlock ties the body to the MWEB header committed by the block
+        // hash (output and leafset roots) and to the UTXO set, so it runs
+        // before the body's signatures and range proofs are verified: a body
+        // that does not match the committed header is rejected without any
+        // expensive cryptography.
         try {
             blockundo.mwundo = mweb_view.ApplyBlock(block.mweb_block.m_block, allow_historical_metadata_mismatch);
+        } catch (const ValidationException& e) {
+            // The canonical block hash commits to the MWEB header, but not the
+            // full body. A different body can therefore cause any stateful
+            // ApplyBlock failure without changing the proof-of-work hash.
+            return state.Invalid(BlockValidationResult::BLOCK_MUTATED, strprintf("mweb-connect-failed-%s", ConsensusErrorRejectSuffix(e.GetType())), strprintf("MWEB::Node::ConnectBlock(): Failed to connect MWEB block: %s", e.what()));
         } catch (const std::exception& e) {
-            // ApplyBlock reconciles the serialized MWEB body against the
-            // header/state commitments. Some failures here can be caused by
-            // mutating MWEB body data without changing the canonical block hash.
+            // Not a consensus rejection: an unexpected (system) error prevented the
+            // block from being applied. Treat the block as mutated so it is neither
+            // marked permanently invalid nor blamed on a peer.
             return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "mweb-connect-failed", strprintf("MWEB::Node::ConnectBlock(): Failed to connect MWEB block: %s", e.what()));
         }
 
@@ -289,6 +317,14 @@ bool Node::ConnectBlock(const CBlock& block, const Consensus::Params& consensus_
                         strprintf("MWEB::Node::ConnectBlock(): Frozen MWEB output spent: %s", input.GetOutputID().ToHex()));
                 }
             }
+        }
+
+        // The body now matches the committed MWEB header and the UTXO set, so
+        // it is worth verifying its signatures and range proofs. The block
+        // hash commits to the kernels (through the kernel root) but not to
+        // these proofs, so a failure is mutated data, not an invalid hash.
+        if (!BlockValidator::ValidateBlockCrypto(block.mweb_block.m_block)) {
+            return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-blk-mweb", "BlockValidator::ValidateBlockCrypto failed");
         }
     }
 
@@ -321,7 +357,28 @@ bool Node::CheckTransaction(const CTransaction& tx, TxValidationState& state)
         }
     }
 
+    // Every pegout is copied into a HogEx output, and HogEx outputs with pegin
+    // scripts are consensus-invalid (bad-tx-unexpected-pegin), so a pegout to a
+    // pegin script can never be mined. Reject it here so it can't sit in the
+    // mempool poisoning every block template that selects it.
+    // Nodes that predate this check still accept and relay such transactions,
+    // so the result must be one that does not penalize the relaying peer.
+    for (const PegOutCoin& pegout : tx.mweb_tx.GetPegOuts()) {
+        if (pegout.GetScriptPubKey().IsMWEBPegin()) {
+            return state.Invalid(TxValidationResult::TX_RECENT_CONSENSUS_CHANGE, "mweb-pegout-pegin-script");
+        }
+    }
+
+    return true;
+}
+
+bool Node::CheckTransactionMWEB(const CTransaction& tx, TxValidationState& state)
+{
     // If the transaction has MWEB data, call the libmw transaction validation logic.
+    // This verifies every MWEB signature and range proof, so callers should run it
+    // only after the cheap checks - in particular after the inputs were found, so
+    // that an orphan transaction cannot be made to repeat this work every time one
+    // of its parents arrives.
     if (tx.HasMWEBTx()) {
         try {
             tx.mweb_tx.m_transaction->Validate();

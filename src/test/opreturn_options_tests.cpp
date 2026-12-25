@@ -195,9 +195,14 @@ struct Inputs {
     }
 };
 
-const std::vector<Place> PLACES{{Place::COMMAND_LINE, ""}, {Place::SETTINGS, ""}, {Place::CONF, ""},
-                                {Place::CONF_SECTION, CBaseChainParams::MAIN}, {Place::CONF_SECTION, CBaseChainParams::TESTNET},
-                                {Place::CONF_SECTION, CBaseChainParams::REGTEST}};
+//! Every place. Made at the first call and not when the program starts, where the names of the networks can still be empty.
+const std::vector<Place>& Places()
+{
+    static const std::vector<Place> places{
+        {Place::COMMAND_LINE, ""}, {Place::SETTINGS, ""}, {Place::CONF, ""}, {Place::CONF_SECTION, CBaseChainParams::MAIN},
+        {Place::CONF_SECTION, CBaseChainParams::TESTNET}, {Place::CONF_SECTION, CBaseChainParams::REGTEST}};
+    return places;
+}
 
 } // namespace
 
@@ -501,8 +506,8 @@ BOOST_AUTO_TEST_CASE(both_names_every_place)
     };
     for (const Option option : OPTIONS) {
         for (const Pair& pair : pairs.at(option)) {
-            for (const Place& first : PLACES) {
-                for (const Place& second : PLACES) {
+            for (const Place& first : Places()) {
+                for (const Place& second : Places()) {
                     Inputs in;
                     // The record is on in every case, so that each option has its effect.
                     if (option != Option::INDEX) in.command_line.push_back(Set(Option::INDEX, "1"));

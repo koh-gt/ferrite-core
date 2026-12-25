@@ -86,6 +86,9 @@ static const int64_t TIMESTAMP_MIN = 0;
 
 static void RescanWallet(CWallet& wallet, const WalletRescanReserver& reserver, int64_t time_begin = TIMESTAMP_MIN, bool update = true)
 {
+    // A rescan ends at the wallet's last block. A wallet that was loaded while the node's chain had no tip gets
+    // its first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    wallet.BlockUntilSyncedToCurrentChain();
     int64_t scanned_time = wallet.RescanFromTime(time_begin, reserver, update);
     if (wallet.IsAbortingRescan()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Rescan aborted by user.");
@@ -343,6 +346,10 @@ RPCHelpMan importprunedfunds()
     if (!wallet) return NullUniValue;
     CWallet* const pwallet = wallet.get();
 
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
+
     CMutableTransaction tx;
     if (!DecodeHexTx(tx, request.params[0].get_str())) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed. Make sure the tx has at least one input.");
@@ -543,6 +550,10 @@ RPCHelpMan importwallet()
         // but fail the rescan with a generic error.
         throw JSONRPCError(RPC_WALLET_ERROR, "Importing wallets is disabled when blocks are pruned");
     }
+
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
 
     WalletRescanReserver reserver(*pwallet);
     if (!reserver.reserve()) {
@@ -1379,6 +1390,10 @@ RPCHelpMan importmulti()
         }
     }
 
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
+
     WalletRescanReserver reserver(*pwallet);
     if (fRescan && !reserver.reserve()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Wallet is currently rescanning. Abort existing rescan or wait.");
@@ -1673,6 +1688,10 @@ RPCHelpMan importdescriptors()
     }
 
     RPCTypeCheck(main_request.params, {UniValue::VARR, UniValue::VOBJ});
+
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
 
     WalletRescanReserver reserver(*pwallet);
     if (!reserver.reserve()) {

@@ -84,6 +84,10 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
     bool inMempool;
     int numBlocks;
     interfaces::WalletTx wtx = wallet.getWalletTxDetails(rec->GetTxHash(), status, orderForm, inMempool, numBlocks);
+    // The wallet can erase an entry while the transaction list still shows its row: the list handles the
+    // notification of that later, from its event queue. The wallet then gives no entry (wtx.tx is null) and there is
+    // nothing to describe.
+    if (!wtx.tx) return "<html>" + tr("This transaction is no longer in the wallet.") + "</html>";
 
     QString strHTML;
 

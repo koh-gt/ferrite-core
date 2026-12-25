@@ -36,13 +36,13 @@ QT_END_NAMESPACE
  * The export of the FEXT tab's messages to a CSV file the user chooses: the selected messages, or all that the list
  * holds, in the list's order.
  *
- * The file. UTF-8, a line per message ended by a line feed, after a line of column names: Block ("unconfirmed" for
- * an unconfirmed message), Time (UTC) in ISO 8601, Transaction ID, Output, Paid by, Fee rate (atom/vB), Size
- * (bytes), Text and Hex. Text is the message as the list shows it, on one line (line breaks as U+21B5), at most
- * EXPORT_TEXT_CODE_POINTS characters; Hex is all of the message's bytes in lowercase hexadecimal. Every field is
- * quoted, with its quotes doubled. Where a spreadsheet could take the start of a cell for a formula, an apostrophe
- * is put before it: at the start of a field and after a semicolon (CsvField). Nothing of a message is ever part of
- * the file's name or path.
+ * The file. UTF-8, with a byte order mark at its start (UTF8_BOM); then a line of column names and a line per
+ * message, each ended by a line feed. The columns: Block ("unconfirmed" for an unconfirmed message), Time (UTC) in
+ * ISO 8601, Transaction ID, Output, Paid by, Fee rate (atom/vB), Size (bytes), Text and Hex. Text is the message as
+ * the list shows it, on one line (line breaks as U+21B5), at most EXPORT_TEXT_CODE_POINTS characters; Hex is all of
+ * the message's bytes in lowercase hexadecimal. Every field is quoted, with its quotes doubled. Where a spreadsheet
+ * could take the start of a cell for a formula, an apostrophe is put before it: at the start of a field and after a
+ * semicolon (CsvField). Nothing of a message is ever part of the file's name or path.
  *
  * Bounds. At most EXPORT_MAX_ROWS messages and EXPORT_MAX_BYTES in all. Before it writes, the export reads every
  * message's size: messages whose hex alone (twice their bytes) is over EXPORT_MAX_BYTES are refused at once, and the
@@ -69,6 +69,11 @@ static constexpr uint64_t EXPORT_DISK_MARGIN{uint64_t{64} << 20};
 static constexpr uint64_t EXPORT_DISK_CHECK_BYTES{uint64_t{16} << 20};
 //! The characters of a message's text a line of the file holds.
 static constexpr size_t EXPORT_TEXT_CODE_POINTS{65536};
+//! The file's first bytes: the byte order mark (U+FEFF) in UTF-8. A spreadsheet that finds it reads the file as
+//! UTF-8; without it, many read a CSV file in the encoding of the user's system. The quotes and apostrophes that
+//! CsvField() writes are what a reader finds only when it reads the file as UTF-8: read in another encoding, the
+//! bytes of a message can make other characters, and a field can end where a message says.
+static constexpr const char* UTF8_BOM{"\xef\xbb\xbf"};
 
 /**
  * A field of the file: quoted, every quote doubled. `utf8` is the field's text in UTF-8.

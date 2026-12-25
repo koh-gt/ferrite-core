@@ -11,6 +11,7 @@
 #include <script/standard.h>
 
 #include <atomic>
+#include <csignal>
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -93,6 +94,38 @@ opreturn::MempoolEntry Unconfirmed(uint32_t txid_n, const std::string& text)
     entry.outputs.push_back(output);
     entry.first_seen = 1800000000;
     return entry;
+}
+
+#ifndef WIN32
+FileSizeLimit::FileSizeLimit(rlim_t bytes) : m_old_action(std::signal(SIGXFSZ, SIG_IGN))
+{
+    if (::getrlimit(RLIMIT_FSIZE, &m_old_limit) != 0) qFatal("getrlimit failed");
+    struct rlimit limit{m_old_limit};
+    limit.rlim_cur = bytes;
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) qFatal("setrlimit failed");
+}
+
+FileSizeLimit::~FileSizeLimit()
+{
+    ::setrlimit(RLIMIT_FSIZE, &m_old_limit);
+    std::signal(SIGXFSZ, m_old_action);
+}
+#endif
+
+opreturn::TxBrief CoinsToCome(opreturn::TxBrief tx)
+{
+    tx.fee = -1;
+    tx.paid_by_kind = opreturn::PaidByKind::PENDING;
+    tx.paid_by.clear();
+    tx.tx_flags |= opreturn::TX_SPENT_PENDING;
+    return tx;
+}
+
+void NotifyCoinsFound(FakeRecord& record, opreturn::HeightRange heights)
+{
+    opreturn::RecordChange change{Change(opreturn::RecordChange::ROWS_UPDATED)};
+    change.updated = heights;
+    record.Notify(change);
 }
 
 opreturn::RecordChange Change(uint8_t kinds, opreturn::HeightRange added, opreturn::HeightRange removed)

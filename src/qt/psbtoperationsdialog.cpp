@@ -172,7 +172,7 @@ std::string PSBTOperationsDialog::renderTransaction(const PartiallySignedTransac
 
     PSBTAnalysis analysis = AnalyzePSBT(psbtx);
     tx_description.append(" * ");
-    if (!*analysis.fee) {
+    if (!analysis.fee) {
         // This happens if the transaction is missing input UTXO information.
         tx_description.append(tr("Unable to calculate transaction fee or total transaction amount."));
     } else {

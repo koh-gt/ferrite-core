@@ -37,7 +37,8 @@ public:
 
 public Q_SLOTS:
     void initialize();
-    void shutdown();
+    /// Shut the node down, after wallet_thread has ended if one is given
+    void shutdown(QThread* wallet_thread);
 
 Q_SIGNALS:
     void initializeResult(bool success, interfaces::BlockAndHeaderTipInfo tip_info);
@@ -101,7 +102,7 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void requestedInitialize();
-    void requestedShutdown();
+    void requestedShutdown(QThread* wallet_thread);
     void splashFinished();
     void windowShown(BitcoinGUI* window);
 

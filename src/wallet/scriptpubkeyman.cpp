@@ -85,11 +85,20 @@ bool PermitsUncompressed(IsMineSigVersion sigversion)
     return sigversion == IsMineSigVersion::TOP || sigversion == IsMineSigVersion::P2SH;
 }
 
+//! Returns true if the keystore holds the key and it may be used in ordinary
+//! (non-MWEB) scripts. MWEB stealth-address spend keys live in the same key
+//! store, but an output paid to one of them through a canonical script must
+//! not be treated as ours (see LegacyScriptPubKeyMan::IsMWEBKey).
+bool HaveNonMWEBKey(const CKeyID& keyID, const LegacyScriptPubKeyMan& keystore)
+{
+    return keystore.HaveKey(keyID) && !keystore.IsMWEBKey(keyID);
+}
+
 bool HaveKeys(const std::vector<valtype>& pubkeys, const LegacyScriptPubKeyMan& keystore)
 {
     for (const valtype& pubkey : pubkeys) {
         CKeyID keyID = CPubKey(pubkey).GetID();
-        if (!keystore.HaveKey(keyID)) return false;
+        if (!HaveNonMWEBKey(keyID, keystore)) return false;
     }
     return true;
 }
@@ -125,7 +134,7 @@ IsMineResult IsMineInner(const LegacyScriptPubKeyMan& keystore, const CScript& s
         if (!PermitsUncompressed(sigversion) && vSolutions[0].size() != 33) {
             return IsMineResult::INVALID;
         }
-        if (keystore.HaveKey(keyID)) {
+        if (HaveNonMWEBKey(keyID, keystore)) {
             ret = std::max(ret, IsMineResult::SPENDABLE);
         }
         break;
@@ -152,7 +161,7 @@ IsMineResult IsMineInner(const LegacyScriptPubKeyMan& keystore, const CScript& s
                 return IsMineResult::INVALID;
             }
         }
-        if (keystore.HaveKey(keyID)) {
+        if (HaveNonMWEBKey(keyID, keystore)) {
             ret = std::max(ret, IsMineResult::SPENDABLE);
         }
         break;
@@ -248,6 +257,13 @@ isminetype LegacyScriptPubKeyMan::IsMine(const DestinationAddr& script) const
         return ISMINE_SPENDABLE;
     }
     assert(false);
+}
+
+bool LegacyScriptPubKeyMan::IsMWEBKey(const CKeyID& keyid) const
+{
+    LOCK(cs_KeyStore);
+    const auto meta = mapKeyMetadata.find(keyid);
+    return meta != mapKeyMetadata.end() && !!meta->second.mweb_index;
 }
 
 bool LegacyScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master_key, bool accept_no_keys)
@@ -1139,6 +1155,10 @@ void LegacyScriptPubKeyMan::DeriveNewChildKey(WalletBatch& batch, CKeyMetadata& 
         // childIndex | BIP32_HARDENED_KEY_LIMIT = derive childIndex in hardened child-index-range
         // example: 1 | BIP32_HARDENED_KEY_LIMIT == 0x80000001 == 2147483649
 
+        // Every turn of this loop derives another key, so the path starts empty. Without this the paths of the keys
+        // that were skipped, because the wallet has them already, would stay in front of the path of the key that
+        // is returned, and the wallet could not read that key's metadata when it is loaded the next time.
+        metadata.key_origin.path.clear();
         if (purpose == KeyPurpose::MWEB) {
             SecretKey spend_key = m_mwebKeychain->GetSpendKey(chain_counter);
             secret.Set(spend_key.vec().begin(), spend_key.vec().end(), true);
@@ -1245,10 +1265,12 @@ void LegacyScriptPubKeyMan::SetHDSeed(const CPubKey& seed)
     newHdChain.nVersion = m_storage.CanSupportFeature(FEATURE_HD_SPLIT) ? CHDChain::VERSION_HD_MWEB : CHDChain::VERSION_HD_BASE;
     newHdChain.seed_id = seed.GetID();
     AddHDChain(newHdChain);
-    LoadMWEBKeychain();
-    NotifyCanGetAddressesChanged();
+    // With a seed the wallet is no longer blank. The flag goes first: LoadMWEBKeychain() does nothing for a blank
+    // wallet, which would be left without MWEB keys and addresses until it is loaded the next time.
     WalletBatch batch(m_storage.GetDatabase());
     m_storage.UnsetBlankWalletFlag(batch);
+    LoadMWEBKeychain();
+    NotifyCanGetAddressesChanged();
 }
 
 /**

@@ -1,0 +1,24 @@
+Do not declare the touch input structure twice with newer MinGW headers
+
+Qt 5.9's Windows platform plugin declares TOUCHINPUT and the TOUCHEVENTF_*
+flags itself for every MinGW build. The mingw-w64 headers declare them as
+well when WINVER is 0x0601 (Windows 7) or higher. That is the default of
+newer mingw-w64 releases (version 11 of Ubuntu 24.04 defaults to Windows 10),
+and the plugin then stops with "redefinition of 'struct tagTOUCHINPUT'".
+
+Declare them only when the headers have not. With headers whose default is
+older than Windows 7 (version 8 of Ubuntu 22.04 defaults to 0x0502) the
+headers declare neither the structure nor the flags, so Qt's own
+declarations are used exactly as before.
+
+--- old/qtbase/src/plugins/platforms/windows/qwindowsmousehandler.cpp
++++ new/qtbase/src/plugins/platforms/windows/qwindowsmousehandler.cpp
+@@ -60,7 +60,7 @@
+  * are present in the Windows SDK's, but not in older MSVC Express
+  * versions. */
+ 
+-#if defined(Q_CC_MINGW) || !defined(TOUCHEVENTF_MOVE)
++#if !defined(TOUCHEVENTF_MOVE)
+ 
+ typedef struct tagTOUCHINPUT {
+     LONG x;

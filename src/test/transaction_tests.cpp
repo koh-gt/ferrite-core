@@ -21,6 +21,7 @@
 #include <script/standard.h>
 #include <streams.h>
 #include <test/util/transaction_utils.h>
+#include <test_framework/TxBuilder.h>
 #include <util/strencodings.h>
 #include <validation.h>
 
@@ -883,6 +884,166 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     BOOST_CHECK(!IsStandardTx(CTransaction(t), reason));
     BOOST_CHECK_EQUAL(reason, "bare-multisig");
     fIsBareMultisigStd = DEFAULT_PERMIT_BAREMULTISIG;
+}
+
+static CMutableTransaction WitnessLimitTestTx()
+{
+    CMutableTransaction tx;
+    tx.nVersion = 2;
+    tx.vin.emplace_back(COutPoint(uint256S("01"), 0));
+    tx.vout.emplace_back(1000, CScript() << OP_TRUE);
+    return tx;
+}
+
+static void CheckWitnessItemsRejected(CDataStream& stream)
+{
+    CMutableTransaction decoded;
+    BOOST_CHECK_EXCEPTION(stream >> decoded, std::ios_base::failure, [](const std::ios_base::failure& e) {
+        return std::string(e.what()).find("Too many witness items") != std::string::npos;
+    });
+}
+
+// A witness stack claiming more items than could ever fit in a valid block is
+// rejected before anything is allocated for it.
+BOOST_AUTO_TEST_CASE(witness_item_count_is_bounded)
+{
+    CMutableTransaction tx = WitnessLimitTestTx();
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << tx.nVersion << uint8_t{0} << uint8_t{1} << tx.vin << tx.vout;
+    WriteCompactSize(stream, MAX_WITNESS_ITEMS_PER_TX + 1);
+    CheckWitnessItemsRejected(stream);
+}
+
+// The witness item budget is shared across all of a transaction's inputs.
+BOOST_AUTO_TEST_CASE(witness_item_budget_spans_inputs)
+{
+    CMutableTransaction tx = WitnessLimitTestTx();
+    tx.vin.emplace_back(COutPoint(uint256S("01"), 4));
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << tx.nVersion << uint8_t{0} << uint8_t{1} << tx.vin << tx.vout;
+    // First input: two empty witness items, honestly encoded.
+    WriteCompactSize(stream, 2);
+    WriteCompactSize(stream, 0);
+    WriteCompactSize(stream, 0);
+    // Second input: claims the full per-transaction budget, which the first
+    // input's items have already partly consumed.
+    WriteCompactSize(stream, MAX_WITNESS_ITEMS_PER_TX);
+    CheckWitnessItemsRejected(stream);
+}
+
+// A long witness stack below the bound still round-trips unchanged.
+BOOST_AUTO_TEST_CASE(witness_items_roundtrip)
+{
+    CMutableTransaction tx = WitnessLimitTestTx();
+    tx.vin[0].scriptWitness.stack.assign(300000, std::vector<unsigned char>{});
+    tx.vin[0].scriptWitness.stack.back() = {0x01, 0x02};
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << tx;
+    CMutableTransaction decoded;
+    stream >> decoded;
+    BOOST_CHECK(decoded.vin[0].scriptWitness.stack == tx.vin[0].scriptWitness.stack);
+    BOOST_CHECK(decoded.GetHash() == tx.GetHash());
+}
+
+// A copy of an MWEB transaction with a different stealth offset: the same
+// kernels, inputs and outputs, but a different relay payload.
+static mw::Transaction::CPtr WithOtherStealthOffset(const mw::Transaction::CPtr& tx)
+{
+    return mw::Transaction::Create(tx->GetKernelOffset(), BlindingFactor::Random(), tx->GetInputs(), tx->GetOutputs(), tx->GetKernels());
+}
+
+static CMutableTransaction HybridTestTx()
+{
+    CMutableTransaction tx = WitnessLimitTestTx();
+    tx.vin[0].scriptWitness.stack.push_back({0x01, 0x02});
+    tx.mweb_tx = MWEB::Tx{test::TxBuilder().AddPeginKernel(10 * COIN).AddOutput(10 * COIN).Build().GetTransaction()};
+    return tx;
+}
+
+static CMutableTransaction DecodeTestTx(const CMutableTransaction& tx, const int flags)
+{
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION | flags);
+    stream << tx;
+    CMutableTransaction decoded;
+    stream >> decoded;
+    return decoded;
+}
+
+// A hybrid's wtxid commits to its attached MWEB payload: a different payload
+// (e.g. one with an extra MWEB input) cannot share the wtxid and displace or
+// censor the real transaction. The txid and the in-block witness hash still
+// exclude the payload, which blocks never carry per-tx.
+BOOST_AUTO_TEST_CASE(hybrid_wtxid_commits_to_mweb_payload)
+{
+    const CMutableTransaction original = HybridTestTx();
+    CMutableTransaction changed = original;
+    changed.mweb_tx = MWEB::Tx{WithOtherStealthOffset(original.mweb_tx.m_transaction)};
+    BOOST_CHECK(CTransaction{original}.GetHash() == CTransaction{changed}.GetHash());
+    BOOST_CHECK(CTransaction{original}.GetWitnessHash() != CTransaction{changed}.GetWitnessHash());
+    BOOST_CHECK(CTransaction{original}.GetBlockWitnessHash() == CTransaction{changed}.GetBlockWitnessHash());
+    BOOST_CHECK(CTransaction{original}.GetWitnessHash() != CTransaction{original}.GetBlockWitnessHash());
+    BOOST_CHECK(CTransaction{original}.GetWitnessHash() != CTransaction{original}.GetHash());
+}
+
+// Stripping MWEB data leaves canonical witnesses and the txid unchanged; the
+// stripped form's witness hash is the hybrid's in-block witness hash, distinct
+// from its payload-committing wtxid.
+BOOST_AUTO_TEST_CASE(mweb_stripping_preserves_canonical_witness_and_txid)
+{
+    const CMutableTransaction tx = HybridTestTx();
+    const CMutableTransaction decoded = DecodeTestTx(tx, SERIALIZE_NO_MWEB);
+    BOOST_CHECK(decoded.mweb_tx.IsNull());
+    BOOST_CHECK(decoded.HasWitness());
+    BOOST_CHECK(CTransaction{decoded}.GetHash() == CTransaction{tx}.GetHash());
+    BOOST_CHECK(CTransaction{decoded}.GetWitnessHash() == CTransaction{tx}.GetBlockWitnessHash());
+    BOOST_CHECK(CTransaction{decoded}.GetWitnessHash() != CTransaction{tx}.GetWitnessHash());
+    BOOST_CHECK(CTransaction{decoded}.GetBlockWitnessHash() == CTransaction{decoded}.GetWitnessHash());
+
+    // The relay form round-trips with both identifiers intact.
+    const CMutableTransaction relayed = DecodeTestTx(tx, 0);
+    BOOST_CHECK(CTransaction{relayed}.GetHash() == CTransaction{tx}.GetHash());
+    BOOST_CHECK(CTransaction{relayed}.GetWitnessHash() == CTransaction{tx}.GetWitnessHash());
+}
+
+// A hybrid without canonical witnesses still commits its wtxid to the MWEB
+// payload, while its in-block witness hash collapses to the txid like any
+// witnessless transaction.
+BOOST_AUTO_TEST_CASE(witnessless_hybrid_wtxid_commits_to_mweb_payload)
+{
+    CMutableTransaction tx = HybridTestTx();
+    tx.vin.front().scriptWitness.SetNull();
+    const CTransaction original{tx};
+    BOOST_CHECK(original.GetWitnessHash() != original.GetHash());
+    BOOST_CHECK(original.GetBlockWitnessHash() == original.GetHash());
+    CMutableTransaction changed{original};
+    changed.mweb_tx = MWEB::Tx{WithOtherStealthOffset(original.mweb_tx.m_transaction)};
+    BOOST_CHECK(CTransaction{changed}.GetHash() == original.GetHash());
+    BOOST_CHECK(CTransaction{changed}.GetWitnessHash() != original.GetWitnessHash());
+}
+
+// The txid of a pure MWEB transaction is the hash of its first kernel, which a
+// different valid transaction can share. Its wtxid commits to the whole MWEB
+// transaction instead.
+BOOST_AUTO_TEST_CASE(mweb_only_wtxid_commits_to_mweb_payload)
+{
+    CMutableTransaction tx;
+    tx.mweb_tx = MWEB::Tx{test::TxBuilder().AddInput(10 * COIN).AddOutput(9 * COIN).AddPlainKernel(COIN).Build().GetTransaction()};
+    const CTransaction original{tx};
+    BOOST_REQUIRE(original.IsMWEBOnly());
+    BOOST_CHECK(original.GetHash() == uint256(original.mweb_tx.m_transaction->GetKernels().front().GetHash().vec()));
+    BOOST_CHECK(original.GetWitnessHash() == uint256(original.mweb_tx.m_transaction->GetHash().vec()));
+    BOOST_CHECK(original.GetWitnessHash() != original.GetHash());
+    BOOST_CHECK(original.GetBlockWitnessHash() == original.GetHash());
+
+    CMutableTransaction changed{original};
+    changed.mweb_tx = MWEB::Tx{WithOtherStealthOffset(original.mweb_tx.m_transaction)};
+    BOOST_CHECK(CTransaction{changed}.GetHash() == original.GetHash());
+    BOOST_CHECK(CTransaction{changed}.GetWitnessHash() != original.GetWitnessHash());
+
+    // Transactions without MWEB data are unaffected.
+    const CTransaction plain{WitnessLimitTestTx()};
+    BOOST_CHECK(plain.GetWitnessHash() == plain.GetHash());
+    BOOST_CHECK(plain.GetBlockWitnessHash() == plain.GetHash());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

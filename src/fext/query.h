@@ -11,11 +11,13 @@
 #include <optional.h>
 #include <script/script.h>
 #include <span.h>
+#include <uint256.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -99,7 +101,7 @@ struct RowFilter {
     //! Hide the messages that are not text: data that is not well-formed UTF-8, and empty data.
     bool hide_binary{true};
     //! Hide the messages whose transaction paid less than this many atoms per 1,000 virtual bytes; a message whose
-    //! fee is not known is shown. 0 hides none; a value above MAX_MIN_FEE_RATE counts as that.
+    //! fee cannot be known is shown. 0 hides none; a value above MAX_MIN_FEE_RATE counts as that.
     int64_t min_fee_rate{0};
     //! Show only the messages paid for by a coin with this script.
     Optional<CScript> paid_by;
@@ -114,6 +116,9 @@ struct RowFilter {
     //! Hide a message whose text a message decided earlier has (MetTexts; the key is the moderation set's, so it
     //! needs one).
     bool hide_repeated{false};
+    //! What the caller knows of a transaction whose coins the index has still to look up (PassesRules): null, or a
+    //! null result, when it knows nothing. No rule of its own: CompareFilters does not look at it.
+    std::function<const opreturn::TxBrief*(const uint256& txid)> looked_up;
 };
 
 //! Whether a row's data is not text: not well-formed UTF-8, or empty.
@@ -123,24 +128,50 @@ bool IsBinary(const opreturn::RowView& row);
 //! size is not known, and for a rate of 0 or less.
 bool PaidBelow(const opreturn::TxBrief& tx, int64_t min_fee_rate);
 
-//! Whether a coin with this script paid for the row's transaction (opreturn::PaidByKind::SCRIPT).
-bool PaidBy(const opreturn::RowView& row, const CScript& script);
+//! Whether a coin with this script paid for the transaction (opreturn::PaidByKind::SCRIPT).
+bool PaidBy(const opreturn::TxBrief& tx, const CScript& script);
 
-//! Whether a row passes the filter's rules that need nothing but the row's facts: binary, fee rate, the payer
-//! searched for, the muted payers and the hidden messages.
+//! Whether the coins that the transaction spends are still to be looked up: who paid, and the fee, are not known yet.
+bool AwaitsCoins(const opreturn::TxBrief& tx);
+
+//! Whether the filter has a rule that needs to know who paid or the fee: the payer searched for, a muted payer or a
+//! minimum fee rate.
+bool NeedsCoins(const RowFilter& filter);
+
+/**
+ * Whether a row passes the filter's rules that need nothing but the row's facts: binary, fee rate, the payer
+ * searched for, the muted payers and the hidden messages.
+ *
+ * The index shows the rows of a new block, and of a new unconfirmed transaction, first and looks up the coins that
+ * they spend a moment later. Until then a filter that needs them (NeedsCoins) decides by RowFilter::looked_up, and a
+ * row of which that knows nothing does not pass, so that a muted payer's message does not show meanwhile. So a caller
+ * that keeps what passed decides the rows again when the index says that it has looked the coins up
+ * (RecordChange::ROWS_UPDATED, or a changed entry of the unconfirmed list).
+ */
 bool PassesRules(const opreturn::RowView& row, const RowFilter& filter);
 
 //! Whether the filter has rules that read the head of a row's script (hidden texts, repeated texts, ASCII only) or
 //! a text search: then the rows are read with their script heads.
 bool ReadsText(const RowFilter& filter);
 
+//! A text and the message that may become its first, as MetTexts::Meet takes them: what PassesHeadRules gives a
+//! caller that enters the text itself, once the row has passed the caller's other rules.
+struct TextToMeet {
+    uint64_t text_hash;
+    uint64_t message_id;
+};
+
 /**
  * Whether a row passes the rules that read the head of its script (its row.script_prefix): the hidden texts and the
  * repeated texts, by TextHash of the data in the head. `met` keeps the texts met (null: no text is a repeat); a row
  * whose text it meets for the first time is remembered as that text's first, as the order of the calls decides.
+ * A caller that decides more rules after these passes `later`: the text is then only looked up (MetTexts::IsRepeat),
+ * and `later` gets what the caller enters with MetTexts::Meet once the row has passed its other rules (nothing where
+ * there is nothing to enter). A row that another rule hides must not become a text's first: every other copy of
+ * the text would be a repeat, and no copy would be shown.
  * Costs a parse, a skeleton and a hash of at most SCRIPT_HEAD_SIZE bytes, only when the filter has such a rule.
  */
-bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met);
+bool PassesHeadRules(const opreturn::RowView& row, const RowFilter& filter, MetTexts* met, Optional<TextToMeet>* later = nullptr);
 
 /**
  * Whether the data of `script` (a script, or the beginning of one, whose whole script has the row flags `flags`)
@@ -200,9 +231,9 @@ struct ScanResult {
 /**
  * Whether one row passes the filter, decided as a scan decides each row it reads: PassesRules, then PassesHeadRules
  * with `met`, then MatchesText, for which the rest of a long script is read with readScript and `out.visibility`
- * (`script` is the caller's buffer for it). A script that cannot be read does not match and is counted in
- * `out.unreadable`, a long message searched only in part in `out.searched_in_part`. Cancelled through `cancel` as
- * FindFolded is.
+ * (`script` is the caller's buffer for it). Only a row that passes them all is entered into `met` as its text's
+ * first. A script that cannot be read does not match and is counted in `out.unreadable`, a long message searched
+ * only in part in `out.searched_in_part`. Cancelled through `cancel` as FindFolded is.
  */
 MatchResult DecideRow(interfaces::OpReturnRecord& record, const opreturn::RowView& row, const RowFilter& filter,
                       const std::atomic<bool>* cancel, MetTexts* met, std::vector<unsigned char>& script, ScanResult& out);

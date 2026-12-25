@@ -239,6 +239,7 @@ BITCOIN_TESTS =\
   test/bech32_tests.cpp \
   test/bip32_tests.cpp \
   test/blockchain_tests.cpp \
+  test/blockencodings_tests.cpp \
   test/blockfilter_tests.cpp \
   test/blockfilter_index_tests.cpp \
   test/bloom_tests.cpp \
@@ -272,6 +273,8 @@ BITCOIN_TESTS =\
   test/merkleblock_tests.cpp \
   test/miner_tests.cpp \
   test/multisig_tests.cpp \
+  test/mweb_chainstate_tests.cpp \
+  test/mweb_mining_tests.cpp \
   test/net_tests.cpp \
   test/netbase_tests.cpp \
   test/opreturn_cursor_tests.cpp \
@@ -340,6 +343,7 @@ BITCOIN_TESTS += \
   wallet/test/coinselector_tests.cpp \
   wallet/test/init_tests.cpp \
   wallet/test/ismine_tests.cpp \
+  wallet/test/mweb_accounting_tests.cpp \
   wallet/test/scriptpubkeyman_tests.cpp
 
 BITCOIN_TEST_SUITE += \

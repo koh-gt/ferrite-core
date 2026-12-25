@@ -308,6 +308,17 @@ bool UndoReadFromDisk(CBlockUndo& blockundo, const CBlockIndex* pindex);
 /** Context-independent validity checks */
 bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true, bool fCheckMerkleRoot = true);
 
+/** Check if a block has been mutated with respect to its committed hashes: the
+ * transaction merkle root, the witness commitment where one is expected, MWEB
+ * data attached to one of its transactions (which a block may not hold), and
+ * the MWEB data tied to the block through the HogEx transaction and the
+ * committed MWEB header. A relayed copy of a known block that a peer altered
+ * in these parts is detected without consulting where the original copy came
+ * from. The MWEB inputs, outputs, signatures and range proofs are checked only
+ * when the block connects. prev_block must be the block index entry of
+ * block.hashPrevBlock and must not be null. */
+bool IsBlockMutated(const CBlock& block, const Consensus::Params& consensusParams, const CBlockIndex* prev_block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
 /** Check a block is completely valid from start to finish (only works on top of our current best block) */
 bool TestBlockValidity(BlockValidationState& state, const CChainParams& chainparams, const CBlock& block, CBlockIndex* pindexPrev, bool fCheckPOW = true, bool fCheckMerkleRoot = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
@@ -763,7 +774,10 @@ private:
     bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs, const CChainParams& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     //! Mark a block as not having block data.
-    void EraseBlockData(CBlockIndex* index, bool preserve_tx_metadata = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Discard a block's stored data, e.g. a mutated MWEB body. When the
+     * caller knows the serialized size of the stored block, passing it lets
+     * the block file space be handed back for the next block to overwrite. */
+    void EraseBlockData(CBlockIndex* index, bool preserve_tx_metadata = false, unsigned int block_size = 0) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     friend ChainstateManager;
 };

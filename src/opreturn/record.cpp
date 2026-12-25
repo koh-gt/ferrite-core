@@ -911,6 +911,38 @@ void WithCsMain(Clock::time_point& next_hold, std::chrono::milliseconds slice, F
     }
 }
 
+//! Reads a block's undo data for the worker; false when it could not be read. The node's reader (UndoReadFromDisk in
+//! validation.cpp) tells of that in two ways. For undo data that fails its checks it returns false. But it reads the
+//! size that precedes the undo data outside its own try block, so when the undo file ends before that size, as in a
+//! blocks directory that was copied only in part, it throws what the file reader throws. To the record both are undo
+//! data that the node has and that could not be read (UndoUnreadable). If the exception were let through, it would
+//! fail the record at every start, for the sake of coins that the record can do without.
+bool ReadUndo(CBlockUndo& undo, const CBlockIndex* index) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    try {
+        return UndoReadFromDisk(undo, index);
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+}
+
+//! Whether the import of blocks that every start of the node makes is over, as far as the node's mempool tells: the
+//! node loads it as the last step of that import (ThreadImport in init.cpp). Without a mempool there is nothing to
+//! tell by, and the import counts as over (a test's record, which gives start() none).
+//!
+//! The record needs this before it asks the node whether its initial block download goes on, because the node's
+//! answer (IsInitialBlockDownload in validation.cpp) is more than a look: its first "no" is final, and it says "no" as
+//! soon as its best block is recent, unless it is importing blocks at that moment. The import of a start connects the
+//! blocks of the node's files that its chain state does not hold yet, after a crash up to a day of blocks. A question
+//! before the import would end the download, and the node would announce each of those blocks as a new one: to
+//! -blocknotify, to its ZMQ clients and to its peers. The import runs on a thread of its own that begins some time
+//! after the record is loaded, often after the record is started, and nothing tells that it has begun. That it has
+//! ended, the mempool tells.
+bool ImportOver(const CTxMemPool* mempool)
+{
+    return !mempool || mempool->IsLoaded();
+}
+
 } // namespace
 
 Record::Record(fs::path path, const Options& options) : Record(std::move(path), options, RecordTestHooks{}) {}
@@ -1838,7 +1870,7 @@ bool Record::ResolvePending()
     // A hold of cs_main for one block's undo data, which is about a tenth of the block's size: a few milliseconds.
     WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         undo_kept = index->nStatus & BLOCK_HAVE_UNDO;
-        if (undo_kept) undo_read = UndoReadFromDisk(undo, index);
+        if (undo_kept) undo_read = ReadUndo(undo, index);
         if (m_hooks.in_cs_main) m_hooks.in_cs_main();
     });
     if (undo_kept && !undo_read) return UndoUnreadable(height);
@@ -2224,8 +2256,9 @@ void Record::stop()
     {
         LOCK(m_mutex);
         SetState(State::STOPPED);
-        // No block index entry is used after this: the node may free them.
+        // No block index entry is used after this: the node may free them. Nor is its mempool.
         m_node_tip = nullptr;
+        m_node_mempool = nullptr;
         m_queue.clear();
         m_queue_bytes = 0;
     }
@@ -2240,23 +2273,28 @@ void Record::start(CTxMemPool* mempool)
 {
     const CBlockIndex* tip;
     const CBlockIndex* header;
-    bool initial_download;
+    // The node is asked about its initial download only once its import is over (ImportOver). Until then the record
+    // goes on taking the download to go on, or what a notification of the node has told it, and the worker asks later
+    // (Maintain).
+    const bool ask = ImportOver(mempool);
+    bool initial_download = true;
     {
         LOCK(cs_main);
         tip = ::ChainActive().Tip();
         header = pindexBestHeader;
-        initial_download = ::ChainstateActive().IsInitialBlockDownload();
+        if (ask) initial_download = ::ChainstateActive().IsInitialBlockDownload();
     }
     {
         LOCK(m_mutex);
         m_node_known = true;
+        m_node_mempool = mempool;
         m_node_tip = tip;
         if (tip) {
             m_node_tip_height = tip->nHeight;
             m_node_tip_time = tip->GetBlockTime();
             m_node_tip_hash = tip->GetBlockHash();
         }
-        m_initial_download = initial_download;
+        if (ask) m_initial_download = initial_download;
         if (header) {
             m_header_tip = header->nHeight;
             m_header_tip_time = header->GetBlockTime();
@@ -3291,8 +3329,8 @@ namespace {
 
 //! Checks a block read from its file against its block index entry and takes its rows: its header must hash to the
 //! entry's hash and its transactions to the header's merkle root, unmutated. This replaces the proof-of-work check
-//! of ReadBlockFromDisk, which would hash the header with scrypt: the hash already ties the data to the header the
-//! node validated. False for a block that fails a check.
+//! of ReadBlockFromDisk: the hash already ties the data to the header the node validated. False for a block that
+//! fails a check.
 bool CheckOlderBlock(const CBlockIndex& index, const std::vector<uint8_t>& raw, std::shared_ptr<BlockRows>& rows)
 {
     CBlock block;
@@ -3364,7 +3402,7 @@ bool Record::ReadOlderBlocks()
                     return;
                 }
                 read.undo = std::make_unique<CBlockUndo>();
-                read.undo_state = UndoReadFromDisk(*read.undo, index) ? BackfillRead::Undo::READ : BackfillRead::Undo::UNREADABLE;
+                read.undo_state = ReadUndo(*read.undo, index) ? BackfillRead::Undo::READ : BackfillRead::Undo::UNREADABLE;
                 if (read.undo_state != BackfillRead::Undo::READ) read.undo.reset();
             });
         }
@@ -3532,10 +3570,19 @@ bool Record::Maintain(bool idle)
     WorkerState& w = *m_w;
     // The node leaves its initial download without a notification when no block comes (it finds out when it is next
     // asked, as after a start during which it imported blocks), and a node that does not prune reads no older block
-    // until then: while the record takes the download to go on, the worker asks the node now and then.
+    // until then: while the record takes the download to go on, the worker asks the node now and then. It does not
+    // ask before start() or a notification has told the record of the node, nor before the node's import is over: a
+    // question that comes earlier would end the node's download too soon (ImportOver).
     const Clock::time_point now = Clock::now();
-    if (now >= w.next_download_look && WITH_LOCK(m_mutex, return m_initial_download)) {
-        w.next_download_look = now + DOWNLOAD_LOOK_INTERVAL;
+    bool look = false;
+    const CTxMemPool* mempool = nullptr;
+    if (now >= w.next_download_look) {
+        LOCK(m_mutex);
+        look = m_initial_download && m_node_known;
+        mempool = m_node_mempool;
+    }
+    if (look) w.next_download_look = now + DOWNLOAD_LOOK_INTERVAL;
+    if (look && ImportOver(mempool)) {
         bool download = true;
         if (m_hooks.initial_download) {
             download = m_hooks.initial_download();
@@ -3609,10 +3656,12 @@ bool Record::Measure(bool now)
     w.written_since_measure = 0;
     const uint64_t size = m_hooks.file_size ? m_hooks.file_size() : DirectorySize(m_path);
     // What the node's next flush of its coins cache may need, as the node itself reckons it (FLUSH_BYTES_PER_COIN):
-    // one short hold of cs_main.
+    // one short hold of cs_main. A node that shuts down flushes its coins cache for the last time and lets go of it
+    // before it stops the record (Shutdown() in init.cpp), and a slow disk may hold this measurement up until then:
+    // there is nothing left to flush.
     uint64_t coins = 0;
     WithCsMain(w.next_cs_main, m_hooks.cs_main_slice, [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-        coins = ::ChainstateActive().CoinsTip().GetCacheSize();
+        if (::ChainstateActive().CanFlushToDisk()) coins = ::ChainstateActive().CoinsTip().GetCacheSize();
     });
     const uint64_t needed = NODE_MIN_FREE_BYTES + DISK_MARGIN_BYTES + FLUSH_BYTES_PER_COIN * coins;
     uint64_t free = std::numeric_limits<uint64_t>::max();
@@ -3671,7 +3720,8 @@ bool Record::TrimStep()
     }
     // The floor: block entry by block entry from the oldest, the heights whose bytes must go for the record's count
     // of its bytes to be at the target, for at most BACKFILL_STEP_TIME a step. Heights above the record's tip are
-    // left to the erasing of stale rows: the floor never rises above the tip's next height.
+    // not a trim's to take (rows left there at heights the record does not cover go with the stale rows): the floor
+    // never rises above the tip's next height.
     const int32_t tip = w.TipHeight();
     Reader reader(*this, w.db);
     const Clock::time_point deadline = Clock::now() + BACKFILL_STEP_TIME;
@@ -3834,7 +3884,11 @@ bool Record::EraseStaleStep()
     bool cut;
     reader.BlockEntries(w.stale_from, std::numeric_limits<int32_t>::max(), entries, cut);
     for (const auto& entry : entries) {
-        if (!w.IsVisible(entry.first) && !w.skipped.Contains(entry.first)) {
+        // The test is "not covered", which is not the same as "not visible". After a start at which the node was
+        // behind the record's tip on the same branch (Open), the record still covers the heights above the node's
+        // tip. No reader sees them, but the stored coverage and tip locator go on naming them, and a later start on
+        // the longer chain shows them again without reading their blocks: their rows have to be there then.
+        if (!w.coverage.Contains(entry.first) && !w.skipped.Contains(entry.first)) {
             EraseHeight(batch, entry.first, entry.second);
             ++w.stale_erased;
         }

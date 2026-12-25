@@ -1116,10 +1116,16 @@ static UniValue ListReceived(const CWallet* const pwallet, const UniValue& param
         if (nDepth < nMinDepth)
             continue;
 
-        std::vector<CTxOutput> outputs = wtx.tx->GetOutputs();
+        // Includes the coin of a block-derived MWEB receive, which may be the
+        // credit owner of an output that a stored transaction also carries.
+        std::vector<CTxOutput> outputs = wtx.GetOutputs();
         for (size_t i = 0; i < outputs.size(); i++)
         {
             const CTxOutput& txout = outputs[i];
+            if (txout.IsMWEB() && !pwallet->IsMWEBOutputCreditOwner(wtx, txout.ToMWEB())) {
+                continue;
+            }
+
             CTxDestination address;
             if (!pwallet->ExtractOutputDestination(txout, address))
                 continue;
@@ -3471,6 +3477,8 @@ static RPCHelpMan fundrawtransaction()
     CCoinControl coin_control;
     // Automatically select (additional) coins. Can be overridden by options.add_inputs.
     coin_control.m_add_inputs = true;
+    // The transaction may carry an MWEB part with pegins of its own, whose outputs are funded like any other.
+    coin_control.m_allow_pegin_scripts = true;
     FundTransaction(pwallet, tx, fee, change_position, request.params[1], coin_control, /* override_min_fee */ true);
 
     UniValue result(UniValue::VOBJ);
@@ -3794,6 +3802,10 @@ static RPCHelpMan rescanblockchain()
     std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
     if (!wallet) return NullUniValue;
     CWallet* const pwallet = wallet.get();
+
+    // The wallet's last block is read below. A wallet that was loaded while the node's chain had no tip gets its
+    // first block from a notification, which may still be in the queue: wait for the wallet to catch up.
+    pwallet->BlockUntilSyncedToCurrentChain();
 
     WalletRescanReserver reserver(*pwallet);
     if (!reserver.reserve()) {
@@ -4370,6 +4382,8 @@ static RPCHelpMan send()
             // Automatically select coins, unless at least one is manually selected. Can
             // be overridden by options.add_inputs.
             coin_control.m_add_inputs = rawTx.vin.size() == 0;
+            // Only a transaction that is not sent here can still get the MWEB part that a pegin output needs.
+            coin_control.m_allow_pegin_scripts = psbt_opt_in || options["add_to_wallet"].isFalse();
             FundTransaction(pwallet, rawTx, fee, change_position, options, coin_control, /* override_min_fee */ false);
 
             bool add_to_wallet = true;
@@ -4422,20 +4436,20 @@ static RPCHelpMan sethdseed()
     return RPCHelpMan{"sethdseed",
                 "\nSet or generate a new HD wallet seed. Non-HD wallets will not be upgraded to being a HD wallet. Wallets that are already\n"
                 "HD will have a new HD seed set so that new keys added to the keypool will be derived from this new seed.\n"
+                "A wallet with MWEB keys no longer recognizes payments to the MWEB addresses that it gave out before the new seed.\n"
                 "\nNote that you will need to MAKE A NEW BACKUP of your wallet after setting the HD wallet seed." +
         HELP_REQUIRING_PASSPHRASE,
                 {
                     {"newkeypool", RPCArg::Type::BOOL, /* default */ "true", "Whether to flush old unused addresses, including change addresses, from the keypool and regenerate it.\n"
                                          "If true, the next address from getnewaddress and change address from getrawchangeaddress will be from this new seed.\n"
                                          "If false, addresses (including change addresses if the wallet already had HD Chain Split enabled) from the existing\n"
-                                         "keypool will be used until it has been depleted."},
+                                         "keypool will be used until it has been depleted. A wallet with MWEB keys that has a seed already must use true."},
                     {"seed", RPCArg::Type::STR, /* default */ "random seed", "The WIF private key to use as the new HD seed.\n"
                                          "The seed value can be retrieved using the dumpwallet command. It is the private key marked hdseed=1"},
                 },
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
                     HelpExampleCli("sethdseed", "")
-            + HelpExampleCli("sethdseed", "false")
             + HelpExampleCli("sethdseed", "true \"wifkey\"")
             + HelpExampleRpc("sethdseed", "true, \"wifkey\"")
                 },
@@ -4463,6 +4477,16 @@ static RPCHelpMan sethdseed()
     bool flush_key_pool = true;
     if (!request.params[0].isNull()) {
         flush_key_pool = request.params[0].get_bool();
+    }
+
+    // The key pool of a wallet with MWEB keys holds MWEB keys of the old seed. An MWEB address is made from such a key
+    // and the scan key, which comes from the current seed, while the key that spends a coin of the address is derived
+    // from the current seed at the key's index. Kept with a new seed, the pool would hand out addresses whose coins the
+    // wallet counts but cannot spend.
+    if (!flush_key_pool && spk_man.IsHDEnabled() && pwallet->CanSupportFeature(FEATURE_MWEB)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet: "
+                                             "coins sent to its next MWEB addresses could not be spent. Use newkeypool true; the "
+                                             "wallet then no longer recognizes the MWEB addresses that it gave out before");
     }
 
     CPubKey master_pub_key;
@@ -4658,6 +4682,8 @@ static RPCHelpMan walletcreatefundedpsbt()
     // Automatically select coins, unless at least one is manually selected. Can
     // be overridden by options.add_inputs.
     coin_control.m_add_inputs = rawTx.vin.size() == 0;
+    // The caller can still add the MWEB part that a pegin output needs, after the PSBT has been signed and extracted.
+    coin_control.m_allow_pegin_scripts = true;
     FundTransaction(pwallet, rawTx, fee, change_position, request.params[3], coin_control, /* override_min_fee */ true);
 
     // Make a blank psbt

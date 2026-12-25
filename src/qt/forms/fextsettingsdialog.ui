@@ -110,7 +110,7 @@
       <string>Search whole messages</string>
      </property>
      <property name="toolTip">
-      <string>Without it, a text search looks at the first 64 KiB of a long message</string>
+      <string>Check the full text of confirmed messages in searches and in the plain ASCII filter. When off, both check the first 64 KiB of the output script. Unconfirmed messages always have a 4 KiB limit.</string>
      </property>
      <property name="text">
       <string>Search whole messages (slower for very long messages)</string>

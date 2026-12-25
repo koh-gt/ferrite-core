@@ -619,6 +619,12 @@ case $host in
      AC_CHECK_LIB([ws2_32],   [WSAStartup],, AC_MSG_ERROR(libws2_32 missing))
      AC_CHECK_LIB([shlwapi],  [PathRemoveFileSpecW],, AC_MSG_ERROR(libshlwapi missing))
      AC_CHECK_LIB([iphlpapi], [GetAdaptersAddresses],, AC_MSG_ERROR(libiphlpapi missing))
+     dnl Boost.Filesystem takes its random bytes from the BCrypt API when Boost is built with MinGW
+     dnl headers that target Windows Vista or later by default, as the newer ones do. Boost is a
+     dnl static library here, so the programs have to name the import library themselves. Where
+     dnl Boost does not use the API the linker takes nothing from this library, and the programs do
+     dnl not import bcrypt.dll. Only LIBS is set: no code needs a macro that says the library is there.
+     AC_CHECK_LIB([bcrypt],   [BCryptGenRandom], [LIBS="-lbcrypt $LIBS"])
 
      dnl -static is interpreted by libtool, where it has a different meaning.
      dnl In libtool-speak, it's -all-static.

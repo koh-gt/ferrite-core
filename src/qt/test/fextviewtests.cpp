@@ -4360,6 +4360,139 @@ void FextViewTests::keyboardOpensAndCopies()
     QCOMPARE(QApplication::clipboard()->mimeData()->formats(), QStringList{"text/plain"});
 }
 
+namespace {
+
+//! Asks for the copy menu of a row of a transaction view's table, as a right click on the row does, and runs `use` on
+//! the menu while it shows. `use` is posted before the menu is asked for, so it runs from the event loop: it runs
+//! whether the code that shows the menu returns at once or only when the menu has closed. Whether `use` ran.
+bool UseCopyMenu(QTableView& view, int row, const std::function<void(QMenu&)>& use)
+{
+    bool ran{false};
+    // The posted call goes with `context`: one that has not run cannot run once this function has returned.
+    QObject context;
+    QTimer::singleShot(0, &context, [&] {
+        QMenu* const menu{qobject_cast<QMenu*>(QApplication::activePopupWidget())};
+        if (!menu) return;
+        ran = true;
+        use(*menu);
+    });
+    Q_EMIT view.customContextMenuRequested(view.visualRect(view.model()->index(row, 0)).center());
+    return WaitFor([&] { return ran; });
+}
+
+} // namespace
+
+//! The copy menu of the transaction view's tables. Each entry copies what it names of the row the menu was opened
+//! on (the address, the amount, the script, and for an input the output it spends), chosen with the keyboard or the
+//! mouse; an entry for something the row does not have is off, and a click on it copies nothing. Escape and a click
+//! beside the menu close it, and a menu that closed is deleted. The window can be closed while its menu is open,
+//! which deletes the window: the menu goes with it and nothing is copied.
+void FextViewTests::transactionCopyMenu()
+{
+    PageFixture f(false);
+    FakeRecord& record{*f.record};
+    opreturn::TxBrief brief{Brief(1, 1700000000)};
+    brief.n_in = 2;
+    brief.n_out = 2;
+    brief.paid_by = KeyScript(1);
+    AddOutputRow(record, {0, 0}, 0, Script("hello"), brief);
+    // The second input spends a coin whose data this node does not have: only the output it spends is known.
+    opreturn::TxInView unavailable;
+    unavailable.prevout = COutPoint(Txid(102), 2);
+    unavailable.spent_state = opreturn::SpentState::UNAVAILABLE;
+    record.AddTransaction(MakeTxView(0, 1, {Script("hello")}, {{20000, KeyScript(2)}}, {KnownCoin(100, 50000, KeyScript(1), 90), unavailable}));
+    record.SetBlock(0, BlockId(0), 1700000000);
+    record.Show({{0, 0}});
+    f.page->attachRecord(f.record);
+    f.messages();
+    const QPointer<FextTransactionDialog> window{OpenTransaction(f, 0)};
+    QVERIFY(window);
+    QVERIFY(QTest::qWaitForWindowExposed(window));
+    QClipboard& clipboard{*QApplication::clipboard()};
+    const QString untouched{"nothing was copied"};
+    // A menu that closed is deleted, so that menus do not pile up in a window that stays open.
+    const auto no_menu_left = [&] { return WaitFor([&] { return window->findChildren<QMenu*>().isEmpty(); }); };
+
+    // The entries of a row's menu, each chosen in a menu of its own: "<entry>: <the text it copied>" for an entry
+    // that is on, chosen with Return (`keyboard`) or with a click, and "<entry>: off" for an entry that is off: a
+    // click on it copies nothing and leaves the menu open, and Escape then closes the menu.
+    const auto entries_of = [&](QTableView* view, int row, bool keyboard) {
+        QStringList lines;
+        for (int entry = 0, count = 1; entry < count; ++entry) {
+            clipboard.setText(untouched);
+            QString name;
+            bool on{false};
+            bool stayed_open{false};
+            const bool used{UseCopyMenu(*view, row, [&](QMenu& menu) {
+                count = menu.actions().size();
+                QAction* const action{menu.actions().at(entry)};
+                name = action->text();
+                on = action->isEnabled();
+                if (on && keyboard) {
+                    menu.setActiveAction(action);
+                    QTest::keyClick(&menu, Qt::Key_Return);
+                    return;
+                }
+                QTest::mouseClick(menu.windowHandle(), Qt::LeftButton, Qt::NoModifier, menu.actionGeometry(action).center());
+                if (on) return;
+                stayed_open = menu.isVisible();
+                QTest::keyClick(&menu, Qt::Key_Escape);
+            })};
+            if (!used) return QStringList{"no menu showed"};
+            if (!no_menu_left()) return QStringList{"a menu that closed was not deleted"};
+            const QString copied{clipboard.text()};
+            if (on) {
+                lines << name + ": " + copied;
+            } else {
+                lines << name + (stayed_open && copied == untouched ? QString{": off"} : ": off, but a click chose it (" + copied + ")");
+            }
+        }
+        return lines;
+    };
+    const auto hex = [](const CScript& script) { return QString::fromStdString(HexStr(script)); };
+    QCOMPARE(entries_of(window->inputsView(), 0, /*keyboard=*/true),
+             (QStringList{"Copy address: " + AddressOf(KeyScript(1)), "Copy amount: 50,000 atoms", "Copy script as hex: " + hex(KeyScript(1)),
+                          "Copy previous output: " + fext::TxidText(Txid(100)) + ":1"}));
+    QCOMPARE(entries_of(window->inputsView(), 1, /*keyboard=*/false),
+             (QStringList{"Copy address: off", "Copy amount: off", "Copy script as hex: off", "Copy previous output: " + fext::TxidText(Txid(102)) + ":2"}));
+    // The message's output has no address; it holds no coins, and that amount is copied.
+    QCOMPARE(entries_of(window->outputsView(), 0, /*keyboard=*/true), (QStringList{"Copy address: off", "Copy amount: 0 atoms", "Copy script as hex: 6a0568656c6c6f"}));
+    QCOMPARE(entries_of(window->outputsView(), 1, /*keyboard=*/false),
+             (QStringList{"Copy address: " + AddressOf(KeyScript(2)), "Copy amount: 20,000 atoms", "Copy script as hex: " + hex(KeyScript(2))}));
+
+    // Escape, and a click beside the menu, close it; no entry is chosen.
+    for (const bool escape : {true, false}) {
+        clipboard.setText(untouched);
+        bool closed{false};
+        QVERIFY(UseCopyMenu(*window->outputsView(), 1, [&](QMenu& menu) {
+            if (escape) {
+                QTest::keyClick(&menu, Qt::Key_Escape);
+            } else {
+                // A corner of the window that the menu does not cover.
+                QPoint beside{2, 2};
+                if (menu.geometry().contains(window->mapToGlobal(beside))) beside = window->rect().bottomRight() - QPoint{2, 2};
+                QTest::mouseClick(window->windowHandle(), Qt::LeftButton, Qt::NoModifier, beside);
+            }
+            closed = !menu.isVisible();
+        }));
+        QVERIFY(closed);
+        QVERIFY(no_menu_left());
+        QCOMPARE(clipboard.text(), untouched);
+    }
+
+    // The window is closed while its menu is open, as the desktop can close any window at any time. That deletes the
+    // window, and the menu with it.
+    QPointer<QMenu> open_menu;
+    QVERIFY(UseCopyMenu(*window->outputsView(), 1, [&](QMenu& menu) {
+        open_menu = &menu;
+        window->close();
+    }));
+    QVERIFY(WaitFor([&] { return window.isNull(); }));
+    QVERIFY(open_menu.isNull());
+    QVERIFY(!QApplication::activePopupWidget());
+    QCOMPARE(clipboard.text(), untouched);
+}
+
 //! The transaction of an unconfirmed message comes from the mempool; when it leaves the mempool, the view and the
 //! details window say so and keep what they showed.
 void FextViewTests::unconfirmedTransaction()
@@ -4477,12 +4610,15 @@ void FextViewTests::rowMenuAndCopy()
 
 namespace {
 
-//! The lines of a file.
+//! The lines of a file. An export begins with a byte order mark, which is no part of its first line: it is left
+//! out here, and exportFormulaGuard checks that it is there.
 QStringList FileLines(const QString& path)
 {
     QFile file{path};
     if (!file.open(QIODevice::ReadOnly)) return {};
-    return QString::fromUtf8(file.readAll()).split('\n');
+    QByteArray bytes{file.readAll()};
+    if (bytes.startsWith(fext::UTF8_BOM)) bytes.remove(0, int(qstrlen(fext::UTF8_BOM)));
+    return QString::fromUtf8(bytes).split('\n');
 }
 
 //! An export request of the messages `items` into `path`, with the texts of the program and a disk of `free` bytes.
@@ -4583,7 +4719,8 @@ bool OnlyFiles(const QString& directory, const QStringList& names)
 //! =, +, - or @ (also after white space, and in their full-width forms), a tab, a carriage return or a line feed. So
 //! does each semicolon of a field before such a character (also after white space and quotes), where a reader whose
 //! separator is the semicolon starts a cell: read with either separator, no cell of an exported file begins like a
-//! formula. Every field is quoted with its quotes doubled, and the hex of each message is exact.
+//! formula. Every field is quoted with its quotes doubled, and the hex of each message is exact. The file begins
+//! with a byte order mark, so that a spreadsheet reads it as UTF-8 and finds these quotes and apostrophes as written.
 void FextViewTests::exportFormulaGuard()
 {
     for (const char* field : {"=1+1", "+cmd", "-2", "@SUM(A1)", "\tx", "\rx", "\nx", " =1", "\xe3\x80\x80=1", "\xef\xbc\x9d" "1", "\xef\xbc\x8b" "1",
@@ -4626,6 +4763,13 @@ void FextViewTests::exportFormulaGuard()
     const QStringList lines{FileLines(path)};
     QCOMPARE(lines.size(), int(texts.size()) + 2);
     QCOMPARE(lines[0], QString{"\"Block\",\"Time (UTC)\",\"Transaction ID\",\"Output\",\"Paid by\",\"Fee rate (atom/vB)\",\"Size (bytes)\",\"Text\",\"Hex\""});
+    // The file's first bytes are the byte order mark, by which a spreadsheet knows that the file is UTF-8, and the
+    // mark is nowhere else in the file.
+    QFile exported{path};
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    const QByteArray bytes{exported.readAll()};
+    QVERIFY(bytes.startsWith("\xef\xbb\xbf\"Block\","));
+    QCOMPARE(bytes.count("\xef\xbb\xbf"), 1);
     QVERIFY(lines.back().isEmpty());
     const QString address{AddressOf(Brief(1, 0).paid_by)};
     QCOMPARE(lines[1], QString{"\"0\",\"2023-11-14T22:13:20Z\",\""} + fext::TxidText(Txid(1)) + "\",\"0\",\"" + address +
@@ -4668,8 +4812,9 @@ void FextViewTests::exportFormulaGuard()
 }
 
 //! The bounds of an export: it does not start when the disk lacks room for its estimate and 64 MiB; it stops when the
-//! disk fills while it writes, at its limit of bytes, when the user stops it and when the index removes rows; each
-//! time nothing is saved, a file already there is left as it was and no other file is left behind.
+//! disk fills while it writes, at its limit of bytes, when the user stops it, when the end of the file cannot be written
+//! and when the index removes rows; each time nothing is saved, a file already there is left as it was and no other file
+//! is left behind.
 void FextViewTests::exportLimits()
 {
     PageFixture f(false);
@@ -4733,6 +4878,16 @@ void FextViewTests::exportLimits()
     result = fext::WriteExport(record, ExportRequest(path, items), no_stop, [&] { return ++asked < 30; }, [&](const FextExportProgress&) { ++progress_reports; });
     QCOMPARE(int(result.outcome), int(Outcome::STOPPED));
     QVERIFY(unchanged());
+
+#ifndef WIN32
+    // The disk is full when the end of the file is written: four of the lines, which are in the file's buffer till then.
+    {
+        const FileSizeLimit full{8192};
+        result = fext::WriteExport(record, ExportRequest(path, {items.begin(), items.begin() + 4}), no_stop, live, no_progress);
+    }
+    QCOMPARE(int(result.outcome), int(Outcome::FILE_ERROR));
+    QVERIFY(unchanged());
+#endif
 
     // The index removes rows while it reads: what it read may not be the state of its snapshot.
     record.BeforeRead([&](const opreturn::VisibilityRef&) {

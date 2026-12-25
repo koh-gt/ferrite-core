@@ -14,6 +14,7 @@
 #include <compat.h>
 #include <crypto/siphash.h>
 #include <hash.h>
+#include <memusage.h>
 #include <net_permissions.h>
 #include <netaddress.h>
 #include <optional.h>
@@ -848,6 +849,15 @@ public:
     {
         m_recv.SetVersion(nVersionIn);
     }
+
+    /** Memory occupied while the message waits to be processed, as counted
+     * against -maxreceivebuffer. The wire size undercounts a small message
+     * by an order of magnitude (a 25-byte message occupies ~144 bytes). */
+    size_t GetMemoryUsage() const
+    {
+        // The object itself lives in a std::list node.
+        return memusage::MallocUsage(sizeof(*this) + 2 * sizeof(void*)) + memusage::MallocUsage(m_recv.capacity());
+    }
 };
 
 /** The TransportDeserializer takes care of holding and deserializing the
@@ -867,6 +877,9 @@ public:
     // when the message being received started to count against a large message budget (a time of the mockable
     // clock, GetTime), or 0 if it does not count
     virtual std::chrono::seconds GetLargeMessageStart() const = 0;
+    /** Memory held for the message currently being received, which can reach
+     * MAX_PROTOCOL_MESSAGE_LENGTH long before the message completes. */
+    virtual size_t GetMemoryUsage() const = 0;
     virtual ~TransportDeserializer() {}
 };
 
@@ -939,6 +952,10 @@ public:
         if (!in_data)
             return false;
         return (hdr.nMessageSize == nDataPos);
+    }
+    size_t GetMemoryUsage() const override
+    {
+        return memusage::MallocUsage(vRecv.capacity()) + memusage::MallocUsage(hdrbuf.capacity());
     }
     void SetVersion(int nVersionIn) override
     {

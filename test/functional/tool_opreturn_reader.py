@@ -38,10 +38,15 @@ it runs the reader and compares the balances the reader prints with the model:
   lim with a point (the reader's reading), and a deploy with lim above max, which are void; a later valid deploy of
   that ticker, which counts (the reader's reading: a void deploy does not make its ticker exist); a dec of "0", which
   counts; amounts with a sign, white space, an exponent, a point without dec, more digits after the point than dec as
-  written and no digit after the point, which are void; mints beside an object whose p is FEC-20 and beside data that
-  is not UTF-8, and one in an output that burns coins, which count; a transfer of the sender's whole balance, which
-  moves it; and three transactions mined in a chosen order in one block, where a mint before the deploy of its ticker
-  is void and one after it counts;
+  written and no digit after the point, which are void; mints beside an object whose p is FEC-20, beside data that
+  is not UTF-8 and beside an operation after a byte order mark, and one in an output that burns coins, which count; a
+  mint beside an object with the escape of half a surrogate pair, which is void; a transfer of the sender's whole
+  balance, which moves it; and three transactions mined in a chosen order in one block, where a mint before the
+  deploy of its ticker is void and one after it counts;
+- the receiver, for an output of every type that the node names: a transfer to it, and then a mint whose first input
+  spends the coin it made, so that the node's paid_by says which address that coin sends from. The reader credits
+  the transfer to exactly that address, a P2MR address and one of a witness version that is not defined yet among
+  them, and to nobody when the coin has no sender's address;
 - last, once MWEB is active: a transfer whose first output that is not an OP_RETURN output moves coins into MWEB (a
   peg-in), with an output to carol after it. The peg-in output has no address and cannot receive, so the transfer
   moves nothing.
@@ -55,9 +60,13 @@ import sys
 from decimal import Decimal
 
 from test_framework.blocktools import create_block, create_coinbase
-from test_framework.messages import COIN, CTransaction, CTxOut, FromHex
-from test_framework.script import (CScript, OP_0, OP_1, OP_CHECKMULTISIG, OP_CHECKSIG, OP_NOP, OP_PUSHDATA1,
-                                   OP_PUSHDATA2, OP_RESERVED, OP_RETURN)
+from test_framework.key import ECKey, compute_xonly_pubkey, sign_schnorr, tweak_add_privkey
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, FromHex, sha256
+from test_framework.script import (CScript, LegacySignatureHash, OP_0, OP_1, OP_2, OP_8, OP_9, OP_16,
+                                   OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_NOP,
+                                   OP_PUSHDATA1, OP_PUSHDATA2, OP_RESERVED, OP_RETURN, OP_TRUE, SIGHASH_ALL,
+                                   SIGHASH_DEFAULT, SegwitV0SignatureHash, TaprootSignatureHash, hash160,
+                                   p2mr_construct, taproot_construct)
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, rpc_port
 
@@ -138,12 +147,13 @@ class OpReturnReaderTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
-    def run_reader(self, *extra):
+    def run_reader(self, *extra, state_file=None):
         """Runs the reader against node 0 with the test's state file; returns its standard output and error."""
         node = self.nodes[0]
         reader = os.path.join(self.config['environment']['SRCDIR'], 'contrib', 'opreturn', 'fec20_reader.py')
         command = [sys.executable, '-I', reader, '--regtest', '--datadir', node.datadir,
-                   '--rpcurl', 'http://127.0.0.1:%d/' % rpc_port(node.index), '--state', self.state_file] + list(extra)
+                   '--rpcurl', 'http://127.0.0.1:%d/' % rpc_port(node.index),
+                   '--state', state_file or self.state_file] + list(extra)
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                               timeout=READER_TIMEOUT, check=True)
         return done.stdout, done.stderr
@@ -241,6 +251,7 @@ class OpReturnReaderTest(BitcoinTestFramework):
         self.test_bounds()
         self.test_rules()
         self.test_readings()
+        self.test_receivers()
         # Last, as it activates MWEB: from then on a block needs MWEB data, which mine_coinbase_operation() leaves out.
         self.test_pegin()
 
@@ -499,6 +510,14 @@ class OpReturnReaderTest(BitcoinTestFramework):
         model.mint('FEXT', alice, 6)
         self.send(alice, [self.operation('mint', 'FEXT', amt=4), CScript([OP_RETURN, b'{"p":"fec-20","x":"\xff"}'])])
         model.mint('FEXT', alice, 4)
+        # Two texts on which the JSON readers of programming languages differ, which the draft does not name. Data
+        # that begins with a byte order mark is not JSON for the reader, so it is no FEC-20 operation: the mint beside
+        # it counts. A string with the escape of half a surrogate pair is JSON for the reader, so the data is an FEC-20
+        # operation, void for its backslash: the mint beside it is void too.
+        with_mark = CScript([OP_RETURN, b'\xef\xbb\xbf' + self.operation('mint', 'FEXT', amt=1).encode('utf-8')])
+        self.send(alice, [self.operation('mint', 'FEXT', amt=3), with_mark])
+        model.mint('FEXT', alice, 3)
+        self.send(alice, [self.operation('mint', 'FEXT', amt=2), '{"p":"fec-20","x":"\\ud800"}'])
         # An "op" other than deploy, mint and transfer has no effect, also one that differs from mint only in case. A
         # key the reader does not know makes a mint void, as it does a deploy, and so does amt in a deploy: the reader
         # reads the keys of each operation as that operation's own.
@@ -549,6 +568,157 @@ class OpReturnReaderTest(BitcoinTestFramework):
         node.generateblock(node.getnewaddress(), block)
         model.deploy('INBLOCK', 5, 5)
         model.mint('INBLOCK', carol, 2)
+        self.check_balances()
+
+    def test_receivers(self):
+        self.log.info("An output of every type receives at the address its coin sends from, or not at all")
+        node, alice, model = self.nodes[0], self.alice, self.model
+        # Keys of the test's own, so that the test signs for the coins itself, whatever wallet the node has. The coin
+        # that pays to a public key has a key of its own: its address is that of the key's hash, which would
+        # otherwise be the address of the coin that pays to that hash.
+        key, lone_key = ECKey(), ECKey()
+        key.generate()
+        lone_key.generate()
+        pubkey, lone_pubkey = key.get_pubkey().get_bytes(), lone_key.get_pubkey().get_bytes()
+        key_hash = CScript([OP_DUP, OP_HASH160, hash160(pubkey), OP_EQUALVERIFY, OP_CHECKSIG])
+        taproot = taproot_construct(compute_xonly_pubkey(key.get_bytes())[0])
+        p2mr = p2mr_construct([('leaf', CScript([OP_TRUE]))])
+        anyone = bytes([OP_TRUE])  # a script that anyone can spend, behind a script hash
+        program = bytes(range(1, 33))
+        value = int(DESTINATION_VALUE * COIN)
+
+        def signature_of(signer):
+            def signature(tx, script):
+                sighash, error = LegacySignatureHash(script, tx, 0, SIGHASH_ALL)
+                assert error is None, error
+                return signer.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])
+            return signature
+
+        def in_script_sig(*items):
+            """Spends a coin with what its script needs in the scriptSig, given as a function of the transaction."""
+            def spend(tx, script):
+                tx.vin[0].scriptSig = CScript([item(tx, script) if callable(item) else item for item in items])
+            return spend
+
+        def in_witness(*items):
+            """Spends a coin with what its script needs in the witness, given as a function of the transaction."""
+            def spend(tx, script):
+                tx.wit.vtxinwit = [CTxInWitness()]
+                stack = [item(tx, script) if callable(item) else item for item in items]
+                tx.wit.vtxinwit[0].scriptWitness.stack = stack
+            return spend
+
+        def key_hash_signature(tx, script):
+            return key.sign_ecdsa(SegwitV0SignatureHash(key_hash, tx, 0, SIGHASH_ALL, value)) + bytes([SIGHASH_ALL])
+
+        def taproot_signature(tx, script):
+            sighash = TaprootSignatureHash(tx, [CTxOut(value, script)], SIGHASH_DEFAULT, 0)
+            return sign_schnorr(tweak_add_privkey(key.get_bytes(), taproot.tweak), sighash)
+
+        # The type as decoderawtransaction names it, an output script of that type, how a coin of it is spent, and
+        # whether the node gives the coin an address in paid_by. P2MR is not active on regtest, where anyone can spend
+        # its coin; the witness of a script path is given all the same. The two forms of MWEB have their meaning
+        # only once MWEB is active (test_pegin has a real peg-in): here they are scripts of witness versions that
+        # nobody has to sign for.
+        kinds = [
+            ('pubkey', CScript([lone_pubkey, OP_CHECKSIG]), in_script_sig(signature_of(lone_key)), True),
+            ('pubkeyhash', key_hash, in_script_sig(signature_of(key), pubkey), True),
+            ('scripthash', CScript([OP_HASH160, hash160(anyone), OP_EQUAL]), in_script_sig(anyone), True),
+            ('multisig', CScript([OP_1, pubkey, OP_1, OP_CHECKMULTISIG]), in_script_sig(OP_0, signature_of(key)),
+             False),
+            ('witness_v0_keyhash', CScript([OP_0, hash160(pubkey)]), in_witness(key_hash_signature, pubkey), True),
+            ('witness_v0_scripthash', CScript([OP_0, sha256(anyone)]), in_witness(anyone), True),
+            ('witness_v1_taproot', taproot.scriptPubKey, in_witness(taproot_signature), True),
+            ('witness_v2_p2mr', p2mr.scriptPubKey,
+             in_witness(bytes(p2mr.leaves['leaf'].script), p2mr.leaves['leaf'].control_block), True),
+            ('witness_unknown', CScript([OP_2, program[:20]]), in_witness(), True),
+            ('witness_unknown', CScript([OP_16, program[:2]]), in_witness(), True),
+            ('witness_mweb_pegin', CScript([OP_9, program]), in_witness(), False),
+            ('witness_mweb_hogaddr', CScript([OP_8, program]), in_witness(), False),
+            ('nonstandard', CScript([OP_TRUE]), in_script_sig(), False),
+        ]
+        assert model.balance('FEXT', alice) >= len(kinds)
+        transfers = {}
+        for name, script, _, has_address in kinds:
+            decoded = node.decodescript(script.hex())
+            assert_equal(decoded['type'], name)
+            # What decoderawtransaction lists for such an output: the one address of a type that has one; none for
+            # a pay-to-public-key output, whose coin has the address of the key's hash all the same; and the key's
+            # address for a bare multisig output of one key, whose coin has none.
+            listed = 0 if name == 'pubkey' else 1 if has_address or name == 'multisig' else 0
+            assert_equal(len(decoded.get('addresses', [])), listed)
+            # The node's mempool takes an output in the form of a peg-in only with the MWEB part of a peg-in: this
+            # transfer goes into a block directly, below.
+            if name == 'witness_mweb_pegin':
+                continue
+            # alice spends one confirmed coin for each transfer, and has COINS_EACH of them.
+            if len(transfers) == COINS_EACH - 1:
+                self.mine()
+            transfers[script] = self.send(alice, [self.operation('transfer', 'FEXT', amt=1)], receiver=script)
+        self.mine()
+        for name, script, _, _ in kinds:
+            if name == 'witness_mweb_pegin':
+                signed, _ = self.build(alice, [self.operation('transfer', 'FEXT', amt=1)], receiver=script)
+                assert_raises_rpc_error(-26, 'pegin-count-mismatch', node.sendrawtransaction, signed, 0)
+                node.generateblock(node.getnewaddress(), [signed])
+                transfers[script] = node.decoderawtransaction(signed)['txid']
+        spends = []
+        for name, script, spend, _ in kinds:
+            # A mint whose only input spends the coin that the transfer made: the coin is its sender.
+            tx = CTransaction()
+            tx.vin = [CTxIn(COutPoint(int(transfers[script], 16), 0))]
+            tx.vout = [CTxOut(0, op_return(self.operation('mint', 'FEXT', amt=1)))]
+            spend(tx, script)
+            spends.append(tx.serialize().hex())
+        block = node.generateblock(node.getnewaddress(), spends)['hash']
+        # The coins of a block's transactions are looked up after the block is written.
+        self.wait_until(lambda: all(row['paid_by']['type'] != 'pending'
+                                    for row in node.getblockopreturns(block)['rows']))
+        rows = node.getblockopreturns(block)['rows']
+        assert_equal(len(rows), len(kinds))
+        senders = set()
+        for (name, script, _, has_address), row in zip(kinds, rows):
+            assert_equal(row['paid_by']['script'], script.hex())
+            assert_equal('address' in row['paid_by'], has_address)
+            if has_address:
+                # The transfer credits the address that the coin sends from, and the mint credits it too.
+                sender = row['paid_by']['address']
+                model.transfer('FEXT', alice, sender, 1)
+                model.mint('FEXT', sender, 1)
+                senders.add(sender)
+        assert_equal(len(senders), len([kind for kind in kinds if kind[3]]))
+        printed = self.check_balances()
+        for sender in senders:
+            assert_equal(printed['tokens']['FEXT']['balances'][sender], '2')
+
+        # A format 2 reader saved no destination for the P2MR transfer. Replaying that file would still
+        # omit the credit even after the reader learns to recognise the output.
+        receiver = next(row['paid_by']['address'] for kind, row in zip(kinds, rows) if kind[0] == 'witness_v2_p2mr')
+        self.check_upgrade(receiver)
+
+    def check_upgrade(self, receiver):
+        with open(self.state_file, encoding='utf-8') as f:
+            old = json.load(f)
+        old['format'] = 2
+        transfer = next(op for op in old['operations'] if op['destination'] == receiver)
+        transfer['destination'] = None
+        path = self.state_file + '.v2'
+        saved = json.dumps(old).encode()
+        with open(path, 'wb') as f:
+            f.write(saved)
+        try:
+            self.run_reader('--once', state_file=path)
+        except subprocess.CalledProcessError as e:
+            assert_equal(e.returncode, 1)
+            assert 'new --state file' in e.stderr, e.stderr
+        else:
+            raise AssertionError('Resumed a format 2 file with a missing P2MR destination')
+        with open(path, 'rb') as f:
+            assert_equal(f.read(), saved)
+
+        # Rebuild on a new path, then restart from that file. Both must match the model and tip.
+        self.state_file += '.v3'
+        self.check_balances()
         self.check_balances()
 
     def test_pegin(self):

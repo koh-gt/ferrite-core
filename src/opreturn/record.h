@@ -350,8 +350,11 @@ public:
      * FAILED. From here on the switch of the list of unconfirmed outputs counts.
      */
     void load();
-    //! Reads the node's state once; later the node's notifications keep it. Then switches the list of unconfirmed
-    //! outputs on when it is asked to be, reading `mempool` (none: the list stays off).
+    //! Reads the node's state once; later the node's notifications keep it. Whether the node's initial block download
+    //! goes on is read only when the node has loaded `mempool` (or none is given); else the worker asks once it has,
+    //! because a question before the node has imported its blocks would end the download (ImportOver in record.cpp).
+    //! Then switches the list of unconfirmed outputs on when it is asked to be, reading `mempool` (none: the list
+    //! stays off).
     void start(CTxMemPool* mempool = nullptr);
     //! The first step of the node's shutdown: from now on the worker reads no undo data, and the list of unconfirmed
     //! outputs is stopped (it would read the coins views that Shutdown() resets before it calls stop()).
@@ -580,6 +583,9 @@ private:
     int64_t m_node_tip_time GUARDED_BY(m_mutex){0};
     uint256 m_node_tip_hash GUARDED_BY(m_mutex);
     bool m_initial_download GUARDED_BY(m_mutex){true};
+    //! The node's mempool as start() was given it; null for none, and after stop(). The record asks it one thing:
+    //! whether it is loaded, which tells that the node's import of blocks is over (ImportOver in record.cpp).
+    const CTxMemPool* m_node_mempool GUARDED_BY(m_mutex){nullptr};
     int32_t m_header_tip GUARDED_BY(m_mutex){-1};
     int64_t m_header_tip_time GUARDED_BY(m_mutex){0};
     //! A wait for the tip ran out: later waits return at once until a call finds the record caught up.

@@ -519,6 +519,9 @@ def run(main):
 
 MATURITY_OLD = 10
 MATURITY_NEW = 100
+# The hex digits of an output's script: only the block limits its length, to 1,000,000 bytes without witness data. (No
+# one can spend a script of more than 10,000 bytes, but it can hold data after an OP_RETURN.)
+MAX_SCRIPT_DIGITS = 2 * 1000000
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 BASE58_CHARSET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -679,7 +682,7 @@ class Census:
                     continue
                 want(txout.get("n") == len(outputs) and isinstance(txout.get("scriptPubKey"), dict))
                 value = checked_amount(txout.get("value"))
-                script = checked_hex(txout["scriptPubKey"].get("hex"), 20000)
+                script = checked_hex(txout["scriptPubKey"].get("hex"), MAX_SCRIPT_DIGITS)
                 outputs.append((value, script))
                 program = witness_program(bytes.fromhex(script)) if script[:2] == "52" else None
                 if counted and program is not None:

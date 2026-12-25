@@ -20,6 +20,9 @@ struct PegoutIndex
     size_t pos;
 };
 
+// The status of a record of the transaction list. A record is listed before its status is first read: the GUI reads
+// it only when it gets the wallet's lock (WalletTxRecord::UpdateStatusIfNeeded()) and shows what the status holds
+// until then. So every member has a first value, and together they are those of a transaction that is not confirmed.
 struct WalletTxStatus
 {
     enum Status {
@@ -37,20 +40,20 @@ struct WalletTxStatus
     };
 
     /// Transaction counts towards available balance
-    bool countsForBalance;
+    bool countsForBalance{false};
     /// Sorting key based on status
     std::string sortKey;
 
     /** @name Generated (mined) transactions
        @{*/
-    int matures_in;
+    int matures_in{0};
     /**@}*/
 
     /** @name Reported status
        @{*/
-    Status status;
-    int64_t depth;
-    int64_t open_for; /**< Timestamp if status==OpenUntilDate, otherwise number
+    Status status{Unconfirmed};
+    int64_t depth{0};
+    int64_t open_for{0}; /**< Timestamp if status==OpenUntilDate, otherwise number
                       of additional blocks that need to be mined before
                       finalization */
     /**@}*/
@@ -58,7 +61,7 @@ struct WalletTxStatus
     /** Current block hash (to know whether cached status is still valid) */
     uint256 m_cur_block_hash{};
 
-    bool needsUpdate;
+    bool needsUpdate{false};
 };
 
 class WalletTxRecord

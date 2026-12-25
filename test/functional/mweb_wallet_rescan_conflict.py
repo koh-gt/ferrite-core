@@ -23,9 +23,9 @@ the rescan that loading a wallet does. removeprunedfunds of a copy's transaction
 the coin that the block spent stays spent, without loading the wallet again.
 
 A transaction of a wallet that was abandoned and is mined all the same, unseen by the wallet's node, is confirmed,
-and no record of the block's spend is added for it. Where the wallet has both, a transaction that it learned while
-the block that holds it was disconnected and the record of that block's spend, a rescan keeps the transaction
-confirmed, not the record.
+and no record of the block's spend is added for it. The record of a block's spend goes when the block is
+disconnected; a transaction that the wallet learns meanwhile is confirmed when the block returns, without a record,
+also after a rescan.
 """
 
 from decimal import Decimal
@@ -124,9 +124,9 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
 
     def learned_while_disconnected(self):
         """A copy of a wallet sees a transaction of the original that spends a coin of both only in a block, and
-        records that spend. While the block is disconnected, the copy learns the transaction from its node's mempool;
-        when the block returns, the transaction is confirmed and the record conflicts with it. A rescan keeps the
-        transaction confirmed, not the record."""
+        records that spend. The record goes when the block is disconnected. While the block is disconnected, the copy
+        learns the transaction from its node's mempool; when the block returns, the transaction is confirmed and no
+        record is added. A rescan keeps it so."""
         node, copy_node = self.nodes
         funder = node.get_wallet_rpc(self.default_wallet_name)
         seed = get_generate_key()
@@ -147,6 +147,9 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         assert_equal(len(records), 1)
         self.disconnect_nodes(0, 1)
         copy_node.invalidateblock(block)
+        copy_node.syncwithvalidationinterfacequeue()
+        assert_equal(self.spend_records(wallet), [])
+        assert_raises_rpc_error(-5, "Invalid or non-wallet transaction id", wallet.gettransaction, records[0])
         copy_node.sendrawtransaction(original.gettransaction(txid)['hex'])
         copy_node.syncwithvalidationinterfacequeue()
         assert_equal(wallet.gettransaction(txid)['confirmations'], 0)
@@ -156,7 +159,7 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         copy_node.syncwithvalidationinterfacequeue()
         for _ in range(2):
             assert_equal(wallet.gettransaction(txid)['confirmations'], 1)
-            assert_equal(wallet.gettransaction(records[0])['confirmations'], -1)
+            assert_equal(self.spend_records(wallet), [])
             assert_equal(wallet.getbalances(), original.getbalances())
             wallet.rescanblockchain()
 
@@ -170,7 +173,7 @@ class MWEBWalletRescanConflictTest(BitcoinTestFramework):
         self.log.info("A transaction that was abandoned and is mined all the same is confirmed, and no spend recorded")
         self.abandoned_and_mined()
 
-        self.log.info("A rescan confirms a transaction that the block holds, not a record of the same spend")
+        self.log.info("A transaction that the wallet learns while its block is disconnected is confirmed without a record")
         self.learned_while_disconnected()
 
         self.log.info("The original wallet receives two MWEB coins, and six copies of it find them in a rescan")

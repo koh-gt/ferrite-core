@@ -44,10 +44,14 @@ private Q_SLOTS:
     void keysOfHiding();
     void hideTextCatchesLookAlikes();
     void muteDialogPlain();
+    void mutedPayerNeverShows();
+    void handOverWhileAPayerIsMuted();
+    void feeRateWaitsForTheFee();
     void rowMenuHides();
     void rowMenuHidesTheText();
     void rowMenuMutesThePayer();
     void repeatedTextsStable();
+    void repeatedTextKeepsACopy();
     void everythingShownAgain();
     void rulesOfTheSettings();
     void lineSaysMessagesAreHidden();
@@ -56,6 +60,7 @@ private Q_SLOTS:
     void filesOwnerOnly();
     void damagedListsSetAside();
     void listsLeftAlone();
+    void fullDiskKeepsTheLists();
     void keyKeptAndChecked();
     void fullListRefuses();
     void dialogsArePlain();

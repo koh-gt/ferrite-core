@@ -90,14 +90,17 @@ class MWEBWalletReceiptReplacedTest(BitcoinTestFramework):
         node1.syncwithvalidationinterfacequeue()
         self.log_values(wallet, "block disconnected, transaction in the memory pool")
         # The entry for the coin stays until the transaction is confirmed. It is not in the memory pool, so it counts
-        # nowhere: the coin counts once, through the transaction.
-        assert_equal(sorted(set(self.receipts(wallet)) - set(earlier)), receipts)
+        # nowhere: the coin counts once, through the transaction, which is also the only one of the two that the
+        # wallet's list of transactions (the GUI's list) shows the coin in.
+        for receipt in receipts:
+            assert_equal(wallet.gettransaction(receipt)['confirmations'], 0)
+        assert_equal(sorted(set(self.receipts(wallet)) - set(earlier)), [])
         assert_equal(sorted(coin['amount'] for coin in wallet.listunspent(minconf=0)), unspent)
         payment = None
         if payment_to is not None:
-            # The entry stays the origin of each coin that the transaction creates. A payment from such a coin takes
-            # it out of the balances at once. The payment's change counts as untrusted pending until the transaction
-            # is confirmed; once both are mined, the coins listed now are the trusted balance.
+            # The transaction counts each coin that it creates while it is in the memory pool. A payment from such a
+            # coin takes it out of the balances at once. Until the transaction is confirmed, the payment's change can
+            # count as untrusted pending; once both are mined, the coins listed now are the trusted balance.
             payment = wallet.sendtoaddress(payment_to, Decimal('0.5'))
             node1.syncwithvalidationinterfacequeue()
             self.log_values(wallet, "after a payment from the coin")
