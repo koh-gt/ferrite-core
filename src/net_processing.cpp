@@ -313,11 +313,9 @@ struct CNodeState {
     uint256 hashLastUnknownBlock;
     //! The last full block we both have.
     const CBlockIndex *pindexLastCommonBlock;
-    //! When this peer was last paused after a copy of a block from it was refused (see BlockChecked), or after it sent
-    //! a compact block that could not be read, in seconds, or 0.
+    //! When a copy of a block from this peer was last refused for data that the block hash does not cover, in seconds,
+    //! or 0.
     int64_t m_refused_copy_time{0};
-    //! The block of which a compact copy from this peer was refused last, if the peer has not been paused for it yet.
-    uint256 m_refused_compact_copy;
     //! The best header we have sent our peer.
     const CBlockIndex *pindexBestHeaderSent;
     //! Length of current-streak of unconnecting headers announcements
@@ -825,10 +823,8 @@ static void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vec
     assert(state != nullptr);
 
     // A peer whose copy of a block was refused is disconnected, unless it was connected by hand or has the noban
-    // permission, or the copy came as a compact block whose MWEB data was not at fault, which is not punished. One that
-    // stays is paused (BlockChecked) and not asked for blocks before a block interval has passed: it may send the same
-    // copy again, and every copy is downloaded and tried. Without the pause the node would ask it again at once each
-    // time, and no other peer.
+    // permission. One that stays is not asked for blocks before a block interval has passed. Otherwise the node would
+    // ask it again at once each time, and no other peer.
     if (state->m_refused_copy_time != 0 && GetTime() < state->m_refused_copy_time + consensusParams.nPowTargetSpacing) return;
 
     // Make sure pindexBestKnownBlock is up to date, we'll need it.
@@ -1105,10 +1101,6 @@ static void AddToCompactExtraTransactions(const CTransactionRef& tx) EXCLUSIVE_L
         return;
     if (!vExtraTxnForCompact.size())
         vExtraTxnForCompact.resize(max_extra_txn);
-    // The HogEx marker is covered by neither the txid nor the wtxid, so a marked copy of a transaction would be taken
-    // for the real one when a compact block is put together, and the block would be refused. No block's HogEx needs
-    // this pool: a compact block always holds it in full.
-    if (tx->IsHogEx()) return;
     // Compact block short IDs are computed from in-block witness hashes, which
     // exclude any attached MWEB payload.
     vExtraTxnForCompact[vExtraTxnForCompactIt] = std::make_pair(tx->GetBlockWitnessHash(), tx);
@@ -1591,32 +1583,14 @@ void PeerManager::BlockChecked(const CBlock& block, const BlockValidationState& 
     // A copy of a block that fails for data which the block hash does not cover is not kept (BLOCK_MUTATED): one
     // that was on disk is discarded when it fails to connect (CChainState::ConnectTip). The copy may have been on
     // disk for a while, as a block of a chain with no more work than the active one, and a peer's last common
-    // block may have moved to it or past it. The block is still wanted, so let the download look at it again.
+    // block may have moved to it or past it. The block is still wanted, so let the download look at it again, but
+    // not ask the sender of this copy first (FindNextBlocksToDownload).
     // A block of the active chain has connected and keeps its data: nothing changes for a refused copy of one.
-    const CBlockIndex* pindex = LookupBlockIndex(hash);
     if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
+        const CBlockIndex* pindex = LookupBlockIndex(hash);
         if (pindex != nullptr && !::ChainActive().Contains(pindex)) StepLastCommonBlocksBelow(*pindex);
-    }
-
-    // Pause the sender of a copy that was refused although the block is still wanted: one that failed for data which
-    // the block hash does not cover, or one that CheckBlock() refused, which leaves the block's entry as it was. Such
-    // a sender stays connected if it was connected by hand or has the noban permission, or if its copy came as a
-    // compact block whose MWEB data was not at fault, and without the pause the node would ask it again at once, and
-    // no other peer (FindNextBlocksToDownload).
-    // A compact copy is put together partly from transactions that the node already has, and a third party may have
-    // brought a wrong one in among them. So its sender is paused only when its second compact copy of the same block
-    // is refused as well: an honest peer answers the request that follows a refused copy with the full block.
-    const bool still_wanted{pindex != nullptr && pindex->IsValid(BLOCK_VALID_TREE) && !(pindex->nStatus & BLOCK_HAVE_DATA)};
-    if (state.IsInvalid() && it != mapBlockSource.end() &&
-        (state.GetResult() == BlockValidationResult::BLOCK_MUTATED || still_wanted)) {
-        if (CNodeState* source = State(it->second.first)) {
-            if (it->second.second || source->m_refused_compact_copy == hash) {
-                source->m_refused_copy_time = GetTime();
-                source->m_refused_compact_copy.SetNull();
-            } else {
-                source->m_refused_compact_copy = hash;
-            }
-        }
+        CNodeState* source = it != mapBlockSource.end() ? State(it->second.first) : nullptr;
+        if (source != nullptr) source->m_refused_copy_time = GetTime();
     }
 
     // If the block failed validation, we know where it came from and we're still connected
@@ -4102,8 +4076,6 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
                     MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
-                    // A peer that stays (noban permission, or connected by hand) is paused as after a refused copy.
-                    nodestate->m_refused_copy_time = GetTime();
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
                     return;
                 } else if (status == READ_STATUS_FAILED) {
@@ -4143,7 +4115,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 }
                 std::vector<CTransactionRef> dummy;
                 status = tempBlock.FillBlock(*pblock, dummy);
-                if (status == READ_STATUS_OK) {
+                if (status == READ_STATUS_OK && !IsBlockMutated(*pblock, m_chainparams.GetConsensus(), pindex->pprev)) {
                     fBlockReconstructed = true;
                 }
             }
@@ -4231,10 +4203,13 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
 
             PartiallyDownloadedBlock& partialBlock = *it->second.second->partialBlock;
             ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn);
+            // Some of the transactions came from other peers, and a changed copy of one can have the same IDs. A block
+            // that does not match what its hash commits to is therefore not this peer's fault: ask it for the block.
+            if (status == READ_STATUS_OK && IsBlockMutated(*pblock, m_chainparams.GetConsensus(), it->second.second->pindex->pprev)) {
+                status = READ_STATUS_FAILED;
+            }
             if (status == READ_STATUS_INVALID) {
                 MarkBlockAsReceived(resp.blockhash, pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
-                // A peer that stays (noban permission, or connected by hand) is paused as after a refused copy.
-                if (CNodeState* state = State(pfrom.GetId())) state->m_refused_copy_time = GetTime();
                 Misbehaving(pfrom.GetId(), 100, "invalid compact block/non-matching block transactions");
                 return;
             } else if (status == READ_STATUS_FAILED) {
@@ -4339,10 +4314,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 LogPrint(BCLog::NET, "Received mutated block from peer=%d\n", pfrom.GetId());
                 MarkBlockAsReceived(hash, pfrom.GetId());
                 Misbehaving(pfrom.GetId(), 100, "mutated block");
-                // A peer that stays (noban permission, or connected by hand) is not asked for blocks before a block
-                // interval has passed, as after a copy that fails when the block connects (FindNextBlocksToDownload).
-                // Otherwise the node would ask it again at once, and no other peer.
-                if (CNodeState* source = State(pfrom.GetId())) source->m_refused_copy_time = GetTime();
+                State(pfrom.GetId())->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                 return;
             }
 
