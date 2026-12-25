@@ -22,8 +22,10 @@
  *   without the bit was connected without the rule. The bit is also set when scripts were skipped for an
  *   ancestor of the assumed-valid block: that is the trust -assumevalid means for every script rule.
  * - The block time rules (timewarp) are checked when a header is stored, not in ConnectBlock, so no bit set
- *   there can cover them. They need none: the stored headers hold everything the rule uses, so each one is
- *   tested again. That finds the headers that break the rule, on any branch.
+ *   there can cover them. They need none: the stored headers hold everything the rule uses, so each one from
+ *   the start height of the deployment on is tested again at start. That finds the headers that break the rule,
+ *   on any branch. Until -reindex removes such a header the node keeps treating it as known: a known header is
+ *   not tested again when its block arrives, so the node can still connect that block.
  *
  * What it does not cover. The mwebkernel soft fork of 3.3.0: versions 3.3.x connect blocks under it without a
  * bit, so a bit introduced now could not tell them from a version older than 3.3.0.
@@ -95,14 +97,16 @@ SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_heig
  * out: the rules are not in force for them on any branch.
  * @return deployment DEPLOYMENT_TIMEWARP, kind HEADERS_BREAK_RULE, count, lowest_height and lowest_hash
  * Cost: one call of GetMinimumBlockTime per index entry at or above the start height (a median of 11 times, two
- * ancestor lookups and one cached version bits state): about 2 microseconds each on an index of 1.15 million
- * entries scattered in memory, as the load of the main network's index leaves them, and 0.3 to 0.45 on regtest.
- * The entries below the start height cost one step of the walk over the map each, about 0.1 s for 1.15 million.
+ * ancestor lookups and one cached version bits state): 2 to 4 microseconds each on an index of 1.15 million
+ * entries scattered in memory, as the load of the main network's index leaves them (measured twice, under
+ * different loads of one machine), and 0.3 to 0.45 on regtest. The entries below the start height cost one step
+ * of the walk over the map each, 0.1 to 0.25 s for 1.15 million.
  */
 SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
- * Run both checks: the blocks of the chain that ends at tip, and every stored header.
+ * Run both checks: the blocks of the chain that ends at tip, and the stored headers (FindHeadersBelowTimeFloor
+ * says which of them).
  * @param[in] tip          the tip of the active chain; nullptr (no chain loaded yet, as during -reindex and
  *                         -reindex-chainstate) leaves out the check of the blocks
  * @param[in] block_index  every stored entry, for the check of the headers

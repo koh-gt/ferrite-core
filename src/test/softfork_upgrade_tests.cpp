@@ -114,11 +114,12 @@ struct UpgradeChainSetup : public TestingSetup {
         }
     }
 
-    /** A block on the tip from a template, stamped with the given time. */
-    CBlock BlockAt(int64_t time)
+    /** A block on the tip from a template, stamped with the given time; with the given version if it is not 0. */
+    CBlock BlockAt(int64_t time, int32_t version = 0)
     {
         CBlock block = Template();
         block.nTime = time;
+        if (version != 0) block.nVersion = version;
         {
             LOCK(cs_main);
             block.nBits = GetNextWorkRequired(::ChainActive().Tip(), &block, Params().GetConsensus());
@@ -128,9 +129,9 @@ struct UpgradeChainSetup : public TestingSetup {
     }
 
     /** Mine one block on the tip with the given time; stops the test if it is not connected. */
-    void MineAt(int64_t time)
+    void MineAt(int64_t time, int32_t version = 0)
     {
-        const CBlock block = BlockAt(time);
+        const CBlock block = BlockAt(time, version);
         Process(block);
         BOOST_REQUIRE_MESSAGE(Tip()->GetBlockHash() == block.GetHash(), strprintf("block %d not connected", Tip()->nHeight + 1));
     }
@@ -509,8 +510,67 @@ BOOST_AUTO_TEST_CASE(headers_below_time_floor)
         versionbitscache.Clear();
         BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, scheduled->GetConsensus()).count, start.second);
     }
+    // Only a schedule by height leaves entries out, whatever start height the parameters carry. Always active:
+    // every entry is under the rules, and the three of above are counted. A schedule by time that has run out: the
+    // rules are in force nowhere, and the entry at height 31 is counted for its time alone.
+    const std::vector<std::pair<std::string, int>> other_forms{{"timewarp:-1:0:500:99999999", 3}, {"timewarp:0:1:500:99999999", 1}};
+    for (const std::pair<std::string, int>& form : other_forms) {
+        ArgsManager other;
+        other.ForceSetArg("-vbparams", form.first);
+        const std::unique_ptr<const CChainParams> other_params = CreateChainParams(other, CBaseChainParams::REGTEST);
+        versionbitscache.Clear();
+        BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, other_params->GetConsensus()).count, form.second);
+    }
     versionbitscache.Clear();
     header_31->nTime = time_31;
+}
+
+BOOST_AUTO_TEST_CASE(headers_below_time_floor_scheduled_by_height)
+{
+    // The main network's case: the rules are scheduled by height and come into force through signalling. A node
+    // without the rules (default parameters) stores a chain whose blocks signal, as an older version stores the
+    // blocks of upgraded miners. With a start height of 144 the deployment is started from 144, locked in from
+    // 288 and active from 432.
+    UpgradeChainSetup setup({"-vbparams=mweb:-2:0"});
+    ArgsManager args;
+    args.ForceSetArg("-vbparams", "timewarp:0:0:144:99999999");
+    const std::unique_ptr<const CChainParams> scheduled_params = CreateChainParams(args, CBaseChainParams::REGTEST);
+    const Consensus::Params& scheduled = scheduled_params->GetConsensus();
+    const int32_t signalling = VERSIONBITS_TOP_BITS | (int32_t{1} << scheduled.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].bit);
+
+    // Blocks 24 seconds apart keep the rule everywhere (23 of them take 552 seconds), and they leave room for a
+    // time that is after the median of the 11 blocks before it and still less than 480 seconds after the block 23
+    // below: one second under the floor of the block at this height.
+    const int64_t base = setup.Tip()->GetBlockTime();
+    const int tip_height = SIGNALLED_ACTIVATION_HEIGHT + 23;
+    SetMockTime(base + 24 * (tip_height + 10));
+    for (int height = 1; height <= tip_height; ++height) setup.MineAt(base + 24 * height, signalling);
+    const auto below_floor = [base](int height) { return base + 24 * (height - 23) + 480 - 1; };
+    // Headers that only the rule of 480 seconds refuses: while the deployment is started (200) and locked in (300),
+    // where the rule is not in force, and at the first height under it (432) and above (440).
+    for (int height : {200, 300}) setup.StoreHeader(setup.At(height - 1), below_floor(height));
+    const CBlockIndex* header_432 = setup.StoreHeader(setup.At(SIGNALLED_ACTIVATION_HEIGHT - 1), below_floor(SIGNALLED_ACTIVATION_HEIGHT));
+    setup.StoreHeader(setup.At(439), below_floor(440));
+
+    LOCK(cs_main);
+    const BlockMap& block_index = setup.m_node.chainman->BlockIndex();
+    versionbitscache.Clear();
+    BOOST_REQUIRE(VersionBitsState(setup.At(SIGNALLED_ACTIVATION_HEIGHT - 2), scheduled, Consensus::DEPLOYMENT_TIMEWARP, versionbitscache) == ThresholdState::LOCKED_IN);
+    BOOST_REQUIRE(VersionBitsState(setup.At(SIGNALLED_ACTIVATION_HEIGHT - 1), scheduled, Consensus::DEPLOYMENT_TIMEWARP, versionbitscache) == ThresholdState::ACTIVE);
+    const SoftForkUpgradeFinding finding = FindHeadersBelowTimeFloor(block_index, scheduled);
+    BOOST_CHECK_EQUAL(finding.count, 2);
+    BOOST_CHECK_EQUAL(finding.lowest_height, SIGNALLED_ACTIVATION_HEIGHT);
+    BOOST_CHECK_EQUAL(finding.lowest_hash, header_432->GetBlockHash());
+    // A start height of 288 moves everything one window up: at 432 and 440 the deployment is only locked in.
+    ArgsManager later;
+    later.ForceSetArg("-vbparams", "timewarp:0:0:288:99999999");
+    const std::unique_ptr<const CChainParams> later_params = CreateChainParams(later, CBaseChainParams::REGTEST);
+    versionbitscache.Clear();
+    BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, later_params->GetConsensus()).count, 0);
+    // The node that stored the chain has the default parameters and sees nothing.
+    versionbitscache.Clear();
+    BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, Params().GetConsensus()).count, 0);
+    versionbitscache.Clear();
 }
 
 BOOST_FIXTURE_TEST_CASE(texts, BasicTestingSetup)

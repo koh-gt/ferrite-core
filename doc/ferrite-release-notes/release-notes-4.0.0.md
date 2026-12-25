@@ -131,7 +131,7 @@ What lock-in tells you, and what it does not:
   first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below), and once
   `timewarp` applies, at the first block of an older node whose time the rule refuses (see "Block times" below).
   Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work. For a block
-  that breaks the maturity rule they also disconnect the peers that send it. As a rule they show no warning about
+  that breaks the maturity rule they also disconnect peers that build on it. As a rule they show no warning about
   the other chain. Older nodes follow the chain with more work.
   The two chains differ for a few blocks if the large majority of the hash rate has upgraded, and for as long as it
   has not otherwise.
@@ -179,12 +179,11 @@ points before block 1,250,000:
   in `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
 * **Block times.** Once `timewarp` is active, `curtime` of `getblocktemplate` already follows its rule, and `mintime`
   is the earliest time a block may have. Use `curtime`, or the later of `mintime` and your clock: software that sets
-  the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock. That happens after
-  many blocks within a few minutes, and at the usual pace when the block 23 below was given a time more than about a
-  quarter of an hour ahead of the clock; `curtime` can then be up to two hours ahead. In the rare case that no time
-  fits yet, `getblocktemplate` fails with an error that names `time-too-new`, for at most eight minutes: ask again.
-  An older node does not know the rule: in both cases upgraded nodes refuse the block that it builds next. A miner
-  with several times the hash rate of the others that starts on an older node is in the first case within minutes.
+  the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock, as it can be after
+  many blocks within a few minutes; `curtime` can then be up to two hours ahead. In the rare case that no time fits
+  yet, `getblocktemplate` fails with an error that names `time-too-new`, for at most eight minutes: ask again. An
+  older node does not know the rule, so upgraded nodes can refuse the blocks that it builds. A miner with much more
+  hash rate than the others that starts on an older node can get there within minutes.
 
 #### Exchanges and services
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
@@ -229,12 +228,13 @@ points before block 1,250,000:
   wiped the chain state of a pruned node, and the node never finished starting. Such a node uses `-reindex`.
 
 #### Upgrading after a soft fork has become active
-Ferrite Core 4.0.0 checks every block it connects against the new rules. It does not go back over blocks
-that an earlier version connected. If an earlier version was still running on your data directory after
-`p2mr` or `coinbasematurity` became active, the blocks it connected from then on were never checked against
-these rules. The rule of `timewarp` concerns block headers, and Ferrite Core 4.0.0 tests every stored header
-against it again at each start. If it finds blocks that were never checked, or a header that breaks the
-block time rule, it says:
+Ferrite Core 4.0.0 checks every block it connects against the rules of `p2mr` and `coinbasematurity`, and every
+block header against the rule of `timewarp` when it first receives the header. It does not go back over blocks
+that an earlier version connected, or over headers that an earlier version stored. If an earlier version was
+still running on your data directory after `p2mr` or `coinbasematurity` became active, the blocks it connected
+from then on were never checked against these rules. For `timewarp`, Ferrite Core 4.0.0 tests the stored headers
+from the start height of the soft fork on against the rule at each start. If it finds blocks that were never
+checked, or a header that breaks the block time rule, it says:
 
     Warning: an older version was used on this data directory after a soft fork became active (p2mr).
     The blocks it accepted were not checked against the new rules, so this node may be on a chain that
@@ -265,13 +265,15 @@ soft fork became active never shows it.
 
 What the warning does not do:
 - It does not check the blocks again and it does not change the chain. Until you restart with `-reindex`, or a
-  chain that keeps the new rules has more work, the node keeps the chain it has.
+  chain that keeps the new rules has more work, the node keeps the chain it has. If the warning names `timewarp`,
+  the node can also still connect the block of a header that an earlier version stored, and follow a chain that
+  builds on it: a header that the node already has is not tested again when its block arrives.
 - For `p2mr` and `coinbasematurity` it does not say that a block is invalid. It says that some blocks were never
   checked against the new rules by this node. Usually they are all valid, and `-reindex` ends on the same chain. If
   it names `timewarp`, a stored header does break the rule, and `-reindex` removes it.
 - It does not stop the node, the wallet or mining. A miner should not mine on a node that shows it.
 - It is worked out when the node starts. It does not go away while the node runs, and it comes back at every
-  start until the blocks have been checked.
+  start until the blocks have been checked, or for `timewarp` until `-reindex` has removed the header.
 - It covers the three soft forks that are new in 4.0.0. It does not cover the
   `mwebkernel` soft fork of 3.3.0: a data directory that a version older than 3.3.0 used after that soft fork
   became active gets no warning.
@@ -353,9 +355,8 @@ mature on that chain.
 Once `timewarp` (bit 8) is active for a block, the block's time must be at least 480 seconds after the time of the
 block 23 below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into
 the future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
-sends it. At the usual pace 23 blocks take about 23 minutes, so the rule touches a block when blocks come about three
-times as fast, and also when the block 23 below it was given a time more than about a quarter of an hour ahead of
-the clock. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
+sends it. At the usual pace 23 blocks take about 23 minutes, so the rule mostly touches a block when blocks come
+about three times as fast. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
 
 #### Testnet and regtest
 <!-- Release candidate: replace by the testnet start heights if they are set. -->

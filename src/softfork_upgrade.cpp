@@ -104,7 +104,8 @@ SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, co
     if (deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) return finding;
     // A deployment that is scheduled by height (start time and timeout 0, as the version bits code reads it) is not
     // in force below its start height on any branch, so an entry below it cannot break the rules. Leaving these
-    // entries out saves the main network about two seconds at every start while its chain is below that height.
+    // entries out saves the main network a few seconds at every start: only the entries from the start height on
+    // are tested, however long the chain becomes.
     const bool by_height = deployment.nStartTime == 0 && deployment.nTimeout == 0;
     const int64_t first_height = by_height ? deployment.nStartHeight : 0;
     for (const auto& entry : block_index) {
