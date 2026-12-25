@@ -46,8 +46,8 @@
  * check. At every start the check walks the active chain from the tip down to each tracked rule's activation
  * height: about 0.25 microseconds per block and rule, measured on index entries scattered in memory as the load
  * of an index of mainnet size leaves them, so about 0.13 s per rule for each year of blocks since activation, and
- * nothing before activation. The scan of the stored headers for the block time rules runs only where a network
- * schedules them, which none of this release does (FindHeadersBelowTimeFloor).
+ * nothing before activation. The scan of the stored headers for the block time rules runs where a network
+ * schedules them, as the main network does; FindHeadersBelowTimeFloor says what it costs.
  */
 
 #include <consensus/params.h>
@@ -90,12 +90,14 @@ SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_heig
  * (GetMinimumBlockTime of the parent), on any branch, with or without block data. Entries that are marked
  * invalid are left out: the node never follows them. (At start every descendant of an entry marked invalid is
  * marked too, by BlockManager::LoadBlockIndex.)
- * Returns at once with an empty result when the timewarp deployment can never be active (every network of this
- * release unless regtest's -vbparams sets it).
+ * Returns at once with an empty result when the timewarp deployment can never be active (testnet, and regtest
+ * unless -vbparams sets it). Where the deployment is scheduled by height, entries below its start height are left
+ * out: the rules are not in force for them on any branch.
  * @return deployment DEPLOYMENT_TIMEWARP, kind HEADERS_BREAK_RULE, count, lowest_height and lowest_hash
- * Cost: one call of GetMinimumBlockTime per index entry (a median of 11 times, two ancestor lookups and one
- * cached version bits state), 0.3 to 0.45 microseconds each on regtest. A release that schedules the block time
- * rules must measure this scan of the whole index or restrict it to the active chain.
+ * Cost: one call of GetMinimumBlockTime per index entry at or above the start height (a median of 11 times, two
+ * ancestor lookups and one cached version bits state): about 2 microseconds each on an index of 1.15 million
+ * entries scattered in memory, as the load of the main network's index leaves them, and 0.3 to 0.45 on regtest.
+ * The entries below the start height cost one step of the walk over the map each, about 0.1 s for 1.15 million.
  */
 SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

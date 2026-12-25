@@ -98,11 +98,18 @@ SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, co
     SoftForkUpgradeFinding finding;
     finding.deployment = Consensus::DEPLOYMENT_TIMEWARP;
     finding.kind = SoftForkUpgradeFinding::Kind::HEADERS_BREAK_RULE;
-    // Scheduled on no network of this release: without regtest's -vbparams there is nothing to find, and the scan
-    // of the whole index is not paid for.
-    if (params.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) return finding;
+    const Consensus::BIP9Deployment& deployment = params.vDeployments[Consensus::DEPLOYMENT_TIMEWARP];
+    // Where the deployment can never be active (testnet, and regtest without -vbparams) there is nothing to find,
+    // and the walk over the index is not paid for.
+    if (deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) return finding;
+    // A deployment that is scheduled by height (start time and timeout 0, as the version bits code reads it) is not
+    // in force below its start height on any branch, so an entry below it cannot break the rules. Leaving these
+    // entries out saves the main network about two seconds at every start while its chain is below that height.
+    const bool by_height = deployment.nStartTime == 0 && deployment.nTimeout == 0;
+    const int64_t first_height = by_height ? deployment.nStartHeight : 0;
     for (const auto& entry : block_index) {
         const CBlockIndex* pindex = entry.second;
+        if (pindex->nHeight < first_height) continue;
         // The genesis block has no parent to be measured against; an entry marked invalid is never followed.
         if (pindex->pprev == nullptr || !pindex->IsValid(BLOCK_VALID_TREE)) continue;
         // GetMinimumBlockTime is where the rule is written; it applies the rule only where the deployment is

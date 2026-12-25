@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -496,6 +497,19 @@ BOOST_AUTO_TEST_CASE(headers_below_time_floor)
     header_31->nTime = header_31->pprev->GetMedianTimePast();
     BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, Params().GetConsensus()).count, 0);
     BOOST_CHECK(CheckSoftForkUpgrade(::ChainActive().Tip(), block_index, Params().GetConsensus()).empty());
+
+    // Scheduled by height, as on the main network: the rules are not in force below the start height on any branch,
+    // so an entry below it is not looked at either. One at the start height is, and this one, at height 31, is then
+    // counted, because its time is below the least that any header may have.
+    const std::vector<std::pair<int, int>> start_heights{{32, 0}, {31, 1}};
+    for (const std::pair<int, int>& start : start_heights) {
+        ArgsManager by_height;
+        by_height.ForceSetArg("-vbparams", strprintf("timewarp:0:0:%d:99999999", start.first));
+        const std::unique_ptr<const CChainParams> scheduled = CreateChainParams(by_height, CBaseChainParams::REGTEST);
+        versionbitscache.Clear();
+        BOOST_CHECK_EQUAL(FindHeadersBelowTimeFloor(block_index, scheduled->GetConsensus()).count, start.second);
+    }
+    versionbitscache.Clear();
     header_31->nTime = time_31;
 }
 

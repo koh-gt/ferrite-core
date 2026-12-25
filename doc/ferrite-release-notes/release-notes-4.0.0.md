@@ -84,8 +84,8 @@ Overview tab of ferrite-qt no longer shows watch-only balances in a second colum
 > Downgrading: v3.3.0 reads what v4.0.0 writes (block files, chain state, wallets, `peers.dat` and a `ferrite.conf`
 written by v4.0.0), so going back to v3.3.0 needs no `-reindex`. v3.3.0 then has the problems listed under Security
 Updates again, and it does not check the rules of the soft forks of v4.0.0: if one of them was active while v3.3.0
-ran, v4.0.0 shows the warning described under "Upgrading after a soft fork has become active" when it is started on
-that data directory again. Under v3.3.0 a wallet can again show a spent MWEB coin as unspent, or hide an unspent one;
+ran, v4.0.0 can show the warning described under "Upgrading after a soft fork has become active" when it is started
+on that data directory again. Under v3.3.0 a wallet can again show a spent MWEB coin as unspent, or hide an unspent one;
 see "A wallet restored from its seed" and "An MWEB coin hidden after a reorganisation". Going back to a version older
 than v3.3.0 needs `-reindex`, because of the block undo files, as the v3.3.0 release notes describe.
 
@@ -128,10 +128,11 @@ What lock-in tells you, and what it does not:
   or not the rest of the network has upgraded by then. Treat `locked_in` as a deadline of two weeks for every
   miner, pool and service that has not upgraded, and watch for it (see "Monitoring" below).
 * If part of the hash rate still runs an older version when `coinbasematurity` applies, the chain can split at the
-  first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below).
-  Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work, and disconnect
-  the peers that send it; as a rule they show no warning about the other chain. Older nodes follow the chain with more
-  work.
+  first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below), and once
+  `timewarp` applies, at the first block of an older node whose time the rule refuses (see "Block times" below).
+  Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work. For a block
+  that breaks the maturity rule they also disconnect the peers that send it. As a rule they show no warning about
+  the other chain. Older nodes follow the chain with more work.
   The two chains differ for a few blocks if the large majority of the hash rate has upgraded, and for as long as it
   has not otherwise.
 
@@ -164,7 +165,7 @@ points before block 1,250,000:
   on such a block. More generally, a miner that has not upgraded accepts and mines payments that spend new coinbases too
   early, its own or ones relayed by other nodes that have not upgraded, and upgraded nodes refuse every block that holds
   one. An older node also neither relays nor mines spends of P2MR outputs, so it collects none of their fees, and it
-  cannot check either new rule.
+  can check none of the new rules.
 * **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 8 for
   `timewarp`, bit 6 for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the
   warning in the `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks)
@@ -177,9 +178,13 @@ points before block 1,250,000:
   with the status `defined`, then `started` with `statistics` (the number of signalling blocks of the current window
   in `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
 * **Block times.** Once `timewarp` is active, `curtime` of `getblocktemplate` already follows its rule, and `mintime`
-  is the earliest time a block may have. Software that sets the block time itself must not go below `mintime`. An
-  older node does not know the rule: when many blocks came within a few minutes, upgraded nodes refuse the block that
-  it builds next.
+  is the earliest time a block may have. Use `curtime`, or the later of `mintime` and your clock: software that sets
+  the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock. That happens after
+  many blocks within a few minutes, and at the usual pace when the block 23 below was given a time more than about a
+  quarter of an hour ahead of the clock; `curtime` can then be up to two hours ahead. In the rare case that no time
+  fits yet, `getblocktemplate` fails with an error that names `time-too-new`, for at most eight minutes: ask again.
+  An older node does not know the rule: in both cases upgraded nodes refuse the block that it builds next. A miner
+  with several times the hash rate of the others that starts on an older node is in the first case within minutes.
 
 #### Exchanges and services
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
@@ -225,9 +230,11 @@ points before block 1,250,000:
 
 #### Upgrading after a soft fork has become active
 Ferrite Core 4.0.0 checks every block it connects against the new rules. It does not go back over blocks
-that an earlier version connected. If an earlier version was still running on your data directory after one
-of the three soft forks became active, the blocks it connected from then on were never checked against the
-new rules. Ferrite Core 4.0.0 notices this each time it starts, and says:
+that an earlier version connected. If an earlier version was still running on your data directory after
+`p2mr` or `coinbasematurity` became active, the blocks it connected from then on were never checked against
+these rules. The rule of `timewarp` concerns block headers, and Ferrite Core 4.0.0 tests every stored header
+against it again at each start. If it finds blocks that were never checked, or a header that breaks the
+block time rule, it says:
 
     Warning: an older version was used on this data directory after a soft fork became active (p2mr).
     The blocks it accepted were not checked against the new rules, so this node may be on a chain that
@@ -237,7 +244,8 @@ The warning is written to debug.log, appears in the "warnings" field of getnetwo
 and getmininginfo, and is shown in the alert label at the top of the Overview page of ferrite-qt and in its
 node window; while no wallet is loaded, the main window of ferrite-qt has no Overview page and shows nothing.
 The "warnings" field shows one warning at a time: while this warning stands, it is the one shown, unless a
-warning about a fork of the chain is set. debug.log also names the heights of the blocks concerned.
+warning about a fork of the chain is set. debug.log also names the heights of the blocks concerned and, for
+`timewarp`, the lowest header that breaks the rule.
 
 What to do: restart once with -reindex:
 
@@ -258,12 +266,13 @@ soft fork became active never shows it.
 What the warning does not do:
 - It does not check the blocks again and it does not change the chain. Until you restart with `-reindex`, or a
   chain that keeps the new rules has more work, the node keeps the chain it has.
-- It does not say that a block is invalid. It says that some blocks were never checked against the new rules by
-  this node. Usually they are all valid, and `-reindex` ends on the same chain.
+- For `p2mr` and `coinbasematurity` it does not say that a block is invalid. It says that some blocks were never
+  checked against the new rules by this node. Usually they are all valid, and `-reindex` ends on the same chain. If
+  it names `timewarp`, a stored header does break the rule, and `-reindex` removes it.
 - It does not stop the node, the wallet or mining. A miner should not mine on a node that shows it.
 - It is worked out when the node starts. It does not go away while the node runs, and it comes back at every
   start until the blocks have been checked.
-- It covers the soft forks that are new in 4.0.0, `p2mr` and `coinbasematurity`. It does not cover the
+- It covers the three soft forks that are new in 4.0.0. It does not cover the
   `mwebkernel` soft fork of 3.3.0: a data directory that a version older than 3.3.0 used after that soft fork
   became active gets no warning.
 - If an older version is started on the data directory again later, the blocks it connects are not checked
@@ -344,8 +353,9 @@ mature on that chain.
 Once `timewarp` (bit 8) is active for a block, the block's time must be at least 480 seconds after the time of the
 block 23 below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into
 the future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
-sends it. At the usual pace 23 blocks take about 23 minutes, so the rule touches a block only when blocks come about
-three times as fast. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
+sends it. At the usual pace 23 blocks take about 23 minutes, so the rule touches a block when blocks come about three
+times as fast, and also when the block 23 below it was given a time more than about a quarter of an hour ahead of
+the clock. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
 
 #### Testnet and regtest
 <!-- Release candidate: replace by the testnet start heights if they are set. -->
@@ -475,7 +485,7 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   operators"; the option's help text is unchanged.
 * `warnings` of `getblockchaininfo`, `getnetworkinfo` and `getmininginfo`: can show the warning described under
   "Upgrading after a soft fork has become active".
-* Older versions (not v4.0.0) show "Warning: unknown new rules activated (versionbit N)" for bits 6 and 7, as
+* Older versions (not v4.0.0) show "Warning: unknown new rules activated (versionbit N)" for bits 6, 7 and 8, as
   described under "Miners and pools".
 
 ### Security Updates
