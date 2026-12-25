@@ -309,6 +309,8 @@ FextStatusLine::FextStatusLine(QWidget* parent)
     layout->setSpacing(6);
     m_label->setTextFormat(Qt::PlainText);
     m_label->setTextInteractionFlags(Qt::NoTextInteraction);
+    // A block, a date and both read counts can be wider than the window.
+    m_label->setWordWrap(true);
     // The name is the line's: a label's accessible name would replace its text for a screen reader, and the text is
     // what the line says (program text only).
     setAccessibleName(tr("Search and hiding"));
@@ -418,28 +420,41 @@ void FextStatusLine::showProgress(const FextMessageModel::Progress& progress, in
     // The messages the search could not look at in full, in sentences of their own after the main one.
     QString counts;
     if (progress.searched_in_part == 1) counts += tr(" 1 long message was searched only in part.");
-    if (progress.searched_in_part > 1) counts += tr(" %1 long messages were searched only in part.").arg(fext::NumberText(int64_t(progress.searched_in_part)));
+    if (progress.searched_in_part > 1) counts += tr(" %1 checks covered only the start of a long message.").arg(fext::NumberText(int64_t(progress.searched_in_part)));
     if (progress.unreadable == 1) counts += tr(" 1 message could not be read.");
-    if (progress.unreadable > 1) counts += tr(" %1 messages could not be read.").arg(fext::NumberText(int64_t(progress.unreadable)));
+    if (progress.unreadable > 1) counts += tr(" %1 message reads failed.").arg(fext::NumberText(int64_t(progress.unreadable)));
+    if (progress.oldest_end && progress.searched_in_part > 0) {
+        counts += tr(" To check long confirmed messages in full, turn on Search whole messages in FEXT settings.");
+    }
+    if (progress.unconfirmed_partial) {
+        counts += tr(" Long unconfirmed messages can only be searched in part. Search again after confirmation.");
+    }
     const QString height{fext::NumberText(progress.oldest_height)};
     // A block time is known once the search decided a row there; until then the line names the block alone.
     const bool dated{progress.oldest_time > 0};
     if (progress.oldest_end && missing_before > 0) {
         m_label->setText(tr("%1 found. No more messages on this computer before block %2.").arg(found, fext::NumberText(missing_before)) + counts);
+    } else if (progress.oldest_end && !counts.isEmpty()) {
+        m_label->setText(tr("Partial results. %1 found.").arg(found) + counts);
     } else if (progress.oldest_end && m_rules_hide) {
         m_label->setText(tr("Searched every message shown on this computer: %1 found.").arg(found) + counts);
     } else if (progress.oldest_end) {
         m_label->setText(tr("Searched every message on this computer: %1 found.").arg(found) + counts);
+    } else if (progress.stopped && progress.oldest_height < 0) {
+        m_label->setText(tr("Search stopped. %1 found.").arg(found) + counts);
     } else if (progress.oldest_height < 0) {
         m_label->setText(tr("Searching…") + counts);
     } else if (progress.stopped && dated) {
         m_label->setText(tr("Stopped at %1 (block %2): %3 found.").arg(fext::DateText(progress.oldest_time), height, found) + counts);
     } else if (progress.stopped) {
         m_label->setText(tr("Stopped at block %1: %2 found.").arg(height, found) + counts);
-    } else if (dated) {
-        m_label->setText(tr("Searched back to %1 (block %2): %3 found.").arg(fext::DateText(progress.oldest_time), height, found) + counts);
     } else {
-        m_label->setText(tr("Searched back to block %1: %2 found.").arg(height, found) + counts);
+        if (!progress.growing) counts += tr(" Scroll up to search older messages.");
+        if (dated) {
+            m_label->setText(tr("Searched back to %1 (block %2): %3 found.").arg(fext::DateText(progress.oldest_time), height, found) + counts);
+        } else {
+            m_label->setText(tr("Searched back to block %1: %2 found.").arg(height, found) + counts);
+        }
     }
     m_stop->setVisible(progress.growing && !progress.oldest_end && !progress.stopped);
     show();

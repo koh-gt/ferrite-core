@@ -4306,6 +4306,8 @@ BOOST_AUTO_TEST_CASE(search_help)
     BOOST_CHECK(help.message.find("The output has none of these flags (one or more)") != std::string::npos);
     BOOST_CHECK(help.message.find("\"scanned\" : n,") != std::string::npos);
     BOOST_CHECK(help.message.find("only the data in the first 65536 bytes of a script is searched") != std::string::npos);
+    BOOST_CHECK(help.message.find("Check \"partial\" on every page.") != std::string::npos);
+    BOOST_CHECK(help.message.find("use listopreturns with verbosity 1") != std::string::npos);
     BOOST_CHECK(help.message.find("at count, at maxscan, at the answer size, at 100 gaps or at its time limit") != std::string::npos);
     BOOST_CHECK(help.message.find("It names the last output examined, matching or not") != std::string::npos);
     BOOST_CHECK(help.message.find("whenever \"more\" is true, \"next\" is past the cursor given. An answer that does not "
@@ -4620,6 +4622,20 @@ BOOST_FIXTURE_TEST_CASE(search_partial, SearchSetup)
     BOOST_CHECK(Keys(answer) == std::vector<std::string>{"11:0"});
     BOOST_CHECK_EQUAL(answer["scanned"].get_int(), 3);
     BOOST_CHECK_EQUAL(answer["partial"].get_int(), 1);
+    // With a one-output scan budget the first page is empty but incomplete.
+    // Its cursor passes the late match, even at the highest verbosity.
+    const UniValue first = Search(SearchParams(NEEDLE, "asc", NullUniValue, NullUniValue, UniValue(1), UniValue(2)));
+    BOOST_CHECK(Keys(first).empty());
+    BOOST_CHECK_EQUAL(first["partial"].get_int(), 1);
+    BOOST_REQUIRE(first["more"].get_bool());
+    BOOST_CHECK(NextOf(first) == (Cursor{false, 10, 0, HashAt(10)}));
+    const UniValue rest = Search(SearchParams(NEEDLE, "asc", first["next"]));
+    BOOST_CHECK(Keys(rest) == std::vector<std::string>{"11:0"});
+    BOOST_CHECK_EQUAL(rest["partial"].get_int(), 0);
+    // A fresh unfiltered scan can read the full data of the skipped output.
+    const UniValue listed = List(ListParams("asc", NullUniValue, NullUniValue, UniValue(10), UniValue(10), UniValue(1)));
+    BOOST_REQUIRE(Keys(listed) == std::vector<std::string>{"10:0"});
+    BOOST_CHECK(listed["rows"][0]["data"].get_str() == HexStr(late));
     // A read of the piece that fails is error -20.
     index.FailNext(FakeRecord::Read::SCRIPT);
     BOOST_CHECK_EQUAL(SearchError(SearchParams(NEEDLE, "asc")).code, RPC_DATABASE_ERROR);

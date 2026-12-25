@@ -35,11 +35,17 @@ private Q_SLOTS:
     void newEpochStopsTheRunningJob();
     void typingAgainReplacesTheSearch();
     void stopEndsTheSearch();
+    void searchStatusTransitions();
     void stopStaysWhileTheSearchRuns();
     void problemColourStandsOut();
     void refreshUnderASearchReadsLittle();
     void progressSaysHowFar();
     void searchWholeMessages();
+    void wholeMessagesWithAsciiOnly();
+    void unconfirmedSearchLimit();
+    void searchDuringConfirmation();
+    void searchDuringReadFailure();
+    void asciiDuringPayerSearch();
     void transactionJump();
     void newSearchForgetsTheJumpOnItsWay();
     void foundRowIsTheTransactions();

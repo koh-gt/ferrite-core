@@ -457,8 +457,9 @@ public:
         //! top (else the search waits for the user to scroll up)
         bool growing{false};
         bool stopped{false};        //!< stopGrowing() was called for this window
-        uint64_t searched_in_part{0}; //!< long messages whose text the search looked at only in part
-        uint64_t unreadable{0};     //!< messages whose script could not be read for the search
+        uint64_t searched_in_part{0}; //!< checks limited to the beginning of a long message
+        bool unconfirmed_partial{false}; //!< the current unconfirmed list had a message checked only in part
+        uint64_t unreadable{0};     //!< failed attempts to read a script for the search
     };
     Progress progress() const;
     //! Whether "Hide repeated texts" left texts untracked, its table being full (FextJobResult::repeats_untracked, as
@@ -533,7 +534,7 @@ private:
     //! Inserts sorted entries that are not in the window yet: one insertion when they all go between the same two
     //! entries of the window, else one pass (RowsChange), with as many layouts of the views as one insertion.
     void insertInPlace(const std::vector<opreturn::RowKey>& entries);
-    //! Takes a result that read the window towards its oldest end: how far back, and the counts of its search.
+    //! Add the search's read counts. Only a read towards the oldest end updates how far back it got.
     void noteSearched(const FextJobResult& result);
     //! Removes the entries of [first, last) that are not gap rows (messages and failed rows), run by run.
     void removeRows(size_t first, size_t last);
@@ -568,7 +569,7 @@ private:
     bool inside(const opreturn::RowKey& key) const;
     //! When the window holds more than its cap, drops WINDOW_DROP entries at the end far from the screen.
     void enforceCap();
-    void setUnconfirmed(std::vector<FextRowData> rows);
+    void setUnconfirmed(std::vector<FextRowData> rows, bool partial);
     /**
      * Counts the confirmed rows a REFRESH brought above the count's tip (the rows of blocks that came, not older
      * history read later), with their ids where the result has their cells.
@@ -707,6 +708,7 @@ private:
     //! The heights of the window's failed rows, so that the retry timer does not walk the window to find them.
     std::set<int32_t> m_failed_heights;
     std::vector<FextRowData> m_unconfirmed;
+    bool m_unconfirmed_partial{false};
     FextUnreadCount m_unread;
     //! Counting was asked before the window was read: the first REFRESH that shows a tip gives the count its start.
     bool m_unread_start_pending{false};

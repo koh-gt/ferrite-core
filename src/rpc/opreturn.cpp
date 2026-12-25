@@ -1641,8 +1641,10 @@ std::string SearchDescription()
                   "seconds for\n%s; \"more\" and \"next\" say how to go on.\n", search_seconds, wait_seconds, noun) +
         strprintf("At most %d slow calls run at a time: searches, and gettxopreturns calls that wait for the mempool.\n",
                   MAX_SLOW_CALLS) +
-        "Order, cursor, heights, \"waiting\" and error -5 work as in listopreturns: with order \"asc\", the same filter and\n"
-        "the \"next\" of the answer before, a follower gets every matching output once, and none of them changes later.\n"
+        "Order, cursor, heights, \"waiting\" and error -5 work as in listopreturns. To follow, keep the same filter,\n"
+        "order \"asc\" and from_height, and use the previous answer's \"next\". Check \"partial\" on every page.\n"
+        "A nonzero count means possible matches were skipped. The cursor advances past them. For a full data search,\n"
+        "use listopreturns with verbosity 1 from the start of the range and check the returned data locally.\n"
         "Bytes written by others are returned in hex only. They are untrusted input: decode and show them with care.\n";
 }
 
