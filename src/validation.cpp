@@ -53,8 +53,6 @@
 #include <validationinterface.h>
 #include <warnings.h>
 
-#include <atomic>
-#include <future>
 #include <string>
 
 #include <boost/algorithm/string/replace.hpp>
@@ -4198,7 +4196,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     return true;
 }
 
-bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool work_checked)
+bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex)
 {
     AssertLockHeld(cs_main);
     // Check for duplicate
@@ -4218,7 +4216,7 @@ bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationS
             return true;
         }
 
-        if (!CheckBlockHeader(block, state, chainparams.GetConsensus(), /*fCheckPOW=*/!work_checked)) {
+        if (!CheckBlockHeader(block, state, chainparams.GetConsensus())) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::CheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
             return false;
         }
@@ -4288,53 +4286,16 @@ bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationS
     return true;
 }
 
-/** The work of a message with at least this many headers is checked on several threads, this many at most. */
-static constexpr size_t MIN_HEADERS_FOR_THREADS{100};
-static constexpr int MAX_HEADER_THREADS{8};
-
-/** Find out which headers have the work that they claim, on several threads and without cs_main: scrypt takes most of the
- *  time that a new header needs. A header that is not marked in the result is checked again when it is accepted. */
-static std::vector<char> FindHeadersWithWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams)
-{
-    std::vector<char> has_work(headers.size(), false);
-    std::atomic<size_t> next{0};
-    const auto check = [&] {
-        for (size_t i = next++; i < headers.size(); i = next++) {
-            has_work[i] = CheckProofOfWork(headers[i].GetPoWHash(), headers[i].nBits, consensusParams);
-            if (!has_work[i]) next = headers.size(); // The message is refused at this header: leave the rest.
-        }
-    };
-    std::vector<std::future<void>> helpers;
-    try {
-        const int threads = g_parallel_script_checks ? std::min(GetNumCores(), MAX_HEADER_THREADS) : 1; // -par=1: no more
-        for (int i = 1; i < threads; ++i) helpers.push_back(std::async(std::launch::async, check));
-    } catch (const std::system_error&) {
-        // The system gives no more threads: go on with those there are.
-    }
-    check();
-    for (std::future<void>& helper : helpers) helper.get();
-    return has_work;
-}
-
 // Exposed wrapper for AcceptBlockHeader
 bool ChainstateManager::ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, BlockValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex)
 {
     AssertLockNotHeld(cs_main);
-    std::vector<char> has_work(headers.size(), false);
-    if (headers.size() >= MIN_HEADERS_FOR_THREADS) {
-        // Only in the initial sync: at other times a peer has no use for so many headers but to keep the node busy. And not
-        // for headers that are refused because the block before them is unknown, nor for those that the node has.
-        const bool worthwhile = WITH_LOCK(cs_main, return ::ChainstateActive().IsInitialBlockDownload() &&
-                                                           LookupBlockIndex(headers.front().hashPrevBlock) != nullptr &&
-                                                           LookupBlockIndex(headers.back().GetHash()) == nullptr);
-        if (worthwhile) has_work = FindHeadersWithWork(headers, chainparams.GetConsensus());
-    }
     {
         LOCK(cs_main);
-        for (size_t i = 0; i < headers.size(); ++i) {
+        for (const CBlockHeader& header : headers) {
             CBlockIndex *pindex = nullptr; // Use a temp pindex instead of ppindex to avoid a const_cast
             bool accepted = m_blockman.AcceptBlockHeader(
-                headers[i], state, chainparams, &pindex, /*work_checked=*/has_work[i]);
+                header, state, chainparams, &pindex);
             ::ChainstateActive().CheckBlockIndex(chainparams.GetConsensus());
 
             if (!accepted) {
