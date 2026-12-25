@@ -407,7 +407,8 @@ public:
         LOCK(m_wallet->cs_wallet);
         auto mi = m_wallet->mapWallet.find(txid);
         if (mi != m_wallet->mapWallet.end()) {
-            num_blocks = m_wallet->GetLastBlockHeight();
+            // -1 for a wallet that has not been given a block yet: its next block is the first one, at height 0.
+            num_blocks = m_wallet->HasLastBlock() ? m_wallet->GetLastBlockHeight() : -1;
             in_mempool = mi->second.InMempool();
             order_form = mi->second.vOrderForm;
             tx_status = MakeWalletTxStatus(*m_wallet, mi->second);
@@ -445,7 +446,9 @@ public:
         if (!locked_wallet) {
             return false;
         }
-        block_hash = m_wallet->GetLastBlockHash();
+        // The null hash for a wallet that has not been given a block yet. The GUI polls: it sees the hash of the
+        // first block at a later call and refreshes what it shows then.
+        block_hash = m_wallet->HasLastBlock() ? m_wallet->GetLastBlockHash() : uint256();
         balances = getBalances();
         return true;
     }
