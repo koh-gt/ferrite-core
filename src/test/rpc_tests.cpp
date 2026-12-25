@@ -76,9 +76,16 @@ BOOST_AUTO_TEST_CASE(rpc_getblocktemplate_old_tip)
     BOOST_CHECK(tip->nChainWork < minimum_chain_work);
     BOOST_CHECK_EXCEPTION(CallRPC(call), std::runtime_error, HasReason("is in initial sync"));
 
-    // With enough work, the node is like one that is started after no block was found for a day: it knows of no better
-    // chain, and miners get a template. They also get it if another block competes with the tip.
+    // With enough work, the node is like one that is started after no block was found for a day. In the first minute it may
+    // not have heard of a better chain yet: no template.
     nMinimumChainWork = tip->nChainWork;
+    SetMockTime(GetStartupTime() + 59);
+    BOOST_CHECK(::ChainstateActive().IsInitialBlockDownload());
+    BOOST_CHECK_EXCEPTION(CallRPC(call), std::runtime_error, HasReason("is in initial sync"));
+
+    // After that it knows of no better chain, and miners get a template. They also get it if another block competes with
+    // the tip.
+    SetMockTime(GetStartupTime() + 60);
     BOOST_CHECK(::ChainstateActive().IsInitialBlockDownload());
     BOOST_CHECK_NO_THROW(BOOST_CHECK_EQUAL(find_value(CallRPC(call), "height").get_int(), 1));
     static CBlockIndex other; // Static, because pindexBestHeader points to it.
@@ -92,6 +99,7 @@ BOOST_AUTO_TEST_CASE(rpc_getblocktemplate_old_tip)
 
     WITH_LOCK(cs_main, pindexBestHeader = tip);
     nMinimumChainWork = minimum_chain_work;
+    SetMockTime(0);
     connman.ClearTestNodes();
 }
 

@@ -1237,8 +1237,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
   these keys are not counted in `getwalletinfo` "keypoolsize".
 * `getblocktemplate` (Ferrite): when the chain has stood still for more than a day, a node that is started again now
-  gives miners a block template if it knows of no chain with more work than its own. Before, it answered "is in initial
-  sync and waiting for blocks..." until somebody else found a block.
+  gives miners a block template, one minute after its start, if it knows of no chain with more work than its own. Before,
+  it answered "is in initial sync and waiting for blocks..." until somebody else found a block.
 * The RPC server (Bitcoin Core #30675 for the first part): replies above about 20 KB no longer wait about 40 ms on a
   connection that a client keeps open, and each reply is written without copying it, which makes large replies faster
   and lighter on memory. Every reply is the same, byte for byte.
