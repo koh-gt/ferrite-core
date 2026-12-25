@@ -239,8 +239,7 @@ BOOST_AUTO_TEST_CASE(minimum_time)
     LOCK(cs_main);
     ScopedVersionBitsCacheClear clear_cache_at_end;
 
-    // Never active (the default on regtest, and mainnet, where the deployment is not scheduled): the median time
-    // past plus one, at every height.
+    // Never active (the default on regtest): the median time past plus one, at every height.
     for (const std::string& vbparams : {std::string{""}, std::string{"timewarp:-2:0"}}) {
         versionbitscache.Clear();
         const auto params = RegtestParams(vbparams);
@@ -361,7 +360,7 @@ BOOST_AUTO_TEST_CASE(floor_and_difficulty)
     {
         LOCK(cs_main);
         floor = GetMinimumBlockTime(fast_chain[h - 1].get(), active);
-        // Mainnet as joined: not scheduled, so the median time past plus one.
+        // Mainnet as it is: the rule applies from block 1,270,200 at the earliest, so the median time past plus one.
         BOOST_CHECK_EQUAL(GetMinimumBlockTime(fast_chain[h - 1].get(), consensus), fast_chain[h - 1]->GetMedianTimePast() + 1);
     }
     BOOST_CHECK_EQUAL(floor, fast[h - TIMEWARP_SPAN_DEPTH] + TIMEWARP_MIN_SPAN);
