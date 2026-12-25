@@ -62,17 +62,18 @@ offers the workflow only once its file is on the default branch; if the branch h
 
 ### 3. Package the files that the release notes list
 
-The release notes of a version link to five files of its GitHub release: the Windows installer, `ferrite-qt.exe`, the
-Windows server zip, the Linux `ferrite-qt` and the Linux server zip. Collect them in one directory next to the build
-trees; set `VERSION` and `OUT` once and use them for both builds. `zip` comes from the package of the same name.
+The release notes of a version link to six files of its GitHub release: the Windows installer (with both wallets),
+`ferrite-qt.exe`, the Windows server zip, the two Linux wallets `ferrite-qt` and `ferrite-qt-fext`, and the Linux server
+zip. Collect them in one directory next to the build trees; set `VERSION` and `OUT` once and use them for both builds.
+`zip` comes from the package of the same name.
 
     VERSION=4.0.0    # the version being released, as in configure.ac
     OUT="$PWD/../ferrite-$VERSION-files"
     mkdir -p "$OUT"
 
 Windows, in the Windows build tree: `make deploy` writes the installer `ferrite-$VERSION-win64-setup.exe` and puts
-stripped copies of `ferrited.exe`, `ferrite-qt.exe`, `ferrite-cli.exe`, `ferrite-tx.exe` and `ferrite-wallet.exe` in
-`release/`.
+stripped copies of `ferrited.exe`, `ferrite-qt.exe`, `ferrite-qt-fext.exe`, `ferrite-cli.exe`, `ferrite-tx.exe` and
+`ferrite-wallet.exe` in `release/`.
 
     cp ferrite-$VERSION-win64-setup.exe release/ferrite-qt.exe "$OUT/"
     (cd release && zip "$OUT/ferrite-win-$VERSION.zip" ferrited.exe ferrite-cli.exe ferrite-tx.exe ferrite-wallet.exe)
@@ -80,9 +81,10 @@ stripped copies of `ferrited.exe`, `ferrite-qt.exe`, `ferrite-cli.exe`, `ferrite
 Linux, in the Linux build tree (there is no `make deploy` for Linux, so strip copies by hand):
 
     mkdir -p release-linux
-    cp src/ferrited src/ferrite-cli src/ferrite-tx src/ferrite-wallet src/qt/ferrite-qt release-linux/
+    cp src/ferrited src/ferrite-cli src/ferrite-tx src/ferrite-wallet src/qt/ferrite-qt src/qt/ferrite-qt-fext \
+        release-linux/
     strip release-linux/*
-    cp release-linux/ferrite-qt "$OUT/"
+    cp release-linux/ferrite-qt release-linux/ferrite-qt-fext "$OUT/"
     (cd release-linux && zip "$OUT/ferrite-unix-$VERSION.zip" ferrited ferrite-cli ferrite-tx ferrite-wallet)
 
 Then compute the sums:
@@ -91,7 +93,7 @@ Then compute the sums:
 
 ### 4. Publish
 
-Create the GitHub release from the tag (mark it as a pre-release for an `rN` version) and upload the five files under
+Create the GitHub release from the tag (mark it as a pre-release for an `rN` version) and upload the six files under
 exactly these names, since the release notes link to `releases/download/v<version>/<file>`. In the release description,
 which is a copy of the release notes, put each SHA-256 sum in place of the `<SHA256>` next to its file and fill in the
 upload date. The sums cannot be part of the tagged commit, since they come from programs built from it; add them to

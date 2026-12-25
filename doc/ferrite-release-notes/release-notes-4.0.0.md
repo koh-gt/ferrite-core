@@ -30,13 +30,14 @@ for the nodes that check deposits. The expected dates of these blocks are under 
 ## v4.0.0 wallets
 | <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/ce12f90e-286d-4229-b5db-db4c462e6256 height=32> <br> `-        Windows        -` | SHA256 Hash |
 |-|-|
-| [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-4.0.0-win64-setup.exe) | `<SHA256>` <br> **New install** _ferrite-4.0.0-win64-setup.exe_ |
-| [<img alt=download-2 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt.exe) |  `<SHA256>` <br> **Wallet Update** _ferrite-qt.exe_ |
+| [<img alt="Download the Windows installer for both wallets" src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-4.0.0-win64-setup.exe) | `<SHA256>` <br> **Installer · Standard and FEXT wallets** _ferrite-4.0.0-win64-setup.exe_ |
+| [<img alt="Download the standard Windows wallet update" src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt.exe) |  `<SHA256>` <br> **Standard wallet update** _ferrite-qt.exe_ |
 | [<img alt=download-3 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-win-4.0.0.zip) | `<SHA256>` <br> **Server** |
 
 | <img alt=download-logo-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/1c13b30a-95de-43bc-82c7-864a86e4658c height=32> <br> `-         Linux         -` | SHA256 Hash |
 |-|-|
-|  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt)           | `<SHA256>` <br> **Wallet** _ferrite-qt_   |
+|  [<img alt="Download the standard Linux wallet" src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt)           | `<SHA256>` <br> **Standard wallet** _ferrite-qt_   |
+|  [<img alt="Download the Linux wallet with the FEXT tab" src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-qt-fext)           | `<SHA256>` <br> **Wallet with the FEXT tab** _ferrite-qt-fext_   |
 |  [<img alt=download-1 src=https://github.com/koh-gt/ferrite-core/assets/101822992/70ae208a-caaa-40ff-856c-42e87745e8c3 height=32>](https://github.com/koh-gt/ferrite-core/releases/download/v4.0.0/ferrite-unix-4.0.0.zip)               | `<SHA256>` <br> **Server**  |
 
 ## v3.1.3 wallets
@@ -569,10 +570,10 @@ Everything else is ferrite-qt's: the wallet and its tabs, the options, `ferrite.
 window's title begins with "Ferrite Core FEXT", and the tab's button is the fifth of the toolbar (Alt+5). ferrite-qt
 itself has no FEXT tab and is unchanged by it.
 
-* **Where it is.** The archives that a build makes for Linux and Windows hold `ferrite-qt-fext` (on Windows
-  `ferrite-qt-fext.exe`) beside `ferrite-qt`, and its manual page is `ferrite-qt-fext.1`. The Windows installer puts
-  it beside `ferrite-qt.exe` with its own Start menu entry, "Ferrite Core FEXT (64-bit)"; `ferrite:` links still open
-  ferrite-qt. The disk image of a macOS build holds Ferrite-Qt.app only.
+* **Where it is.** On Linux it is the download "Wallet with the FEXT tab", `ferrite-qt-fext`. On Windows the installer
+  puts `ferrite-qt-fext.exe` beside `ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The
+  standard wallet update and the server zip files do not hold it. `ferrite:` links still open ferrite-qt. The disk
+  image of a macOS build holds Ferrite-Qt.app only. The manual page is `ferrite-qt-fext.1`.
 * **One data directory, one program at a time.** ferrite-qt-fext uses the data directory, `ferrite.conf`, wallets and
   settings of ferrite-qt. Only one of ferrite-qt-fext, ferrite-qt and ferrited can use a data directory at a time; the
   programs can be used one after the other.

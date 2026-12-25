@@ -36,10 +36,10 @@ At the top of the tab are the search box, the buttons Table and Chat, which choo
 with the tab's other actions. The first time, an introduction above the list says the most important things of this
 document in short; Got it closes it for good.
 
-Where it is: the archives that a build makes for Linux and Windows hold `ferrite-qt-fext` (on Windows
-`ferrite-qt-fext.exe`) beside `ferrite-qt`. The Windows installer puts it beside `ferrite-qt.exe`, with its own Start
-menu entry, "Ferrite Core FEXT (64-bit)"; `ferrite:` links still open ferrite-qt. The disk image of a macOS build holds
-Ferrite-Qt.app only.
+Where it is: on Linux it is the download `ferrite-qt-fext`. On Windows the installer puts `ferrite-qt-fext.exe` beside
+`ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The standard wallet update and the server
+zip files do not hold it. `ferrite:` links still open ferrite-qt. The disk image of a macOS build holds Ferrite-Qt.app
+only.
 
 **One data directory, one program at a time.** ferrite-qt-fext uses the same data directory, `ferrite.conf`, wallets
 and window settings as ferrite-qt. Only one program can use a data directory at a time: started while ferrite-qt or
