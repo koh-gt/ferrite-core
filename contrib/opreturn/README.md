@@ -23,6 +23,12 @@ ferrited -opreturnindex
 python3 contrib/opreturn/fec20_reader.py --state fec20-state.json --once
 ```
 
+**Upgrading from format 2.** Keep the old file. It can lack a transfer's P2MR destination or operations missed
+during a reorganisation. The reader refuses it without writing to it. Choose a new, unused path such as
+`--state fec20-state-v3.json` and run the reader with the same network and `--from-height` as before. Let it
+catch up before using the balances. Use the new path on subsequent runs. Changing the format number in the old
+file cannot restore the missing information.
+
 `--once` prints the balances once the reader has caught up with the node, and ends. Without it, the reader runs until
 it is stopped with Ctrl-C, which loses nothing, and prints the balances each time it has caught up and they changed.
 While it waits for the node, it says so once on standard error. Run it again with the same `--state` file and it goes
