@@ -1,12 +1,12 @@
 ### This is a major release of Ferrite Core after v3.3.0: soft forks, new features, security and stability fixes.
 v4.0.0 is the release that follows v3.3.0; v3.3.0 and its pre-release v3.3.0r1 do not contain its fixes. Every node
 should upgrade: wallets, miners, pools and exchanges included.
-* **Two soft forks, switched on by miners.** From block 1,250,000, blocks signal for `coinbasematurity`: a coinbase
-  output created under its rule can be spent only 100 blocks after its block, instead of 10. From block 1,300,000,
-  blocks signal for `p2mr`, the rules of P2MR outputs. A soft fork locks in when 39 of the 40 blocks of a window
-  signal, and its rules apply two weeks later: from block 1,270,200 and from block 1,320,200 at the earliest. A third
-  soft fork, with rules that tighten the block timestamps the difficulty calculation uses, is not scheduled on any
-  network in this release.
+* **Three soft forks, switched on by miners.** From block 1,250,000, blocks signal for `coinbasematurity`: a coinbase
+  output created under its rule can be spent only 100 blocks after its block, instead of 10. From the same block they
+  signal for `timewarp`, a rule that tightens the block timestamps the difficulty calculation uses. From block
+  1,300,000, blocks signal for `p2mr`, the rules of P2MR outputs. A soft fork locks in when 39 of the 40 blocks of a
+  window signal, and its rules apply two weeks later: from block 1,270,200 for the first two and from block 1,320,200
+  for `p2mr`, at the earliest.
 * **P2MR outputs (BIP 360)**, with addresses that start with `fec1z`. A P2MR output holds only a hash of its scripts,
   so no public key is on the chain while it is unspent: someone who could one day derive a private key from a public
   key, as a large quantum computer might, has nothing to work on until the output is spent, provided its keys are
@@ -87,7 +87,7 @@ only refuse what was valid before.
 |-|-|-|-|-|
 | `coinbasematurity` | a coinbase output created under the rule can be spent only 100 blocks after its block, instead of 10 | 7 | 1,250,000 | 1,270,200 |
 | `p2mr` | Pay to Merkle Root outputs (BIP 360): witness version 2 outputs that commit to a tree of scripts and have no key path | 6 | 1,300,000 | 1,320,200 |
-| `timewarp` | a block time rule, not scheduled in this release (see below) | 8 | not scheduled | |
+| `timewarp` | a block's time must be at least 480 seconds after the time of the block 23 below it | 8 | 1,250,000 | 1,270,200 |
 
 <!-- Release candidate: the four dates, from the block spacing observed then. -->
 At the block spacing observed when this release was made, block 1,250,000 is expected around `<date>`, block
@@ -102,8 +102,8 @@ How activation works on mainnet:
   from block 1,250,040 and its rule applies from block 1,270,200; the same for `p2mr` gives block 1,320,200.
 * Signalling has no deadline in practice: without signalling, a soft fork would lock in only at its timeout height,
   about two centuries away, as for the earlier soft forks.
-* `getblockchaininfo` lists `coinbasematurity` and `p2mr` under `softforks`. While a soft fork is locked in, it shows
-  `activation_height`, the height of the first block under its rules.
+* `getblockchaininfo` lists `coinbasematurity`, `timewarp` and `p2mr` under `softforks`. While a soft fork is locked
+  in, it shows `activation_height`, the height of the first block under its rules.
 
 What lock-in tells you, and what it does not:
 * Lock-in means that one window of 40 blocks signalled. It does not mean that most miners have upgraded. Blocks are
@@ -130,12 +130,12 @@ window), unchanged.
 #### Miners and pools
 The coinbase maturity rule is the one most likely to cost a pool that has not upgraded its blocks. Check these
 points before block 1,250,000:
-* **Upgrade before block 1,250,000.** From that block templates signal for `coinbasematurity`, next to
+* **Upgrade before block 1,250,000.** From that block templates signal for `coinbasematurity` and `timewarp`, next to
   `mwebkernel`.
-* **Take `version` from `getblocktemplate`.** From block 1,250,000 templates set bit 7, from block 1,300,000 also
-  bit 6, while the soft fork is started or locked in, also for clients that do not name the new rules; the names are
-  listed under `vbavailable` meanwhile and under `rules` once active. A pool that sets its own block version does not
-  signal, and a window locks in only if at most one of its 40 blocks does not signal. Bits 5 to 8 lie outside bits
+* **Take `version` from `getblocktemplate`.** From block 1,250,000 templates set bits 7 and 8, from block 1,300,000
+  also bit 6, while the soft fork is started or locked in, also for clients that do not name the new rules; the names
+  are listed under `vbavailable` meanwhile and under `rules` once active. A pool that sets its own block version does
+  not signal, and a window locks in only if at most one of its 40 blocks does not signal. Bits 5 to 8 lie outside bits
   13 to 28, which BIP 320 leaves to version rolling, so mining hardware that rolls the version does not touch them.
 * **Pay-outs from coinbase rewards wait for 100 blocks.** Once `coinbasematurity` is active, a coinbase output
   created at or above the activation height can be spent only in a block at least 100 blocks after its own; the
@@ -154,18 +154,21 @@ points before block 1,250,000:
   early, its own or ones relayed by other nodes that have not upgraded, and upgraded nodes refuse every block that holds
   one. An older node also neither relays nor mines spends of P2MR outputs, so it collects none of their fees, and it
   cannot check either new rule.
-* **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 6
-  for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the warning in the
-  `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks) later.
-  The field holds one text: once both bits count as active there, it names only bit 7. debug.log names a bit only in
-  the lines of the 40 blocks from the one that completes the window that locks it in, and not during the initial
-  block download.
+* **Warnings of older versions.** An older node logs `Warning: unknown new rules activated (versionbit 7)` (bit 8 for
+  `timewarp`, bit 6 for `p2mr`) from the block that completes the window that locks the soft fork in, and shows the
+  warning in the `warnings` field of `getblockchaininfo` and `getnetworkinfo` and in ferrite-qt one window (40 blocks)
+  later. The field holds one text: once several of these bits count as active there, it names only the highest.
+  debug.log names a bit only in the lines of the 40 blocks from the one that completes the window that locks it in,
+  and not during the initial block download.
   Older versions do not know about the 504 locked-in windows: the warning appears about two weeks before the rule
   applies, while v4.0.0 shows the soft fork as `locked_in` with its `activation_height`. Upgrade when you see it.
-* **Monitoring.** `ferrite-cli getblockchaininfo` shows, under `softforks`, `coinbasematurity` and `p2mr` with the
-  status `defined`, then `started` with `statistics` (the number of signalling blocks of the current window in
-  `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
-* **Block times.** Nothing to do in this release: the block time rule is not scheduled (see below).
+* **Monitoring.** `ferrite-cli getblockchaininfo` shows, under `softforks`, `coinbasematurity`, `timewarp` and `p2mr`
+  with the status `defined`, then `started` with `statistics` (the number of signalling blocks of the current window
+  in `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
+* **Block times.** Once `timewarp` is active, `curtime` of `getblocktemplate` already follows its rule, and `mintime`
+  is the earliest time a block may have. Software that sets the block time itself must not go below `mintime`. An
+  older node does not know the rule: when many blocks came within a few minutes, upgraded nodes refuse the block that
+  it builds next.
 
 #### Exchanges and services
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
@@ -211,9 +214,9 @@ points before block 1,250,000:
 
 #### Upgrading after a soft fork has become active
 Ferrite Core 4.0.0 checks every block it connects against the new rules. It does not go back over blocks
-that an earlier version connected. If an earlier version was still running on your data directory after
-the p2mr or the coinbasematurity soft fork became active, the blocks it connected from then on were never
-checked against the new rules. Ferrite Core 4.0.0 notices this each time it starts, and says:
+that an earlier version connected. If an earlier version was still running on your data directory after one
+of the three soft forks became active, the blocks it connected from then on were never checked against the
+new rules. Ferrite Core 4.0.0 notices this each time it starts, and says:
 
     Warning: an older version was used on this data directory after a soft fork became active (p2mr).
     The blocks it accepted were not checked against the new rules, so this node may be on a chain that
@@ -234,8 +237,9 @@ again. It takes about as long as a first synchronisation without the download. W
 not changed; until it has finished, balances and confirmations reflect only the part of the chain
 processed so far. On a pruned node -reindex deletes the block files and downloads the whole chain again.
 A -reindex that is stopped continues at the next start; after a crash or a power loss it may have to be
-started again. For these two soft forks -reindex-chainstate is enough as well and is faster, but a pruned
-node must use -reindex: a node in prune mode refuses to start with -reindex-chainstate.
+started again. For p2mr and coinbasematurity -reindex-chainstate is enough as well and is faster, but a pruned
+node must use -reindex: a node in prune mode refuses to start with -reindex-chainstate. For timewarp only
+-reindex helps, because -reindex-chainstate does not check block headers.
 
 If Ferrite Core 4.0.0 shows no such warning, there is nothing to do. A node that was upgraded before the
 soft fork became active never shows it.
@@ -325,13 +329,12 @@ spend. A spend that is too early is refused with `bad-txns-premature-spend-of-co
 chain on which the rule applies from an earlier height, the mempool drops the spends of coinbase outputs that are not
 mature on that chain.
 
-#### Block time rule (not scheduled)
-v4.0.0 also contains a block time rule, the deployment `timewarp` (bit 8): once it is active for a block at height 24
-or more, the block's time must be at least 480 seconds after the time of the block 23 below it. The rule tightens the
-block timestamps the difficulty calculation uses; the limit of two hours into the future is unchanged. It is built
-and tested, but it is scheduled on no network in this release: it is never active on mainnet or testnet, templates
-do not set its bit and `getblockchaininfo` does not list it. Regtest can switch it on with `-vbparams`. Scheduling
-it would need a later release; in this release there is nothing to do for it.
+#### Block time rule
+Once `timewarp` (bit 8) is active for a block, the block's time must be at least 480 seconds after the time of the
+block 23 below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into
+the future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
+sends it. At the usual pace 23 blocks take about 23 minutes, so the rule touches a block only when blocks come about
+three times as fast. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
 
 #### Testnet and regtest
 <!-- Release candidate: replace by the testnet start heights if they are set. -->
@@ -398,16 +401,15 @@ Its checks and output are unchanged.
 
 #### RPC and command-line changes of the soft forks
 No RPC is added or removed, and no RPC gains or loses an argument.
-* `getblockchaininfo` (and REST `/rest/chaininfo.json`): `softforks` lists `p2mr` and `coinbasematurity` after
-  `mwebkernel`; `timewarp` appears only where it is scheduled (on regtest with `-vbparams`). Every soft fork that is
-  locked in, `mwebkernel` included, shows `activation_height`; the help text describes it: "height of the first
-  block at which the rules are enforced (only for "locked_in" status)".
-* `getblocktemplate`: while `coinbasematurity` or `p2mr` is started or locked in, `version` has bit 7 (0x80) or bit 6
-  (0x40) set and `vbavailable` lists `"coinbasematurity": 7` or `"p2mr": 6`, also for clients that request only
-  `segwit`; once active, the name is listed under `rules`, without `!`, so clients need not know the rules. The help
-  texts of `mintime` and `curtime` gain a sentence: "Once the timewarp rules are active, also at least 480 seconds
-  after the time of the block 23 below the next block." and "Once the timewarp rules are active, at least mintime, so
-  it can be ahead of the node's clock."
+* `getblockchaininfo` (and REST `/rest/chaininfo.json`): `softforks` lists `p2mr`, `coinbasematurity` and `timewarp`
+  after `mwebkernel`. Every soft fork that is locked in, `mwebkernel` included, shows `activation_height`; the help
+  text describes it: "height of the first block at which the rules are enforced (only for "locked_in" status)".
+* `getblocktemplate`: while one of the three soft forks is started or locked in, `version` has its bit set (7 for
+  `coinbasematurity`, 8 for `timewarp`, 6 for `p2mr`) and `vbavailable` lists it, for example `"timewarp": 8`, also
+  for clients that request only `segwit`; once active, the name is listed under `rules`, without `!`, so clients need
+  not know the rules. The help texts of `mintime` and `curtime` gain a sentence: "Once the timewarp rules are active,
+  also at least 480 seconds after the time of the block 23 below the next block." and "Once the timewarp rules are
+  active, at least mintime, so it can be ahead of the node's clock."
 * Output type `witness_v2_p2mr` for `OP_2 <32 bytes>`, in place of `witness_unknown`, in every result that describes
   a script: `decodescript`, `decoderawtransaction`, `getrawtransaction`, `getblock`, `gettxout`, `gettransaction`,
   `decodepsbt`, the REST interface and `ferrite-tx -json`; and in the `script` field of `getaddressinfo` for a P2SH or
@@ -450,12 +452,11 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   input with a witness. `combinerawtransaction` keeps, for a native Taproot or P2MR input, the first witness that one of
   the given transactions has. `walletprocesspsbt` and `finalizepsbt` add the `witness_utxo` of a native Taproot or P2MR
   input that comes with its previous transaction only.
-* With `timewarp` active, which in this release is possible only on regtest: the miner, the `curtime` of
-  `getblocktemplate` and the generate RPCs use the later of the earliest valid time and the node's clock, and
-  `mintime` is the earliest valid time; `submitblock`, `submitheader` (error -25) and block proposals refuse an
-  earlier block with `time-timewarp-span`, without penalty for the peer that sends it; while no time is valid yet,
-  templates and the generate RPCs fail with error -1 "CreateNewBlock: TestBlockValidity failed: time-too-new, block
-  timestamp too far in the future".
+* With `timewarp` active: the miner, the `curtime` of `getblocktemplate` and the generate RPCs use the later of the
+  earliest valid time and the node's clock, and `mintime` is the earliest valid time; `submitblock`, `submitheader`
+  (error -25) and block proposals refuse an earlier block with `time-timewarp-span`, without penalty for the peer that
+  sends it; while no time is valid yet, templates and the generate RPCs fail with error -1 "CreateNewBlock:
+  TestBlockValidity failed: time-too-new, block timestamp too far in the future".
 * `-vbparams` (regtest only): the sixth field and the default heights described under "Testnet and regtest"; its help
   text now reads "Use given start/end times, start/end block heights and number of locked-in periods (default: 1) for
   specified version bits deployment (regtest-only)".
@@ -1145,8 +1146,6 @@ when it disconnects a peer because of the total, and
 `large message unfinished for <n>s, disconnecting peer=<id>` when it disconnects a peer because of the time limit.
 
 ## Future changes
-The block time rule (`timewarp`) is scheduled on no network in this release; scheduling it would need a later
-release.
 Post-quantum signature schemes, which according to BIP 360 may be needed to protect a spend against short-exposure
 attacks, are not part of v4.0.0, and none is scheduled. Each would need a separate soft fork; P2MR leaves room for
 such rules in new leaf versions and in the `OP_SUCCESSx` opcodes of tapscript.
@@ -1158,10 +1157,11 @@ Ferrite runs on Scrypt algorithm -compatible with Litecoin/Dogecoin miners
 **Scrypt is not an ASIC-resistant algorithm.**
 Scrypt ASIC mining is recommended. You can opt to [rent an Scrypt ASIC](https://github.com/koh-gt/ferrite-core/wiki/Rent-an-ASIC-miner).
 **Pools should run v4.0.0 now, and before block 1,250,000 at the latest**: its security updates apply at once, without
-signalling. Mine with the block version from `getblocktemplate`, so that blocks signal for `coinbasematurity` from
-block 1,250,000 and for `p2mr` from block 1,300,000. Once `coinbasematurity` is active, pay-out software must let a
-new coinbase reach 100 confirmations before it spends it. `getblocktemplate` still accepts `{"rules": ["segwit"]}`; as
-before, the template always carries the MWEB block, and pools must include it in the blocks they mine.
+signalling. Mine with the block version from `getblocktemplate`, so that blocks signal for `coinbasematurity` and
+`timewarp` from block 1,250,000 and for `p2mr` from block 1,300,000. Once `coinbasematurity` is active, pay-out
+software must let a new coinbase reach 100 confirmations before it spends it. `getblocktemplate` still accepts
+`{"rules": ["segwit"]}`; as before, the template always carries the MWEB block, and pools must include it in the
+blocks they mine.
 
 ## Other notes (on v1, v2 wallets before _13 Apr 2022_).
 ### All versions of Ferrite Core **wallets** will maintain backwards compatibility
