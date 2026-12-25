@@ -72,11 +72,15 @@ data directories" below lists other lines worth removing.
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
 version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB payments in
-the wallet" under Security Updates). A transaction that an earlier version made
+the wallet" under Security Updates). A service that credited deposits to MWEB addresses should compare what the
+rescan corrects with what it credited. A transaction that an earlier version made
 but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
-transactions these are. The Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless
-you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on,
-keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
+transactions these are. Two rarer cases have instructions of their own: a wallet with MWEB keys in which an earlier
+version called `sethdseed` with `newkeypool` false (see Security Updates), and coins that were sent to a P2SH address
+which `decodescript` returned for a Taproot, P2MR or MWEB script (see `decodescript` under "Other RPC changes"). The
+Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless you tick a new option (see
+"Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on, keeps its files in
+`indexes/opreturn` in the data directory (see "The OP_RETURN index").
 > Downgrading: v3.3.0 reads what v4.0.0 writes (block files, chain state, wallets, `peers.dat` and a `ferrite.conf`
 written by v4.0.0), so going back to v3.3.0 needs no `-reindex`. v3.3.0 then has the problems listed under Security
 Updates again, and it does not check the rules of the soft forks of v4.0.0: if one of them was active while v3.3.0
@@ -477,12 +481,13 @@ No RPC is added or removed, and no RPC gains or loses an argument.
 v3.3.0 and v3.3.0r1 do not have these fixes; most of the problems also affect v3.2.x. None of the fixes changes which
 blocks are valid.
 * **The RPC password in old configuration files** (Ferrite fix): v2.1.1 to v3.3.0 wrote the same RPC user name and
-  password into the `ferrite.conf` of every new data directory. Whoever knows them and can send requests to the RPC
-  port of your computer can use the wallet, and a page that you open in a web browser may be able to do that. v4.0.0
-  writes no password into a new file. While a node uses the old name and password, it now refuses the requests of web
-  browsers and shows a warning; other programs, such as mining software, go on working. **Remove the two lines or
-  choose your own values, also on computers that keep an earlier version** ("How to upgrade" says how): earlier
-  versions do not refuse such requests.
+  password into the `ferrite.conf` of every new data directory. The same file lets only programs on your own computer
+  connect to the RPC port, so the port cannot be reached from the internet. Whoever knows the two values and can send
+  requests from your computer can use the wallet, though, and a page that you open in a web browser may be able to do
+  that. v4.0.0 writes no password into a new file. While a node uses the old name and password, it now refuses the
+  requests of web browsers and shows a warning; other programs, such as mining software, go on working. **Remove the
+  two lines or choose your own values, also on computers that keep an earlier version** ("How to upgrade" says how):
+  earlier versions do not refuse such requests.
 * MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
   back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
   IDs, kernel roots and block hashes are computed exactly as before.
@@ -529,8 +534,8 @@ blocks are valid.
 * Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more than
   about twice the witness items that a valid block can hold, a long list is read in time proportional to its length, a
   peer cannot choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused
-  headers leave no line of their own in `debug.log` unless the log category is on (a header of a fork below the last
-  checkpoint still does). Refused copies of a block do not make the block files grow.
+  headers leave no line of their own in `debug.log` unless the log category is on. Refused copies of a block do not
+  make the block files grow.
 * MWEB transactions in a full mempool (Litecoin Core): their MWEB weight now counts like virtual bytes when the
   mempool ranks transactions and when its minimum fee rises, so transactions that are only MWEB data cannot push
   transactions that pay a higher fee rate out of a full mempool. While the mempool minimum is above the relay minimum,
@@ -542,7 +547,9 @@ blocks are valid.
   not on the peer that sent the real block, also when MWEB data is attached to one of its transactions. The signatures
   and range proofs of a block's MWEB data are checked once, after the data is tied to the block's header.
 * The MWEB state on disk (Litecoin Core): a write that fails or falls short now stops the node with an error. Before, it
-  could leave a coin database that was marked consistent without the change.
+  could leave a coin database that was marked consistent without the change. The upgrade does not repair a database
+  that an earlier version left that way: a node that refuses blocks which other nodes accept needs one start with
+  `-reindex`.
 * MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
   wallet's address book, could stop the node. It is now rejected like any other invalid address. Valid MWEB addresses
   are not affected.
@@ -1182,6 +1189,10 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   transaction in the mempool has one of its kernels. `mweb-output-already-in-mempool`: a transaction in the mempool
   creates one of its outputs. `mweb-output-already-known`: one of its outputs is unspent in the chain already. Only
   where non-standard transactions are accepted: `bad-mweb-empty-pegout` and `bad-mweb-empty-extradata`.
+* `submitblock` and block proposals of `getblocktemplate`: a block whose MWEB data cannot be applied to the MWEB
+  state is refused with `mweb-connect-failed-` and the cause, for example `mweb-connect-failed-utxo-missing` (was:
+  `mweb-connect-failed` for every cause). The bare `mweb-connect-failed` remains for an error of the node itself, such
+  as a failed write.
 * `sendtoaddress`, `sendmany`, `send`: a payment to a witness version 9 address with a program of 32 bytes gives
   "Witness version 9 addresses are reserved for pegins and cannot be paid", with error -6, or -4 from `send`.
   `fundrawtransaction`, `walletcreatefundedpsbt`, and `send` with `psbt`
@@ -1231,7 +1242,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `getrawtransaction`, `decoderawtransaction` and `gettransaction` with `verbose`: the `hash` of a transaction with
   MWEB data that is not in a block now covers its MWEB data, so it differs from the value that earlier versions give
   (Litecoin Core). The `wtxid` of `getrawmempool` and `getmempoolentry` leaves the MWEB data out, as before, so it is
-  not the same as that `hash`. The txid does not change, nor does the hash of a transaction in a block. Nodes of
+  not the same as that `hash`. The txid does not change, nor does the hash of a transaction in a block. The wallet
+  keeps the MWEB part of a transaction that it knew before its block, so `gettransaction` shows the new `hash` for it
+  also after the block. Nodes of
   different versions announce such a transaction under different hashes, so a node can download it once from every
   peer of the other version that announces it.
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
