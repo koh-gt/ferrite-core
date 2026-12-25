@@ -147,12 +147,13 @@ class OpReturnReaderTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
-    def run_reader(self, *extra):
+    def run_reader(self, *extra, state_file=None):
         """Runs the reader against node 0 with the test's state file; returns its standard output and error."""
         node = self.nodes[0]
         reader = os.path.join(self.config['environment']['SRCDIR'], 'contrib', 'opreturn', 'fec20_reader.py')
         command = [sys.executable, '-I', reader, '--regtest', '--datadir', node.datadir,
-                   '--rpcurl', 'http://127.0.0.1:%d/' % rpc_port(node.index), '--state', self.state_file] + list(extra)
+                   '--rpcurl', 'http://127.0.0.1:%d/' % rpc_port(node.index),
+                   '--state', state_file or self.state_file] + list(extra)
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
                               timeout=READER_TIMEOUT, check=True)
         return done.stdout, done.stderr
@@ -689,6 +690,36 @@ class OpReturnReaderTest(BitcoinTestFramework):
         printed = self.check_balances()
         for sender in senders:
             assert_equal(printed['tokens']['FEXT']['balances'][sender], '2')
+
+        # A format 2 reader saved no destination for the P2MR transfer. Replaying that file would still
+        # omit the credit even after the reader learns to recognise the output.
+        receiver = next(row['paid_by']['address'] for kind, row in zip(kinds, rows) if kind[0] == 'witness_v2_p2mr')
+        self.check_upgrade(receiver)
+
+    def check_upgrade(self, receiver):
+        with open(self.state_file, encoding='utf-8') as f:
+            old = json.load(f)
+        old['format'] = 2
+        transfer = next(op for op in old['operations'] if op['destination'] == receiver)
+        transfer['destination'] = None
+        path = self.state_file + '.v2'
+        saved = json.dumps(old).encode()
+        with open(path, 'wb') as f:
+            f.write(saved)
+        try:
+            self.run_reader('--once', state_file=path)
+        except subprocess.CalledProcessError as e:
+            assert_equal(e.returncode, 1)
+            assert 'new --state file' in e.stderr, e.stderr
+        else:
+            raise AssertionError('Resumed a format 2 file with a missing P2MR destination')
+        with open(path, 'rb') as f:
+            assert_equal(f.read(), saved)
+
+        # Rebuild on a new path, then restart from that file. Both must match the model and tip.
+        self.state_file += '.v3'
+        self.check_balances()
+        self.check_balances()
 
     def test_pegin(self):
         self.log.info("A transfer whose receiving output moves coins into MWEB")

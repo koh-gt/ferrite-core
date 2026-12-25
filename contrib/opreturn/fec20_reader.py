@@ -181,9 +181,9 @@ TRY_LATER = {-1, -9, -20, -28}
 # "pubkey" output, that is a key that is not a valid public key.
 INVALID_KEY = -5
 MAX_HEIGHT = 2147483647    # the highest from_height the node accepts
-# Format 2 keeps, for each candidate, whether its transaction holds another FEC-20 operation ("several"), where
-# format 1 kept the number of OP_RETURN outputs. A file of another format is refused: start a new one.
-STATE_FORMAT = 2
+# Format 2 can have a missing P2MR destination or operations skipped during recovery. Neither can be
+# reconstructed from the saved candidates alone. Format 3 starts with a fresh scan under the corrected rules.
+STATE_FORMAT = 3
 # What save_state writes, so that load_state can refuse any other file: the state's fields and their types, and
 # those of each kept candidate (candidate()).
 STATE_FIELDS = {"format": int, "genesis": str, "from_height": int, "filter": dict, "cursor": str,
@@ -374,7 +374,7 @@ def load_state(path, genesis, from_height):
     except ValueError:  # not UTF-8 or not JSON, an empty file among them
         state = None
     if isinstance(state, dict) and "format" in state and state["format"] != STATE_FORMAT:
-        fail("the state file was made by another version of this reader; start a new one")
+        fail("the state file was made by another version of this reader. Use a new --state file with the same --from-height")
     if not has_fields(state, STATE_FIELDS) or not all(has_fields(op, CANDIDATE_FIELDS) and HEX.match(op["data"])
                                                       for op in state["operations"]):
         fail("the state file is not a state file of this reader")
