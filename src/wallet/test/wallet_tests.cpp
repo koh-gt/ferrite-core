@@ -686,6 +686,8 @@ struct RPCBeforeFirstBlockSetup : public TestChain100Setup {
     {
         other_key.MakeNewKey(true);
         other_address = EncodeDestination(PKHash(other_key.GetPubKey()));
+        // Deliver the notifications of the blocks that exist already: a wallet must not get its last block from them.
+        SyncWithValidationInterfaceQueue();
     }
 
     //! The RPC's result, and the wallet after the call in wallet_out.
