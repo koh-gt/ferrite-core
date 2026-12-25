@@ -72,10 +72,10 @@ data directories" below lists other lines worth removing.
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
 version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB payments in
-the wallet" under Security Updates). A service that credited deposits to MWEB addresses should compare what the
-rescan corrects with what it credited. A transaction that an earlier version made
-but never sent can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which
-transactions these are. Two rarer cases have instructions of their own: a wallet with MWEB keys in which an earlier
+the wallet" under Security Updates). A service that credited deposits to MWEB addresses should look at the
+`confirmations` of each of them again after the rescan. A transaction that an earlier version made but never sent
+can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which transactions these
+are. Two rarer cases have instructions of their own: a wallet with MWEB keys in which an earlier
 version called `sethdseed` with `newkeypool` false (see Security Updates), and coins that were sent to a P2SH address
 which `decodescript` returned for a Taproot, P2MR or MWEB script (see `decodescript` under "Other RPC changes"). The
 Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless you tick a new option (see
@@ -492,13 +492,14 @@ No RPC is added or removed, and no RPC gains or loses an argument.
 v3.3.0 and v3.3.0r1 do not have these fixes; most of the problems also affect v3.2.x. None of the fixes changes which
 blocks are valid.
 * **The RPC password in old configuration files** (Ferrite fix): v2.1.1 to v3.3.0 wrote the same RPC user name and
-  password into the `ferrite.conf` of every new data directory. The same file lets only programs on your own computer
-  connect to the RPC port, so the port cannot be reached from the internet. Whoever knows the two values and can send
-  requests from your computer can use the wallet, though, and a page that you open in a web browser may be able to do
-  that. v4.0.0 writes no password into a new file. While a node uses the old name and password, it now refuses the
-  requests of web browsers and shows a warning; other programs, such as mining software, go on working. **Remove the
-  two lines or choose your own values, also on computers that keep an earlier version** ("How to upgrade" says how):
-  earlier versions do not refuse such requests.
+  password into the `ferrite.conf` of every new data directory. As written, the same file lets only programs on your
+  own computer connect to the RPC port, so the port cannot be reached from the internet. If you added `rpcallowip` or
+  `rpcbind` lines to let other computers in, the two values are all that those computers need to use the wallet.
+  Whoever can send requests from your own computer can use it as well, and a page that you open in a web browser may be
+  able to do that. v4.0.0 writes no password into a new file. While a node uses the old name and password, it now
+  refuses the requests of web browsers and shows a warning; other programs, such as mining software, go on working,
+  also from the computers you let in. **Remove the two lines or choose your own values, also on computers that keep
+  an earlier version** ("How to upgrade" says how): earlier versions do not refuse such requests.
 * MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
   back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
   IDs, kernel roots and block hashes are computed exactly as before.
@@ -554,13 +555,14 @@ blocks are valid.
 * Coins paid to an MWEB key (Litecoin Core): a transparent output that pays the spend key of one of the wallet's MWEB
   addresses no longer counts as the wallet's. No address that the wallet gave out leads to such an output; a balance
   that held one becomes smaller after the upgrade.
-* Copies of a block with other MWEB data (Litecoin Core and Ferrite): such a copy is blamed on the peer that sent it,
-  not on the peer that sent the real block, also when MWEB data is attached to one of its transactions. The signatures
-  and range proofs of a block's MWEB data are checked once, after the data is tied to the block's header.
+* Copies of a block with other MWEB data (Litecoin Core and Ferrite): such a copy is no longer blamed on the peer that
+  sent the real block, also when MWEB data is attached to one of its transactions. As a rule the node disconnects the
+  peer that sent the copy. The signatures and range proofs of a block's MWEB data are checked once, after the data is
+  tied to the block's header.
 * The MWEB state on disk (Litecoin Core): a write that fails or falls short now stops the node with an error. Before, it
   could leave a coin database that was marked consistent without the change. The upgrade does not repair a database
-  that an earlier version left that way: a node that refuses blocks which other nodes accept needs one start with
-  `-reindex`.
+  that an earlier version left that way: a node that refuses blocks which other v4.0.0 nodes accept needs one start
+  with `-reindex`.
 * MWEB addresses (Ferrite fix): a malformed MWEB address, given to an RPC, ferrite-qt or ferrite-tx, or found in a
   wallet's address book, could stop the node. It is now rejected like any other invalid address. Valid MWEB addresses
   are not affected.
@@ -1202,8 +1204,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   where non-standard transactions are accepted: `bad-mweb-empty-pegout` and `bad-mweb-empty-extradata`.
 * `submitblock` and block proposals of `getblocktemplate`: a block whose MWEB data cannot be applied to the MWEB
   state is refused with `mweb-connect-failed-` and the cause, for example `mweb-connect-failed-utxo-missing` (was:
-  `mweb-connect-failed` for every cause). The bare `mweb-connect-failed` remains for an error of the node itself, such
-  as a failed write.
+  `mweb-connect-failed` for every cause). The bare `mweb-connect-failed` remains where the node can name no cause,
+  for example for MWEB data that it cannot decode.
 * `sendtoaddress`, `sendmany`, `send`: a payment to a witness version 9 address with a program of 32 bytes gives
   "Witness version 9 addresses are reserved for pegins and cannot be paid", with error -6, or -4 from `send`.
   `fundrawtransaction`, `walletcreatefundedpsbt`, and `send` with `psbt`
