@@ -38,6 +38,7 @@ bench_bench_ferrite_SOURCES = \
   bench/nanobench.cpp \
   bench/opreturn_record.cpp \
   bench/opreturn_rpc.cpp \
+  bench/pow.cpp \
   bench/rpc_blockchain.cpp \
   bench/rpc_mempool.cpp \
   bench/util_time.cpp \

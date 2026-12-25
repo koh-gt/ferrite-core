@@ -91,6 +91,20 @@ base_uint<BITS>& base_uint<BITS>::operator/=(const base_uint& b)
         throw uint_error("Division by zero");
     if (div_bits > num_bits) // the result is certainly 0.
         return *this;
+    // Difficulty retargets divide large targets by small counts and timespans.
+    // With a one-word divisor we can produce a full quotient word at a time.
+    // The remainder is always less than the divisor, so the next dividend
+    // fits in 64 bits and its quotient fits in 32 bits.
+    if (div_bits <= 32) {
+        const uint32_t divisor = div.pn[0];
+        uint64_t remainder = 0;
+        for (int i = WIDTH - 1; i >= 0; --i) {
+            const uint64_t dividend = (remainder << 32) | num.pn[i];
+            pn[i] = static_cast<uint32_t>(dividend / divisor);
+            remainder = dividend % divisor;
+        }
+        return *this;
+    }
     int shift = num_bits - div_bits;
     div <<= shift; // shift so that div and num align.
     while (shift >= 0) {
