@@ -26,16 +26,18 @@ two ways in which that could happen, and how often the block is requested:
    after a block interval, and take the block when the peer has it.
 4. The same with a copy that the node refuses as soon as it arrives, because
    its coinbase witness does not match the block's witness commitment.
-5. A peer that answers each request for a block with a compact block made from
+5. The same with a compact block that cannot be read, and with one for which
+   the peer does not send the transactions that the node misses.
+6. A peer that answers each request for a block with a compact block made from
    such a copy. The node must not take that for the block, but ask the peer
    for the full block, and take it from another peer when none comes.
-6. A changed copy of a transaction, with the HogEx marker, is taken for the
+7. A changed copy of a transaction, with the HogEx marker, is taken for the
    transaction when the node puts a compact block together. The peer that sent
    the compact block is not to blame: the node must ask it for the full block.
 
-Parts 1 to 5 keep the node's tip more than 20 minutes old, so that the node
+Parts 1 to 6 keep the node's tip more than 20 minutes old, so that the node
 does not fetch the blocks of a new header at once: only the regular block
-download, which works from the last common block, asks for blocks. Part 6
+download, which works from the last common block, asks for blocks. Part 7
 needs a recent tip, because a compact block that announces a new block is
 only taken then.
 """
@@ -52,6 +54,7 @@ from test_framework.messages import (
     FromHex,
     HeaderAndShortIDs,
     msg_block,
+    msg_blocktxn,
     msg_cmpctblock,
     msg_headers,
     msg_sendcmpct,
@@ -85,6 +88,37 @@ class CompactCopyPeer(P2PInterface):
                 self.compact_copies_sent += 1
             elif inv.hash in self.blocks:
                 self.send_message(msg_block(self.blocks[inv.hash]))
+
+
+class UnreadableCompactPeer(P2PInterface):
+    """Answers the first request for one block with a compact block that cannot be read, and later ones with a compact
+    block of which it does not send the missing transaction. It sends the other blocks it has in full."""
+
+    def __init__(self, block, blocks):
+        super().__init__()
+        self.block = block
+        self.blocks = {b.sha256: b for b in blocks}
+        self.answers = 0
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.block.sha256:
+                compact = HeaderAndShortIDs()
+                if self.answers == 0:
+                    compact.header = CBlockHeader(self.block)  # and no transactions at all
+                    compact.mweb_block = self.block.mweb_block
+                else:
+                    compact.initialize_from_block(self.block, prefill_list=range(len(self.block.vtx)), version=3)
+                    compact.shortids.append(1)  # a transaction that nobody has
+                self.send_message(msg_cmpctblock(compact.to_p2p(), version=3))
+                self.answers += 1
+            elif inv.hash in self.blocks:
+                self.send_message(msg_block(self.blocks[inv.hash]))
+
+    def on_getblocktxn(self, message):
+        answer = msg_blocktxn()
+        answer.block_transactions.blockhash = message.block_txn_request.blockhash
+        self.send_message(answer)
 
 
 class CompactAnnouncer(P2PInterface):
@@ -179,6 +213,7 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         self.test_copy_stored_unchecked(node, miner_node, miner)
         self.test_peer_that_stays(node, miner_node, miner)
         self.test_copy_refused_on_arrival(node, miner_node, miner)
+        self.test_unreadable_compact_block(node, miner_node, miner)
         self.test_compact_copy(miner_node, miner)
         self.test_marked_copy_in_extra_pool(miner_node, miner)
 
@@ -329,8 +364,38 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
         peer.wait_until(lambda: peer.getdata_requests.count(parent.sha256) == 2)
         self.wait_until(lambda: node.getbestblockhash() == child.hash)
 
+    def test_unreadable_compact_block(self, node, miner_node, miner):
+        self.log.info("Part 5: mine two blocks")
+        tip = miner_node.getbestblockhash()
+        assert_equal(node.getbestblockhash(), tip)
+        parent, child = [self.get_block(h) for h in miner_node.generatetoaddress(2, miner.getnewaddress())]
+        self.make_tip_old()
+        now = node.getblockheader(tip)['time'] + OLD_TIP_AGE
+
+        self.log.info("A peer that is never disconnected answers the request for the first with a compact block that "
+                      "cannot be read")
+        bad_peer = node.add_p2p_connection(UnreadableCompactPeer(parent, [child]))
+        bad_peer.send_and_ping(msg_sendcmpct(announce=False, version=3))
+        with node.assert_debug_log(expected_msgs=["invalid compact block"]):
+            bad_peer.send_message(msg_headers([CBlockHeader(parent), CBlockHeader(child)]))
+            bad_peer.wait_until(lambda: bad_peer.answers >= 1)
+            bad_peer.sync_with_ping()
+
+        self.log.info("Asked again a block interval later, it does not send a transaction that the node misses")
+        with node.assert_debug_log(expected_msgs=["non-matching block transactions"], timeout=10):
+            node.setmocktime(now + BLOCK_INTERVAL)
+            bad_peer.wait_until(lambda: bad_peer.answers >= 2)
+
+        self.log.info("Another peer has both blocks: the node takes them from it at once")
+        honest_peer = node.add_p2p_connection(P2PDataStore())
+        self.serve(honest_peer, [parent, child])
+        self.wait_until(lambda: node.getbestblockhash() == child.hash, timeout=30)
+        assert bad_peer.is_connected
+        bad_peer.sync_with_ping()
+        assert_equal(bad_peer.answers, 2)
+
     def test_compact_copy(self, miner_node, miner):
-        self.log.info("Part 5: restart the node without the noban permission, and mine two blocks")
+        self.log.info("Part 6: restart the node without the noban permission, and mine two blocks")
         self.restart_node(0)
         node = self.nodes[0]
         tip = miner_node.getbestblockhash()
@@ -359,7 +424,7 @@ class MWEBP2PMutatedBlockRedownloadTest(BitcoinTestFramework):
 
     def test_marked_copy_in_extra_pool(self, miner_node, miner):
         node = self.nodes[0]
-        self.log.info("Part 6: a transaction that the node does not have, and a block that holds it")
+        self.log.info("Part 7: a transaction that the node does not have, and a block that holds it")
         tip = miner_node.getbestblockhash()
         assert_equal(node.getbestblockhash(), tip)
         # A transparent transaction: it spends one old coinbase output, so that no MWEB part goes into the block.

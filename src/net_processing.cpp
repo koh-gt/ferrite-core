@@ -313,8 +313,8 @@ struct CNodeState {
     uint256 hashLastUnknownBlock;
     //! The last full block we both have.
     const CBlockIndex *pindexLastCommonBlock;
-    //! When a copy of a block from this peer was last refused for data that the block hash does not cover, in seconds,
-    //! or 0.
+    //! When this peer last sent a copy of a block that was refused for data that the block hash does not cover, or a
+    //! compact block that could not be read, in seconds, or 0.
     int64_t m_refused_copy_time{0};
     //! The best header we have sent our peer.
     const CBlockIndex *pindexBestHeaderSent;
@@ -4076,6 +4076,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
                     MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                    nodestate->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
                     return;
                 } else if (status == READ_STATUS_FAILED) {
@@ -4210,6 +4211,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             }
             if (status == READ_STATUS_INVALID) {
                 MarkBlockAsReceived(resp.blockhash, pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                State(pfrom.GetId())->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                 Misbehaving(pfrom.GetId(), 100, "invalid compact block/non-matching block transactions");
                 return;
             } else if (status == READ_STATUS_FAILED) {
