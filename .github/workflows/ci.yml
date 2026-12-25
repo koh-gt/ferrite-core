@@ -79,7 +79,7 @@ jobs:
             "feature_coinbase_maturity_activation.py --locked-in-windows=3" feature_timewarp.py \
             feature_timewarp_activation.py feature_timewarp_branches.py feature_softfork_upgrade.py \
             feature_softfork_upgrade_compat.py feature_minchainwork.py feature_peersdat_checksum.py \
-            feature_torcontrol_line_count.py p2p_addrfetch.py p2p_addr_selfannouncement.py rpc_setban_concurrent.py \
+            feature_torcontrol_line_count.py p2p_addrfetch.py p2p_addr_selfannouncement.py p2p_block_download.py rpc_setban_concurrent.py \
             rpc_shared_password.py \
             "wallet_import_rescan.py --legacy-wallet" wallet_inactive_hdchains.py mweb_wallet_fee_share.py \
             mweb_wallet_bumpfee.py mweb_wallet_pegin_address.py mweb_wallet_pegin_dust.py mweb_wallet_removeprunedfunds.py \

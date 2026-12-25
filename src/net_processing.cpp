@@ -91,6 +91,9 @@ static constexpr std::chrono::microseconds GETDATA_TX_INTERVAL{std::chrono::seco
 static const unsigned int MAX_GETDATA_SZ = 1000;
 /** Number of blocks that can be requested at any given time from a single peer. */
 static const int MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16;
+/** A node that is far behind asks fewer than eight peers for as many blocks as eight peers together. With small blocks,
+ *  the time that a request takes to a peer and back decides how fast a node with few peers catches up. */
+static const int MIN_BLOCKS_IN_TRANSIT = 8 * MAX_BLOCKS_IN_TRANSIT_PER_PEER;
 /** Timeout in seconds during which a peer must stall block download progress before being disconnected. */
 static const unsigned int BLOCK_STALLING_TIMEOUT = 2;
 /** Number of headers sent in one getheaders result. We rely on the assumption that if a peer sends
@@ -5364,10 +5367,17 @@ bool PeerManager::SendMessages(CNode* pto)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
-        if (!pto->fClient && ((fFetch && !pto->m_limited_node) || !::ChainstateActive().IsInitialBlockDownload()) && state.nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        int max_in_transit = MAX_BLOCKS_IN_TRANSIT_PER_PEER;
+        // Only with more than two download windows to go: the window can fill up then, and a peer that holds it up is
+        // disconnected (see BLOCK_STALLING_TIMEOUT).
+        if (pindexBestHeader->nHeight - ::ChainActive().Height() > int{2 * BLOCK_DOWNLOAD_WINDOW}) {
+            const int other_peers = nPeersWithValidatedDownloads - (state.nBlocksInFlightValidHeaders > 0);
+            max_in_transit = std::max(max_in_transit, MIN_BLOCKS_IN_TRANSIT / (other_peers + 1));
+        }
+        if (!pto->fClient && ((fFetch && !pto->m_limited_node) || !::ChainstateActive().IsInitialBlockDownload()) && state.nBlocksInFlight < max_in_transit) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
-            FindNextBlocksToDownload(pto->GetId(), MAX_BLOCKS_IN_TRANSIT_PER_PEER - state.nBlocksInFlight, vToDownload, staller, consensusParams);
+            FindNextBlocksToDownload(pto->GetId(), max_in_transit - state.nBlocksInFlight, vToDownload, staller, consensusParams);
             for (const CBlockIndex *pindex : vToDownload) {
                 uint32_t nFetchFlags = GetFetchFlags(*pto);
                 vGetData.push_back(CInv(MSG_BLOCK | nFetchFlags, pindex->GetBlockHash()));

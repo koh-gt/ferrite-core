@@ -53,6 +53,8 @@
 #include <validationinterface.h>
 #include <warnings.h>
 
+#include <atomic>
+#include <future>
 #include <string>
 
 #include <boost/algorithm/string/replace.hpp>
@@ -1390,6 +1392,19 @@ static bool WriteBlockToDisk(const CBlock& block, FlatFilePos& pos, const CMessa
     return true;
 }
 
+/** Check the proof of work of a header. The work of a header in the block index was checked when it was added there, and
+ *  its hash covers every field, so scrypt is not computed again for it: for a small block it takes longer than all other
+ *  checks together. */
+static bool CheckHeaderWork(const CBlockHeader& header, const Consensus::Params& consensusParams)
+{
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex = LookupBlockIndex(header.GetHash());
+        if (pindex != nullptr && pindex->IsValid(BLOCK_VALID_TREE)) return true;
+    }
+    return CheckProofOfWork(header.GetPoWHash(), header.nBits, consensusParams);
+}
+
 bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, const Consensus::Params& consensusParams)
 {
     block.SetNull();
@@ -1408,7 +1423,7 @@ bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, const Consensus::P
     }
 
     // Check the header
-    if (!CheckProofOfWork(block.GetPoWHash(), block.nBits, consensusParams))
+    if (!CheckHeaderWork(block, consensusParams))
         return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
     // Signet only: check block solution
@@ -3751,7 +3766,7 @@ static bool FindUndoPos(BlockValidationState &state, int nFile, FlatFilePos &pos
 static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
 {
     // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block.GetPoWHash(), block.nBits, consensusParams))
+    if (fCheckPOW && !CheckHeaderWork(block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
 
     return true;
@@ -4183,7 +4198,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     return true;
 }
 
-bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex)
+bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool work_checked)
 {
     AssertLockHeld(cs_main);
     // Check for duplicate
@@ -4203,7 +4218,7 @@ bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationS
             return true;
         }
 
-        if (!CheckBlockHeader(block, state, chainparams.GetConsensus())) {
+        if (!CheckBlockHeader(block, state, chainparams.GetConsensus(), /*fCheckPOW=*/!work_checked)) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::CheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
             return false;
         }
@@ -4273,16 +4288,51 @@ bool BlockManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationS
     return true;
 }
 
+/** The work of a message with at least this many headers is checked on several threads, this many at most. */
+static constexpr size_t MIN_HEADERS_FOR_THREADS{100};
+static constexpr int MAX_HEADER_THREADS{8};
+
+/** Find out which headers have the work that they claim, on several threads and without cs_main: scrypt takes most of the
+ *  time that a new header needs. A header that is not marked in the result is checked again when it is accepted. */
+static std::vector<char> FindHeadersWithWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams)
+{
+    std::vector<char> has_work(headers.size(), false);
+    std::atomic<size_t> next{0};
+    const auto check = [&] {
+        for (size_t i = next++; i < headers.size(); i = next++) {
+            has_work[i] = CheckProofOfWork(headers[i].GetPoWHash(), headers[i].nBits, consensusParams);
+            if (!has_work[i]) next = headers.size(); // The message is refused at this header: leave the rest.
+        }
+    };
+    std::vector<std::future<void>> helpers;
+    try {
+        const int threads = g_parallel_script_checks ? std::min(GetNumCores(), MAX_HEADER_THREADS) : 1; // -par=1: no more
+        for (int i = 1; i < threads; ++i) helpers.push_back(std::async(std::launch::async, check));
+    } catch (const std::system_error&) {
+        // The system gives no more threads: go on with those there are.
+    }
+    check();
+    for (std::future<void>& helper : helpers) helper.get();
+    return has_work;
+}
+
 // Exposed wrapper for AcceptBlockHeader
 bool ChainstateManager::ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, BlockValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex)
 {
     AssertLockNotHeld(cs_main);
+    std::vector<char> has_work(headers.size(), false);
+    if (headers.size() >= MIN_HEADERS_FOR_THREADS) {
+        // Not for headers that are refused because the block before them is unknown, nor for those that the node has.
+        const bool worthwhile = WITH_LOCK(cs_main, return LookupBlockIndex(headers.front().hashPrevBlock) != nullptr &&
+                                                           LookupBlockIndex(headers.back().GetHash()) == nullptr);
+        if (worthwhile) has_work = FindHeadersWithWork(headers, chainparams.GetConsensus());
+    }
     {
         LOCK(cs_main);
-        for (const CBlockHeader& header : headers) {
+        for (size_t i = 0; i < headers.size(); ++i) {
             CBlockIndex *pindex = nullptr; // Use a temp pindex instead of ppindex to avoid a const_cast
             bool accepted = m_blockman.AcceptBlockHeader(
-                header, state, chainparams, &pindex);
+                headers[i], state, chainparams, &pindex, /*work_checked=*/has_work[i]);
             ::ChainstateActive().CheckBlockIndex(chainparams.GetConsensus());
 
             if (!accepted) {
