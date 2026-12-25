@@ -313,6 +313,9 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_index_init_destroy, BasicTestingSetup)
 // first (the wait for the index), and not end the program.
 BOOST_FIXTURE_TEST_CASE(blockfilter_index_before_first_block, RegTestingSetup)
 {
+    // Drain the fixture's genesis notification before registering this index. The test queues its own below.
+    SyncWithValidationInterfaceQueue();
+
     CBlockIndex* genesis = WITH_LOCK(cs_main, return ::ChainActive().Tip());
     BOOST_REQUIRE_EQUAL(genesis->nHeight, 0);
 
