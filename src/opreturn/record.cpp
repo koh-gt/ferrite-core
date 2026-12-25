@@ -3291,8 +3291,8 @@ namespace {
 
 //! Checks a block read from its file against its block index entry and takes its rows: its header must hash to the
 //! entry's hash and its transactions to the header's merkle root, unmutated. This replaces the proof-of-work check
-//! of ReadBlockFromDisk, which would hash the header with scrypt: the hash already ties the data to the header the
-//! node validated. False for a block that fails a check.
+//! of ReadBlockFromDisk: the hash already ties the data to the header the node validated. False for a block that
+//! fails a check.
 bool CheckOlderBlock(const CBlockIndex& index, const std::vector<uint8_t>& raw, std::shared_ptr<BlockRows>& rows)
 {
     CBlock block;

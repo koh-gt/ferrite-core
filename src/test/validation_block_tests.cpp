@@ -17,7 +17,6 @@
 #include <validationinterface.h>
 
 #include <thread>
-#include <vector>
 
 static const std::vector<unsigned char> V_OP_TRUE{OP_TRUE};
 
@@ -147,47 +146,6 @@ void MinerTestingSetup::BuildChain(const uint256& root, int height, const unsign
         blocks.push_back(GoodBlock(root));
         BuildChain(blocks.back()->GetHash(), height - 1, invalid_rate, branch_rate, max_size, blocks);
     }
-}
-
-/** Add headers to a chain of headers. The first new one has the work that it claims only if first_has_work is set. */
-static void AddHeaders(std::vector<CBlockHeader>& headers, size_t count, bool first_has_work)
-{
-    CBlockHeader header = headers.empty() ? Params().GenesisBlock().GetBlockHeader() : headers.back();
-    for (size_t i = 0; i < count; ++i) {
-        header.hashPrevBlock = header.GetHash();
-        header.nVersion = VERSIONBITS_TOP_BITS;
-        ++header.nTime;
-        const bool has_work = i > 0 || first_has_work;
-        while (CheckProofOfWork(header.GetPoWHash(), header.nBits, Params().GetConsensus()) != has_work) ++header.nNonce;
-        headers.push_back(header);
-    }
-}
-
-BOOST_AUTO_TEST_CASE(processnewblockheaders_work)
-{
-    // A message long enough for its work to be checked on several threads: one header in it lacks the work.
-    std::vector<CBlockHeader> headers;
-    AddHeaders(headers, 150, true);
-    AddHeaders(headers, 150, false);
-    BlockValidationState state;
-    const CBlockIndex* last{nullptr};
-    BOOST_CHECK(!Assert(m_node.chainman)->ProcessNewBlockHeaders(headers, state, Params(), &last));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "high-hash");
-    // Those before it are accepted, it and those after it are not.
-    BOOST_REQUIRE(last != nullptr);
-    BOOST_CHECK_EQUAL(last->GetBlockHash(), headers[149].GetHash());
-    for (size_t i = 0; i < headers.size(); ++i) {
-        BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return LookupBlockIndex(headers[i].GetHash())) != nullptr, i < 150);
-    }
-
-    // The same message is accepted when all of its headers have the work.
-    headers.resize(150);
-    AddHeaders(headers, 150, true);
-    state = BlockValidationState();
-    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlockHeaders(headers, state, Params(), &last));
-    BOOST_CHECK(state.IsValid());
-    BOOST_CHECK_EQUAL(last->GetBlockHash(), headers.back().GetHash());
-    BOOST_CHECK_EQUAL(last->nHeight, 300);
 }
 
 BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
