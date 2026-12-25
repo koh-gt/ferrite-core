@@ -93,9 +93,12 @@ static constexpr std::chrono::microseconds GETDATA_TX_INTERVAL{std::chrono::seco
 static const unsigned int MAX_GETDATA_SZ = 1000;
 /** Number of blocks that can be requested at any given time from a single peer. */
 static const int MAX_BLOCKS_IN_TRANSIT_PER_PEER = 16;
-/** A node that is far behind asks fewer than eight peers for as many blocks as eight peers together. With small blocks,
- *  the time that a request takes to a peer and back decides how fast a node with few peers catches up. */
-static const int MIN_BLOCKS_IN_TRANSIT = 8 * MAX_BLOCKS_IN_TRANSIT_PER_PEER;
+/** While the node is far behind, a peer that sends its blocks quickly is asked for up to this number at a time. With small
+ *  blocks, the time that a request takes to a peer and back would otherwise decide how fast the node catches up. */
+static const int MAX_BLOCKS_IN_TRANSIT_QUICK_PEER = 128;
+/** A block came quickly if it came within this time of its request. So a peer is asked for no more than it sends in about
+ *  this time (or for 16 blocks), and a slow one can't hold up a large part of the download window. */
+static constexpr std::chrono::milliseconds QUICK_BLOCK_TIME{500};
 /** Timeout in seconds during which a peer must stall block download progress before being disconnected. */
 static const unsigned int BLOCK_STALLING_TIMEOUT = 2;
 /** Number of headers sent in one getheaders result. We rely on the assumption that if a peer sends
@@ -251,6 +254,7 @@ namespace {
         const CBlockIndex* pindex;                               //!< Optional.
         bool fValidatedHeaders;                                  //!< Whether this block has validated headers at the time of request.
         std::unique_ptr<PartiallyDownloadedBlock> partialBlock;  //!< Optional, used for CMPCTBLOCK downloads
+        std::chrono::microseconds request_time;                  //!< When the block was requested.
     };
     std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> > mapBlocksInFlight GUARDED_BY(cs_main);
 
@@ -334,6 +338,10 @@ struct CNodeState {
     int64_t nDownloadingSince;
     int nBlocksInFlight;
     int nBlocksInFlightValidHeaders;
+    //! How many blocks the peer may be asked for at a time while the node is far behind (see QUICK_BLOCK_TIME).
+    int m_max_blocks_in_flight{MAX_BLOCKS_IN_TRANSIT_PER_PEER};
+    //! Whether the other peers once had to wait for a block of this peer that took longer. It then stays at the usual number.
+    bool m_held_up_download{false};
     //! Whether we consider this a preferred download peer.
     bool fPreferredDownload;
     //! Whether this peer wants invs or headers (when possible) for block announcements.
@@ -602,6 +610,17 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
             // First block on the queue was received, update the start download time for the next one
             state->nDownloadingSince = std::max(state->nDownloadingSince, count_microseconds(GetTime<std::chrono::microseconds>()));
         }
+        if (from_peer) {
+            // Each block that comes quickly allows the peer one more at a time, and one that does not ends that: for good if
+            // the other peers had to wait for it.
+            const bool quick = GetTime<std::chrono::microseconds>() - itInFlight->second.second->request_time < QUICK_BLOCK_TIME;
+            if (!quick && state->nStallingSince != 0) state->m_held_up_download = true;
+            if (quick && !state->m_held_up_download) {
+                state->m_max_blocks_in_flight = std::min(state->m_max_blocks_in_flight + 1, MAX_BLOCKS_IN_TRANSIT_QUICK_PEER);
+            } else {
+                state->m_max_blocks_in_flight = MAX_BLOCKS_IN_TRANSIT_PER_PEER;
+            }
+        }
         state->vBlocksInFlight.erase(itInFlight->second.second);
         state->nBlocksInFlight--;
         state->nStallingSince = 0;
@@ -670,7 +689,7 @@ static bool MarkBlockAsInFlight(CTxMemPool& mempool, NodeId nodeid, const uint25
         mweb_block = (*(*pit))->partialBlock->mweb_block;
     }
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {hash, pindex, pindex != nullptr, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool, mweb_block) : nullptr)});
+            {hash, pindex, pindex != nullptr, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool, mweb_block) : nullptr), GetTime<std::chrono::microseconds>()});
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += it->fValidatedHeaders;
     if (state->nBlocksInFlight == 1) {
@@ -5114,13 +5133,12 @@ bool PeerManager::SendMessages(CNode* pto)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
-        int max_in_transit = MAX_BLOCKS_IN_TRANSIT_PER_PEER;
-        // Only with more than two download windows to go: the window can fill up then, and a peer that holds it up is
-        // disconnected (see BLOCK_STALLING_TIMEOUT).
-        if (pindexBestHeader->nHeight - ::ChainActive().Height() > int{2 * BLOCK_DOWNLOAD_WINDOW}) {
-            const int other_peers = nPeersWithValidatedDownloads - (state.nBlocksInFlightValidHeaders > 0);
-            max_in_transit = std::max(max_in_transit, MIN_BLOCKS_IN_TRANSIT / (other_peers + 1));
-        }
+        // A quick peer is asked for more blocks at a time while there are more than two download windows to go: the window can
+        // fill up then, and a peer that holds it up is disconnected (see BLOCK_STALLING_TIMEOUT). And only while less than half
+        // a window is on its way: with more, quick peers would wait for each other.
+        const bool ask_for_more = pindexBestHeader->nHeight - ::ChainActive().Height() > int{2 * BLOCK_DOWNLOAD_WINDOW} &&
+                                  mapBlocksInFlight.size() < BLOCK_DOWNLOAD_WINDOW / 2;
+        const int max_in_transit = ask_for_more ? state.m_max_blocks_in_flight : MAX_BLOCKS_IN_TRANSIT_PER_PEER;
         if (!pto->fClient && ((fFetch && !pto->m_limited_node) || !::ChainstateActive().IsInitialBlockDownload()) && state.nBlocksInFlight < max_in_transit) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
