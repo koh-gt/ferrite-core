@@ -693,8 +693,15 @@ static RPCHelpMan getblocktemplate()
         if (node.connman->GetNodeCount(CConnman::CONNECTIONS_ALL) == 0)
             throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, PACKAGE_NAME " is not connected!");
 
-        if (::ChainstateActive().IsInitialBlockDownload())
-            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, PACKAGE_NAME " is in initial sync and waiting for blocks...");
+        if (::ChainstateActive().IsInitialBlockDownload()) {
+            // A node that is started when no block was found for a day counts as in initial sync until somebody finds the
+            // next one. So go on if the node knows of no chain with more work than its own.
+            const CBlockIndex* tip = ::ChainActive().Tip();
+            if (fImporting || fReindex || tip == nullptr || tip->nChainWork < nMinimumChainWork ||
+                    pindexBestHeader == nullptr || tip->nChainWork < pindexBestHeader->nChainWork) {
+                throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, PACKAGE_NAME " is in initial sync and waiting for blocks...");
+            }
+        }
     }
 
     static unsigned int nTransactionsUpdatedLast;
