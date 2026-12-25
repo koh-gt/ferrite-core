@@ -70,7 +70,7 @@ jobs:
             mweb_wtxid_recentrejects.py feature_generated_config.py mempool_datacarrier.py tool_v4_counts.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
             p2p_send_buffer_timeout.py p2p_timedata.py rpc_misc.py rpc_psbt_prevout_index.py \
-            rpc_signrawtransaction_taproot.py rpc_decodescript.py feature_p2mr.py feature_p2mr_activation.py \
+            rpc_signrawtransaction_taproot.py feature_p2mr.py feature_p2mr_activation.py \
             "wallet_p2mr.py --legacy-wallet" feature_taproot.py feature_p2mr_guide.py feature_lockin_delay.py \
             feature_lockin_delay_args.py feature_coinbase_maturity.py feature_coinbase_maturity_activation.py \
             "feature_coinbase_maturity_activation.py --locked-in-windows=3" feature_timewarp.py \
@@ -81,7 +81,8 @@ jobs:
             mweb_wallet_bumpfee.py mweb_wallet_pegin_dust.py mweb_wallet_removeprunedfunds.py \
             mweb_wallet_rescan_conflict.py mweb_wallet_two_spends.py mweb_wallet_receipt_replaced.py \
             mweb_wallet_spend_dropped.py mweb_wallet_input_limit.py mweb_wallet_restore.py \
-            mweb_wallet_change_type.py rpc_fundrawtransaction_mweb.py rpc_rawtransaction_mweb.py wallet_bumpfee.py \
+            mweb_wallet_change_type.py rpc_decodescript.py rpc_fundrawtransaction_mweb.py rpc_rawtransaction_mweb.py \
+            wallet_bumpfee.py \
             wallet_importprunedfunds.py feature_opreturn_backfill.py feature_opreturn_index.py \
             feature_opreturn_logs.py feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py \
             interface_http.py rpc_opreturn.py tool_opreturn_reader.py
