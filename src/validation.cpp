@@ -1191,6 +1191,19 @@ static bool WriteBlockToDisk(const CBlock& block, FlatFilePos& pos, const CMessa
     return true;
 }
 
+/** Check the proof of work of a header. The work of a header in the block index was checked when it was added there, and
+ *  its hash covers every field, so scrypt is not computed again for it: for a small block it takes longer than all other
+ *  checks together. */
+static bool CheckHeaderWork(const CBlockHeader& header, const Consensus::Params& consensusParams)
+{
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex = LookupBlockIndex(header.GetHash());
+        if (pindex != nullptr && pindex->IsValid(BLOCK_VALID_TREE)) return true;
+    }
+    return CheckProofOfWork(header.GetPoWHash(), header.nBits, consensusParams);
+}
+
 bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, const Consensus::Params& consensusParams)
 {
     block.SetNull();
@@ -1209,7 +1222,7 @@ bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, const Consensus::P
     }
 
     // Check the header
-    if (!CheckProofOfWork(block.GetPoWHash(), block.nBits, consensusParams))
+    if (!CheckHeaderWork(block, consensusParams))
         return error("ReadBlockFromDisk: Errors in block header at %s", pos.ToString());
 
     // Signet only: check block solution
@@ -3537,7 +3550,7 @@ static bool FindUndoPos(BlockValidationState &state, int nFile, FlatFilePos &pos
 static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
 {
     // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block.GetPoWHash(), block.nBits, consensusParams))
+    if (fCheckPOW && !CheckHeaderWork(block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
 
     return true;
