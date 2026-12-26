@@ -218,10 +218,10 @@ Example usage:
 timewarp\_count.py
 ==================
 
-Read-only count of the blocks whose time is earlier than 480 seconds after the time of the block 23
-below them, which the block time rule of the `timewarp` soft fork refuses once it is active (the
-rule tightens the block timestamps the difficulty calculation uses), and of the blocks whose time
-is ahead of the median time of the 11 blocks after them. By default it reads the last 100,000
+Read-only count of the blocks whose time is earlier than the time of the block 23 below them, which
+the block time rule of the `timewarp` soft fork refuses once it is active (the rule tightens the
+block timestamps the difficulty calculation uses), and of the blocks whose time is ahead of the
+median time of the 11 blocks after them. By default it reads the last 100,000
 blocks; `--start 24` reads the whole chain. It works on a pruned node. The script only calls
 `getblockchaininfo`, `getblockhash`, `getblockheader` and `getblock`, and it connects and
 authenticates as `p2mr_census.py` does.

@@ -5,12 +5,13 @@
 """Read-only count of the blocks that the block time rule of the timewarp deployment would refuse.
 
 That rule tightens the block timestamps the difficulty calculation uses: once it is active, the
-time of each block at height 24 or above must be at least 480 seconds after the time of the block
-23 below it. For the blocks of the range (default: the last 100,000, never below height 24) the
-script reports:
+time of each block at height 24 or above must not be earlier than the time of the block 23 below
+it. For the blocks of the range (default: the last 100,000, never below height 24) the script
+reports:
   - every block whose time is earlier than that, with its miner tag, the miner tag of the block
-    23 below, the span between the two times and the lead of the block 23 below; the count, the
-    count per 100,000 blocks, the smallest span, and counts by span and by miner;
+    23 below, the span between the two times (negative for these blocks) and the lead of the
+    block 23 below; the count, the count per 100,000 blocks, the smallest span of the range, and
+    counts by span and by miner;
   - the lead of each block: its time minus the median time of the 11 blocks after it, a lower
     bound for how far its time was ahead of the clock of the miners after it. The blocks whose
     lead is above 600, 1,200, 1,800 and 3,600 seconds are counted by miner, and the largest lead
@@ -521,7 +522,7 @@ def run(main):
 
 
 SPAN_DEPTH = 23
-MIN_SPAN = 480
+MIN_SPAN = 0
 LOWEST_HEIGHT = SPAN_DEPTH + 1
 LEAD_BLOCKS = 11
 LEAD_LIMITS = (600, 1200, 1800, 3600)
@@ -621,8 +622,7 @@ def main():
             want(isinstance(block, dict) and block.get("hash") == hashes[h - base] and block.get("height") == h)
             tags[h] = miner_tag(coinbase_hex(block))
 
-    out = ["timewarp_count.py: blocks earlier than %d s after the block %d below them, and leads"
-           % (MIN_SPAN, SPAN_DEPTH),
+    out = ["timewarp_count.py: blocks earlier than the block %d below them, and leads" % SPAN_DEPTH,
            "chain=%s blocks=%d headers=%d bestblockhash=%s initialblockdownload=%s pruned=%s" % (
                info["chain"], tip, info["headers"], info["bestblockhash"],
                "yes" if info["initialblockdownload"] else "no",
@@ -632,14 +632,13 @@ def main():
     out.append("range=%d-%d %s" % (first, last, "complete" if complete else "partial"))
     out += ["note: " + n for n in notes + remarks]
 
-    out += ["", "blocks whose time is earlier than %d s after the time of the block %d below: %d"
-            % (MIN_SPAN, SPAN_DEPTH, len(violations))]
+    out += ["", "blocks whose time is earlier than the time of the block %d below: %d" % (SPAN_DEPTH, len(violations))]
     for h, span in violations:
         out.append("  height=%d hash=%s span=%d lead_23_below=%d miner=%r miner_23_below=%r" % (
             h, hashes[h - base], span, leads[h - SPAN_DEPTH - base], tags[h], tags[h - SPAN_DEPTH]))
-    bins = [sum(1 for _, s in violations if s < 240), sum(1 for _, s in violations if 240 <= s < 400),
-            sum(1 for _, s in violations if 400 <= s)]
-    out.append("by span: below_240=%d 240_to_399=%d 400_to_479=%d" % tuple(bins))
+    bins = [sum(1 for _, s in violations if s >= -600), sum(1 for _, s in violations if -3600 <= s < -600),
+            sum(1 for _, s in violations if s < -3600)]
+    out.append("by seconds earlier: 1_to_600=%d 601_to_3600=%d over_3600=%d" % tuple(bins))
     out.append("by miner:")
     by_miner = collections.Counter(tags[h] for h, _ in violations)
     out += ["  count=%d miner=%r" % (n, m) for m, n in sorted(by_miner.items(), key=lambda x: (-x[1], x[0]))]
