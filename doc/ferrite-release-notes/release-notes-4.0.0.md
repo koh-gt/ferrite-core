@@ -65,9 +65,9 @@ ferrite.conf in new data directories" below lists the lines worth removing from 
 If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
-with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
-version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB payments in
-the wallet" under Security Updates). A service that credited deposits to MWEB addresses should look at the
+with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake or counted twice, and a wallet
+that an earlier version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB
+payments in the wallet" under Security Updates). A service that credited deposits to MWEB addresses should look at the
 `confirmations` of each of them again after the rescan. A transaction that an earlier version made but never sent
 can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which transactions these
 are. Two rarer cases have instructions of their own: a wallet with MWEB keys in which an earlier
@@ -905,6 +905,13 @@ In these notes a transparent coin, input or address is one that is not in the MW
   transaction is a payment of another wallet with the same seed, and this wallet was not loaded when the block
   was disconnected, its record of that spend stays beside the transaction, so that `listwallettransactions` and
   `txcount` show the spend twice, once as conflicted. Balances are not affected.
+* A pegout counted twice (Ferrite fix): a payment from MWEB coins to a transparent address of the wallet reaches it
+  as an output of the block's last transaction (the HogEx). Where the wallet knew the payment already, because it
+  had made it or had seen it before it was in a block, and was not loaded when the block came,
+  `listreceivedbyaddress`, `listreceivedbylabel`, `listwallettransactions` and the transaction list of ferrite-qt
+  showed it twice afterwards; the balance and `getreceivedbyaddress` were right. They now show it once, however the
+  wallet gets the block. A wallet that an earlier version left this way needs one `rescanblockchain` with this
+  version.
 * An MWEB coin hidden after a reorganisation (Ferrite fix): where a block spent one of the
   wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
   the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
@@ -1031,9 +1038,9 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   when the wallet is loaded the next time, it comes up with a warning and without its MWEB keys. Import such
   descriptors into a wallet of their own. A wallet that this has happened to can be restored from its seed in the way
   described for `importwallet`.
-* A pegout to an address of the same wallet: `listtransactions`, `listsinceblock` and `gettransaction` of the last
-  transaction of its block (the HogEx) show the amount as received once more, beside the pegout itself; ferrite-qt,
-  `listwallettransactions` and `listreceivedbyaddress` do so only in a wallet that was not loaded when the block came.
+* A pegout to an address of the wallet, which the wallet made itself or saw before it was in a block:
+  `listtransactions`, `listsinceblock` and `gettransaction` of the last transaction of its block (the HogEx) show the
+  amount once more, beside the pegout itself, with the category `immature` and later `hogex` instead of `receive`.
   The balance is right.
 * A payment from transparent coins into MWEB that the wallet knows only from a block, such as one that another wallet with
   the same seed made: ferrite-qt and `listwallettransactions` show about twice the amount that it took from the
@@ -1195,6 +1202,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   block held one of its kernels or outputs).
 * `listreceivedbyaddress`, `listreceivedbylabel`: for the addresses of the wallet's address book, also count MWEB coins
   that the wallet knows only from a block, as when the node was off when the payment was sent (was: not counted).
+  These calls and `listwallettransactions` show a pegout once, also in a wallet that knew the payment and was not
+  loaded when its block came (was: twice).
 * `sendrawtransaction`, `testmempoolaccept`: new reject reasons for transactions with MWEB data.
   `mweb-pegout-pegin-script`: the transaction pegs out to a script of the pegin form. `mweb-kernel-conflict`: a
   transaction in the mempool has one of its kernels. `mweb-output-already-in-mempool`: a transaction in the mempool

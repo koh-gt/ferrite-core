@@ -142,6 +142,32 @@ class MWEBWalletBasicTest(BitcoinTestFramework):
         assert_equal(n2_balances['untrusted_pending'], 0)
         assert_equal(n2_balances['trusted'], 0)
 
+        #
+        # Pegout to a wallet that is not loaded when the payment is mined
+        #
+        self.log.info("Create a pegout to a second wallet of node2, which sees it unconfirmed")
+        node2.createwallet('shop')
+        shop = node2.get_wallet_rpc('shop')
+        shop_addr = shop.getnewaddress(address_type='bech32')
+        tx4_id = node1.sendtoaddress(address=shop_addr, amount=2)
+        assert_equal(node1.sendrawtransaction(node1.gettransaction(txid=tx4_id)['hex'], 0), tx4_id)
+        self.sync_mempools()
+        node2.syncwithvalidationinterfacequeue()
+        assert_equal([row['amount'] for row in shop.listreceivedbyaddress(minconf=0, address_filter=shop_addr)], [2])
+
+        self.log.info("Mine it while that wallet is not loaded: afterwards the payment is still counted once")
+        shop.unloadwallet()
+        node0.generate(1)
+        self.sync_blocks()
+        node2.loadwallet('shop')
+        for rescan in (False, True):
+            if rescan:
+                shop.rescanblockchain()
+            received = shop.listreceivedbyaddress(address_filter=shop_addr)
+            assert_equal([(row['amount'], row['txids']) for row in received], [(2, [tx4_id])])
+            assert_equal(shop.getreceivedbyaddress(shop_addr), 2)
+            assert_equal([row['txid'] for row in shop.listwallettransactions() if row['address'] == shop_addr], [tx4_id])
+
         # TODO: Conflicting txs
         # TODO: Duplicate hash
 

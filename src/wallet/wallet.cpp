@@ -1648,6 +1648,37 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
     AssertLockHeld(cs_wallet);
     assert(!block.mweb_block.IsNull());
 
+    // Note for the block's HogEx transaction which kernel each peg-out comes from. The lists of received payments leave
+    // such an output out when the wallet also has the MWEB transaction with that kernel, or they would show the payment
+    // twice. A rescan needs this as well: the wallet can have seen the MWEB transaction in the memory pool and get the
+    // block only when it is loaded again.
+    CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
+    if (hogex_wtx != nullptr) {
+        std::multimap<PegOutCoin, std::pair<mw::Hash, size_t>> pegout_kernels;
+        for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
+            const auto& kernel_pegouts = kernel.GetPegOuts();
+            for (size_t pegout_idx = 0; pegout_idx < kernel_pegouts.size(); pegout_idx++) {
+                pegout_kernels.insert({kernel_pegouts[pegout_idx], {kernel.GetKernelID(), pegout_idx}});
+            }
+        }
+
+        // One entry for each output of the HogEx. The first output, the HogAddr, has no kernel. Every other output of a valid
+        // block has one.
+        std::vector<std::pair<mw::Hash, size_t>> pegout_indices(hogex_wtx->tx->vout.size(), {mw::Hash(), 0});
+        for (size_t i = 1; i < pegout_indices.size(); i++) {
+            const CTxOut& hogex_out = hogex_wtx->tx->vout[i];
+            const auto iter = pegout_kernels.find(PegOutCoin{hogex_out.nValue, hogex_out.scriptPubKey});
+            if (iter == pegout_kernels.end()) continue;
+            pegout_indices[i] = iter->second;
+            pegout_kernels.erase(iter);
+        }
+
+        if (hogex_wtx->pegout_indices != pegout_indices) {
+            hogex_wtx->pegout_indices = std::move(pegout_indices);
+            WalletBatch(*database).WriteTx(*hogex_wtx);
+        }
+    }
+
     const std::set<mw::Hash> block_kernel_ids = block.mweb_block.GetKernelIDs();
     const std::vector<mw::Hash> output_ids = block.mweb_block.GetOutputIDs();
     const std::vector<mw::Hash> spent_ids = block.mweb_block.GetSpentIDs();
@@ -1940,35 +1971,6 @@ void CWallet::blockConnected(const CBlock& block, int height)
     }
 
     if (!block.mweb_block.IsNull()) {
-        CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
-        if (hogex_wtx != nullptr) {
-            hogex_wtx->pegout_indices.clear();
-            hogex_wtx->pegout_indices.push_back({mw::Hash(), 0}); // HogAddr doesn't have a corresponding kernel
-
-            std::multimap<PegOutCoin, std::pair<mw::Hash, size_t>> pegout_kernels;
-            for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
-                const auto& kernel_pegouts = kernel.GetPegOuts();
-                for (size_t pegout_idx = 0; pegout_idx < kernel_pegouts.size(); pegout_idx++) {
-                    pegout_kernels.insert({kernel_pegouts[pegout_idx], {kernel.GetKernelID(), pegout_idx}});
-                }
-            }
-
-            for (size_t i = 1; i < hogex_wtx->tx->vout.size(); i++) {
-                const auto& hogex_out = hogex_wtx->tx->vout[i];
-                PegOutCoin pegout{hogex_out.nValue, hogex_out.scriptPubKey};
-                auto iter = pegout_kernels.find(pegout);
-                if (iter != pegout_kernels.end()) {
-                    hogex_wtx->pegout_indices.push_back(iter->second);
-                    pegout_kernels.erase(iter);
-                } else {
-                    assert(false);
-                }
-            }
-
-            assert(hogex_wtx->tx->vout.size() == hogex_wtx->pegout_indices.size());
-            WalletBatch(*database).WriteTx(*hogex_wtx);
-        }
-
         SyncMWEBBlock(block, block_hash, height, /* update_tx */ true, /* update_mempool_status */ true);
     }
 }
