@@ -95,9 +95,9 @@ only refuse what was valid before.
 | `p2mr` | Pay to Merkle Root outputs (BIP 360): witness version 2 outputs that commit to a tree of scripts and have no key path | 6 | 1,300,000 | 1,320,200 |
 | `timewarp` | a block time rule, not scheduled in this release (see below) | 8 | not scheduled | |
 
-<!-- Release candidate: the four dates, from the block spacing observed then. -->
-At the block spacing observed when this release was made, block 1,250,000 is expected around `<date>`, block
-1,270,200 around `<date>`, block 1,300,000 around `<date>` and block 1,320,200 around `<date>`.
+At the block spacing observed when this release was made (about 65 seconds, with block 1,149,000 on 25 December
+2026), block 1,250,000 is expected around 11 March 2027, block 1,270,200 around 26 March 2027, block 1,300,000 around
+18 April 2027 and block 1,320,200 around 3 May 2027.
 
 How activation works on mainnet:
 * Blocks signal in windows of 40 blocks. A window in which 39 or more blocks set the bit locks the soft fork in; a
@@ -1244,12 +1244,12 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   and lighter on memory. Every reply is the same, byte for byte.
 
 ### Checkpoints
-Added a checkpoint at height 1,089,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node has a checkpoint
-block, it rejects any chain that forks from the known chain below that block's height.
-Assumed-valid block and minimum chain work updated to block 1,089,000 (v3.3.0: block 1,046,922). To check these values
-on a synced node, run `ferrite-cli getblockhash 1089000`, which should print
-`849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a`, and `ferrite-cli getblockheader` with that hash,
-whose `chainwork` should be `0000000000000000000000000000000000000000000000006b03e4a31762f086`.
+Added checkpoints at heights 1,089,000 and 1,149,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node
+has a checkpoint block, it rejects any chain that forks from the known chain below that block's height.
+Assumed-valid block and minimum chain work updated to block 1,149,000 (v3.3.0: block 1,046,922). To check these values
+on a synced node, run `ferrite-cli getblockhash 1149000`, which should print
+`e069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216`, and `ferrite-cli getblockheader` with that hash,
+whose `chainwork` should be `0000000000000000000000000000000000000000000000006b235e7d3a3bdd58`.
 
 ### Building
 ferrite-qt-fext is built by default wherever the GUI and the wallet are built; `--disable-fext-gui` builds without it.
