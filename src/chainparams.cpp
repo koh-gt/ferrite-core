@@ -145,8 +145,8 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_COINBASE_MATURITY].nTimeoutHeight = 99999999; // never*
         consensus.vDeployments[Consensus::DEPLOYMENT_COINBASE_MATURITY].nLockedInPeriods = 504;
 
-        // Deployment of the block time rules: a block's time must be at least 480 seconds after the time of the
-        // block 23 below it. Bit 8 is unused and outside the BIP320 bits 13-28.
+        // Deployment of the block time rules: a block's time must not be earlier than the time of the block 23
+        // below it. Bit 8 is unused and outside the BIP320 bits 13-28.
         consensus.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].bit = 8;
         consensus.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].nStartHeight = 1250000;
         // Locked in by 39 of 40 signalling blocks for 504 windows; the rules apply from block 1270200 at the earliest.

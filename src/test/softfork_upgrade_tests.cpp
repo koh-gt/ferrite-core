@@ -34,6 +34,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -438,16 +439,25 @@ BOOST_AUTO_TEST_CASE(headers_below_time_floor)
 
     const int64_t base = setup.Tip()->GetBlockTime();
     SetMockTime(base + 100000);
-    // Blocks 1 to 23 one second apart. Below height 24 the rules do not apply, although each of these blocks is
-    // less than 480 seconds after the block 23 below it would be.
-    for (int height = 1; height <= 23; ++height) setup.MineAt(base + height);
-    BOOST_REQUIRE_LT(setup.Tip()->GetBlockTime(), setup.At(0)->GetBlockTime() + 480);
-    // Block 24 exactly at the floor: not counted.
+    // Block 1 a second after the genesis block. Blocks 2, 8 and 9 are stamped more than an hour ahead, and the other
+    // blocks up to 23 at the median plus one: the blocks 23 above the three, at heights 25, 31 and 32, then have a
+    // floor above the median. Below height 24 the rules do not apply.
+    setup.MineAt(base + 1);
+    for (int height = 2; height <= 23; ++height) {
+        if (height == 2 || height == 8 || height == 9) {
+            setup.MineAt(base + 5000 + 100 * height);
+        } else {
+            setup.MineAt(setup.Tip()->GetMedianTimePast() + 1);
+        }
+    }
+    // Block 24 exactly at the floor, which is the median plus one here: not counted.
+    BOOST_REQUIRE_EQUAL(floor(setup.Tip()), setup.Tip()->GetMedianTimePast() + 1);
     setup.MineAt(floor(setup.Tip()));
-    BOOST_REQUIRE_EQUAL(setup.Tip()->GetBlockTime(), setup.At(1)->GetBlockTime() + 480);
     // Block 25 one second below the floor, and a block 25 of a side branch two seconds below it, stored with its
     // data: both counted.
     const int64_t floor_25 = floor(setup.Tip());
+    BOOST_REQUIRE_EQUAL(floor_25, setup.At(2)->GetBlockTime() + TIMEWARP_MIN_SPAN);
+    BOOST_REQUIRE_GT(floor_25 - 2, setup.Tip()->GetMedianTimePast());
     const CBlock block_25 = setup.BlockAt(floor_25 - 1);
     const CBlock side_25 = setup.BlockAt(floor_25 - 2);
     BOOST_REQUIRE(setup.Process(block_25));
@@ -456,11 +466,14 @@ BOOST_AUTO_TEST_CASE(headers_below_time_floor)
     // Blocks 26 to 30 at the floor.
     while (setup.Tip()->nHeight < 30) setup.MineAt(floor(setup.Tip()));
     // A header without its block, on the tip, one second below the floor: counted.
+    BOOST_REQUIRE_EQUAL(floor(setup.Tip()), setup.At(8)->GetBlockTime() + TIMEWARP_MIN_SPAN);
+    BOOST_REQUIRE_GT(floor(setup.Tip()) - 5, setup.Tip()->GetMedianTimePast());
     CBlockIndex* header_31 = setup.StoreHeader(setup.Tip(), floor(setup.Tip()) - 1);
     // Another header on the tip below the floor, with a child below its own floor, both marked invalid as the next
     // start finds them after invalidateblock (the load marks every descendant of an entry marked invalid): not
     // counted, since the node never follows them.
     CBlockIndex* invalid_31 = setup.StoreHeader(setup.Tip(), floor(setup.Tip()) - 5);
+    BOOST_REQUIRE_EQUAL(floor(invalid_31), setup.At(9)->GetBlockTime() + TIMEWARP_MIN_SPAN);
     CBlockIndex* child_32 = setup.StoreHeader(invalid_31, floor(invalid_31) - 1);
     {
         LOCK(cs_main);
@@ -538,19 +551,28 @@ BOOST_AUTO_TEST_CASE(headers_below_time_floor_scheduled_by_height)
     const Consensus::Params& scheduled = scheduled_params->GetConsensus();
     const int32_t signalling = VERSIONBITS_TOP_BITS | (int32_t{1} << scheduled.vDeployments[Consensus::DEPLOYMENT_TIMEWARP].bit);
 
-    // Blocks 24 seconds apart keep the rule everywhere (23 of them take 552 seconds), and they leave room for a
-    // time that is after the median of the 11 blocks before it and still less than 480 seconds after the block 23
-    // below: one second under the floor of the block at this height.
+    // Blocks a minute apart. The blocks 23 below the heights 200, 300, 432 and 440 are stamped 3,000 seconds ahead of
+    // the row, so a block or header at one of these heights that follows the row is earlier than the block 23 below
+    // it. The chain's own blocks at 432 and 440, where the rule is in force, are stamped at the floor instead. The
+    // chain ends at 454: block 455 would have block 432 below it.
     const int64_t base = setup.Tip()->GetBlockTime();
-    const int tip_height = SIGNALLED_ACTIVATION_HEIGHT + 23;
-    SetMockTime(base + 24 * (tip_height + 10));
-    for (int height = 1; height <= tip_height; ++height) setup.MineAt(base + 24 * height, signalling);
-    const auto below_floor = [base](int height) { return base + 24 * (height - 23) + 480 - 1; };
-    // Headers that only the rule of 480 seconds refuses: while the deployment is started (200) and locked in (300),
-    // where the rule is not in force, and at the first height under it (432) and above (440).
-    for (int height : {200, 300}) setup.StoreHeader(setup.At(height - 1), below_floor(height));
-    const CBlockIndex* header_432 = setup.StoreHeader(setup.At(SIGNALLED_ACTIVATION_HEIGHT - 1), below_floor(SIGNALLED_ACTIVATION_HEIGHT));
-    setup.StoreHeader(setup.At(439), below_floor(440));
+    const int tip_height = SIGNALLED_ACTIVATION_HEIGHT + 22;
+    SetMockTime(base + 60 * (tip_height + 10) + 3000);
+    const auto row = [base](int height) { return base + 60 * height; };
+    const auto floor_at = [&row](int height) { return row(height - 23) + 3000 + TIMEWARP_MIN_SPAN; };
+    const std::set<int> below_marked{200, 300, SIGNALLED_ACTIVATION_HEIGHT, 440};
+    for (int height = 1; height <= tip_height; ++height) {
+        int64_t time = row(height) + (below_marked.count(height + 23) ? 3000 : 0);
+        if (height == SIGNALLED_ACTIVATION_HEIGHT || height == 440) time = floor_at(height);
+        setup.MineAt(time, signalling);
+    }
+    // The chain's blocks 200 and 300 are earlier than the blocks 23 below them: the rule is not in force there.
+    for (int height : {200, 300}) BOOST_REQUIRE_LT(setup.At(height)->GetBlockTime(), setup.At(height - 23)->GetBlockTime());
+    // Headers one second under the floor, later than the median: while the deployment is started (200) and locked in
+    // (300), and at the first height under the rule (432) and above (440).
+    for (int height : {200, 300}) setup.StoreHeader(setup.At(height - 1), floor_at(height) - 1);
+    const CBlockIndex* header_432 = setup.StoreHeader(setup.At(SIGNALLED_ACTIVATION_HEIGHT - 1), floor_at(SIGNALLED_ACTIVATION_HEIGHT) - 1);
+    setup.StoreHeader(setup.At(439), floor_at(440) - 1);
 
     LOCK(cs_main);
     const BlockMap& block_index = setup.m_node.chainman->BlockIndex();
