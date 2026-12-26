@@ -1204,7 +1204,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   a balance: a transaction with an MWEB part counts as confirmed only when a block holds all of it (was: when a
   block held one of its kernels or outputs). If a block holds all of two such transactions because they have a payment
   in common, both count as confirmed, and the lists of received payments show that payment once, with the transaction
-  that the wallet had first.
+  that the wallet had first. If a block holds a pegout of such a transaction but not all of it, these calls show that
+  pegout with the last transaction of the block (the HogEx), and the transaction, still unconfirmed, without it.
 * `listreceivedbyaddress`, `listreceivedbylabel`: for the addresses of the wallet's address book, also count MWEB coins
   that the wallet knows only from a block, as when the node was off when the payment was sent (was: not counted).
   These calls and `listwallettransactions` show a pegout once, also in a wallet that knew the payment and was not

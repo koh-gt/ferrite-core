@@ -107,13 +107,11 @@ void TxList::List_Credit(std::vector<WalletTxRecord>& tx_records, const CWalletT
 
         isminetype ismine = m_wallet.IsMine(output);
         if (ismine & filter_ismine) {
-            // Skip displaying hog-ex outputs when we have the MWEB transaction that contains the pegout.
+            // Skip displaying hog-ex outputs when the pegout is credited to the MWEB transaction that contains it.
             // The original MWEB transaction will be displayed instead.
-            if (wtx.IsHogEx() && wtx.pegout_indices.size() > i) {
-                mw::Hash kernel_id = wtx.pegout_indices[i].first;
-                if (m_wallet.FindWalletTxByKernelId(kernel_id) != nullptr) {
-                    continue;
-                }
+            if (wtx.IsHogEx() && wtx.pegout_indices.size() > i &&
+                !m_wallet.IsPegoutCreditOwner(wtx.GetHash(), wtx.pegout_indices[i].first)) {
+                continue;
             }
 
             WalletTxRecord sub(&m_wallet, &wtx, output.GetIndex());

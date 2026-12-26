@@ -130,11 +130,16 @@ public:
         block.nTime = ++m_next_time;
         block.vtx = txs;
         if (mweb_tx != nullptr) {
-            // A block with an extension block always ends with its HogEx transaction.
+            // A block with an extension block always ends with its HogEx transaction, which pays the pegouts.
             CMutableTransaction hogex;
             hogex.m_hogEx = true;
-            hogex.vin.emplace_back(COutPoint{m_tip_hash, 1000});
+            hogex.vin.emplace_back(COutPoint{m_tip_hash, 1000 + block.nTime});
             hogex.vout.emplace_back(0, CScript() << OP_TRUE);
+            for (const Kernel& kernel : mweb_tx->GetKernels()) {
+                for (const PegOutCoin& pegout : kernel.GetPegOuts()) {
+                    hogex.vout.emplace_back(pegout.GetAmount(), pegout.GetScriptPubKey());
+                }
+            }
             block.vtx.push_back(MakeTransactionRef(hogex));
 
             auto header = std::make_shared<mw::Header>(
@@ -522,6 +527,76 @@ BOOST_AUTO_TEST_CASE(JoinedPaymentIsReceivedOnce)
         zap(joined.GetHash());
         BOOST_CHECK(History().empty());
     }
+}
+
+// The wallet has a payment only as part of a joined transaction, and a block holds the payment without the rest of it. The
+// payment is then received with the block's HogEx transaction, and the rest of the joined one is still unconfirmed.
+BOOST_AUTO_TEST_CASE(PaymentMinedApartIsReceivedWithTheHogEx)
+{
+    static constexpr CAmount FEE{10000};
+    const CScript script = OwnScript();
+    const test::Tx payment = test::TxBuilder().AddInput(6 * COIN + FEE).AddPegoutKernel(PegOutCoin{6 * COIN, script}, FEE).Build();
+    const test::Tx other = test::TxBuilder().AddInput(COIN + FEE).AddPegoutKernel(PegOutCoin{COIN, script}, FEE).Build();
+    const CWalletTx& joined_wtx = AddWalletTx(
+        MWEBOnly(Aggregation::Aggregate({payment.GetTransaction(), other.GetTransaction()})), Unconfirmed(), /* in_mempool */ true);
+
+    // Every payment of the history, with the block that confirms it.
+    using Payments = std::multiset<std::pair<CAmount, uint256>>;
+    const auto payments = [&] {
+        Payments result;
+        for (const WalletTxRecord& record : History()) result.emplace(record.credit, record.GetWTX().m_confirm.hashBlock);
+        return result;
+    };
+    const Payments unconfirmed{{6 * COIN, uint256()}, {COIN, uint256()}};
+    BOOST_CHECK(payments() == unconfirmed);
+    BOOST_CHECK_EQUAL(Credit(joined_wtx), 7 * COIN);
+
+    // The second block takes the place of the first one, whose HogEx transaction stays in the wallet.
+    for (int i = 0; i < 2; ++i) {
+        const CBlock block = BlockWith({}, payment.GetTransaction());
+        Connect(block);
+        BOOST_CHECK(!joined_wtx.isConfirmed());
+        BOOST_CHECK(payments() == (Payments{{6 * COIN, block.GetHash()}, {COIN, uint256()}}));
+        BOOST_CHECK_EQUAL(Credit(joined_wtx), COIN);
+
+        m_wallet.blockDisconnected(block, m_tip_height + 1);
+        BOOST_CHECK(payments() == unconfirmed);
+        BOOST_CHECK_EQUAL(Credit(joined_wtx), 7 * COIN);
+    }
+
+    // A block that holds all of the joined transaction confirms it.
+    const CBlock block = BlockWith({}, joined_wtx.tx->mweb_tx.m_transaction);
+    Connect(block);
+    BOOST_CHECK(joined_wtx.isConfirmed());
+    BOOST_CHECK(payments() == (Payments{{6 * COIN, block.GetHash()}, {COIN, block.GetHash()}}));
+    BOOST_CHECK_EQUAL(Credit(joined_wtx), 7 * COIN);
+}
+
+// A wallet that knows a payment only from a block lists it with the block's HogEx transaction. When it sees the payment's own
+// transaction after a reorganisation, the payment is listed with that one, also when the same block returns to the chain.
+BOOST_AUTO_TEST_CASE(PaymentIsReceivedWithItsOwnTransactionOnceKnown)
+{
+    static constexpr CAmount FEE{10000};
+    const test::Tx payment = test::TxBuilder().AddInput(6 * COIN + FEE).AddPegoutKernel(PegOutCoin{6 * COIN, OwnScript()}, FEE).Build();
+    const CBlock block = BlockWith({}, payment.GetTransaction());
+    const auto listed_with = [&] {
+        const std::vector<WalletTxRecord> history = History();
+        BOOST_REQUIRE_EQUAL(history.size(), 1U);
+        BOOST_CHECK_EQUAL(history.front().credit, 6 * COIN);
+        return history.front().GetWTX().GetHash();
+    };
+
+    Connect(block);
+    BOOST_CHECK_EQUAL(listed_with(), block.vtx.back()->GetHash());
+    m_wallet.blockDisconnected(block, m_tip_height + 1);
+    BOOST_CHECK_EQUAL(listed_with(), block.vtx.back()->GetHash());
+
+    const CWalletTx& wtx = AddWalletTx(MWEBOnly(payment.GetTransaction()), Unconfirmed());
+    BOOST_CHECK_EQUAL(listed_with(), wtx.GetHash());
+    Connect(block);
+    BOOST_CHECK(wtx.isConfirmed());
+    BOOST_CHECK_EQUAL(listed_with(), wtx.GetHash());
+    BOOST_CHECK_EQUAL(Credit(wtx), 6 * COIN);
 }
 
 // A payment to the wallet was joined with a peg-in, and a block holds only the transparent part of the joined transaction.

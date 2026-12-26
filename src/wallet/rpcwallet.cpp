@@ -1139,13 +1139,11 @@ static UniValue ListReceived(const CWallet* const pwallet, const UniValue& param
                 continue;
 
             
-            // Skip displaying hog-ex outputs when we have the MWEB transaction that contains the pegout.
+            // Skip displaying hog-ex outputs when the pegout is credited to the MWEB transaction that contains it.
             // The original MWEB transaction will be displayed instead.
-            if (wtx.IsHogEx() && wtx.pegout_indices.size() > i) {
-                mw::Hash kernel_id = wtx.pegout_indices[i].first;
-                if (pwallet->FindWalletTxByKernelId(kernel_id) != nullptr) {
-                    continue;
-                }
+            if (wtx.IsHogEx() && wtx.pegout_indices.size() > i &&
+                !pwallet->IsPegoutCreditOwner(wtx.GetHash(), wtx.pegout_indices[i].first)) {
+                continue;
             }
 
             tallyitem& item = mapTally[address];

@@ -810,7 +810,8 @@ private:
     /**
      * Used to keep track of which CWalletTxs an MWEB kernel is in. A kernel
      * does not commit to the rest of a transaction, so more than one wallet
-     * transaction can carry the same kernel.
+     * transaction can carry the same kernel. The HogEx transaction of a block
+     * is entered for each kernel whose pegouts it pays.
      */
     std::multimap<mw::Hash, uint256> mapKernelsMWEB GUARDED_BY(cs_wallet);
     void AddMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1530,7 +1531,8 @@ public:
      * The wallet transaction that the pegouts of an MWEB kernel are credited to, or nullptr if the wallet has none with
      * that kernel. More than one can carry it: a payment out of MWEB can be joined with other MWEB transactions on its
      * way into a block, and a block that holds the joined one holds all of the payment, so that both are confirmed. The
-     * pegouts are listed with one of them only, elected like the credit owner of an MWEB output.
+     * pegouts are listed with one of them only, elected like the credit owner of an MWEB output. It is the HogEx
+     * transaction that pays them where a block of the chain holds them but confirms none of the others.
      */
     const CWalletTx* FindWalletTxByKernelId(const mw::Hash& kernel_id) const;
     bool IsPegoutCreditOwner(const uint256& wallet_tx_hash, const mw::Hash& kernel_id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

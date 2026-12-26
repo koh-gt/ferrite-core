@@ -702,6 +702,11 @@ void CWallet::AddMWEBOrigins(const CWalletTx& wtx)
     for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
         AddMWEBKernelOrigin(kernel_id, wtx.GetHash());
     }
+
+    // A HogEx transaction has no kernel of its own. It pays the pegouts of these.
+    for (const auto& pegout_index : wtx.pegout_indices) {
+        if (!pegout_index.first.IsZero()) AddMWEBKernelOrigin(pegout_index.first, wtx.GetHash());
+    }
 }
 
 void CWallet::AddMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wallet_tx_hash)
@@ -802,6 +807,9 @@ bool CWallet::EraseMWEBOrigins(const CWalletTx& wtx)
     }
     for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
         if (RemoveMWEBKernelOrigin(kernel_id, hash)) erased = true;
+    }
+    for (const auto& pegout_index : wtx.pegout_indices) {
+        if (RemoveMWEBKernelOrigin(pegout_index.first, hash)) erased = true;
     }
     return erased;
 }
@@ -1657,9 +1665,9 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
     assert(!block.mweb_block.IsNull());
 
     // Note for the block's HogEx transaction which kernel each peg-out comes from. The lists of received payments leave
-    // such an output out when the wallet also has the MWEB transaction with that kernel, or they would show the payment
-    // twice. A rescan needs this as well: the wallet can have seen the MWEB transaction in the memory pool and get the
-    // block only when it is loaded again.
+    // such an output out when the wallet also has an MWEB transaction with that kernel that the block confirms, or they
+    // would show the payment twice. A rescan needs this as well: the wallet can have seen the MWEB transaction in the
+    // memory pool and get the block only when it is loaded again.
     CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
     if (hogex_wtx != nullptr) {
         std::multimap<PegOutCoin, std::pair<mw::Hash, size_t>> pegout_kernels;
@@ -1682,7 +1690,9 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
         }
 
         if (hogex_wtx->pegout_indices != pegout_indices) {
+            EraseMWEBOrigins(*hogex_wtx);
             hogex_wtx->pegout_indices = std::move(pegout_indices);
+            AddMWEBOrigins(*hogex_wtx);
             WalletBatch(*database).WriteTx(*hogex_wtx);
         }
     }
@@ -5326,8 +5336,13 @@ static bool HasBetterMWEBClaim(const CWalletTx& candidate, const CWalletTx* owne
     // it precedence over a full transaction that may only share the ID.
     // Outside any block and the mempool it is only what a block has
     // left behind, and the transaction is what the user knows.
+    // A HogEx transaction pays every pegout of its block. It stands for a
+    // pegout only where the block confirms no transaction of the wallet with
+    // it: the wallet has none, or has the payment only as part of a joined
+    // transaction, and the payment was mined without the rest of that one.
     const auto get_rank = [](const CWalletTx& wtx) {
-        return wtx.isConfirmed() ? (wtx.IsPartialMWEB() ? 6 : 5)
+        if (wtx.IsHogEx()) return wtx.isConfirmed() ? 5 : -1;
+        return wtx.isConfirmed() ? (wtx.IsPartialMWEB() ? 7 : 6)
              : wtx.InMempool() ? (wtx.IsPartialMWEB() ? 4 : 3)
              : wtx.isConflicted() || wtx.isAbandoned() ? 0
              : wtx.IsPartialMWEB() ? 1 : 2;
