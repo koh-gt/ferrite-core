@@ -158,6 +158,17 @@ class TimewarpTest(BitcoinTestFramework):
         assert_equal(tmpl['mintime'], time_2 + MIN_SPAN)
         assert tmpl['mintime'] > node.getblockheader(node.getbestblockhash())['mediantime'] + 1
         assert_equal(tmpl['curtime'], tmpl['mintime'])
+        # The same mintime is still valid after a clock rollback. A new transaction
+        # must not wait for the clock to catch up to the old template's creation time.
+        previous_clock = self.clock
+        self.set_clock(previous_clock - 30)
+        txid = node.sendtoaddress(self.address, 1)
+        self.set_clock(self.clock + 6)
+        refreshed = self.check_template()
+        assert_equal(refreshed['curtime'], tmpl['curtime'])
+        assert txid in [tx['txid'] for tx in refreshed['transactions']]
+        assert refreshed['longpollid'] != tmpl['longpollid']
+        self.set_clock(previous_clock)
         self.mine(1, 1)
         assert_equal(self.time_of(25), time_2 + MIN_SPAN)
 
