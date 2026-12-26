@@ -52,7 +52,7 @@ the MWEB soft fork or for the soft forks of v4.0.0.
 ## Changes in v4.0.0
 v4.0.0 is v3.3.0 with the changes below. What the v3.3.0 release notes describe still applies unless a change below
 says otherwise, the MWEB soft fork included; they are in `doc/ferrite-release-notes/release-notes-3.3.0.md`. The
-consensus rules are those of v3.3.0 until one of the soft forks below becomes active; the new checkpoint is described
+consensus rules are those of v3.3.0 until one of the soft forks below becomes active; the new checkpoints are described
 under Checkpoints.
 
 ### How to upgrade
