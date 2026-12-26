@@ -119,9 +119,11 @@ What lock-in tells you, and what it does not:
   single miner or pool with about a quarter of the hash rate can bring such a window about by itself within days,
   also while nobody else signals. So do not read the threshold as "the soft fork waits until nearly all miners are
   ready".
-* Lock-in cannot be undone. From the block that completes the window, the rule applies 20,160 blocks later whether
-  or not the rest of the network has upgraded by then. Treat `locked_in` as a deadline of two weeks for every
-  miner, pool and service that has not upgraded, and watch for it (see "Monitoring" below).
+* Later blocks cannot cancel a lock-in. From the block that completes the window, the rule applies 20,160 blocks later
+  whether or not the rest of the network has upgraded by then. Only a reorganisation that replaces blocks of that
+  window can undo the lock-in or move it to a later window: look at `activation_height` again after one. Treat
+  `locked_in` as a deadline of about two weeks for every miner, pool and service that has not upgraded, and watch for
+  it (see "Monitoring" below). The time is counted in blocks, so it can be shorter.
 * If part of the hash rate still runs an older version when `coinbasematurity` applies, the chain can split at the
   first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below), and once
   `timewarp` applies, at the first block of an older node whose time the rule refuses (see "Block times" below).
@@ -229,8 +231,8 @@ block header against the rule of `timewarp` when it first receives the header. I
 that an earlier version connected, or over headers that an earlier version stored. If an earlier version was
 still running on your data directory after `p2mr` or `coinbasematurity` became active, the blocks it connected
 from then on were never checked against these rules. For `timewarp`, Ferrite Core 4.0.0 tests the stored headers
-from the start height of the soft fork on against the rule at each start. If it finds blocks that were never
-checked, or a header that breaks the block time rule, it says:
+of every branch, from the start height of the soft fork on, against the rule at each start. If it finds blocks that
+were never checked, or a header that breaks the block time rule, it says:
 
     Warning: an older version was used on this data directory after a soft fork became active (p2mr).
     The blocks it accepted were not checked against the new rules, so this node may be on a chain that
@@ -315,8 +317,8 @@ signature scheme, and P2MR does not protect a spend while it waits for confirmat
 * **Which outputs.** Once `p2mr` is active, its rules apply to every output `OP_2 <32 bytes>` (witness version 2 with
   a 32-byte program), also to outputs created before activation: such an output can then be spent only by a valid
   P2MR spend. Until then anyone can spend these outputs.
-  <!-- Release candidate: the result of the census, or "found none". -->
-  On mainnet, `contrib/devtools/p2mr_census.py` found `<number>` such unspent outputs at block `<height>`.
+  `contrib/devtools/p2mr_census.py`, run next to a synchronised node that is not pruned, counts those that are unspent
+  on mainnet: its line `RESULT: v2_32_unspent` gives their number and value.
 * **Relay.** Until `p2mr` is active for the next block, spends of P2MR outputs are not relayed
   (`bad-txns-nonstandard-inputs`), as before; payments to P2MR outputs are. Once it is active, nodes relay and mine
   valid spends through a leaf of version 0xc0 at any depth, also of a tree whose only leaf is its root. They do not
@@ -349,15 +351,15 @@ mature on that chain.
 
 #### Block time rule
 Once `timewarp` (bit 8) is active for a block, the block's time must not be earlier than the time of the block 23
-below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into the
-future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
-sends it. A block that carries the time of its miner's clock keeps the rule, unless the block 23 below it has a time
-ahead of that clock; Ferrite Core then gives the block that later time. The rule is not scheduled on testnet; regtest
-can switch it on with `-vbparams`.
+below it; the same time is valid. The rule tightens the block timestamps the difficulty calculation uses. The two
+limits of before stay: a block's time must be later than the median time past (`time-too-old`, checked first) and at
+most two hours ahead of the node's clock (`time-too-new`). A node refuses a block below the new limit with
+`time-timewarp-span`, without penalty for the peer that sends it. A block that carries the time of its miner's clock
+keeps the rule, unless the block 23 below it has a time ahead of that clock; Ferrite Core then gives the block that
+later time. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
 
 #### Testnet and regtest
-<!-- Release candidate: replace by the testnet start heights if they are set. -->
-The soft forks are not scheduled on testnet yet.
+The soft forks are not scheduled on testnet in this release.
 
 On regtest the three soft forks are inactive unless `-vbparams` sets them, with the names `p2mr`,
 `coinbasematurity` and `timewarp`. The option now takes the number of windows a soft fork stays locked in as an
@@ -477,6 +479,11 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   sends it. As before, templates and the generate RPCs fail with error -1 "CreateNewBlock: TestBlockValidity failed:
   time-too-new, block timestamp too far in the future" while the earliest valid time is more than two hours ahead of
   the node's clock; with the rule that takes a clock that went back since the node accepted the block 23 below.
+* `getblocktemplate` after the node's clock went back, with or without `timewarp`: the next call makes a new template
+  if the one the node keeps has a later time than a new one would have, so `curtime` can be lower than in the call
+  before (was: the later time stayed until the next block or the next transactions, even where the node itself would
+  refuse it as `time-too-new`). New transactions no longer wait until the clock has caught up with the time at which
+  the kept template was made.
 * `-vbparams` (regtest only): the sixth field and the default heights described under "Testnet and regtest"; its help
   text now reads "Use given start/end times, start/end block heights and number of locked-in periods (default: 1) for
   specified version bits deployment (regtest-only)".
@@ -1012,9 +1019,11 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   restore a wallet with MWEB coins from a dump, make a blank wallet, give it the seed of the dump (the line with
   `hdseed=1`) with `sethdseed`, and call `rescanblockchain`.
 * A payment to an MWEB address that the wallet first sees in a block, for example because the node was off when the
-  payment was sent: `getbalance`, `getbalances`, `listunspent` and `listreceivedbyaddress` show it, but
-  `listtransactions` and `listsinceblock` do not. `getreceivedbyaddress` and `getreceivedbylabel` never count MWEB
-  payments. A service that takes deposits at MWEB addresses should look for them with `listunspent`.
+  payment was sent: `getbalance`, `getbalances` and `listunspent` show it, but `listtransactions` and `listsinceblock`
+  do not. `listreceivedbyaddress` and `listreceivedbylabel` show it only if the address is in the wallet's address
+  book, as they do for every payment. A wallet restored from its seed starts with an empty address book; `setlabel`
+  puts a known address back into it. `getreceivedbyaddress` and `getreceivedbylabel` never count MWEB payments. A
+  service that takes deposits at MWEB addresses should look for them with `listunspent`, which lists unspent coins.
 * A wallet restored from its seed finds its MWEB coins with one `rescanblockchain` if it gave out fewer MWEB addresses
   than its key pool holds (1,000 by default). A wallet that gave out more: unlock it, call `keypoolrefill` with at
   least the number of MWEB addresses that it gave out, and then call `rescanblockchain` once, still unlocked.
@@ -1184,8 +1193,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `gettransaction`, `listtransactions`, `getbalances` and every other call that shows `confirmations`, `trusted` or
   a balance: a transaction with an MWEB part counts as confirmed only when a block holds all of it (was: when a
   block held one of its kernels or outputs).
-* `listreceivedbyaddress`, `listreceivedbylabel`: also count MWEB coins that the wallet knows only from a block, as
-  when the node was off when the payment was sent (was: not counted).
+* `listreceivedbyaddress`, `listreceivedbylabel`: for the addresses of the wallet's address book, also count MWEB coins
+  that the wallet knows only from a block, as when the node was off when the payment was sent (was: not counted).
 * `sendrawtransaction`, `testmempoolaccept`: new reject reasons for transactions with MWEB data.
   `mweb-pegout-pegin-script`: the transaction pegs out to a script of the pegin form. `mweb-kernel-conflict`: a
   transaction in the mempool has one of its kernels. `mweb-output-already-in-mempool`: a transaction in the mempool
@@ -1252,8 +1261,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * Legacy wallets: `keypoolrefill`, `walletpassphrase` and every key-pool top-up also derive keys of inactive HD chains;
   these keys are not counted in `getwalletinfo` "keypoolsize".
 * `getblocktemplate` (Ferrite): when the chain has stood still for more than a day, a node that is started again now
-  gives miners a block template, one minute after its start, if it knows of no chain with more work than its own. Before,
-  it answered "is in initial sync and waiting for blocks..." until somebody else found a block.
+  gives miners a block template, one minute after its start, if it has a peer, has finished importing and reindexing,
+  holds at least the minimum chain work and knows of no chain with more work than its own. Before, it answered "is in
+  initial sync and waiting for blocks..." until somebody else found a block.
 * The RPC server (Bitcoin Core #30675 for the first part): replies above about 20 KB no longer wait about 40 ms on a
   connection that a client keeps open, and each reply is written without copying it, which makes large replies faster
   and lighter on memory. Every reply is the same, byte for byte.
@@ -1341,5 +1351,9 @@ Uploaded on <date>.
 * network changes in https://github.com/koh-gt/ferrite-core/pull/70
 * wallet, RPC and network fixes in https://github.com/koh-gt/ferrite-core/pull/71
 * the OP_RETURN index and ferrite-qt-fext in https://github.com/koh-gt/ferrite-core/pull/72
+* security fixes with Litecoin Core's fixes of December 2026, a faster first synchronisation and many smaller fixes
+  (#81 to #97) in https://github.com/koh-gt/ferrite-core/pull/98
+* the block time rule on mainnet in https://github.com/koh-gt/ferrite-core/pull/99
+* the last corrections (#100 and #101) in https://github.com/koh-gt/ferrite-core/pull/101
 
 **Full Changelog**: https://github.com/koh-gt/ferrite-core/compare/v3.3.0...v4.0.0
