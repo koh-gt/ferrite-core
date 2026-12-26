@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -154,6 +155,15 @@ struct TimewarpChainSetup : public TestingSetup {
         LOCK(cs_main);
         return LookupBlockIndex(hash) != nullptr;
     }
+
+    /** Mine one block stamped at ahead_time, later than the blocks after it will be, and 22 blocks at their earliest
+     *  times. The block after these has the first one 23 below it. Returns the earliest time of that block. */
+    int64_t MineAheadAnd22(int64_t ahead_time)
+    {
+        MineAt(ahead_time);
+        for (int i = 0; i < 22; ++i) MineAt(MinimumTime(Tip()));
+        return MinimumTime(Tip());
+    }
 };
 
 struct ActiveSetup : public TimewarpChainSetup {
@@ -225,31 +235,32 @@ BOOST_FIXTURE_TEST_SUITE(timewarp_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(minimum_time)
 {
-    // Chains of index entries with times one second apart (the floor binds from height 24) and sixty seconds apart
-    // (the median binds).
-    std::vector<int64_t> dense, sparse;
+    // Chains of index entries a minute apart. On the plain one the median binds at every height. On the other, the
+    // blocks at the heights of AHEAD are stamped 5,000 seconds later than their place in the row; the block 23 above
+    // such a block then has a floor well above the median.
+    const std::set<int> AHEAD{0, 1, 2, ACTIVATION_HEIGHT - 24, ACTIVATION_HEIGHT - 23, ACTIVATION_HEIGHT - 22};
+    std::vector<int64_t> plain, ahead;
     for (int height = 0; height < 3 * 144 + 30; ++height) {
-        dense.push_back(BASE_TIME + height);
-        sparse.push_back(BASE_TIME + 60 * height);
+        plain.push_back(BASE_TIME + 60 * height);
+        ahead.push_back(BASE_TIME + 60 * height + (AHEAD.count(height) ? 5000 : 0));
     }
-    const auto dense_chain = IndexChain(dense);
-    const auto sparse_chain = IndexChain(sparse);
+    const auto plain_chain = IndexChain(plain);
+    const auto ahead_chain = IndexChain(ahead);
     const auto mtp_plus_one = [](const CBlockIndex* prev) { return prev->GetMedianTimePast() + 1; };
 
     LOCK(cs_main);
     ScopedVersionBitsCacheClear clear_cache_at_end;
 
-    // Never active (the default on regtest, and mainnet, where the deployment is not scheduled): the median time
-    // past plus one, at every height.
+    // Never active (the default on regtest): the median time past plus one, at every height.
     for (const std::string& vbparams : {std::string{""}, std::string{"timewarp:-2:0"}}) {
         versionbitscache.Clear();
         const auto params = RegtestParams(vbparams);
-        for (const auto& prev : dense_chain) {
+        for (const auto& prev : ahead_chain) {
             BOOST_CHECK_EQUAL(GetMinimumBlockTime(prev.get(), params->GetConsensus()), mtp_plus_one(prev.get()));
         }
     }
     versionbitscache.Clear();
-    for (const auto& prev : dense_chain) {
+    for (const auto& prev : ahead_chain) {
         BOOST_CHECK_EQUAL(GetMinimumBlockTime(prev.get(), Params().GetConsensus()), mtp_plus_one(prev.get()));
     }
 
@@ -257,35 +268,43 @@ BOOST_AUTO_TEST_CASE(minimum_time)
     versionbitscache.Clear();
     const auto active = RegtestParams("timewarp:-1:0");
     const Consensus::Params& consensus = active->GetConsensus();
-    // Below height 24 the floor does not apply. Block 23 would otherwise need t(0) + 480, which is above the median.
+    // Below height 24 the floor does not apply. Block 23 would otherwise need the time of block 0, which is above
+    // the median.
     for (int height = 1; height <= 23; ++height) {
-        const CBlockIndex* prev = dense_chain[height - 1].get();
+        const CBlockIndex* prev = ahead_chain[height - 1].get();
         BOOST_CHECK_EQUAL(GetMinimumBlockTime(prev, consensus), mtp_plus_one(prev));
     }
-    BOOST_CHECK_GT(dense[0] + TIMEWARP_MIN_SPAN, mtp_plus_one(dense_chain[22].get()));
-    // From height 24: the later of the median plus one and the time of the block 23 below plus 480 seconds.
-    BOOST_CHECK_EQUAL(GetMinimumBlockTime(dense_chain[23].get(), consensus), dense[1] + 480);
-    BOOST_CHECK_EQUAL(GetMinimumBlockTime(dense_chain[24].get(), consensus), dense[2] + 480);
-    for (size_t height = 24; height < dense.size(); ++height) {
-        const CBlockIndex* prev = dense_chain[height - 1].get();
-        BOOST_CHECK_EQUAL(GetMinimumBlockTime(prev, consensus), std::max(mtp_plus_one(prev), dense[height - 23] + 480));
-        // Here the floor binds.
-        BOOST_CHECK_GT(dense[height - 23] + 480, mtp_plus_one(prev));
-        // On the sparse chain the median binds: t(h-23) + 480 is 900 seconds below the median, t(h-6).
-        const CBlockIndex* sparse_prev = sparse_chain[height - 1].get();
-        BOOST_CHECK_EQUAL(GetMinimumBlockTime(sparse_prev, consensus), mtp_plus_one(sparse_prev));
-        BOOST_CHECK_EQUAL(mtp_plus_one(sparse_prev), sparse[height - 6] + 1);
+    BOOST_CHECK_GT(ahead[0] + TIMEWARP_MIN_SPAN, mtp_plus_one(ahead_chain[22].get()));
+    // From height 24: the later of the median plus one and the time of the block 23 below plus the span.
+    BOOST_CHECK_EQUAL(GetMinimumBlockTime(ahead_chain[23].get(), consensus), ahead[1] + TIMEWARP_MIN_SPAN);
+    BOOST_CHECK_EQUAL(GetMinimumBlockTime(ahead_chain[24].get(), consensus), ahead[2] + TIMEWARP_MIN_SPAN);
+    int binds = 0;
+    for (size_t height = 24; height < ahead.size(); ++height) {
+        const CBlockIndex* prev = ahead_chain[height - 1].get();
+        const int64_t floor = ahead[height - 23] + TIMEWARP_MIN_SPAN;
+        BOOST_CHECK_EQUAL(GetMinimumBlockTime(prev, consensus), std::max(mtp_plus_one(prev), floor));
+        // The floor binds exactly where the block 23 below was stamped ahead.
+        BOOST_CHECK_EQUAL(floor > mtp_plus_one(prev), AHEAD.count(height - 23) == 1);
+        if (floor > mtp_plus_one(prev)) ++binds;
+        // On the plain chain the median binds: the block 23 below is 17 minutes older than the median, t(h-6).
+        const CBlockIndex* plain_prev = plain_chain[height - 1].get();
+        BOOST_CHECK_EQUAL(GetMinimumBlockTime(plain_prev, consensus), mtp_plus_one(plain_prev));
+        BOOST_CHECK_EQUAL(mtp_plus_one(plain_prev), plain[height - 6] + 1);
     }
+    BOOST_CHECK_EQUAL(binds, 5);
 
-    // Activated by signalling at block 432: the median below it, the floor from it on, also where the 24 blocks
-    // straddle the activation height.
+    // Activated at block 432: the median below it, the floor from it on. The block at height 431 would have a floor
+    // above the median and has none; the blocks at 432 and 433 have one.
     versionbitscache.Clear();
     const auto signalled = RegtestParams("timewarp:0:0");
     for (int height = ACTIVATION_HEIGHT - 30; height <= ACTIVATION_HEIGHT + 25; ++height) {
-        const CBlockIndex* prev = dense_chain[height - 1].get();
-        const int64_t expected = height < ACTIVATION_HEIGHT ? mtp_plus_one(prev) : dense[height - 23] + 480;
+        const CBlockIndex* prev = ahead_chain[height - 1].get();
+        const int64_t expected = height < ACTIVATION_HEIGHT ? mtp_plus_one(prev) : std::max(mtp_plus_one(prev), ahead[height - 23] + TIMEWARP_MIN_SPAN);
         BOOST_CHECK_MESSAGE(GetMinimumBlockTime(prev, signalled->GetConsensus()) == expected, strprintf("height %d", height));
     }
+    BOOST_CHECK_GT(ahead[ACTIVATION_HEIGHT - 24] + TIMEWARP_MIN_SPAN, mtp_plus_one(ahead_chain[ACTIVATION_HEIGHT - 2].get()));
+    BOOST_CHECK_EQUAL(GetMinimumBlockTime(ahead_chain[ACTIVATION_HEIGHT - 1].get(), signalled->GetConsensus()), ahead[ACTIVATION_HEIGHT - 23] + TIMEWARP_MIN_SPAN);
+    BOOST_CHECK_EQUAL(GetMinimumBlockTime(ahead_chain[ACTIVATION_HEIGHT].get(), signalled->GetConsensus()), ahead[ACTIVATION_HEIGHT - 22] + TIMEWARP_MIN_SPAN);
 }
 
 BOOST_AUTO_TEST_CASE(floor_and_difficulty)
@@ -300,6 +319,10 @@ BOOST_AUTO_TEST_CASE(floor_and_difficulty)
     const int first = consensus.nPowDGWHeight + 1000;
     const uint32_t bits = 0x1c0fffff;
     BOOST_REQUIRE(UintToArith256(consensus.powLimit) > arith_uint256().SetCompact(bits) * 3);
+    // The least span the calculation counts: a third of 24 target spacings, 480 seconds.
+    const int64_t least_span = (TIMEWARP_SPAN_DEPTH + 1) * consensus.nPowTargetSpacing / 3;
+    BOOST_REQUIRE_EQUAL(least_span, 480);
+    BOOST_REQUIRE_LE(TIMEWARP_MIN_SPAN, least_span);
 
     // 60 entries a minute apart; index h is the last one, pindexLast of the next block's difficulty.
     std::vector<int64_t> minute;
@@ -313,16 +336,16 @@ BOOST_AUTO_TEST_CASE(floor_and_difficulty)
     const auto next = [&](const std::vector<int64_t>& t) { return NextBits(first, t, bits, consensus); };
 
     // The span t(h) - t(h - 23): 479 and 480 seconds give the same target, 481 another; so do 0 and -7200.
-    const uint32_t at_479 = next(with_span(TIMEWARP_MIN_SPAN - 1));
-    const uint32_t at_480 = next(with_span(TIMEWARP_MIN_SPAN));
-    const uint32_t at_481 = next(with_span(TIMEWARP_MIN_SPAN + 1));
+    const uint32_t at_479 = next(with_span(least_span - 1));
+    const uint32_t at_480 = next(with_span(least_span));
+    const uint32_t at_481 = next(with_span(least_span + 1));
     BOOST_CHECK_EQUAL(at_479, at_480);
     BOOST_CHECK(at_481 != at_480);
     BOOST_CHECK(arith_uint256().SetCompact(at_481) > arith_uint256().SetCompact(at_480));
     BOOST_CHECK_EQUAL(next(with_span(0)), at_480);
     BOOST_CHECK_EQUAL(next(with_span(-7200)), at_480);
     // Then the target is the average target times 480 / 1440 (24 blocks of 60 seconds).
-    BOOST_CHECK_EQUAL(at_480, arith_uint256(arith_uint256().SetCompact(bits) * TIMEWARP_MIN_SPAN / ((TIMEWARP_SPAN_DEPTH + 1) * consensus.nPowTargetSpacing)).GetCompact());
+    BOOST_CHECK_EQUAL(at_480, arith_uint256(arith_uint256().SetCompact(bits) * least_span / ((TIMEWARP_SPAN_DEPTH + 1) * consensus.nPowTargetSpacing)).GetCompact());
 
     // With a span of 600 seconds: moving t(h - 23) changes the target, moving t(h - 24) or t(h - 22) does not.
     const std::vector<int64_t> base = with_span(600);
@@ -350,28 +373,34 @@ BOOST_AUTO_TEST_CASE(floor_and_difficulty)
         BOOST_CHECK_EQUAL(GetNextWorkRequired(chain.back().get(), &header, consensus), at_600);
     }
 
-    // With the rule active (in a copy of mainnet's parameters) the floor is 480 seconds after that block 23 below, so
-    // the rule tightens the block timestamps the difficulty calculation uses: a block stamped at the floor gives the
-    // next block the target of a 480-second span, one second later that of a 481-second span.
+    // With the rule active (in a copy of mainnet's parameters) the floor of block h is measured from that block 23
+    // below, so the rule tightens the block timestamps the difficulty calculation uses. Here block h - 23 is stamped
+    // 5,000 seconds ahead of the row, which puts the floor above the median.
     const Consensus::Params active = ConsensusWithTimewarp(CBaseChainParams::MAIN);
-    std::vector<int64_t> fast = minute;
-    for (size_t i = h - TIMEWARP_SPAN_DEPTH; i < h; ++i) fast[i] = fast[h - TIMEWARP_SPAN_DEPTH] + (i - (h - TIMEWARP_SPAN_DEPTH));
-    const auto fast_chain = HighChain(first, fast, bits);
+    std::vector<int64_t> ahead = minute;
+    ahead[h - TIMEWARP_SPAN_DEPTH] += 5000;
+    const auto ahead_chain = HighChain(first, ahead, bits);
     int64_t floor;
     {
         LOCK(cs_main);
-        floor = GetMinimumBlockTime(fast_chain[h - 1].get(), active);
-        // Mainnet as joined: not scheduled, so the median time past plus one.
-        BOOST_CHECK_EQUAL(GetMinimumBlockTime(fast_chain[h - 1].get(), consensus), fast_chain[h - 1]->GetMedianTimePast() + 1);
+        floor = GetMinimumBlockTime(ahead_chain[h - 1].get(), active);
+        // Mainnet as it is: the rule applies from block 1,270,200 at the earliest, so the median time past plus one.
+        BOOST_CHECK_EQUAL(GetMinimumBlockTime(ahead_chain[h - 1].get(), consensus), ahead_chain[h - 1]->GetMedianTimePast() + 1);
     }
-    BOOST_CHECK_EQUAL(floor, fast[h - TIMEWARP_SPAN_DEPTH] + TIMEWARP_MIN_SPAN);
-    BOOST_CHECK_GT(floor, fast_chain[h - 1]->GetMedianTimePast() + 1);
-    std::vector<int64_t> stamped = fast;
+    const int64_t mtp_plus_one = ahead_chain[h - 1]->GetMedianTimePast() + 1;
+    BOOST_CHECK_EQUAL(floor, ahead[h - TIMEWARP_SPAN_DEPTH] + TIMEWARP_MIN_SPAN);
+    BOOST_CHECK_GT(floor, mtp_plus_one);
+    // A block stamped at the floor gives the next block the target of a span of TIMEWARP_MIN_SPAN, and one stamped
+    // later that of the longer span.
+    std::vector<int64_t> stamped = ahead;
     stamped[h] = floor;
-    BOOST_CHECK_EQUAL(NextBits(first, stamped, bits, consensus), at_480);
-    stamped[h] = floor + 1;
-    BOOST_CHECK_EQUAL(NextBits(first, stamped, bits, consensus), at_481);
-    stamped[h] = floor - 1;
+    BOOST_CHECK_EQUAL(NextBits(first, stamped, bits, consensus), next(with_span(TIMEWARP_MIN_SPAN)));
+    stamped[h] = floor + 600;
+    BOOST_CHECK_EQUAL(NextBits(first, stamped, bits, consensus), next(with_span(TIMEWARP_MIN_SPAN + 600)));
+    // The earliest time without the rule, the median plus one, lies before the block 23 below. The calculation
+    // counts that span as its least one; with the rule no block has it.
+    stamped[h] = mtp_plus_one;
+    BOOST_CHECK_LT(stamped[h], ahead[h - TIMEWARP_SPAN_DEPTH]);
     BOOST_CHECK_EQUAL(NextBits(first, stamped, bits, consensus), at_480);
 }
 
@@ -387,25 +416,32 @@ BOOST_AUTO_TEST_CASE(testnet_update_time)
     const arith_uint256 limit = UintToArith256(active.powLimit);
     BOOST_REQUIRE(target * 10 < limit);
 
-    // Case 1. 100 blocks a minute apart, then 23 blocks one second apart: the floor binds 458 s after the parent.
+    // Case 1. 100 blocks a minute apart, block 100 stamped 1,000 s after block 99, then 22 blocks one second apart
+    // from block 99's time on: the floor of the next block is the time of block 100, over 16 minutes after the parent.
     {
         std::vector<int64_t> times;
         for (int i = 0; i < 100; ++i) times.push_back(BASE_TIME + 60 * i);
-        for (int i = 1; i <= 23; ++i) times.push_back(times[99] + i);
+        times.push_back(times[99] + 1000);
+        for (int i = 1; i <= 22; ++i) times.push_back(times[99] + i);
         auto chain = IndexChain(times);
         for (auto& entry : chain) entry->nBits = bits;
         const CBlockIndex* prev = chain.back().get();
         LOCK(cs_main);
         const int64_t floor = GetMinimumBlockTime(prev, active);
         BOOST_REQUIRE_EQUAL(floor, times[times.size() - TIMEWARP_SPAN_DEPTH] + TIMEWARP_MIN_SPAN);
-        BOOST_REQUIRE_EQUAL(floor - prev->GetBlockTime(), 458);
+        BOOST_REQUIRE_GT(floor - prev->GetBlockTime(), 4 * active.nPowTargetSpacing);
+        BOOST_REQUIRE_LT(floor - prev->GetBlockTime(), 2 * 60 * 60);
+        // Every block of the chain keeps the median rule (each later than the median of the 11 before it).
+        for (size_t height = 1; height < chain.size(); ++height) {
+            BOOST_CHECK_GT(chain[height]->GetBlockTime(), chain[height - 1]->GetMedianTimePast());
+        }
         // The clock one second after the parent: CreateNewBlock sets the clock, UpdateTime raises it to the floor.
         SetMockTime(prev->GetBlockTime() + 1);
         CBlockHeader header;
         header.nTime = GetAdjustedTime();
         header.nBits = GetNextWorkRequired(prev, &header, active);
         const uint32_t bits_at_clock = header.nBits;
-        // At the clock the difficulty calculation, with a span of 23 s, gives a third of the target.
+        // At the clock the difficulty calculation, with a span of 22 s, gives a third of the target.
         BOOST_CHECK_EQUAL(bits_at_clock, arith_uint256(target * 480 / 1440).GetCompact());
         UpdateTime(&header, active, prev);
         BOOST_CHECK_EQUAL(header.GetBlockTime(), floor);
@@ -430,12 +466,12 @@ BOOST_AUTO_TEST_CASE(testnet_update_time)
         SetMockTime(0);
     }
 
-    // Case 2. The block 23 below was stamped 7,300 s after its own parent, the 22 blocks after it at about the parent's
+    // Case 2. The block 23 below was stamped 7,800 s after its own parent, the 22 blocks after it at about the parent's
     // time + 500: the floor is more than two hours after the parent, and a block stamped at it gets the limit.
     {
         std::vector<int64_t> times;
         for (int i = 0; i < 100; ++i) times.push_back(BASE_TIME + 60 * i);
-        times.push_back(times[99] + 7300);
+        times.push_back(times[99] + 7800);
         for (int i = 0; i < 22; ++i) times.push_back(times[99] + 500 + i);
         auto chain = IndexChain(times);
         for (auto& entry : chain) entry->nBits = bits;
@@ -461,27 +497,24 @@ BOOST_AUTO_TEST_CASE(testnet_update_time)
 
 BOOST_FIXTURE_TEST_CASE(header_rules, ActiveSetup)
 {
-    // Blocks 1 to 22, one second apart from the genesis block on.
+    // Blocks 1 to 30, one second apart from the genesis block on. On such a chain the time of the block 23 below
+    // stays under the median, so the earliest time is the median plus one at every height.
     const int64_t base = Tip()->GetBlockTime();
-    SetMockTime(base);
-    for (int height = 1; height <= 22; ++height) MineAt(base + height);
+    SetMockTime(base + 100);
+    for (int height = 1; height <= 30; ++height) {
+        BOOST_CHECK_EQUAL(MinimumTime(Tip()), Tip()->GetMedianTimePast() + 1);
+        MineAt(base + height);
+    }
+    CheckRefused(OfferHeader(HeaderAt(Tip(), Tip()->GetMedianTimePast())), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block 31 at the median");
 
-    // Below height 24 the rules are the old ones: block 23 can be stamped at the median plus one, although that is
-    // less than 480 seconds after block 0.
+    // Block 31 stamped an hour ahead, then 22 blocks at their earliest times: block 54 must not be earlier than
+    // block 31, and the median is far below that.
+    const int64_t floor = MineAheadAnd22(base + 3600);
     const CBlockIndex* tip = Tip();
-    const int64_t mtp_23 = tip->GetMedianTimePast();
-    BOOST_CHECK_LT(mtp_23 + 1, tip->GetAncestor(0)->GetBlockTime() + 480);
-    BOOST_CHECK_EQUAL(MinimumTime(tip), mtp_23 + 1);
-    BOOST_CHECK(OfferHeader(HeaderAt(tip, mtp_23 + 1)).IsValid());
-    CheckRefused(OfferHeader(HeaderAt(tip, mtp_23)), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block 23 at the median");
-    MineAt(mtp_23 + 1);
-
-    // Blocks 24 to 30 at their minimum times.
-    while (Tip()->nHeight < 30) MineAt(MinimumTime(Tip()));
-    tip = Tip();
     const int64_t mtp = tip->GetMedianTimePast();
-    const int64_t floor = MinimumTime(tip);
-    BOOST_REQUIRE_EQUAL(floor, tip->GetAncestor(tip->nHeight + 1 - 23)->GetBlockTime() + 480);
+    BOOST_REQUIRE_EQUAL(tip->nHeight, 53);
+    BOOST_REQUIRE_EQUAL(floor, tip->GetAncestor(tip->nHeight + 1 - 23)->GetBlockTime() + TIMEWARP_MIN_SPAN);
+    BOOST_REQUIRE_EQUAL(tip->GetAncestor(31)->GetBlockTime(), base + 3600);
     BOOST_REQUIRE_GT(floor, mtp + 1);
 
     // The clock is past the floor.
@@ -521,46 +554,53 @@ BOOST_FIXTURE_TEST_CASE(header_rules, ActiveSetup)
     // A header received before its block: the block is then accepted, and a block below the floor is refused with
     // the same result.
     SetMockTime(now);
+    const CBlock below_floor = BlockAt(floor - 1);
+    BOOST_CHECK(!Process(below_floor));
+    BOOST_CHECK(!Known(below_floor.GetHash()));
     const CBlock block = BlockAt(floor);
     BOOST_CHECK(OfferHeader(block.GetBlockHeader()).IsValid());
     BOOST_CHECK(Process(block));
-    const CBlock below_floor = BlockAt(MinimumTime(Tip()) - 1);
-    BOOST_CHECK(!Process(below_floor));
-    BOOST_CHECK(!Known(below_floor.GetHash()));
+    // The block after it has block 32 below it, which was stamped at its earliest time: the median binds again.
+    BOOST_CHECK_EQUAL(MinimumTime(Tip()), Tip()->GetMedianTimePast() + 1);
 }
 
-BOOST_FIXTURE_TEST_CASE(heights_23_24_25, ActiveSetup)
+BOOST_FIXTURE_TEST_CASE(first_heights, ActiveSetup)
 {
-    // Blocks 1 to 22 one second apart: the floor would be above the median at every height from 23 on.
+    // The rule applies from height 24, but a chain that keeps the median rule cannot break it there: every block
+    // after block 1 is later than block 1. Height 25 is the first at which the floor can lie above the median. Here
+    // block 2 is stamped ahead and blocks 3 to 22 at their earliest times.
     const int64_t base = Tip()->GetBlockTime();
     SetMockTime(base + 10000);
-    for (int height = 1; height <= 22; ++height) MineAt(base + height);
-    for (int height = 23; height <= 25; ++height) {
+    MineAt(base + 1);
+    MineAt(base + 5000);
+    while (Tip()->nHeight < 22) MineAt(MinimumTime(Tip()));
+    for (int height = 23; height <= 26; ++height) {
         const CBlockIndex* tip = Tip();
         BOOST_REQUIRE_EQUAL(tip->nHeight + 1, height);
         const int64_t mtp = tip->GetMedianTimePast();
-        const int64_t would_be_floor = tip->GetAncestor(height - TIMEWARP_SPAN_DEPTH)->GetBlockTime() + TIMEWARP_MIN_SPAN;
-        BOOST_REQUIRE_GT(would_be_floor, mtp + 1);
+        const int64_t from_23_below = tip->GetAncestor(height - TIMEWARP_SPAN_DEPTH)->GetBlockTime() + TIMEWARP_MIN_SPAN;
         const int64_t L = MinimumTime(tip);
-        if (height == 23) {
-            BOOST_CHECK_EQUAL(L, mtp + 1);
-            // One second below what would be the floor, and the median plus one: valid below 24.
-            BOOST_CHECK(OfferHeader(HeaderAt(tip, would_be_floor - 1)).IsValid());
-            BOOST_CHECK(OfferHeader(HeaderAt(tip, mtp + 1)).IsValid());
-            CheckRefused(OfferHeader(HeaderAt(tip, mtp)), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "height 23 at the median");
-        } else {
-            BOOST_CHECK_EQUAL(L, would_be_floor);
+        if (height == 25) {
+            // The floor is the time of block 2.
+            BOOST_REQUIRE_GT(from_23_below, mtp + 1);
+            BOOST_CHECK_EQUAL(L, from_23_below);
             const CBlockHeader below = HeaderAt(tip, L - 1);
-            CheckRefused(OfferHeader(below), BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", strprintf("height %d at L-1", height));
+            CheckRefused(OfferHeader(below), BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", "height 25 at L-1");
             BOOST_CHECK(!Known(below.GetHash()));
-            CheckRefused(OfferHeader(HeaderAt(tip, mtp)), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", strprintf("height %d at the median", height));
-            CheckRefused(OfferHeader(HeaderAt(tip, mtp + 1)), BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", strprintf("height %d at the median plus one", height));
+            CheckRefused(OfferHeader(HeaderAt(tip, mtp)), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "height 25 at the median");
+            CheckRefused(OfferHeader(HeaderAt(tip, mtp + 1)), BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", "height 25 at the median plus one");
             BOOST_CHECK(OfferHeader(HeaderAt(tip, L)).IsValid());
             BOOST_CHECK(OfferHeader(HeaderAt(tip, L + 1)).IsValid());
             // Full blocks too.
             BOOST_CHECK(!Process(BlockAt(L - 1)));
+        } else {
+            // Heights 23 and 24 have blocks 0 and 1 below them, height 26 has block 3: the median plus one.
+            BOOST_REQUIRE_LE(from_23_below, mtp + 1);
+            BOOST_CHECK_EQUAL(L, mtp + 1);
+            BOOST_CHECK(OfferHeader(HeaderAt(tip, mtp + 1)).IsValid());
+            CheckRefused(OfferHeader(HeaderAt(tip, mtp)), BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", strprintf("height %d at the median", height));
         }
-        // The next block of the chain at its minimum time, which is a full block at L.
+        // The next block of the chain at its earliest time.
         MineAt(L);
     }
 }
@@ -568,12 +608,14 @@ BOOST_FIXTURE_TEST_CASE(heights_23_24_25, ActiveSetup)
 BOOST_FIXTURE_TEST_CASE(header_rules_inactive, InactiveSetup)
 {
     // Without the deployment the old rules apply: one second below what would be the floor is valid, and so is the
-    // two-hour limit, but not one second more.
+    // two-hour limit, but not one second more. Block 31 is stamped an hour ahead, as in header_rules.
     SetMockTime(BASE_TIME);
     for (int height = 1; height <= 30; ++height) MineAt(BASE_TIME + height);
+    MineAheadAnd22(BASE_TIME + 3600);
     const CBlockIndex* tip = Tip();
     const int64_t mtp = tip->GetMedianTimePast();
-    const int64_t floor = tip->GetAncestor(tip->nHeight + 1 - 23)->GetBlockTime() + 480;
+    const int64_t floor = tip->GetAncestor(tip->nHeight + 1 - 23)->GetBlockTime() + TIMEWARP_MIN_SPAN;
+    BOOST_REQUIRE_EQUAL(floor, BASE_TIME + 3600 + TIMEWARP_MIN_SPAN);
     BOOST_REQUIRE_GT(floor - 1, mtp);
     BOOST_CHECK_EQUAL(MinimumTime(tip), mtp + 1);
     const int64_t now = floor + 100;
@@ -591,45 +633,65 @@ BOOST_FIXTURE_TEST_CASE(header_rules_inactive, InactiveSetup)
 
 BOOST_FIXTURE_TEST_CASE(miner, ActiveSetup)
 {
-    SetMockTime(BASE_TIME);
-    for (int height = 1; height <= 40; ++height) MineAt(std::max(BASE_TIME + height, MinimumTime(Tip())));
-
-    // The clock stays behind the floor: the template's time is the floor, the block passes the node's own checks
-    // (CreateNewBlock runs them) and is connected.
-    const int64_t clock = Tip()->GetBlockTime();
-    SetMockTime(clock);
-    for (int i = 0; i < 30; ++i) {
-        const CBlockIndex* tip = Tip();
-        const int64_t floor = MinimumTime(tip);
-        BOOST_REQUIRE_GT(floor, clock);
-        BOOST_REQUIRE_GT(floor, tip->GetMedianTimePast() + 1);
-        CBlockHeader header;
-        header.nTime = 0;
-        UpdateTime(&header, Consensus(), tip);
-        BOOST_CHECK_EQUAL(header.GetBlockTime(), floor);
-        CBlock block = Template();
-        BOOST_CHECK_EQUAL(block.GetBlockTime(), floor);
-        Solve(block);
-        BOOST_CHECK(Process(block));
+    // 40 blocks a minute apart, stamped with the clock. Block 41 is stamped two hours ahead of the clock c0, and the
+    // next 22 blocks at their earliest times while the clock moves a second a block.
+    int64_t clock = BASE_TIME;
+    for (int height = 1; height <= 40; ++height) {
+        clock += 60;
+        SetMockTime(clock);
+        MineAt(clock);
     }
-    // With the clock past the floor, the clock.
-    const int64_t floor = MinimumTime(Tip());
-    SetMockTime(floor + 10);
+    const int64_t c0 = clock + 60;
+    SetMockTime(c0);
+    MineAt(c0 + MAX_FUTURE_BLOCK_TIME);
+    for (int i = 1; i <= 22; ++i) {
+        SetMockTime(c0 + i);
+        MineAt(MinimumTime(Tip()));
+    }
+    clock = c0 + 22;
+    const CBlockIndex* tip = Tip();
+    const int64_t floor = MinimumTime(tip);
+    BOOST_REQUIRE_EQUAL(tip->nHeight, 63);
+    BOOST_REQUIRE_EQUAL(floor, c0 + MAX_FUTURE_BLOCK_TIME + TIMEWARP_MIN_SPAN);
+    BOOST_REQUIRE_GT(floor, clock);
+    BOOST_REQUIRE_GT(floor, tip->GetMedianTimePast() + 1);
+
+    // The clock is behind the floor: the template's time is the floor.
     CBlockHeader header;
     header.nTime = 0;
-    UpdateTime(&header, Consensus(), Tip());
+    UpdateTime(&header, Consensus(), tip);
+    BOOST_CHECK_EQUAL(header.GetBlockTime(), floor);
+    BOOST_CHECK_EQUAL(Template().GetBlockTime(), floor);
+    // With the clock past the floor, the clock.
+    SetMockTime(floor + 10);
+    header.nTime = 0;
+    UpdateTime(&header, Consensus(), tip);
     BOOST_CHECK_EQUAL(header.GetBlockTime(), floor + 10);
     BOOST_CHECK_EQUAL(Template().GetBlockTime(), floor + 10);
     // UpdateTime never moves a time back.
     header.nTime = floor + 20;
-    UpdateTime(&header, Consensus(), Tip());
+    UpdateTime(&header, Consensus(), tip);
     BOOST_CHECK_EQUAL(header.GetBlockTime(), floor + 20);
-
     // With the floor more than two hours ahead of the clock no time is valid, and the template says so.
     SetMockTime(floor - MAX_FUTURE_BLOCK_TIME - 1);
     BOOST_CHECK_EXCEPTION(Template(), std::runtime_error, HasReason("time-too-new"));
     SetMockTime(floor - MAX_FUTURE_BLOCK_TIME);
     BOOST_CHECK_EQUAL(Template().GetBlockTime(), floor);
+
+    // Block 64 from a template: stamped at the floor, it passes the node's own checks (CreateNewBlock runs them)
+    // and is connected. The next 22 blocks are stamped with the clock again. Block 87 has block 64 below it and is
+    // stamped at that block's time: the floor comes back every 23 blocks until the clock has passed it.
+    for (int height = 64; height <= 87; ++height) {
+        SetMockTime(++clock);
+        const int64_t earliest = MinimumTime(Tip());
+        const bool floor_binds = height == 64 || height == 87;
+        BOOST_CHECK_EQUAL(earliest > clock, floor_binds);
+        if (floor_binds) BOOST_CHECK_EQUAL(earliest, c0 + MAX_FUTURE_BLOCK_TIME + (height == 64 ? 1 : 2) * TIMEWARP_MIN_SPAN);
+        CBlock block = Template();
+        BOOST_CHECK_EQUAL(block.GetBlockTime(), std::max(earliest, clock));
+        Solve(block);
+        BOOST_CHECK(Process(block));
+    }
 }
 
 namespace {
@@ -668,7 +730,9 @@ int64_t CheckLiveness(TimewarpChainSetup& setup, const LivenessRun& run, int blo
         int64_t bound = parent_clock + 1;
         if (height > TIMEWARP_SPAN_DEPTH) bound = std::max(bound, accepted[height - TIMEWARP_SPAN_DEPTH] + TIMEWARP_MIN_SPAN);
         BOOST_REQUIRE_MESSAGE(first <= bound, strprintf("height %d: first valid clock %d, bound %d", height, first, bound));
-        BOOST_REQUIRE_LE(first - parent_clock, TIMEWARP_MIN_SPAN);
+        // The wait that the rule can add is TIMEWARP_MIN_SPAN. The median rule alone can ask for one second, when
+        // six of the last eleven blocks are stamped at the future limit.
+        BOOST_REQUIRE_LE(first - parent_clock, std::max<int64_t>(TIMEWARP_MIN_SPAN, 1));
         longest_wait = std::max(longest_wait, first - parent_clock);
         // The node agrees: no template one second before, a valid one at that moment.
         if (first > clock) {
@@ -711,7 +775,9 @@ BOOST_FIXTURE_TEST_CASE(liveness_bound, ActiveSetup)
 {
     // Deterministic case. After 40 blocks a minute apart, block 41 is stamped two hours ahead of the clock c0. The
     // next 22 blocks are stamped at their earliest times while the clock moves one second per block. Block 64 then
-    // needs t(41) + 480 = c0 + 7680, which is valid from the clock value c0 + 480 on.
+    // needs t(41) + TIMEWARP_MIN_SPAN, which is valid from the clock value c0 + TIMEWARP_MIN_SPAN on: with a span
+    // of 0, from the moment block 41 was accepted, so that the rule makes no miner wait whose clock does not run
+    // behind that. The test sets the clock back by hand to see the refusal.
     int64_t clock = BASE_TIME;
     SetMockTime(clock);
     for (int height = 1; height <= 40; ++height) {
@@ -732,7 +798,7 @@ BOOST_FIXTURE_TEST_CASE(liveness_bound, ActiveSetup)
     BOOST_CHECK_EXCEPTION(Template(), std::runtime_error, HasReason("time-too-new"));
     SetMockTime(c0 + TIMEWARP_MIN_SPAN);
     CBlock block = Template();
-    BOOST_CHECK_EQUAL(block.GetBlockTime(), c0 + 7680);
+    BOOST_CHECK_EQUAL(block.GetBlockTime(), c0 + MAX_FUTURE_BLOCK_TIME + TIMEWARP_MIN_SPAN);
     Solve(block);
     BOOST_CHECK(OfferHeader(block.GetBlockHeader()).IsValid());
     BOOST_CHECK(Process(block));
@@ -757,17 +823,17 @@ BOOST_FIXTURE_TEST_CASE(liveness_random_chains, ActiveSetup)
     for (const LivenessRun& run : runs) {
         longest_wait = std::max(longest_wait, CheckLiveness(*this, run, 50, accepted));
     }
-    // Some of these chains make the miner wait.
-    BOOST_CHECK_GT(longest_wait, 0);
-    BOOST_CHECK_LE(longest_wait, TIMEWARP_MIN_SPAN);
+    // No chain makes the miner wait longer than the rule's span, or the one second of the median rule.
+    BOOST_CHECK_LE(longest_wait, std::max<int64_t>(TIMEWARP_MIN_SPAN, 1));
 }
 
 BOOST_FIXTURE_TEST_CASE(liveness_across_activation, ActivationSetup)
 {
-    // The same checks on a chain on which the rules apply from block 432, with blocks stamped two hours ahead and at their earliest times in turns of 23 blocks around that height.
+    // The same checks on a chain on which the rules apply from block 432, with blocks stamped two hours ahead and at
+    // their earliest times in turns of 23 blocks around that height.
     std::vector<int64_t> accepted{BASE_TIME};
     const int64_t longest_wait = CheckLiveness(*this, {Stamp::ALTERNATE_RUNS, Clock::BURST, 9}, ACTIVATION_HEIGHT + 60, accepted);
-    BOOST_CHECK_LE(longest_wait, TIMEWARP_MIN_SPAN);
+    BOOST_CHECK_LE(longest_wait, std::max<int64_t>(TIMEWARP_MIN_SPAN, 1));
     LOCK(cs_main);
     BOOST_CHECK(!IsTimewarpEnabled(::ChainActive()[ACTIVATION_HEIGHT - 2], Consensus()));
     BOOST_CHECK(IsTimewarpEnabled(::ChainActive()[ACTIVATION_HEIGHT - 1], Consensus()));

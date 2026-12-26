@@ -6,7 +6,8 @@
 
 Node 0 signals the timewarp deployment from block 144 and keeps it locked in for three windows, so the rule
 applies from block 720; node 1 keeps it locked in for one window (rule from block 432); on node 2 the rule is
-always active. The test checks
+always active. A block must not be earlier than the block 23 below it, so the floor of a block lies above the median
+time past only where the block 23 below was stamped ahead; the test stamps such blocks ahead of the clock. It checks
 - the heights before, at and after the activation height for both: a block one second below the floor is valid
   before it and refused from it on, the floor itself and one second above it are valid, and mintime follows;
 - that a header is decided with the state and the blocks of its own branch: on a header-only branch from a tip
@@ -15,8 +16,8 @@ always active. The test checks
 - the scores of a peer that sends headers and blocks built on a header refused below the floor: unconnecting
   headers count as before, ten of them cost 20 points, a header that connects resets the count, a message of
   eight headers and an unrequested block cost 10 points each, and a compact block costs nothing;
-- that a block 23 blocks after one stamped two hours ahead can be made exactly 480 seconds after the 22 blocks
-  between were accepted, and not one second earlier.
+- that a block 23 blocks after one stamped two hours ahead can be made as soon as that block was accepted, and
+  that only a clock behind that moment gets no template.
 """
 
 from test_framework.blocktools import NORMAL_GBT_REQUEST_PARAMS, create_block, create_coinbase
@@ -29,8 +30,10 @@ WINDOW = 144
 START = 144
 TIMEOUT = 99999999
 SPAN_DEPTH = 23
-MIN_SPAN = 480
+MIN_SPAN = 0
 MAX_FUTURE = 7200
+# How far ahead of the clock the test stamps a block, so that the block 23 above it has a floor above the median.
+AHEAD = 3000
 START_TIME = 1700000000
 NOSIG = 0x20000000
 SIG = NOSIG | (1 << 8)
@@ -107,9 +110,12 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         return hashes, times
 
     def boundary_run(self, node, A):
-        """Mine to A-2 (the last 30 blocks one second apart), then check A-1, A and A+1 with blocks and headers at
-        L-1, L and L+1."""
-        self.mine(node, A - 32 - node.getblockcount(), 60)
+        """Mine to A-2, with the four blocks 23 below A-1, A, A+1 and A+2 stamped ahead of the clock and the blocks
+        after them one second apart, then check A-1, A and A+1 with blocks and headers at L-1, L and L+1."""
+        self.mine(node, A - 25 - node.getblockcount(), 60)
+        for i in range(4):
+            block = self.make(node.getbestblockhash(), node.getblockcount() + 1, self.clock + AHEAD + i)
+            assert_equal(node.submitblock(block.serialize().hex()), None)
         self.mine(node, A - 2 - node.getblockcount(), 1)
         info = node.getblockchaininfo()['softforks']['timewarp']['bip8']
         assert_equal(info['status'], 'locked_in')
@@ -171,10 +177,14 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         times0 = self.chain_times(n0)
 
         def stamp_b1(height, times):
-            if height < 690:
-                return times[-1] + 60
-            if height < A - 1:
+            if height < A - 24:
+                return times[-1] + 30  # the whole branch stays within two hours of the clock
+            if height == A - 24:
+                return times[-1] + AHEAD  # the blocks 23 below A-1, A and A+1 are stamped ahead of the row
+            if height in (A - 23, A - 22):
                 return times[-1] + 1
+            if height < A - 1:
+                return median(times[-11:]) + 1  # back in the row
             if height == A - 1:
                 return times[height - SPAN_DEPTH] + MIN_SPAN - 1  # below what would be the floor, valid at A-1
             return max(median(times[-11:]) + 1, times[height - SPAN_DEPTH] + MIN_SPAN)  # L
@@ -205,7 +215,7 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         def stamp_fork(height, times):
             earliest = max(median(times[-11:]) + 1, times[height - SPAN_DEPTH] + MIN_SPAN)
             if height == fork + 1:
-                return times0[fork + 1] + 300  # later than the active chain's block 701
+                return times0[fork + 1] + 2000  # ahead of the active chain's block 701 and of the branch's next blocks
             return earliest
 
         fork_hashes, times_fork = self.headers_chain(n0, n0.getblockhash(fork), times_fork, fork + 1, 23, NOSIG, stamp_fork)
@@ -224,13 +234,17 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         def version_late(height):
             return NOSIG if height < START + WINDOW else SIG
 
+        # The branch's blocks are 30 seconds apart. The blocks 23 below 720, 721, 770 and 864 are stamped ahead of
+        # that row, so the blocks at these four heights are earlier than the blocks 23 below them.
+        row_start = times0[START - 1]
+        ahead_side = (A - SPAN_DEPTH, A + 1 - SPAN_DEPTH, A + 50 - SPAN_DEPTH, LATE - SPAN_DEPTH)
+
         def stamp_late(height, times):
             earliest = median(times[-11:]) + 1
             if height >= LATE:
                 earliest = max(earliest, times[height - SPAN_DEPTH] + MIN_SPAN)
-            if 700 <= height < 790 or 835 <= height < LATE:
-                return earliest if height in (A, A + 1, A + 50) else max(earliest, times[-1] + 1)
-            return max(earliest, times[-1] + 30)
+            row = row_start + 30 * (height - START + 1)
+            return max(earliest, row + (AHEAD if height in ahead_side else 0))
 
         side, times_side = self.headers_chain(n0, n0.getblockhash(START - 1), times0[:START], START, LATE - START, version_late, stamp_late)
         # On this branch the floor does not apply between 720 and 863: headers below it were stored.
@@ -248,7 +262,10 @@ class TimewarpBranchesTest(BitcoinTestFramework):
 
         self.note("Peers (node 2, always active): children of a refused header")
         self.mine(n2, 40, 60)
-        self.mine(n2, 30, 1)
+        # A block stamped ahead of the clock and 22 blocks a second apart: the floor of the next block is above the median.
+        stamped_ahead = self.make(n2.getbestblockhash(), n2.getblockcount() + 1, self.clock + AHEAD)
+        assert_equal(n2.submitblock(stamped_ahead.serialize().hex()), None)
+        self.mine(n2, 22, 1)
         times2 = self.chain_times(n2)
         height = len(times2)
         L = max(median(times2[-11:]) + 1, times2[height - SPAN_DEPTH] + MIN_SPAN)
@@ -335,7 +352,7 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         assert_raises_rpc_error(-25, "time-too-new", n2.submitheader, hdr(self.make(tip, height, L + 1)))
         self.set_clock(saved)
 
-        self.note("Liveness: the clock stands still while 23 blocks are accepted: the wait is exactly 480 s")
+        self.note("Liveness: the 23rd block after one stamped two hours ahead needs no wait")
         assert_equal(n2.submitblock(valid.serialize().hex()), None)
         c0 = self.clock + 1
         self.set_clock(c0)
@@ -348,14 +365,17 @@ class TimewarpBranchesTest(BitcoinTestFramework):
         times2 = self.chain_times(n2)
         L = max(median(times2[-11:]) + 1, times2[len(times2) - SPAN_DEPTH] + MIN_SPAN)
         assert_equal(L, c0 + MAX_FUTURE + MIN_SPAN)
-        for t in (c0, c0 + 1, c0 + MIN_SPAN - 1):
+        # The time is valid for every clock from c0 + MIN_SPAN on, the moment the block two hours ahead was accepted.
+        # Only a clock behind that has no template; the test sets the clock back by hand to see it.
+        for t in (c0 + MIN_SPAN - 2, c0 + MIN_SPAN - 1):
             self.set_clock(t)
             assert_raises_rpc_error(-1, NO_VALID_TIME, n2.getblocktemplate, NORMAL_GBT_REQUEST_PARAMS)
             assert_raises_rpc_error(-1, NO_VALID_TIME, n2.generatetoaddress, 1, addr)
         self.set_clock(c0 + MIN_SPAN)
         tmpl = n2.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
         assert_equal((tmpl['mintime'], tmpl['curtime']), (L, L))
-        self.note("  no template at clock c0 .. c0+479 (%s), a template at c0+480 with curtime = mintime = c0+7680", NO_VALID_TIME)
+        self.note("  no template with the clock behind c0+%d (%s); from c0+%d on a template with curtime = mintime = c0+%d",
+                  MIN_SPAN, NO_VALID_TIME, MIN_SPAN, MAX_FUTURE + MIN_SPAN)
 
 
 if __name__ == '__main__':

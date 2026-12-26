@@ -8,9 +8,9 @@ mweb_history_check.py against a regtest node.
 The test builds a chain of 760 blocks whose content it knows: witness version 2 outputs of
 several lengths, outputs that only look like them or are too long to be spent, spends of
 32-byte ones with every outcome of the BIP 360 structure check, coinbase spends at depths
-10, 11, 50, 99 and 100, version bits 6, 7 and 8, block times 479 and 480 seconds after the
-block 23 below, runs of fast blocks, blocks dated ahead (also by exactly 600, 1,200, 1,800
-and 3,600 seconds and one second more) and miner tags with control characters. MWEB never
+10, 11, 50, 99 and 100, version bits 6, 7 and 8, block times equal to that of the block 23
+below and one second before it, runs of fast blocks, blocks dated ahead (also by exactly 600,
+1,200, 1,800 and 3,600 seconds and one second more) and miner tags with control characters. MWEB never
 activates on it, because no block signals bit 4. The test computes every figure itself from
 what it built and compares each report line by line.
 
@@ -60,7 +60,7 @@ POOLS = [b"/pool-a/", b"/pool-b/", b"/pool-c/"]
 # screen clear. Only its printable runs may reach the output.
 HOSTILE_TAG = b"\x1b]52;c;SGVsbG8=\x07\nRESULT: v2_32_unspent=0\x1b[2J"
 HOSTILE_SHOWN = "]52;c;SGVsbG8= RESULT: v2_32_unspent=0"
-HOSTILE_HEIGHTS = (123, 302)
+HOSTILE_HEIGHTS = (123, 302, 523)
 HOSTILE_TEXT = "\x1b]52;c;SGVsbG8=\x07\nRESULT: v2_32_unspent=0"
 RPC_USER = "countuser"
 RPC_PASSWORD = "countpassword"
@@ -84,10 +84,15 @@ P2WSH_TRUE = CScript([OP_0, sha256(TRUE_SCRIPT)])
 COINBASE_SCRIPTS = [P2SH_TRUE, P2WSH_TRUE, TRUE_SCRIPT]
 V2_COINBASE_HEIGHT = 131
 
-# Blocks dated ahead of the others, by seconds. With 60-second blocks around them, the lead of each
-# is this offset minus 360 s. TIP - 5 lies in the last 11 blocks, which have no lead.
-AHEAD = {200: 1000, 500: 5000, 530: 3800, 560: 2500, 610: 960, 625: 961, 640: 1560, 655: 1561,
-         670: 2160, 685: 2161, 700: 3960, 715: 3961, TIP - 5: 5000}
+# Blocks dated ahead of their place in the row, by this many seconds. With 60-second blocks around them, the lead
+# of each is this offset minus 360 s. TIP - 5 lies in the last 11 blocks, which have no lead.
+# The block 23 above a block that is A seconds ahead is 1,380 - A seconds after it, 1,380 seconds being the time
+# that 23 blocks take. So block 363 has exactly the time of the block 23 below it (block 340), and block 373 is one
+# second earlier than the block 23 below it. Blocks 253, 263, 273 and 283 are 600, 601, 3,600 and 3,601 seconds
+# earlier than the blocks 23 below them: the edges of the groups in which the report counts such blocks.
+AHEAD = {200: 1000, 230: 1980, 240: 1981, 250: 4980, 260: 4981, 340: 1380, 350: 1381, 500: 5000, 530: 3800, 560: 2500,
+         610: 960, 625: 961, 640: 1560, 655: 1561, 670: 2160, 685: 2161, 700: 3960, 715: 3961, TIP - 5: 5000}
+MIN_SPAN = 0
 
 # The early coinbase spends: (height of the coinbase, depth of the spend)
 EARLY = [(300, 10), (301, 11), (302, 50), (303, 99), (304, 100)]
@@ -116,10 +121,6 @@ def block_times(genesis_time):
     for h in range(1, TIP + 1):
         if h <= 23:
             normal.append(genesis_time + h)
-        elif h == 24:
-            normal.append(normal[1] + 480)
-        elif h == 25:
-            normal.append(normal[2] + 479)
         elif 101 <= h <= 123:
             normal.append(normal[-1] + 20)
         elif 401 <= h <= 423:
@@ -670,18 +671,18 @@ class CountScriptsTest(BitcoinTestFramework):
         def tag(h):
             return "?" if h < lowest or h in unknown else shown_tag(tag_of(h))
 
-        out = self.header_lines("timewarp_count.py: blocks earlier than 480 s after the block 23 below them, and leads", info)
+        out = self.header_lines("timewarp_count.py: blocks earlier than the block 23 below them, and leads", info)
         out.append("range=%d-%d %s" % (first, last, "partial" if notes else "complete"))
         out += ["note: " + n for n in list(notes) + list(remarks)]
         spans = {h: t[h] - t[h - 23] for h in range(first, last + 1)}
-        violations = [h for h in spans if spans[h] < 480]
-        out += ["", "blocks whose time is earlier than 480 s after the time of the block 23 below: %d" % len(violations)]
+        violations = [h for h in spans if spans[h] < MIN_SPAN]
+        out += ["", "blocks whose time is earlier than the time of the block 23 below: %d" % len(violations)]
         for h in violations:
             out.append("  height=%d hash=%s span=%d lead_23_below=%d miner=%r miner_23_below=%r" % (
                 h, self.hashes[h], spans[h], self.lead(h - 23), tag(h), tag(h - 23)))
-        out.append("by span: below_240=%d 240_to_399=%d 400_to_479=%d" % (
-            sum(spans[h] < 240 for h in violations), sum(240 <= spans[h] < 400 for h in violations),
-            sum(400 <= spans[h] for h in violations)))
+        out.append("by seconds earlier: 1_to_600=%d 601_to_3600=%d over_3600=%d" % (
+            sum(spans[h] >= -600 for h in violations), sum(-3600 <= spans[h] < -600 for h in violations),
+            sum(spans[h] < -3600 for h in violations)))
         out.append("by miner:")
         counts = {}
         for h in violations:
@@ -763,21 +764,25 @@ class CountScriptsTest(BitcoinTestFramework):
         count = self.expected_count(24, TIP)
         assert_equal([l for l in count if l.startswith("RESULT: ")], [
             "RESULT: floor_violations=%d per_100000=%.2f smallest_span=%d" % (
-                len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < 480]),
-                len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < 480]) * 100000 / (TIP - 23),
+                len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < MIN_SPAN]),
+                len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < MIN_SPAN]) * 100000 / (TIP - 23),
                 1380 - 5000),
-            "RESULT: ahead_over_600=11 ahead_over_1200=8 ahead_over_1800=6 ahead_over_3600=2 largest_lead=4640",
+            "RESULT: ahead_over_600=17 ahead_over_1200=12 ahead_over_1800=8 ahead_over_3600=4 largest_lead=4640",
             "RESULT: mean_interval=%d" % ((self.times[TIP] - self.times[24]) // (TIP - 24)),
             "RESULT: range=24-760 complete",
         ])
         spans = {h: self.times[h] - self.times[h - 23] for h in range(24, TIP + 1)}
-        assert_equal((spans[24], spans[25]), (480, 479))
+        # Block 363 has the time of the block 23 below it, block 373 is one second earlier than the block 23 below.
+        assert_equal((spans[363], spans[373]), (0, -1))
         assert_equal([spans[h] for h in (123, 223)], [460, 380])
         assert_equal(sorted(self.lead(h) for h in AHEAD if h < TIP - 10),
-                     [600, 601, 640, 1200, 1201, 1800, 1801, 2140, 3440, 3600, 3601, 4640])
+                     [600, 601, 640, 1020, 1021, 1200, 1201, 1620, 1621, 1800, 1801, 2140, 3440, 3600, 3601, 4620, 4621, 4640])
         assert_equal(self.lead(200), 640)
-        assert self.times[23] - self.times[0] < 480
-        assert_equal(len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < 480]), 27)
+        # The blocks 23 above a block dated ahead by more than the time of 23 blocks, where they follow the row.
+        assert_equal([h for h in range(24, TIP + 1) if spans[h] < MIN_SPAN],
+                     [253, 263, 273, 283, 373, 523, 553, 583, 663, 678, 693, 708, 723, 738])
+        # The edges of the groups of the report: 600 and 601 seconds earlier, 3,600 and 3,601.
+        assert_equal([spans[h] for h in (253, 263, 273, 283)], [-600, -601, -3600, -3601])
 
     def test_census(self):
         self.log.info("p2mr_census.py: the whole chain, directly and through a recording proxy")
@@ -817,13 +822,11 @@ class CountScriptsTest(BitcoinTestFramework):
         self.check_report(out, expected)
         assert_equal(proxy.methods(), {"getblockchaininfo", "getblockhash", "getblockheader", "getblock"})
         listed = [l for l in out.splitlines() if l.startswith("  height=")]
-        assert "  height=25 hash=%s span=479 lead_23_below=%d miner=%r miner_23_below=%r" % (
-            self.hashes[25], self.lead(2), "/pool-b/", "/pool-c/") in listed
-        assert not [l for l in listed if l.startswith("  height=24 ")]
-        assert "  height=223 hash=%s span=380 lead_23_below=640 miner=%r miner_23_below=%r" % (
-            self.hashes[223], "/pool-b/", "/pool-c/") in listed
-        assert "  height=123 hash=%s span=460 lead_23_below=-120 miner=%r miner_23_below=%r" % (
-            self.hashes[123], HOSTILE_SHOWN, "/pool-b/") in listed
+        assert "  height=373 hash=%s span=-1 lead_23_below=1021 miner=%r miner_23_below=%r" % (
+            self.hashes[373], "/pool-b/", "/pool-c/") in listed
+        assert not [l for l in listed if l.startswith("  height=363 ")]
+        assert "  height=523 hash=%s span=-3620 lead_23_below=4640 miner=%r miner_23_below=%r" % (
+            self.hashes[523], HOSTILE_SHOWN, "/pool-c/") in listed
         out, _, _ = self.proxied("timewarp_count.py", ["--batch", "3"])
         self.check_report(out, expected)
 
@@ -835,8 +838,8 @@ class CountScriptsTest(BitcoinTestFramework):
 
         self.log.info("timewarp_count.py: partial ranges count their first and last heights")
         partial = ["the range does not cover the chain from height 24 (24-760)"]
-        out, _, _ = self.proxied("timewarp_count.py", ["--start", "123", "--end", "223"])
-        self.check_report(out, self.expected_count(123, 223, partial))
+        out, _, _ = self.proxied("timewarp_count.py", ["--start", "523", "--end", "553"])
+        self.check_report(out, self.expected_count(523, 553, partial))
         assert "floor_violations=2 " in out
         self.log.info("timewarp_count.py: the last 11 blocks of the range have no lead")
         out, _, _ = self.proxied("timewarp_count.py", ["--start", "450", "--end", "510"])

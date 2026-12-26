@@ -10,8 +10,8 @@ node decides blocks and headers as a version without those rules does. Restartin
 
 Nodes 0 and 1 share a chain of 150 blocks made with no rule active, in which each rule is broken once:
 block 111 spends the coinbase of block 100 at depth 11 (coinbasematurity), block 116 spends an OP_2 <32 bytes>
-output with a one-element witness (p2mr), and blocks 136 to 150 are stamped less than 480 seconds after the block
-23 below (timewarp). With each rule switched on in turn the test checks
+output with a one-element witness (p2mr), and block 136 is stamped earlier than block 113, the block 23 below it,
+which is stamped ahead of its place in the chain (timewarp). With each rule switched on in turn the test checks
 - the affected state: the node keeps its chain, and says so at start, in debug.log (with the heights) and in the
   warnings field of getnetworkinfo, getblockchaininfo and getmininginfo;
 - that -reindex-chainstate (node 1) repairs the two block rules and not the block time rule, whose warning stays,
@@ -41,18 +41,20 @@ from test_framework.softfork_upgrade import ANY_FINDING, blocks_line, headers_li
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
-# Time of block 0 of the shared chain; blocks 1 to 120 follow 61 seconds apart, blocks 121 to 150 one second
-# apart. Block 136 is then the first whose time is less than 480 seconds after the block 23 below
-# (t(136) - t(113) = 7 * 61 + 16 = 443).
+# Time of block 0 of the shared chain; blocks 1 to 150 follow 61 seconds apart, except block 113, which is
+# stamped 5,000 seconds ahead of its place. Block 136, the block 23 above it, is then the one block of the chain
+# that is earlier than the block 23 below it.
 BASE_TIME = 1700000000
-FAST_FROM = 121
+AHEAD_HEIGHT = 113
+AHEAD_BY = 5000
 CHAIN_LENGTH = 150
-FIRST_BELOW_FLOOR = 136
-MIN_SPAN = 480
+MIN_SPAN = 0
 SPAN_DEPTH = 23
-# The clock of nodes 0 and 1 at each restart: above the time of every block (the last of the chain is
-# BASE_TIME + 7350), and below the earliest valid time of the block 136 that node 0 mines again after -reindex.
-CLOCK = BASE_TIME + 61 * 120 + (CHAIN_LENGTH - 120) + 1
+FIRST_BELOW_FLOOR = AHEAD_HEIGHT + SPAN_DEPTH
+# The clock of nodes 0 and 1 at each restart: above the time of every block but block 113 (the last of the chain
+# is BASE_TIME + 9150; block 113 is 2,742 seconds later, within the two hours a block may be ahead), and below the
+# earliest valid time of the block 136 that node 0 mines again after -reindex, which is the time of block 113.
+CLOCK = BASE_TIME + 61 * CHAIN_LENGTH + 1
 
 # Regtest windows are 144 blocks; -vbparams=<name>:0:0 starts the deployment with the second window, and the
 # timeout locks it in at the end of it, so the rule applies from block 432.
@@ -158,7 +160,7 @@ class SoftForkUpgradeTest(BitcoinTestFramework):
         times = [node.getblockheader(node.getblockhash(0))['time']]
         txids = {}
         for height in range(1, CHAIN_LENGTH + 1):
-            t = BASE_TIME + 61 * height if height < FAST_FROM else BASE_TIME + 61 * (FAST_FROM - 1) + (height - FAST_FROM + 1)
+            t = BASE_TIME + 61 * height + (AHEAD_BY if height == AHEAD_HEIGHT else 0)
             node.setmocktime(t)
             if height == 111:
                 txs = [self.spend_coinbase(node, 100)]
@@ -175,8 +177,9 @@ class SoftForkUpgradeTest(BitcoinTestFramework):
                 block_hash = node.generatetoaddress(1, address)[0]
             assert_equal(node.getblockheader(block_hash)['time'], t)
             times.append(t)
-        assert_equal(times[FIRST_BELOW_FLOOR] - times[FIRST_BELOW_FLOOR - SPAN_DEPTH], 443)
-        assert times[FIRST_BELOW_FLOOR - 1] - times[FIRST_BELOW_FLOOR - 1 - SPAN_DEPTH] >= MIN_SPAN
+        below_floor = [h for h in range(SPAN_DEPTH + 1, CHAIN_LENGTH + 1) if times[h] < times[h - SPAN_DEPTH] + MIN_SPAN]
+        assert_equal(below_floor, [FIRST_BELOW_FLOOR])
+        assert CLOCK < times[AHEAD_HEIGHT] + MIN_SPAN < CLOCK + 7200
         return times, txids
 
     def run_test(self):
@@ -206,8 +209,8 @@ class SoftForkUpgradeTest(BitcoinTestFramework):
         for i in (0, 1):
             self.restart(i, clock, lines=[], warns="", tip=CHAIN_LENGTH)
 
-        self.log.info("With the block time rules, both nodes keep their chain and warn about 15 headers")
-        lines = [headers_line("timewarp", CHAIN_LENGTH - FIRST_BELOW_FLOOR + 1, hash_136, FIRST_BELOW_FLOOR),
+        self.log.info("With the block time rules, both nodes keep their chain and warn about the header of block 136")
+        lines = [headers_line("timewarp", 1, hash_136, FIRST_BELOW_FLOOR),
                  warning("timewarp")]
         for i in (0, 1):
             self.restart(i, clock + [ALWAYS["timewarp"]], lines=lines, warns="timewarp", tip=CHAIN_LENGTH)

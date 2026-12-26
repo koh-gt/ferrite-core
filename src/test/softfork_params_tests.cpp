@@ -153,36 +153,15 @@ BOOST_AUTO_TEST_CASE(mainnet)
     BOOST_REQUIRE_EQUAL(consensus.nMinerConfirmationWindow, 40U);
     BOOST_REQUIRE_EQUAL(consensus.nRuleChangeActivationThreshold, 39U);
 
-    // p2mr and coinbasematurity are height-based (start and timeout times 0), signalling from the start height, with
-    // no deadline. timewarp is not scheduled on mainnet: it is never active, so no block signals for it.
-    const int64_t NOT_SCHEDULED = -1;
-    const std::vector<int64_t> start_heights{1300000, 1250000, NOT_SCHEDULED};
+    // Height-based (start and timeout times 0), signalling from the start height, with no deadline.
+    const std::vector<int64_t> start_heights{1300000, 1250000, 1250000};
     BOOST_REQUIRE_EQUAL(start_heights.size(), NEW_DEPLOYMENTS.size());
     for (size_t i = 0; i < NEW_DEPLOYMENTS.size(); ++i) {
         const NewDeployment& deployment = NEW_DEPLOYMENTS[i];
         Consensus::BIP9Deployment expected;
         expected.bit = deployment.bit;
-        if (start_heights[i] == NOT_SCHEDULED) {
-            BOOST_CHECK_EQUAL(deployment.name, "timewarp");
-            expected.nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-            expected.nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-            // Whatever the blocks signal, the state never leaves FAILED and block templates never set the bit.
-            LOCK(cs_main);
-            ScopedVersionBitsCacheClear clear_cache_at_end;
-            std::vector<CBlockIndex> chain(3 * consensus.nMinerConfirmationWindow);
-            for (size_t height = 0; height < chain.size(); ++height) {
-                chain[height].nHeight = height;
-                chain[height].pprev = height > 0 ? &chain[height - 1] : nullptr;
-                chain[height].nVersion = VERSIONBITS_TOP_BITS | VersionBitsMask(consensus, deployment.pos);
-                chain[height].BuildSkip();
-            }
-            BOOST_CHECK(VersionBitsState(&chain.back(), consensus, deployment.pos, versionbitscache) == ThresholdState::FAILED);
-            BOOST_CHECK(!IsTimewarpEnabled(&chain.back(), consensus));
-            BOOST_CHECK_EQUAL(ComputeBlockVersion(&chain.back(), consensus) & VersionBitsMask(consensus, deployment.pos), 0U);
-        } else {
-            expected.nStartHeight = start_heights[i];
-            expected.nTimeoutHeight = 99999999;
-        }
+        expected.nStartHeight = start_heights[i];
+        expected.nTimeoutHeight = 99999999;
         // Locked in for 504 windows (20,160 blocks, two weeks of 60-second blocks) before the rules apply.
         expected.nLockedInPeriods = 504;
         CheckDeployment(consensus.vDeployments[deployment.pos], expected, "mainnet " + deployment.name);
@@ -333,17 +312,17 @@ BOOST_AUTO_TEST_CASE(constants)
     BOOST_CHECK_EQUAL(COINBASE_MATURITY_EXTENDED, 100);
     BOOST_CHECK_EQUAL(PEGOUT_MATURITY, 6);
 
-    // Block time rules. The future limit of two hours is unchanged. The floor, 480 seconds after the block 23 below,
-    // is a third of 24 target spacings on every network, so the rule tightens the block timestamps the difficulty
-    // calculation uses.
+    // Block time rules. The future limit of two hours is unchanged. A block's time must not be earlier than the time
+    // of the block 23 below it, so the rule tightens the block timestamps the difficulty calculation uses. The span
+    // of 0 seconds lies below the least span that calculation counts, a third of 24 target spacings on every network.
     BOOST_CHECK_EQUAL(MAX_FUTURE_BLOCK_TIME, 7200);
     BOOST_CHECK_EQUAL(TIMESTAMP_WINDOW, MAX_FUTURE_BLOCK_TIME);
     BOOST_CHECK_EQUAL(TIMEWARP_SPAN_DEPTH, 23);
-    BOOST_CHECK_EQUAL(TIMEWARP_MIN_SPAN, 480);
+    BOOST_CHECK_EQUAL(TIMEWARP_MIN_SPAN, 0);
     for (const std::string& network : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET, CBaseChainParams::REGTEST}) {
         ArgsManager args;
         const auto params = CreateChainParams(args, network);
-        BOOST_CHECK_MESSAGE(TIMEWARP_MIN_SPAN == (TIMEWARP_SPAN_DEPTH + 1) * params->GetConsensus().nPowTargetSpacing / 3, network);
+        BOOST_CHECK_MESSAGE(TIMEWARP_MIN_SPAN <= (TIMEWARP_SPAN_DEPTH + 1) * params->GetConsensus().nPowTargetSpacing / 3, network);
     }
 }
 

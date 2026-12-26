@@ -4112,7 +4112,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     // Once the timewarp deployment is active, check the timestamp against the block TIMEWARP_SPAN_DEPTH below. Nodes
     // without this rule accept such a block, so its sender is not punished.
     if (block.GetBlockTime() < GetMinimumBlockTime(pindexPrev, consensusParams))
-        return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", "block's timestamp is less than 480 seconds after the block 23 below it");
+        return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "time-timewarp-span", "block's timestamp is earlier than that of the block 23 below it");
 
     // Check timestamp
     if (block.GetBlockTime() > nAdjustedTime + MAX_FUTURE_BLOCK_TIME)

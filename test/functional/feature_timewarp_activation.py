@@ -4,8 +4,10 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test the signalled activation of the block time rule (the timewarp deployment).
 
-Once the deployment is active for a block at height 24 or more, the block's time must be at
-least 480 seconds after the time of the block 23 below it. Node 0 mines with the default block
+Once the deployment is active for a block at height 24 or more, the block's time must not be
+earlier than the time of the block 23 below it. A block that follows the clock keeps that rule
+unless the block 23 below it was stamped ahead of the clock, so the test stamps blocks ahead
+where it needs a floor above the median time past. Node 0 mines with the default block
 version, so it signals every started deployment. Node 1 mines with -blockversion=0x20000000,
 like a pool that does not signal. Both nodes use -vbparams to let the deployment signal from
 START_HEIGHT (regtest windows are 144 blocks, 108 of them lock in), and mock time. MWEB is
@@ -38,8 +40,10 @@ DEPLOYMENT_BIT = 8
 NOT_SIGNALLING_VERSION = 0x20000000
 SIGNALLING_VERSION = NOT_SIGNALLING_VERSION | (1 << DEPLOYMENT_BIT)
 SPAN_DEPTH = 23
-MIN_SPAN = 480
+MIN_SPAN = 0
 MAX_FUTURE = 7200
+# How far ahead of the clock the test stamps a block, so that the block 23 above it has a floor above the median.
+AHEAD = 3000
 START_TIME = 1700000000
 
 
@@ -86,6 +90,21 @@ class TimewarpActivationTest(BitcoinTestFramework):
             self.set_clock(self.clock + step)
             node.generate(1)
             self.sync_blocks(wait=0.01)
+
+    def mine_ahead(self, count):
+        """Submit count blocks on node 0's tip that are stamped ahead of the clock, a second apart."""
+        node = self.nodes[0]
+        for i in range(count):
+            block = create_block(int(node.getbestblockhash(), 16), create_coinbase(node.getblockcount() + 1), self.clock + AHEAD + i, version=SIGNALLING_VERSION)
+            block.solve()
+            assert_equal(node.submitblock(block.serialize().hex()), None)
+            self.sync_blocks(wait=0.01)
+
+    def ahead_and_22(self):
+        """One block stamped ahead of the clock and 22 blocks a second apart: the next block has the first one 23
+        below it, and its floor lies above the median."""
+        self.mine_ahead(1)
+        self.mine(22, 1)
 
     def restart(self):
         """Restart node 0 with the clock as it is, and reconnect it."""
@@ -217,8 +236,10 @@ class TimewarpActivationTest(BitcoinTestFramework):
         assert tmpl['version'] & (1 << DEPLOYMENT_BIT)
 
         self.log.info("Below the activation height a block below the floor is valid")
-        # Blocks a minute apart, then blocks one second apart, so that the floor lies above the median.
-        self.mine(ACTIVATION_HEIGHT - 32 - node.getblockcount(), 60)
+        # Blocks a minute apart, then the three blocks 23 below the heights A-1, A and A+1 stamped ahead of the clock,
+        # then blocks one second apart: at these three heights the floor lies above the median.
+        self.mine(ACTIVATION_HEIGHT - 25 - node.getblockcount(), 60)
+        self.mine_ahead(3)
         self.mine(ACTIVATION_HEIGHT - 2 - node.getblockcount(), 1)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 2)
         tmpl = self.check_rule(active=False)
@@ -302,8 +323,12 @@ class TimewarpActivationTest(BitcoinTestFramework):
             return NOT_SIGNALLING_VERSION if height < START_HEIGHT + WINDOW else SIGNALLING_VERSION
 
         def late_stamp(height, earliest, mtp_plus_one):
-            # Between the two activation heights, blocks at their earliest time, below the floor of the other branch.
-            if ACTIVATION_HEIGHT <= height < ACTIVATION_HEIGHT + 60:
+            # Between the two activation heights: one block stamped ahead, and the 23 blocks after it at their
+            # earliest times. The last of them is earlier than the block 23 below it, which the other branch
+            # would refuse.
+            if height == ACTIVATION_HEIGHT + 10:
+                return mtp_plus_one + AHEAD
+            if ACTIVATION_HEIGHT + 10 < height <= ACTIVATION_HEIGHT + 10 + SPAN_DEPTH:
                 return earliest
             return None
 
@@ -324,8 +349,8 @@ class TimewarpActivationTest(BitcoinTestFramework):
         self.restart()
         assert_equal(node.getbestblockhash(), late[-1].hash)
         assert_equal(self.deployment()['height'], LATE_ACTIVATION_HEIGHT)
-        # Blocks a minute apart and then a second apart, so that the floor lies above the median again.
-        self.mine(30, 1)
+        # A block stamped ahead and 22 blocks a second apart, so that the floor lies above the median again.
+        self.ahead_and_22()
         self.check_rule(active=True)
 
         self.log.info("Reorganisation back onto the branch on which the rule applies from the first activation height")
@@ -338,7 +363,7 @@ class TimewarpActivationTest(BitcoinTestFramework):
         self.restart()
         assert_equal(node.getbestblockhash(), extension[-1].hash)
         assert_equal(self.deployment()['height'], ACTIVATION_HEIGHT)
-        self.mine(30, 1)
+        self.ahead_and_22()
         self.check_rule(active=True)
         # The pool that never signalled still mines blocks the other node accepts.
         self.mine(5, 0, node=other_pool)

@@ -22,8 +22,10 @@
  *   without the bit was connected without the rule. The bit is also set when scripts were skipped for an
  *   ancestor of the assumed-valid block: that is the trust -assumevalid means for every script rule.
  * - The block time rules (timewarp) are checked when a header is stored, not in ConnectBlock, so no bit set
- *   there can cover them. They need none: the stored headers hold everything the rule uses, so each one is
- *   tested again. That finds the headers that break the rule, on any branch.
+ *   there can cover them. They need none: the stored headers hold everything the rule uses, so each one from
+ *   the start height of the deployment on is tested again at start. That finds the headers that break the rule,
+ *   on any branch. Until -reindex removes such a header the node keeps treating it as known: a known header is
+ *   not tested again when its block arrives, so the node can still connect that block.
  *
  * What it does not cover. The mwebkernel soft fork of 3.3.0: versions 3.3.x connect blocks under it without a
  * bit, so a bit introduced now could not tell them from a version older than 3.3.0.
@@ -46,8 +48,8 @@
  * check. At every start the check walks the active chain from the tip down to each tracked rule's activation
  * height: about 0.25 microseconds per block and rule, measured on index entries scattered in memory as the load
  * of an index of mainnet size leaves them, so about 0.13 s per rule for each year of blocks since activation, and
- * nothing before activation. The scan of the stored headers for the block time rules runs only where a network
- * schedules them, which none of this release does (FindHeadersBelowTimeFloor).
+ * nothing before activation. The scan of the stored headers for the block time rules runs where a network
+ * schedules them, as the main network does; FindHeadersBelowTimeFloor says what it costs.
  */
 
 #include <consensus/params.h>
@@ -90,17 +92,21 @@ SoftForkUpgradeFinding FindUncheckedBlocks(const CBlockIndex* tip, int from_heig
  * (GetMinimumBlockTime of the parent), on any branch, with or without block data. Entries that are marked
  * invalid are left out: the node never follows them. (At start every descendant of an entry marked invalid is
  * marked too, by BlockManager::LoadBlockIndex.)
- * Returns at once with an empty result when the timewarp deployment can never be active (every network of this
- * release unless regtest's -vbparams sets it).
+ * Returns at once with an empty result when the timewarp deployment can never be active (testnet, and regtest
+ * unless -vbparams sets it). Where the deployment is scheduled by height, entries below its start height are left
+ * out: the rules are not in force for them on any branch.
  * @return deployment DEPLOYMENT_TIMEWARP, kind HEADERS_BREAK_RULE, count, lowest_height and lowest_hash
- * Cost: one call of GetMinimumBlockTime per index entry (a median of 11 times, two ancestor lookups and one
- * cached version bits state), 0.3 to 0.45 microseconds each on regtest. A release that schedules the block time
- * rules must measure this scan of the whole index or restrict it to the active chain.
+ * Cost: one call of GetMinimumBlockTime per index entry at or above the start height (a median of 11 times, two
+ * ancestor lookups and one cached version bits state): 2 to 4 microseconds each on an index of 1.15 million
+ * entries scattered in memory, as the load of the main network's index leaves them (measured twice, under
+ * different loads of one machine), and 0.3 to 0.45 on regtest. The entries below the start height cost one step
+ * of the walk over the map each, 0.1 to 0.25 s for 1.15 million.
  */
 SoftForkUpgradeFinding FindHeadersBelowTimeFloor(const BlockMap& block_index, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
- * Run both checks: the blocks of the chain that ends at tip, and every stored header.
+ * Run both checks: the blocks of the chain that ends at tip, and the stored headers (FindHeadersBelowTimeFloor
+ * says which of them).
  * @param[in] tip          the tip of the active chain; nullptr (no chain loaded yet, as during -reindex and
  *                         -reindex-chainstate) leaves out the check of the blocks
  * @param[in] block_index  every stored entry, for the check of the headers
