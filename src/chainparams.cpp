@@ -155,9 +155,11 @@ public:
 
         // The best chain should have at least this much work.
 
-        consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000006b03e4a31762f086");
-        // A total of 7 711 258 376 111 583 366 hashes (7.711 EH) of work as of block 1 089 000.
+        consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000006b235e7d3a3bdd58");
+        // A total of 7 720 118 078 184 086 872 hashes (7.720 EH) of work as of block 1 149 000.
 
+        // consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000006b235e7d3a3bdd58");
+        // A total of 7 720 118 078 184 086 872 hashes (7.720 EH) of work as of block 1 149 000.
         // consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000006b03e4a31762f086");
         // A total of 7 711 258 376 111 583 366 hashes (7.711 EH) of work as of block 1 089 000.
         // consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000006aefe2248ff21e3f");
@@ -182,9 +184,10 @@ public:
         // A total of       187 976 044 125 601 hashes (188.0 TH) of work as of block  10 000.
         
         // By default assume that the signatures in ancestors of this block are valid.
-        consensus.defaultAssumeValid = uint256S("0x849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a");
-        // Block 1089000
+        consensus.defaultAssumeValid = uint256S("0xe069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216");
+        // Block 1149000
         
+        // consensus.defaultAssumeValid = uint256S("0xe069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216");  // Block 1149000
         // consensus.defaultAssumeValid = uint256S("0x849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a");  // Block 1089000
         // consensus.defaultAssumeValid = uint256S("0x189f2e593168534ec9fe3b393d2543ff7804ce74a6fe5018f9267fa89f9e652d");  // Block 1046922
         // consensus.defaultAssumeValid = uint256S("0xb42d405513ca11a37bda4420f99577861258a593627401c6143026799e63d1e3");  // Block 292000
@@ -268,15 +271,16 @@ public:
                 {   903321, uint256S("0xb0ef59c7fc0e42672d2b660cee3f00dbb84ca90e80a4ddf0aaad3f4f2ddd6115")},  // added 20261015, 3rd halving (12.5 FEC)
                 {  1000000, uint256S("0xc75f4a8694eb7ef8b398bef7510feb37495e9c6994ae3be0594190295b3cc247")},  // added 20261015
                 {  1089000, uint256S("0x849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a")},  // added 20261116
+                {  1149000, uint256S("0xe069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216")},  // added 20261226
             }
         };
 
         chainTxData = ChainTxData{
-            // Data from RPC: getchaintxstats 4096 189f2e593168534ec9fe3b393d2543ff7804ce74a6fe5018f9267fa89f9e652d
-            /* nTime    */ 1791451691,
-            /* nTxCount */ 2023430,
-            /* dTxRate  */ 0.0297290455060091
-        };  // height 1046922
+            // Data from RPC: getchaintxstats 4096 e069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216
+            /* nTime    */ 1798186064,
+            /* nTxCount */ 2231823,
+            /* dTxRate  */ 0.03119921014657857
+        };  // height 1149000
     }
 };
 

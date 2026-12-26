@@ -326,7 +326,7 @@ BOOST_AUTO_TEST_CASE(ChainParams_MAIN_sanity)
 
 BOOST_AUTO_TEST_CASE(ChainParams_MAIN_last_checkpoint)
 {
-    // The header of mainnet block 1,089,000, rebuilt from its fields. It must
+    // The header of mainnet block 1,149,000, rebuilt from its fields. It must
     // hash to the last checkpoint and to the assumed-valid block, and its
     // scrypt hash must meet its own nBits. When either of them moves, put the
     // header of the new block here.
@@ -335,15 +335,15 @@ BOOST_AUTO_TEST_CASE(ChainParams_MAIN_last_checkpoint)
 
     CBlockHeader header;
     header.nVersion = 0x20000000;
-    header.hashPrevBlock = uint256S("0xc3c10b9686cf046ab9e682f90ada29ac2f888b2aae94b9488ff99d5765815c7a");
-    header.hashMerkleRoot = uint256S("0x5972546e684c4c344537c49d11377e281771bbdd21ecbbfd64dd39b00b932b68");
-    header.nTime = 1794305624;
-    header.nBits = 0x1c1f140d;
-    header.nNonce = 4226711646;
+    header.hashPrevBlock = uint256S("0xc4e32b2d23b336b108f3ed9f4125f59ba2bc10a6c0cee129c8e1fb7da465e8c2");
+    header.hashMerkleRoot = uint256S("0xa7a15567abed27bedd357ac107ed7e8ea5260d7c962631711c9b3f2386841631");
+    header.nTime = 1798186064;
+    header.nBits = 0x1c27561b;
+    header.nNonce = 2099578903;
 
     const MapCheckpoints& checkpoints = chainParams->Checkpoints().mapCheckpoints;
     BOOST_REQUIRE(!checkpoints.empty());
-    BOOST_CHECK_EQUAL(checkpoints.rbegin()->first, 1089000);
+    BOOST_CHECK_EQUAL(checkpoints.rbegin()->first, 1149000);
     BOOST_CHECK_EQUAL(checkpoints.rbegin()->second, header.GetHash());
     BOOST_CHECK_EQUAL(consensus.defaultAssumeValid, header.GetHash());
     BOOST_CHECK(CheckProofOfWork(header.GetPoWHash(), header.nBits, consensus));

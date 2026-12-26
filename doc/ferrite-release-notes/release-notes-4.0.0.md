@@ -60,14 +60,9 @@ Shut down the version you are running and wait until it has stopped completely. 
 v4.0.0 and start again. v4.0.0 uses the data directory, the wallets and the `ferrite.conf` of v3.3.0 as they are and
 needs no `-reindex`. There are two exceptions: a node that holds an MWEB block it cannot read back (see the note under
 Security Updates), and a data directory on which an earlier version ran after one of the soft forks of v4.0.0 had
-become active (see "Upgrading after a soft fork has become active"). If you upgrade from v3.2.x or older, the v3.3.0
-release notes apply as well.
-
-**Look into your `ferrite.conf` while the program is stopped.** The upgrade does not change it. If it holds the lines
-`rpcuser=user` and `rpcpassword=password`, remove both: v2.1.1 to v3.3.0 wrote them into every new file, so everyone
-knows the password of your node (see the first point under Security Updates). If mining software or another program
-uses the RPC of this node, choose your own values instead and give them to that program too. "New ferrite.conf in new
-data directories" below lists other lines worth removing.
+become active (see "Upgrading after a soft fork has become active"). Your `ferrite.conf` is not changed: "New
+ferrite.conf in new data directories" below lists the lines worth removing from a file that an earlier version wrote.
+If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake, and a wallet that an earlier
@@ -100,9 +95,9 @@ only refuse what was valid before.
 | `p2mr` | Pay to Merkle Root outputs (BIP 360): witness version 2 outputs that commit to a tree of scripts and have no key path | 6 | 1,300,000 | 1,320,200 |
 | `timewarp` | a block's time must be at least 480 seconds after the time of the block 23 below it | 8 | 1,250,000 | 1,270,200 |
 
-<!-- Release candidate: the four dates, from the block spacing observed then. -->
-At the block spacing observed when this release was made, block 1,250,000 is expected around `<date>`, block
-1,270,200 around `<date>`, block 1,300,000 around `<date>` and block 1,320,200 around `<date>`.
+At the block spacing observed when this release was made (about 65 seconds, with block 1,149,000 on 25 December
+2026), block 1,250,000 is expected around 11 March 2027, block 1,270,200 around 26 March 2027, block 1,300,000 around
+18 April 2027 and block 1,320,200 around 3 May 2027.
 
 How activation works on mainnet:
 * Blocks signal in windows of 40 blocks. A window in which 39 or more blocks set the bit locks the soft fork in; a
@@ -492,15 +487,6 @@ No RPC is added or removed, and no RPC gains or loses an argument.
 ### Security Updates
 v3.3.0 and v3.3.0r1 do not have these fixes; most of the problems also affect v3.2.x. None of the fixes changes which
 blocks are valid.
-* **The RPC password in old configuration files** (Ferrite fix): v2.1.1 to v3.3.0 wrote the same RPC user name and
-  password into the `ferrite.conf` of every new data directory. As written, the same file lets only programs on your
-  own computer connect to the RPC port, so the port cannot be reached from the internet. If you added `rpcallowip` or
-  `rpcbind` lines to let other computers in, the two values are all that those computers need to use the wallet.
-  Whoever can send requests from your own computer can use it as well, and a page that you open in a web browser may be
-  able to do that. v4.0.0 writes no password into a new file. While a node uses the old name and password, it now
-  refuses the requests of web browsers and shows a warning; other programs, such as mining software, go on working,
-  also from the computers you let in. **Remove the two lines or choose your own values, also on computers that keep
-  an earlier version** ("How to upgrade" says how): earlier versions do not refuse such requests.
 * MWEB blocks (Ferrite fix): a block holding certain unusual MWEB kernels could be accepted and then fail to be read
   back from disk, which could stop the node. Such blocks are now stored and relayed in a form that reads back. Kernel
   IDs, kernel roots and block hashes are computed exactly as before.
@@ -722,10 +708,9 @@ from the built-in defaults. Compared with the file that v3.3.0 and earlier versi
 > Existing installs: the file is written only when none exists, so your `ferrite.conf` is not changed.
 > * Files written by earlier versions (since v2.1.1) contain an `rpcuser` and an `rpcpassword` line with the same
 >   values on every install. Remove both lines (`ferrite-cli` then uses the cookie file), or replace them with your own
->   `rpcauth` line. Do it while the node is stopped, because `ferrite-cli stop` reads the same file. Until then the
->   node shows a warning at every start, also in the `warnings` field of `getnetworkinfo`, `getblockchaininfo` and
->   `getmininginfo` (where a later warning can take its place; debug.log keeps it), which monitoring may report, and
->   answers the RPC requests of a web browser with HTTP status 403.
+>   `rpcauth` line. Do it while the node is stopped, because `ferrite-cli stop` reads the same file. As written,
+>   these files let only programs on your own computer connect to the RPC port (`rpcallowip=127.0.0.1`). If you added
+>   `rpcallowip` or `rpcbind` lines to let other computers in, do not keep the two values.
 > * Depending on the version that wrote them, these files also set `daemon=1`, `server=1`, `txindex=1`, `listen=1`,
 >   `upnp=1`, `rpcallowip=127.0.0.1`, `rpcthreads=32` and `maxconnections=500` (since v2.1.1), `prune=0` (since
 >   v2.1.2), `blockfilterindex=basic` and `maxtxfee=1000` (since v3.1.2), and `datacarriersize=10000` (v3.2.0 and
@@ -1271,12 +1256,12 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   and lighter on memory. Every reply is the same, byte for byte.
 
 ### Checkpoints
-Added a checkpoint at height 1,089,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node has a checkpoint
-block, it rejects any chain that forks from the known chain below that block's height.
-Assumed-valid block and minimum chain work updated to block 1,089,000 (v3.3.0: block 1,046,922). To check these values
-on a synced node, run `ferrite-cli getblockhash 1089000`, which should print
-`849fc31014b955c1adcdc9c5757156996fd4318730c9d5bf13db65830353ae8a`, and `ferrite-cli getblockheader` with that hash,
-whose `chainwork` should be `0000000000000000000000000000000000000000000000006b03e4a31762f086`.
+Added checkpoints at heights 1,089,000 and 1,149,000; the last checkpoint of v3.3.0 was block 1,000,000. Once a node
+has a checkpoint block, it rejects any chain that forks from the known chain below that block's height.
+Assumed-valid block and minimum chain work updated to block 1,149,000 (v3.3.0: block 1,046,922). To check these values
+on a synced node, run `ferrite-cli getblockhash 1149000`, which should print
+`e069fd135be62e4ea0d6108b15608ea6a160f54628c08ebeffa08c38a9313216`, and `ferrite-cli getblockheader` with that hash,
+whose `chainwork` should be `0000000000000000000000000000000000000000000000006b235e7d3a3bdd58`.
 
 ### Building
 ferrite-qt-fext is built by default wherever the GUI and the wallet are built; `--disable-fext-gui` builds without it.

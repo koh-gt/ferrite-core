@@ -13,10 +13,8 @@
 #include <util/system.h>
 #include <util/translation.h>
 #include <walletinitinterface.h>
-#include <warnings.h>
 
 #include <algorithm>
-#include <atomic>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -28,13 +26,6 @@
 
 /** WWW-Authenticate to present with 401 Unauthorized response */
 static const char* WWW_AUTH_HEADER_DATA = "Basic realm=\"jsonrpc\"";
-
-/**
- * The RPC user name and password that v2.1.1 to v3.3.0 wrote into the ferrite.conf of every new data directory. They are
- * the same on every computer, so they keep nobody out. An upgrade does not change the file.
- */
-static const std::string SHARED_RPC_USER{"user"};
-static const std::string SHARED_RPC_PASSWORD{"password"};
 
 /** Simple one-shot callback timer to be used by the RPC mechanism to e.g.
  * re-lock the wallet.
@@ -75,8 +66,6 @@ private:
 
 /* Pre-base64-encoded authentication token */
 static std::string strRPCUserColonPass;
-/* Whether that is the user name and password that every ferrite.conf of an earlier version holds */
-static bool g_shared_rpc_password = false;
 /* Stored RPC timer interface (for unregistration) */
 static std::unique_ptr<HTTPRPCTimerInterface> httpRPCTimerInterface;
 /* RPC Auth Whitelist */
@@ -161,16 +150,6 @@ static bool RPCAuthorized(const std::string& strAuth, std::string& strAuthUserna
     return multiUserAuthorized(strUserPass);
 }
 
-/**
- * Whether a web browser sent a POST request, as it does when a web page tells it to. A browser adds the Origin header, with
- * the site of the page or "null". A browser may leave it out, so the word "Gecko" in the User-Agent header counts as well:
- * all common browsers write it there. The page of another site can change neither of the two.
- */
-static bool IsFromWebBrowser(const HTTPRequest& req)
-{
-    return req.GetHeader("origin").first || req.GetHeader("user-agent").second.find("Gecko") != std::string::npos;
-}
-
 static bool HTTPReq_JSONRPC(const util::Ref& context, HTTPRequest* req)
 {
     // JSONRPC handles only POST
@@ -198,18 +177,6 @@ static bool HTTPReq_JSONRPC(const util::Ref& context, HTTPRequest* req)
 
         req->WriteHeader("WWW-Authenticate", WWW_AUTH_HEADER_DATA);
         req->WriteReply(HTTP_UNAUTHORIZED);
-        return false;
-    }
-
-    // Everyone knows the shared password, and a web page can make a browser on this computer send requests to the node.
-    // Do not run those. Other programs can go on using the password until the user has replaced it.
-    if (g_shared_rpc_password && jreq.authUser == SHARED_RPC_USER && IsFromWebBrowser(*req)) {
-        // A page can send many requests. Without -debug=rpc only the first one gets a line in the log.
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true) || LogAcceptCategory(BCLog::RPC)) {
-            LogPrintf("ThreadRPCServer refused a request from a web browser at %s: rpcuser and rpcpassword are those of every ferrite.conf that an earlier version wrote\n", jreq.peerAddr);
-        }
-        req->WriteReply(HTTP_FORBIDDEN, "Requests from a web browser are refused while rpcuser and rpcpassword are those that earlier versions wrote into every ferrite.conf\n");
         return false;
     }
 
@@ -288,12 +255,6 @@ static bool InitRPCAuthentication()
     } else {
         LogPrintf("Config options rpcuser and rpcpassword will soon be deprecated. Locally-run instances may remove rpcuser to use cookie-based auth, or may be replaced with rpcauth. Please see share/rpcauth for rpcauth auth generation.\n");
         strRPCUserColonPass = gArgs.GetArg("-rpcuser", "") + ":" + gArgs.GetArg("-rpcpassword", "");
-    }
-    g_shared_rpc_password = strRPCUserColonPass == SHARED_RPC_USER + ":" + SHARED_RPC_PASSWORD;
-    if (g_shared_rpc_password) {
-        const bilingual_str warning = _("Warning: this node uses the RPC password that earlier versions wrote into every ferrite.conf, so everyone knows it. Stop the node, remove the lines rpcuser=user and rpcpassword=password from ferrite.conf, and start it again. If other programs use RPC, choose your own values instead and give them to these programs too.");
-        LogPrintf("%s\n", warning.original);
-        SetMiscWarning(warning);
     }
     if (gArgs.GetArg("-rpcauth","") != "")
     {
