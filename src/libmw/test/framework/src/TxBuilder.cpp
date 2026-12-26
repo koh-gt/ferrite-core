@@ -73,6 +73,16 @@ TxBuilder& TxBuilder::AddOutput(
     return *this;
 }
 
+TxBuilder& TxBuilder::AddOutput(const TxOutput& output, const SecretKey& sender_privkey)
+{
+    m_kernelOffset.Add(output.GetBlind());
+    m_stealthOffset.Add(sender_privkey);
+
+    m_outputs.push_back(output);
+    m_amount -= (int64_t)output.GetAmount();
+    return *this;
+}
+
 TxBuilder& TxBuilder::AddPlainKernel(const CAmount fee, const bool add_stealth_excess, const boost::optional<int32_t>& lock_height)
 {
     BlindingFactor kernel_excess = BlindingFactor::Random();
@@ -96,6 +106,14 @@ TxBuilder& TxBuilder::AddPlainKernel(const CAmount fee, const bool add_stealth_e
 
     m_kernels.push_back(std::move(kernel));
     m_amount -= fee;
+    return *this;
+}
+
+TxBuilder& TxBuilder::AddPlainKernel(const Kernel& kernel, const BlindingFactor& kernel_excess)
+{
+    m_kernelOffset.Sub(kernel_excess);
+    m_kernels.push_back(kernel);
+    m_amount -= kernel.GetFee();
     return *this;
 }
 
@@ -126,9 +144,14 @@ TxBuilder& TxBuilder::AddPeginKernel(const CAmount amount, const boost::optional
 
 TxBuilder& TxBuilder::AddPegoutKernel(const CAmount amount, const CAmount fee, const bool add_stealth_excess)
 {
+    std::vector<uint8_t> fec_address = SecretKey::Random().vec();
+    return AddPegoutKernel(PegOutCoin(amount, CScript{ fec_address.begin(), fec_address.end() }), fee, add_stealth_excess);
+}
+
+TxBuilder& TxBuilder::AddPegoutKernel(const PegOutCoin& pegout, const CAmount fee, const bool add_stealth_excess)
+{
     BlindingFactor kernel_excess = BlindingFactor::Random();
     m_kernelOffset.Sub(kernel_excess);
-    std::vector<uint8_t> fec_address = SecretKey::Random().vec();
 
     boost::optional<SecretKey> stealth_excess = boost::none;
     if (add_stealth_excess) {
@@ -136,7 +159,6 @@ TxBuilder& TxBuilder::AddPegoutKernel(const CAmount amount, const CAmount fee, c
         m_stealthOffset.Sub(stealth_excess.value());
     }
     
-    PegOutCoin pegout(amount, CScript{ fec_address.begin(), fec_address.end() });
     Kernel kernel = Kernel::Create(
         kernel_excess,
         stealth_excess,
@@ -147,7 +169,7 @@ TxBuilder& TxBuilder::AddPegoutKernel(const CAmount amount, const CAmount fee, c
     );
 
     m_kernels.push_back(std::move(kernel));
-    m_amount -= amount + fee;
+    m_amount -= pegout.GetAmount() + fee;
     return *this;
 }
 

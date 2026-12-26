@@ -140,6 +140,14 @@ CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bo
     dbwrapper_private::HandleError(status);
     LogPrintf("Opened LevelDB successfully\n");
 
+    // The database is open from here on, and it holds the lock of its directory. If the rest of this constructor
+    // throws (the read of the obfuscation key does when a table file is damaged), the destructor does not run, since
+    // the object was never made, and the open database would stay behind until the program ends: no later try in
+    // the same program could open the directory, or wipe it to build the database again ("lock ...: already held by
+    // process"). So this closes the database when the constructor is left by an exception. The exception itself
+    // goes on unchanged.
+    std::unique_ptr<leveldb::DB> close_on_throw(pdb);
+
     if (gArgs.GetBoolArg("-forcecompactdb", false)) {
         LogPrintf("Starting database compaction of %s\n", path.string());
         pdb->CompactRange(nullptr, nullptr);
@@ -164,6 +172,9 @@ CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bo
     }
 
     LogPrintf("Using obfuscation key for %s: %s\n", path.string(), HexStr(obfuscate_key));
+
+    // Made: from now on the destructor closes the database.
+    close_on_throw.release();
 }
 
 CDBWrapper::~CDBWrapper()

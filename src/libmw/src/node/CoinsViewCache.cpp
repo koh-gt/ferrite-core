@@ -16,6 +16,24 @@ CoinsViewCache::CoinsViewCache(const ICoinsView::Ptr& pBase)
       m_pOutputPMMR(std::make_unique<PMMRCache>(pBase->GetOutputPMMR())),
       m_pUpdates(std::make_shared<CoinsViewUpdates>()) {}
 
+size_t CoinsViewCache::DynamicMemoryUsage() const noexcept
+{
+    const mw::Header::CPtr header = GetBestHeader();
+    size_t usage = memusage::DynamicUsage(header);
+    if (header) {
+        usage += memusage::DynamicUsage(header->GetOutputRoot().vec()) +
+            memusage::DynamicUsage(header->GetKernelRoot().vec()) +
+            memusage::DynamicUsage(header->GetLeafsetRoot().vec()) +
+            memusage::DynamicUsage(header->GetKernelOffset().vec()) +
+            memusage::DynamicUsage(header->GetStealthOffset().vec()) +
+            memusage::DynamicUsage(header->GetHash().vec());
+    }
+    return usage +
+        memusage::DynamicUsage(m_pUpdates) + m_pUpdates->DynamicMemoryUsage() +
+        memusage::DynamicUsage(m_pLeafSet) + m_pLeafSet->DynamicMemoryUsage() +
+        memusage::DynamicUsage(m_pOutputPMMR) + m_pOutputPMMR->DynamicMemoryUsage();
+}
+
 UTXO::CPtr CoinsViewCache::GetUTXO(const mw::Hash& output_id) const noexcept
 {
     UTXO::CPtr pUTXO = m_pBase->GetUTXO(output_id);
@@ -272,10 +290,14 @@ void CoinsViewCache::WriteBatch(const std::unique_ptr<mw::DBBatch>&, const Coins
 
 void CoinsViewCache::Flush(const std::unique_ptr<mw::DBBatch>& pBatch)
 {
-    if (GetBestHeader() == nullptr) {
+    // A null best header usually means MWEB has never activated, in which case there's
+    // nothing to flush. But it also occurs after rewinding the first MWEB block: the
+    // base still has a header and/or updates are pending, and skipping the flush then
+    // would leave the base (and ultimately disk) holding the pre-rewind MWEB state.
+    if (GetBestHeader() == nullptr && m_pBase->GetBestHeader() == nullptr && m_pUpdates->GetActions().empty()) {
         return;
     }
-    
+
     m_pBase->WriteBatch(pBatch, *m_pUpdates, GetBestHeader());
 
     MMRInfo mmr_info;

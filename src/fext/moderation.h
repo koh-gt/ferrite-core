@@ -117,13 +117,15 @@ bool IsPlainAscii(Span<const unsigned char> data);
 /**
  * The texts met while the loader decided rows, for "Hide repeated texts": the first message met with a text stays
  * shown, every other message with that text met afterwards is hidden, in the order the rows are decided (newest
- * first at first, so the copy shown is usually the newest). The table remembers which message met a text first, so
- * that deciding that message again (a list read anew, a height read again) shows it again: a row shown never turns
- * hidden. A first message the user hides by hand hands its text over to the next message met with it (SetHidden); one
- * that left the chain for good (its transaction replaced) keeps its text until the table is cleared. An
- * open-addressing table of SLOTS slots of 16 bytes (8 MiB, made at the first text met) holding at most MAX_TEXTS
- * texts; once full, a new text is not remembered and stays shown (UNTRACKED), and the table says so (Untracked) until
- * it is cleared. One thread uses it.
+ * first at first, so the copy shown is usually the newest). Only a message that the list shows meets its text: one
+ * that another rule hides is asked about (IsRepeat) but not entered, or it would keep every other copy of its text
+ * hidden (fext::DecideRow). The table remembers which message met a text first, so that deciding that message again
+ * (a list read anew, a height read again) shows it again: a row shown never turns hidden. A first message the user
+ * hides by hand hands its text over to the next message met with it (SetHidden); one that another rule hides only
+ * later (its payer muted, a stricter rule), or that left the chain for good (its transaction replaced), keeps its
+ * text until the table is cleared. An open-addressing table of SLOTS slots of 16 bytes (8 MiB, made at the first
+ * text met) holding at most MAX_TEXTS texts; once full, a new text is not remembered and stays shown (UNTRACKED), and
+ * the table says so (Untracked) until it is cleared. One thread uses it.
  */
 class MetTexts
 {
@@ -138,6 +140,10 @@ public:
     };
     //! Meets a text in a message. Costs one probe sequence of the table, short while it is at most 3/4 full.
     Met Meet(uint64_t text_hash, uint64_t message_id);
+    //! Whether Meet would say REPEAT of this message: another message met the text first, and was not hidden by hand
+    //! since. Enters nothing, for a caller that decides other rules before the message may be a text's first. Costs
+    //! one probe sequence.
+    bool IsRepeat(uint64_t text_hash, uint64_t message_id) const;
     /**
      * The messages the user hid by hand (ModerationSet::hidden, by their MessageId under `key`): a text whose first
      * message is one of them is taken over by the next message met with it (FIRST), so that hiding the copy shown does

@@ -282,7 +282,10 @@ bool BaseIndex::BlockUntilSyncedToCurrentChain() const
         LOCK(cs_main);
         const CBlockIndex* chain_tip = ::ChainActive().Tip();
         const CBlockIndex* best_block_index = m_best_block_index.load();
-        if (best_block_index->GetAncestor(chain_tip->nHeight) == chain_tip) {
+        // An index that was started while the chain had no tip counts as synced and has no best block until the
+        // notification of the chain's first block reaches it. Until then it is not caught up: that notification
+        // is in the queue, which is waited for below.
+        if (best_block_index && best_block_index->GetAncestor(chain_tip->nHeight) == chain_tip) {
             return true;
         }
     }
@@ -325,6 +328,9 @@ IndexSummary BaseIndex::GetSummary() const
     IndexSummary summary{};
     summary.name = GetName();
     summary.synced = m_synced;
-    summary.best_block_height = m_best_block_index.load()->nHeight;
+    // An index that was started while the chain had no tip has no best block until the notification of the
+    // chain's first block reaches it. Its height is given as 0 then, the height of the block it waits for.
+    const CBlockIndex* best_block_index = m_best_block_index.load();
+    summary.best_block_height = best_block_index ? best_block_index->nHeight : 0;
     return summary;
 }

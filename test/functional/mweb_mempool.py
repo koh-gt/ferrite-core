@@ -8,6 +8,7 @@ Tests mempool functionality for MWEB transactions
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.fec_util import setup_mweb_chain
+from test_framework.segwit_addr import encode_segwit_address
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 class MWEBMempoolTest(BitcoinTestFramework):
@@ -55,6 +56,31 @@ class MWEBMempoolTest(BitcoinTestFramework):
         self.log.info("Assert txid is returned in getrawmempool and tx is returned for getmempoolentry for rpcserialversion=2")
         assert_equal([txid], node2.getrawmempool())
         assert node2.getmempoolentry(txid) is not None
+
+        self.log.info("Assert a pegout to a pegin script is rejected and the mempool stays minable")
+        # Every pegout becomes a HogEx output, and a HogEx output with a pegin script (OP_9 <32 bytes>)
+        # is consensus-invalid, so such a pegout must never enter the mempool.
+        node0.generate(1)
+        node0.sendtoaddress(node2.getnewaddress(address_type='mweb'), 5)
+        node0.generate(1)
+        self.sync_all()
+        assert_equal([], node0.getrawmempool())
+
+        # node2 only holds MWEB coins, so paying a canonical script from it is a pegout. The wallet refuses to pay a
+        # pegin script. mweb_mempool_block_rules.py tests that the mempool refuses such a pegout made elsewhere.
+        pegin_script_addr = encode_segwit_address('rfec', 9, bytes(32))
+        assert_raises_rpc_error(-6, "Witness version 9 addresses are reserved for pegins and cannot be paid",
+                                node2.sendtoaddress, pegin_script_addr, 1)
+        assert_equal([], node2.getrawmempool())
+
+        self.log.info("Assert an otherwise identical pegout to a standard script is accepted and mined")
+        pegout_txid = node2.sendtoaddress(node2.getnewaddress(address_type='bech32'), 1)
+        self.sync_mempools()
+        assert_equal([pegout_txid], node0.getrawmempool())
+        node0.generate(1)
+        self.sync_all()
+        assert_equal([], node0.getrawmempool())
+        assert node2.gettransaction(pegout_txid)['confirmations'] > 0
 
 if __name__ == '__main__':
     MWEBMempoolTest().main()

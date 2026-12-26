@@ -7,6 +7,7 @@
 #define BITCOIN_TXMEMPOOL_H
 
 #include <atomic>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -27,7 +28,7 @@
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index/sequenced_index.hpp>
-#include <caches/Cache.h>
+#include <list>
 
 class CBlock;
 class CBlockIndex;
@@ -39,6 +40,8 @@ static const uint32_t MEMPOOL_HEIGHT = 0x7FFFFFFF;
 
 /** Default size of CMemPool's recentTxsByKernel cache */
 static const unsigned int DEFAULT_MEMPOOL_MWEB_CACHE_SIZE = 1000;
+/** Most memory, in bytes, that the transactions in CTxMemPool's recentTxsByKernel cache may use */
+static const size_t MAX_MEMPOOL_MWEB_CACHE_BYTES = 20 * 1000 * 1000;
 
 struct LockPoints
 {
@@ -282,17 +285,23 @@ public:
     // Return the fee/size we're using for sorting this entry.
     void GetModFeeAndSize(const CTxMemPoolEntry &a, double &mod_fee, double &size) const
     {
+        // MWEB weight counts as virtual bytes so zero-vsize MWEB-only entries
+        // compete at their true fee rate instead of sorting above every
+        // fee-paying transaction (mempool eviction uses this ordering).
+        const double tx_size = a.GetTxSize() + double(MWEB_WEIGHT_TO_VBYTES) * a.GetMWEBWeight();
+        const double descendant_size = a.GetSizeWithDescendants() + double(MWEB_WEIGHT_TO_VBYTES) * a.GetMWEBWeightWithDescendants();
+
         // Compare feerate with descendants to feerate of the transaction, and
         // return the fee/size for the max.
-        double f1 = (double)a.GetModifiedFee() * a.GetSizeWithDescendants();
-        double f2 = (double)a.GetModFeesWithDescendants() * a.GetTxSize();
+        double f1 = (double)a.GetModifiedFee() * descendant_size;
+        double f2 = (double)a.GetModFeesWithDescendants() * tx_size;
 
         if (f2 > f1) {
             mod_fee = a.GetModFeesWithDescendants();
-            size = a.GetSizeWithDescendants();
+            size = descendant_size;
         } else {
             mod_fee = a.GetModifiedFee();
-            size = a.GetTxSize();
+            size = tx_size;
         }
     }
 };
@@ -309,8 +318,12 @@ class CompareTxMemPoolEntryByScore
 public:
     bool operator()(const CTxMemPoolEntry& a, const CTxMemPoolEntry& b) const
     {
-        double f1 = (double)a.GetFee() * b.GetTxSize();
-        double f2 = (double)b.GetFee() * a.GetTxSize();
+        // MWEB weight counts as virtual bytes so zero-vsize MWEB-only entries
+        // are ranked by their true fee rate.
+        const double a_size = a.GetTxSize() + double(MWEB_WEIGHT_TO_VBYTES) * a.GetMWEBWeight();
+        const double b_size = b.GetTxSize() + double(MWEB_WEIGHT_TO_VBYTES) * b.GetMWEBWeight();
+        double f1 = (double)a.GetFee() * b_size;
+        double f2 = (double)b.GetFee() * a_size;
         if (f1 == f2) {
             return b.GetTx().GetHash() < a.GetTx().GetHash();
         }
@@ -329,7 +342,8 @@ public:
 
 /** \class CompareTxMemPoolEntryByAncestorScore
  *
- *  Sort an entry by min(score/size of entry's tx, score/size with all ancestors).
+ * Sort by the minimum of the transaction's and its ancestor package's fee
+ * rates after subtracting their required MWEB fees.
  */
 class CompareTxMemPoolEntryByAncestorFee
 {
@@ -356,18 +370,43 @@ public:
     template <typename T>
     void GetModFeeAndSize(const T &a, double &mod_fee, double &size) const
     {
+        double tx_fee, tx_size, ancestor_fee, ancestor_size;
+        GetFeeAndSize(a.GetModifiedFee(), a.GetTxSize(), a.GetMWEBWeight(), tx_fee, tx_size);
+        GetFeeAndSize(a.GetModFeesWithAncestors(), a.GetSizeWithAncestors(), a.GetMWEBWeightWithAncestors(), ancestor_fee, ancestor_size);
+
         // Compare feerate with ancestors to feerate of the transaction, and
         // return the fee/size for the min.
-        double f1 = (double)a.GetModifiedFee() * a.GetSizeWithAncestors();
-        double f2 = (double)a.GetModFeesWithAncestors() * a.GetTxSize();
+        const double f1 = tx_fee * ancestor_size;
+        const double f2 = ancestor_fee * tx_size;
 
         if (f1 > f2) {
-            mod_fee = a.GetModFeesWithAncestors();
-            size = a.GetSizeWithAncestors();
+            mod_fee = ancestor_fee;
+            size = ancestor_size;
         } else {
-            mod_fee = a.GetModifiedFee();
-            size = a.GetTxSize();
+            mod_fee = tx_fee;
+            size = tx_size;
         }
+    }
+
+private:
+    // The miner only includes a package whose fees cover its MWEB charge plus
+    // the canonical fee floor for its size, so rank by the fee left over after
+    // the MWEB charge. Ranking by gross fee would let a package that cannot be
+    // mined sort ahead of ones that can, and the miner stops at the first
+    // package below its floor.
+    static void GetFeeAndSize(CAmount fee, uint64_t size, uint64_t mweb_weight, double& effective_fee, double& effective_size)
+    {
+        // Convert before subtracting so even extreme negative priority deltas cannot overflow.
+        effective_fee = static_cast<double>(fee) - static_cast<double>(BASE_MWEB_FEE) * static_cast<double>(mweb_weight);
+        if (size == 0) {
+            // With no canonical bytes, covering the MWEB charge (including exactly)
+            // satisfies any canonical fee floor. Use a nonzero denominator so the
+            // cross-products above never multiply zero by infinity.
+            effective_fee = effective_fee >= 0 ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity();
+            effective_size = 1;
+            return;
+        }
+        effective_size = static_cast<double>(size);
     }
 };
 
@@ -427,6 +466,62 @@ public:
     size_t operator()(const uint256& txid) const {
         return SipHashUint256(k0, k1, txid);
     }
+};
+
+/**
+ * MWEB transactions that were mined recently, by kernel ID.
+ *
+ * A block only carries the aggregate of its MWEB transactions, so the mempool
+ * keeps the transactions it removes for a block here, to be able to return
+ * them when that block is disconnected.
+ *
+ * The oldest kernels are dropped when there are more than max_kernels of them,
+ * or when the cached transactions use more than max_bytes of memory. A
+ * transaction is counted once, however many of its kernels are cached. One
+ * that is larger than max_bytes on its own is not kept.
+ */
+class RecentMWEBTxCache
+{
+public:
+    RecentMWEBTxCache(size_t max_kernels, size_t max_bytes)
+        : m_max_kernels(max_kernels), m_max_bytes(max_bytes) {}
+
+    /** Cache tx under kernel_id, or replace the transaction cached under it. */
+    void Put(const mw::Hash& kernel_id, const CTransactionRef& tx);
+    bool Cached(const mw::Hash& kernel_id) const { return m_index.count(kernel_id) > 0; }
+    /** The transaction cached under kernel_id, or nullptr. */
+    CTransactionRef Get(const mw::Hash& kernel_id) const;
+    /** Drop the oldest kernel. Returns false if there was none. */
+    bool EvictOldest();
+    void Clear();
+
+    /** Number of kernels cached. */
+    size_t Size() const { return m_queue.size(); }
+    /** Memory used by the cached transactions and by the cache itself. */
+    size_t DynamicMemoryUsage() const;
+
+private:
+    struct Entry {
+        mw::Hash kernel_id;
+        CTransactionRef tx;
+    };
+    struct TxUsage {
+        //! Number of entries in m_queue that hold the transaction.
+        size_t kernels;
+        size_t bytes;
+    };
+
+    void Release(const CTransactionRef& tx);
+
+    const size_t m_max_kernels;
+    const size_t m_max_bytes;
+
+    //! Oldest first.
+    std::list<Entry> m_queue;
+    std::map<mw::Hash, std::list<Entry>::iterator> m_index;
+    std::map<const CTransaction*, TxUsage> m_tx_usage;
+    //! Sum of TxUsage::bytes.
+    size_t m_tx_bytes{0};
 };
 
 /**
@@ -594,7 +689,7 @@ public:
     indexed_transaction_set mapTx GUARDED_BY(cs);
 
     using txiter = indexed_transaction_set::nth_index<0>::type::const_iterator;
-    std::vector<std::pair<uint256, txiter>> vTxHashes GUARDED_BY(cs); //!< All tx witness hashes/entries in mapTx, in random order
+    std::vector<std::pair<uint256, txiter>> vTxHashes GUARDED_BY(cs); //!< All in-block tx witness hashes (attached MWEB payloads stripped)/entries in mapTx, in random order
 
     typedef std::set<txiter, CompareIteratorByHash> setEntries;
 
@@ -625,9 +720,18 @@ public:
     std::map<mw::Hash, const CTransaction*> mapTxOutputs_MWEB GUARDED_BY(cs);
 
     /**
-     * FIFO cache of txs recently removed from the mempool keyed by kernel ID.
+     * Maps MWEB kernel IDs to mempool transactions that carry them. A kernel
+     * can only be included in a block once, so two transactions sharing a
+     * kernel (e.g. a transaction and an aggregate containing it) conflict.
      */
-    FIFOCache<mw::Hash, CTransactionRef> recentTxsByKernel GUARDED_BY(cs){DEFAULT_MEMPOOL_MWEB_CACHE_SIZE};
+    std::map<mw::Hash, const CTransaction*> mapTxKernels_MWEB GUARDED_BY(cs);
+
+    /**
+     * Txs recently removed from the mempool for a block, keyed by kernel ID.
+     * Its memory counts towards DynamicMemoryUsage(), and TrimToSize() takes
+     * it back before it evicts an unconfirmed transaction.
+     */
+    RecentMWEBTxCache recentTxsByKernel GUARDED_BY(cs){DEFAULT_MEMPOOL_MWEB_CACHE_SIZE, MAX_MEMPOOL_MWEB_CACHE_BYTES};
 	
     std::map<uint256, CAmount> mapDeltas;
 
@@ -656,7 +760,14 @@ public:
 
     void removeRecursive(const CTransaction& tx, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForReorg(const CCoinsViewCache* pcoins, unsigned int nMemPoolHeight, int coinbase_maturity_activation_height, int flags) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    /** MWEB: Whether every MWEB input of a mempool transaction still spends an output that is in the mempool or the chainstate. */
+    bool CheckMWEBInputsForReorg(const CTransaction& tx, const CCoinsViewCache& coins) const EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeConflicts(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /**
+     * MWEB: Remove what can't stay together with the transactions of a block that is disconnected: a transaction that
+     * carries one of the block's kernels, or creates an output again that the block had spent.
+     */
+    void removeForDisconnect(const CBlock& block) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const CBlock& block, unsigned int nBlockHeight, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     void clear();
@@ -698,16 +809,25 @@ public:
      */
     void RemoveStaged(setEntries& stage, bool updateDescendants, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
-    /** When adding transactions from a disconnected block back to the mempool,
-     *  new mempool entries may have children in the mempool (which is generally
-     *  not the case when otherwise adding transactions).
-     *  UpdateTransactionsFromBlock() will find child transactions and update the
-     *  descendant state for each transaction in vHashesToUpdate (excluding any
-     *  child transactions present in vHashesToUpdate, which are already accounted
-     *  for).  Note: vHashesToUpdate should be the set of transactions from the
-     *  disconnected block that have been accepted back into the mempool.
+    /** UpdateTransactionsFromBlock is called when adding transactions from a
+     * disconnected block back to the mempool, new mempool entries may have
+     * children in the mempool (which is generally not the case when otherwise
+     * adding transactions).
+     *  @post updated descendant state for descendants of each transaction in
+     *        vHashesToUpdate (excluding any child transactions present in
+     *        vHashesToUpdate, which are already accounted for). Updated state
+     *        includes add fee/size information for such descendants to the
+     *        parent and updated ancestor state to include the parent.
+     *
+     * @param[in] vHashesToUpdate          The set of txids from the
+     *     disconnected block that have been accepted back into the mempool.
+     * @param[in] ancestor_size_limit      The maximum allowed size in virtual
+     *     bytes of an entry and its ancestors
+     * @param[in] ancestor_count_limit     The maximum allowed number of
+     *     transactions including the entry and its ancestors.
      */
-    void UpdateTransactionsFromBlock(const std::vector<uint256>& vHashesToUpdate) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
+    void UpdateTransactionsFromBlock(const std::vector<uint256>& vHashesToUpdate,
+            uint64_t ancestor_size_limit, uint64_t ancestor_count_limit) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
 
     /** Try to calculate all in-mempool ancestors of entry.
      *  (these are all calculated including the tx itself)
@@ -839,19 +959,38 @@ private:
     /** UpdateForDescendants is used by UpdateTransactionsFromBlock to update
      *  the descendants for a single transaction that has been added to the
      *  mempool but may have child transactions in the mempool, eg during a
-     *  chain reorg.  setExclude is the set of descendant transactions in the
-     *  mempool that must not be accounted for (because any descendants in
-     *  setExclude were added to the mempool after the transaction being
-     *  updated and hence their state is already reflected in the parent
-     *  state).
+     *  chain reorg.
      *
-     *  cachedDescendants will be updated with the descendants of the transaction
-     *  being updated, so that future invocations don't need to walk the
-     *  same transaction again, if encountered in another transaction chain.
+     * @pre CTxMemPool::m_children is correct for the given tx and all
+     *      descendants.
+     * @pre cachedDescendants is an accurate cache where each entry has all
+     *      descendants of the corresponding key, including those that should
+     *      be removed for violation of ancestor limits.
+     * @post if updateIt has any non-excluded descendants, cachedDescendants has
+     *       a new cache line for updateIt.
+     * @post descendants_to_remove has a new entry for any descendant which exceeded
+     *       ancestor limits relative to updateIt.
+     *
+     * @param[in] updateIt the entry to update for its descendants
+     * @param[in,out] cachedDescendants a cache where each line corresponds to all
+     *     descendants. It will be updated with the descendants of the transaction
+     *     being updated, so that future invocations don't need to walk the same
+     *     transaction again, if encountered in another transaction chain.
+     * @param[in] setExclude the set of descendant transactions in the mempool
+     *     that must not be accounted for (because any descendants in setExclude
+     *     were added to the mempool after the transaction being updated and hence
+     *     their state is already reflected in the parent state).
+     * @param[out] descendants_to_remove Populated with the txids of entries that
+     *     exceed ancestor limits. It's the responsibility of the caller to
+     *     removeRecursive them.
+     * @param[in] ancestor_size_limit the max number of ancestral bytes allowed
+     *     for any descendant
+     * @param[in] ancestor_count_limit the max number of ancestor transactions
+     *     allowed for any descendant
      */
-    void UpdateForDescendants(txiter updateIt,
-            cacheMap &cachedDescendants,
-            const std::set<uint256> &setExclude) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void UpdateForDescendants(txiter updateIt, cacheMap& cachedDescendants,
+                              const std::set<uint256>& setExclude, std::set<uint256>& descendants_to_remove,
+                              uint64_t ancestor_size_limit, uint64_t ancestor_count_limit) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** Update ancestors of hash to add/remove it as a descendant transaction. */
     void UpdateAncestorsOf(bool add, txiter hash, setEntries &setAncestors) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** Set ancestor state for an entry */

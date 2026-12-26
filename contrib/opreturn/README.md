@@ -23,6 +23,12 @@ ferrited -opreturnindex
 python3 contrib/opreturn/fec20_reader.py --state fec20-state.json --once
 ```
 
+**Upgrading from format 2.** Keep the old file. It can lack a transfer's P2MR destination or operations missed
+during a reorganisation. The reader refuses it without writing to it. Choose a new, unused path such as
+`--state fec20-state-v3.json` and run the reader with the same network and `--from-height` as before. Let it
+catch up before using the balances. Use the new path on subsequent runs. Changing the format number in the old
+file cannot restore the missing information.
+
 `--once` prints the balances once the reader has caught up with the node, and ends. Without it, the reader runs until
 it is stopped with Ctrl-C, which loses nothing, and prints the balances each time it has caught up and they changed.
 While it waits for the node, it says so once on standard error. Run it again with the same `--state` file and it goes
@@ -71,6 +77,8 @@ leaves the old state or the new one, never a mix.
 
 - **A reorganisation**: the call fails with -5; the reader calls with the block hashes of the candidates it keeps,
   newest first, until the node accepts one, drops the candidates above it, and applies the rest again from the first.
+  It never calls with the hash of the newest block it keeps candidates of: a page can end inside a block, so it may
+  keep that block in part, and the node's answer to a block hash goes on after all of that block.
 - **A restart of the reader**: it reads its state file, applies the candidates again and goes on from its cursor.
 - **A restart of the node, `-reindex`, a rebuilt index**: the calls fail with -28 (or -9, when the node begins to stop
   during a search), or the answers wait, until the node and the index have caught up again; the reader waits with
@@ -86,7 +94,9 @@ leaves the old state or the new one, never a mix.
 `test/functional/tool_opreturn_reader.py` runs the reader against a regtest node through the three examples of the
 convention's README, byte for byte, more deploys, mints and transfers, an invalid operation of each kind, a case for
 each rule of the draft and each choice and reading of the reader, operations on which a right and a wrong reading of
-a rule differ, a reorganisation that undoes a transfer and a restart of the reader in the middle of the history, and
+a rule differ, a transfer to an output of every type that the node names (the reader credits it to the address that
+the node's `paid_by` gives the coin of that output, or to nobody when the coin has none), a reorganisation that
+undoes a transfer and a restart of the reader in the middle of the history, and
 compares its balances with a model of the same rules and choices in the test. Six points have no case of their own:
 which address is the sender, which the reader takes from the node's `paid_by` (in the test, the first input of each
 operation's transaction spends a coin of an ordinary address, or the transaction is a coinbase); that only an
@@ -95,3 +105,7 @@ transaction, which changes nothing for this reader, as none of several operation
 signature hash type of the first input, which the reader does not check; that the HogEx, which holds the data sent
 out of MWEB by every peg-out of a block, is one transaction like any other (the test's wallet cannot send data out of
 MWEB); and that operations at every height count (every operation of the test is above height 200).
+
+`test/functional/tool_opreturn_follow.py` runs the reader as the service account above, with three mints in one block
+read one at a time: the block leaves the chain while the reader keeps a part of it and is back before the reader's
+next call, and the reader must count all three mints.

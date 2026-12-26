@@ -90,6 +90,7 @@ private:
     );
 
     void VerifyRecipients(const std::vector<CRecipient>& recipients);
+    void VerifyNoPeginScripts(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control);
     void VerifyWitnessV2Destinations(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control);
 
     // Adds the output to 'txNew' for each non-MWEB recipient.

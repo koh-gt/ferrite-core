@@ -36,10 +36,10 @@ At the top of the tab are the search box, the buttons Table and Chat, which choo
 with the tab's other actions. The first time, an introduction above the list says the most important things of this
 document in short; Got it closes it for good.
 
-Where it is: the archives that a build makes for Linux and Windows hold `ferrite-qt-fext` (on Windows
-`ferrite-qt-fext.exe`) beside `ferrite-qt`. The Windows installer puts it beside `ferrite-qt.exe`, with its own Start
-menu entry, "Ferrite Core FEXT (64-bit)"; `ferrite:` links still open ferrite-qt. The disk image of a macOS build holds
-Ferrite-Qt.app only.
+Where it is: on Linux it is the download `ferrite-qt-fext`. On Windows the installer puts `ferrite-qt-fext.exe` beside
+`ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The standard wallet update and the server
+zip files do not hold it. `ferrite:` links still open ferrite-qt. The disk image of a macOS build holds Ferrite-Qt.app
+only.
 
 **One data directory, one program at a time.** ferrite-qt-fext uses the same data directory, `ferrite.conf`, wallets
 and window settings as ferrite-qt. Only one program can use a data directory at a time: started while ferrite-qt or
@@ -172,7 +172,8 @@ the index has not read yet is "confirming".
 The list of unconfirmed messages is kept in memory and starts again with each start of the program. It holds at most
 1,000 transactions, 4,000 OP_RETURN outputs and 8 MiB of their scripts, and up to 356 transactions, 1,024 outputs and
 4 MiB more while the coins of new ones are looked up. When it is full, the transactions that pay the lowest fee rates
-are left out, and a banner says how many; their messages appear once they are mined. A node started with
+are left out, and while more arrive at once than it can look up, further ones are left out whatever they pay; a
+banner says how many; their messages appear once they are mined. A node started with
 `-blocksonly` receives no unconfirmed transactions. Show unconfirmed messages (or `-opreturnmempool=0`) switches the
 list off.
 
@@ -216,18 +217,28 @@ Ctrl+F goes to the search box. The box beside it chooses one of four kinds:
 
 - **Text** finds the messages whose text holds what you typed. Letter case and invisible characters do not count, and
   every white-space character counts as a space. Otherwise it compares characters exactly: letters that only look
-  alike, such as a Latin "a" and a Cyrillic "а", are different, and two spaces do not match one. Of a long message
-  it reads the first 64 KiB, unless FEXT settings: Search whole messages is on (slower for very long messages).
+  alike, such as a Latin "a" and a Cyrillic "а", are different, and two spaces do not match one. For confirmed
+  messages, FEXT checks the data in the first 64 KiB of each output script. To check all of it, open More,
+  then FEXT settings, and turn on **Search whole messages**. FEXT runs the search again. This can take longer.
 - **Transaction ID** (64 hexadecimal digits) goes to that transaction's message. In Text, a typed or pasted
   transaction ID offers Go to transaction.
 - **Paid by** finds the messages that a coin of an address, or of a script in hexadecimal, paid for. An MWEB address
   pays for no message.
 - **Block or date** goes to a block height, or to the first block of a date such as 2026-11-14, in your time zone.
 
-Text and Paid by show only what they find. They begin with the newest messages and go further back as you scroll up;
-the line under the box tells how far back they have searched, with Stop. Transaction ID and Block or date show every
-message, from the one they go to on. A search runs a moment after you stop typing, Enter runs it at once, and Esc
-empties the box.
+Text and Paid by show only what they find. They begin with the newest messages. When the list fills, scroll up
+to search older messages. **Stop** keeps the results so far. The line under the box counts partial checks and
+failed reads of confirmed messages since the search started. Either can miss a match. FEXT can check a message
+again after a block changes or you change a hiding rule. Press Enter in the search box to start a fresh search.
+
+For **unconfirmed messages**, only the first 4 KiB of each output script are available to search, even with
+**Search whole messages** on. If the line reports this limit, search again after confirmation.
+
+The **Show only messages of plain ASCII text** rule uses the same limits as Text search. Changing **Search whole
+messages** applies this rule again to the list, including during a **Paid by** search.
+
+Transaction ID and Block or date show every message from the one they go to on. A search runs a moment after you
+stop typing, Enter runs it at once, and Esc empties the box.
 
 ## Hiding and muting
 
@@ -251,19 +262,27 @@ After a hide, the line under the search box offers Undo for ten seconds (Ctrl+Z)
 they were, and the list keeps its place, its current row and its selected rows. FEXT settings has three more rules,
 without lists:
 
-- **Hide repeated texts**: of the messages with the same text (in the sense above), only one is shown: the first the
-  list reads since you switched the rule on or the program started. When you switch the rule on, the list reads the
-  unconfirmed messages first, then those on the screen and about a screen above and below it, from the newest down,
-  then the others from the newest down. So the copy that stays shown is usually an unconfirmed one if there is one,
-  else the newest on or near the screen, else the newest. Copies that the list reads later, new ones too, are hidden.
-  The rule remembers about 390,000 texts; after that, copies of the texts it could not remember are shown, and the
-  line under the search box says "Hide repeated texts cannot remember more texts, so copies of texts read from now on
-  are shown."
+- **Hide repeated texts**: of the messages with the same text (in the sense above), only one is shown: the first that
+  the list reads and shows since you switched the rule on or the program started. When you switch the rule on, the
+  list reads the unconfirmed messages first, then those on the screen and about a screen above and below it, from the
+  newest down, then the others from the newest down. So the copy that stays shown is usually an unconfirmed one if
+  there is one, else the newest on or near the screen, else the newest. Copies that the list reads later, new ones
+  too, are hidden, and a search does not find them. A copy that another rule or one of your lists hides when the list
+  reads it does not count: the next copy read is the one shown. But a copy that was shown keeps its text when
+  something other than Hide this message hides it later: when you mute its payer, set a higher fee rate or switch on
+  plain ASCII only, or when it was unconfirmed and left the mempool without being confirmed. No copy of that text is
+  then shown until you switch the rule off and on again or start the program again. The rule remembers about 390,000
+  texts; after that, copies of the texts it could not remember are shown, and the line under the search box says "Hide
+  repeated texts cannot remember more texts, so copies of texts read from now on are shown."
 - **Show only messages of plain ASCII text**.
 - **Hide messages that paid a fee rate below** a rate in atom/vB. A message whose fee is not known stays shown.
 
 A rule switched off, or a lower fee rate, shows the messages again as Undo does: the list keeps its place, its current
 row and its selected rows.
+
+The index looks up who paid for a new message, and its fee, a moment after the message arrives (later while the node
+catches up with the chain). While you mute a payer, hide messages by their fee rate or search by payer, a new message
+appears in the list, and counts on the tab's button, only then.
 
 **Hidden and muted…** in More lists what you hid and muted, in three tabs (Messages, Payers, Texts), with the date of
 each. Select entries and choose Show again or Unmute; here too the list keeps its place, its current row and its
@@ -338,7 +357,11 @@ choose, in the list's order.
 - **The file**: UTF-8, a line of column names, then a line per message: Block ("unconfirmed" for an unconfirmed
   message), Time (UTC) in ISO 8601, Transaction ID, Output, Paid by, Fee rate (atom/vB), Size (bytes), Text and Hex.
   Text is the message as the list shows it, on one line (line breaks as ↵), at most 65,536 characters; Hex is all of
-  its bytes. Every field is in quotes.
+  its bytes. Every field is in quotes. The file begins with a byte order mark (the bytes `EF BB BF`), by which a
+  spreadsheet knows that the file is UTF-8. If your spreadsheet asks for the file's encoding, choose UTF-8 (Unicode):
+  only then does it read the quotes and the apostrophes described below as FEXT wrote them. A program that does not
+  expect the mark reads it as the beginning of the first column name; in Python, open the file with the encoding
+  `utf-8-sig`.
 - **Formula characters.** A spreadsheet may take a cell that begins with `=`, `+`, `-` or `@` (or their full-width
   forms) for a formula and run it. So FEXT puts an apostrophe:
   - at the start of a field whose first character other than white space is one of them, or that begins with a tab
@@ -387,8 +410,8 @@ muted can always show a message again.
 - **Hiding by text** leaves out marks written as characters of their own, such as accents and vowel signs, when it
   compares texts. In writing systems whose letters carry such marks, two different words can count as the same text,
   so hiding one hides the other: in Hindi, काम (work) and कम (less) differ only in a vowel sign.
-- Text search reads the first 64 KiB of a long message unless you ask for whole messages, and hiding by text compares
-  about the first 4 KiB.
+- Text search and the plain ASCII filter check the first 64 KiB of each confirmed output script unless you ask for
+  whole messages. They check the first 4 KiB for unconfirmed messages. Hiding by text compares about the first 4 KiB.
 - The other limits are given above: the unconfirmed messages, one hide, the hidden and muted lists, the export, and
   the details window.
 

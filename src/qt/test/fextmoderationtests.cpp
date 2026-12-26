@@ -69,6 +69,7 @@
 #endif
 
 using namespace fexttest;
+using opreturn::MempoolRemovalReason;
 using opreturn::RecordChange;
 using opreturn::RowKey;
 
@@ -619,7 +620,8 @@ void FextModerationTests::shownAgainAfterItsBlock()
 
 namespace {
 //! The changes of showingAgainKeepsThePlace: each hides rows, and its undoing shows them again.
-enum class PlaceChange { DELETE, SHOW_AGAIN, TEXT, MUTE, RULE, REPEATED };
+//! (DELETE_KEY, not DELETE: the Windows headers, which this file includes, define DELETE as a macro.)
+enum class PlaceChange { DELETE_KEY, SHOW_AGAIN, TEXT, MUTE, RULE, REPEATED };
 
 //! Whether the change hides the message of `height` (AddPlaceRows), and no other change does.
 bool HiddenBy(PlaceChange change, int32_t height)
@@ -627,7 +629,7 @@ bool HiddenBy(PlaceChange change, int32_t height)
     const bool shared{height % 3 == 0};
     const bool repeated{height % 10 == 5 || height % 10 == 7};
     switch (change) {
-    case PlaceChange::DELETE:
+    case PlaceChange::DELETE_KEY:
     case PlaceChange::SHOW_AGAIN:
         return !shared && !repeated;
     case PlaceChange::TEXT:
@@ -655,7 +657,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
 {
     for (const fext::ListView shown : {fext::ListView::TABLE, fext::ListView::CARDS}) {
         for (const int unconfirmed : {0, 2}) {
-            for (const PlaceChange change : {PlaceChange::DELETE, PlaceChange::SHOW_AGAIN, PlaceChange::TEXT, PlaceChange::MUTE,
+            for (const PlaceChange change : {PlaceChange::DELETE_KEY, PlaceChange::SHOW_AGAIN, PlaceChange::TEXT, PlaceChange::MUTE,
                                              PlaceChange::RULE, PlaceChange::REPEATED}) {
                 const QByteArray what{QStringLiteral("%1, %2 unconfirmed, change %3")
                                           .arg(shown == fext::ListView::CARDS ? QStringLiteral("cards") : QStringLiteral("table"))
@@ -715,7 +717,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                     return settings != nullptr;
                 };
                 switch (change) {
-                case PlaceChange::DELETE:
+                case PlaceChange::DELETE_KEY:
                 case PlaceChange::SHOW_AGAIN:
                     QTest::keyClick(&view, Qt::Key_Delete);
                     break;
@@ -748,7 +750,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                 // The undoing: the hidden row is back, the first row and the current row as they were.
                 QSignalSpy removed{&model, &QAbstractItemModel::rowsRemoved};
                 switch (change) {
-                case PlaceChange::DELETE:
+                case PlaceChange::DELETE_KEY:
                 case PlaceChange::TEXT:
                 case PlaceChange::MUTE:
                     QTest::mouseClick(page.statusLine()->undoButton(), Qt::LeftButton);
@@ -774,7 +776,7 @@ void FextModerationTests::showingAgainKeepsThePlace()
                 QVERIFY2(height_at(view.rowAt(0)) == top, what.constData());
                 QVERIFY2(current() == pick + 1, what.constData());
                 QVERIFY2(only_current_selected(), what.constData());
-                if (change == PlaceChange::DELETE || change == PlaceChange::SHOW_AGAIN) QVERIFY2(removed.isEmpty(), what.constData());
+                if (change == PlaceChange::DELETE_KEY || change == PlaceChange::SHOW_AGAIN) QVERIFY2(removed.isEmpty(), what.constData());
                 QVERIFY(ActivatePage(page));
                 view.setFocus();
                 QTest::keyClick(&view, Qt::Key_Down);
@@ -1416,6 +1418,179 @@ void FextModerationTests::muteDialogPlain()
 }
 
 /**
+ * The index shows the messages of a new block a moment before it has looked up who paid for them. While a payer is
+ * muted, such a message neither shows nor counts as new until then: one that the muted payer paid for never does, and
+ * any other one does once, with its text, when its payer is known. The rule holds back also the messages that the list
+ * showed when the payer was muted, while it does not know who paid for them.
+ */
+void FextModerationTests::mutedPayerNeverShows()
+{
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    const CScript muted{Brief(777, 0).paid_by};
+    // A block with a message of the payer to be muted and one of another payer.
+    const auto put_block = [&](int32_t height, bool coins_known) {
+        const uint32_t time{1700000000 + uint32_t(height)};
+        opreturn::TxBrief spam{Brief(uint32_t(10 * height + 1), time)};
+        spam.paid_by = muted;
+        const opreturn::TxBrief other{Brief(uint32_t(10 * height + 2), time)};
+        record.AddRow({height, 0}, Script(strprintf("spam %d", height)), coins_known ? spam : CoinsToCome(spam));
+        record.AddRow({height, 1}, Script(strprintf("message %d", height)), coins_known ? other : CoinsToCome(other));
+        record.Show({{0, height}});
+    };
+    const auto notify_block = [&](int32_t height) {
+        record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {height, height}));
+    };
+    put_block(0, false);
+    l.attach();
+    QCOMPARE(l.f.messages(), (QStringList{"spam 0", "message 0"}));
+    FextPage& page{*l.f.page};
+    QVERIFY(page.moderation()->mutePayer(muted) == FextModeration::Change::DONE);
+    QCOMPARE(l.f.messages(), QStringList{});
+    put_block(0, true);
+
+    // From here on, no signal of the model may leave it with the muted payer's text, or with a row without its text.
+    QObject context;
+    QStringList held;
+    const auto note = [&] { held << l.f.heldMessages(); };
+    QObject::connect(&l.f.model(), &QAbstractItemModel::rowsInserted, &context, note);
+    QObject::connect(&l.f.model(), &QAbstractItemModel::dataChanged, &context, note);
+    NotifyCoinsFound(record, {0, 0});
+    QCOMPARE(l.f.messages(), QStringList{"message 0"});
+    put_block(1, false);
+    notify_block(1);
+    QCOMPARE(l.f.messages(), QStringList{"message 0"});
+    put_block(1, true);
+    NotifyCoinsFound(record, {1, 1});
+    QCOMPARE(l.f.messages(), (QStringList{"message 0", "message 1"}));
+
+    // The count of new messages, while the tab does not show.
+    int count{0};
+    QObject::connect(&page, &FextPage::unreadChanged, &context, [&](int n, bool) { count = n; });
+    page.hide();
+    QVERIFY(l.f.model().unread().counting());
+    put_block(2, false);
+    notify_block(2);
+    QVERIFY(l.f.settle());
+    QCOMPARE(count, 0);
+    put_block(2, true);
+    NotifyCoinsFound(record, {2, 2});
+    QVERIFY(l.f.settle());
+    QCOMPARE(count, 1);
+    // Neither the messages counted nor those seen before the tab was left count when their heights are read again.
+    NotifyCoinsFound(record, {0, 2});
+    QVERIFY(l.f.settle());
+    QCOMPARE(count, 1);
+    // A block whose payers are known when the list reads it.
+    put_block(3, true);
+    notify_block(3);
+    QVERIFY(l.f.settle());
+    QCOMPARE(count, 2);
+    page.show();
+    QCOMPARE(l.f.messages(), (QStringList{"message 0", "message 1", "message 2", "message 3"}));
+    QVERIFY(held.contains(QStringLiteral("message 3")));
+    QVERIFY2(held.filter(QStringLiteral("spam")).isEmpty(), "the list held a message of the muted payer");
+    QVERIFY2(!held.contains(QString(QChar(0x2026))), "the list held a row without its text");
+}
+
+/**
+ * While a payer is muted, an unconfirmed message whose payer is known passes to the confirmed rows without going
+ * missing or showing twice: until the index has looked up the coins of the new block's rows, the list goes by what
+ * the list of unconfirmed outputs knew of the transaction. A message whose payer that list did not know either waits
+ * for the index, and the muted payer's shows in neither place.
+ */
+void FextModerationTests::handOverWhileAPayerIsMuted()
+{
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    const CScript muted{Brief(777, 0).paid_by};
+    AddTexts(record, {"before"});
+    record.Show({{0, 0}});
+    record.SetMempool(true);
+    l.attach();
+    QVERIFY(l.f.settle());
+    QVERIFY(l.f.page->moderation()->mutePayer(muted) == FextModeration::Change::DONE);
+    const auto arrive = [&](uint32_t txid_n, const std::string& text, bool coins_known, bool of_muted = false) {
+        opreturn::MempoolEntry entry{Unconfirmed(txid_n, text)};
+        if (coins_known) entry.tx = Brief(txid_n, 0);
+        if (coins_known && of_muted) entry.tx.paid_by = muted;
+        record.PutUnconfirmed(entry);
+        record.PublishMempool();
+    };
+    arrive(500, "from another payer", false);
+    arrive(501, "spam", false);
+    arrive(502, "looked up late", false);
+    QCOMPARE(l.f.messages(), QStringList{"before"});
+    arrive(500, "from another payer", true);
+    arrive(501, "spam", true, true);
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer"}));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MU"));
+
+    // The index writes the block; the list of unconfirmed outputs still holds the transactions, then lets them go.
+    opreturn::TxBrief spam{Brief(501, 1700000001)};
+    spam.paid_by = muted;
+    record.AddRow({1, 0}, Script("from another payer"), CoinsToCome(Brief(500, 1700000001)));
+    record.AddRow({1, 1}, Script("spam"), CoinsToCome(spam));
+    record.AddRow({1, 2}, Script("looked up late"), CoinsToCome(Brief(502, 1700000001)));
+    record.Show({{0, 1}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {1, 1}));
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer"}));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MM"));
+    for (const uint32_t txid_n : {500, 501, 502}) record.RemoveUnconfirmed(Txid(txid_n), MempoolRemovalReason::CONFIRMED, FakeRecord::BlockHash(1));
+    record.PublishMempool();
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer"}));
+    record.AddRow({1, 0}, Script("from another payer"), Brief(500, 1700000001));
+    record.AddRow({1, 1}, Script("spam"), spam);
+    record.AddRow({1, 2}, Script("looked up late"), Brief(502, 1700000001));
+    NotifyCoinsFound(record, {1, 1});
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer", "looked up late"}));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMM"));
+
+    // The transaction leaves the list of unconfirmed outputs before the tab hears of its block.
+    arrive(510, "gone at once", true);
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer", "looked up late", "gone at once"}));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMMU"));
+    record.AddRow({2, 0}, Script("gone at once"), CoinsToCome(Brief(510, 1700000002)));
+    record.Show({{0, 2}});
+    record.RemoveUnconfirmed(Txid(510), MempoolRemovalReason::CONFIRMED, FakeRecord::BlockHash(2));
+    record.PublishMempool();
+    QCOMPARE(l.f.messages(), (QStringList{"before", "from another payer", "looked up late", "gone at once"}));
+    QCOMPARE(l.f.kinds(), QStringLiteral("MMMM"));
+}
+
+//! "Hide messages that paid a fee rate below" holds the messages of a new block back until the index knows what they
+//! paid, and then shows those that paid enough and those whose fee cannot be known.
+void FextModerationTests::feeRateWaitsForTheFee()
+{
+    QSettings().setValue(QStringLiteral("fext/minFeeRate"), 10000);
+    ListsFixture l;
+    FakeRecord& record{*l.f.record};
+    opreturn::TxBrief rich{Brief(1, 1700000000)};
+    rich.fee = 10000;
+    const opreturn::TxBrief cheap{Brief(2, 1700000001)};
+    rich.block_time = cheap.block_time;
+    opreturn::TxBrief unknown{Brief(3, 1700000001)};
+    unknown.paid_by_kind = opreturn::PaidByKind::UNAVAILABLE;
+    unknown.paid_by.clear();
+    unknown.fee = -1;
+    const auto put_block = [&](bool coins_known) {
+        record.AddRow({1, 0}, Script("cheap"), coins_known ? cheap : CoinsToCome(cheap));
+        record.AddRow({1, 1}, Script("rich"), coins_known ? rich : CoinsToCome(rich));
+        record.AddRow({1, 2}, Script("fee not known"), coins_known ? unknown : CoinsToCome(unknown));
+    };
+    record.Show({{0, 0}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    put_block(false);
+    record.Show({{0, 1}});
+    record.Notify(Change(RecordChange::ROWS_ADDED | RecordChange::STATUS, {1, 1}));
+    QCOMPARE(l.f.messages(), QStringList{});
+    put_block(true);
+    NotifyCoinsFound(record, {1, 1});
+    QCOMPARE(l.f.messages(), (QStringList{"rich", "fee not known"}));
+}
+
+/**
  * The row menu's "Hide this message" hides the rows the menu is opened on, as Delete hides the rows chosen: the row
  * under the pointer, or every selected row when it is opened on one of them, asking first when there are more than
  * ten. It hides the rows it was opened on also when the list changes under the open menu, and is not enabled on a
@@ -1661,6 +1836,58 @@ void FextModerationTests::repeatedTextsStable()
     l.f.messages();
     QVERIFY(shown_copies().size() > 1);
     delete settings;
+}
+
+//! With "Hide repeated texts" and "Show only messages of plain ASCII text" both on, a copy of a text that is not
+//! plain ASCII and that the list reads first is not the copy that counts: the list never shows it, so the plain copy
+//! read after it is shown. A zero width space is enough to make such a copy, and anyone can write one after another
+//! person's message. The same holds for an unconfirmed copy, which the list reads before every confirmed message.
+void FextModerationTests::repeatedTextKeepsACopy()
+{
+    const QStringList plain{QStringLiteral("the same words"), QStringLiteral("something else"), QStringLiteral("other words")};
+    {
+        // Both rules are on when the program starts. The newer copy (height 2) has a zero width space.
+        QSettings().setValue(QStringLiteral("fext/asciiOnly"), true);
+        QSettings().setValue(QStringLiteral("fext/hideRepeated"), true);
+        ListsFixture l;
+        AddTexts(*l.f.record, {"the same words", "something else", "The same\xE2\x80\x8B words", "other words"});
+        l.f.record->Show({{0, 3}});
+        l.attach();
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+        // The plain copy stays the one shown when "ASCII only" no longer hides the other: a row shown never goes.
+        FextPage& page{*l.f.page};
+        page.openSettings();
+        FextSettingsDialog* const settings{page.findChild<FextSettingsDialog*>()};
+        settings->findChild<QCheckBox*>(QStringLiteral("asciiOnly"))->click();
+        delete settings;
+        QVERIFY(!QSettings().value(QStringLiteral("fext/asciiOnly")).toBool());
+        QCOMPARE(l.f.messages(), plain);
+    }
+    {
+        // "ASCII only" is on, and an unconfirmed copy of a confirmed message has a zero width space. Then "Hide
+        // repeated texts" is switched on: the list reads the unconfirmed messages first.
+        QSettings().setValue(QStringLiteral("fext/asciiOnly"), true);
+        QSettings().setValue(QStringLiteral("fext/hideRepeated"), false);
+        ListsFixture l;
+        FakeRecord& record{*l.f.record};
+        AddTexts(record, {"the same words", "something else", "other words"});
+        record.Show({{0, 2}});
+        record.SetMempool(true);
+        record.PutUnconfirmed(Unconfirmed(500, "Other\xE2\x80\x8B words"));
+        record.PublishMempool();
+        l.attach();
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+        FextPage& page{*l.f.page};
+        page.openSettings();
+        FextSettingsDialog* const settings{page.findChild<FextSettingsDialog*>()};
+        settings->findChild<QCheckBox*>(QStringLiteral("hideRepeated"))->click();
+        delete settings;
+        QVERIFY(QSettings().value(QStringLiteral("fext/hideRepeated")).toBool());
+        QVERIFY(l.f.settle());
+        QCOMPARE(l.f.messages(), plain);
+    }
 }
 
 //! "Hidden and muted" lists each list, newest first, and shows any entry again: the list behind follows at once.
@@ -2014,6 +2241,53 @@ void FextModerationTests::listsLeftAlone()
     QCOMPARE(Contents(l.file("hidden-messages")), newer);
 #ifndef WIN32
     QCOMPARE(Contents(elsewhere), payers);
+#endif
+}
+
+/**
+ * On a full disk the file of a list keeps what it held, and the page says that the change was not saved. The next
+ * change after there is room again saves the whole list, the change that was not saved included.
+ */
+void FextModerationTests::fullDiskKeepsTheLists()
+{
+#ifdef WIN32
+    QSKIP("The test makes a write fail with a limit that Windows does not have.");
+#else
+    ListsFixture l;
+    AddMessageRun(*l.f.record, 0, 4);
+    l.f.record->Show({{0, 4}});
+    l.attach();
+    QVERIFY(l.f.settle());
+    FextPage& page{*l.f.page};
+    const auto hide = [&](const char* text) {
+        Choose(page, RowOf(l.f, QString::fromLatin1(text)));
+        Action(page, "hideAction")->trigger();
+        return l.f.settle();
+    };
+    const auto files = [&] { return QDir(l.lists()).entryList(QDir::Files | QDir::Hidden | QDir::System); };
+    QVERIFY(hide("message 0"));
+    const QByteArray before{Contents(l.file("hidden-messages"))};
+    QVERIFY(!before.isEmpty() && !page.moderation()->saveFailed());
+    for (const rlim_t room : {rlim_t(0), rlim_t(before.size())}) {
+        bool settled{false};
+        {
+            // No check in here: the limit holds for the log of the test program too.
+            const FileSizeLimit full{room};
+            settled = hide(room == 0 ? "message 1" : "message 2");
+        }
+        QVERIFY(settled);
+        QVERIFY(page.moderation()->saveFailed());
+        QCOMPARE(page.statusLine()->text(), QStringLiteral("The hidden and muted lists could not be saved on this computer; the change holds until FEXT closes."));
+        QCOMPARE(Contents(l.file("hidden-messages")), before);
+        QCOMPARE(files(), QStringList{"hidden-messages"});
+    }
+    QVERIFY(hide("message 3"));
+    QVERIFY(!page.moderation()->saveFailed());
+    std::vector<fext::HiddenMessage> saved;
+    const std::string after{Contents(l.file("hidden-messages")).toStdString()};
+    QVERIFY(fext::ParseHiddenMessages(MakeUCharSpan(after), saved));
+    QCOMPARE(saved.size(), size_t{4});
+    QCOMPARE(files(), QStringList{"hidden-messages"});
 #endif
 }
 

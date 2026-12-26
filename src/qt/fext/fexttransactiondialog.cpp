@@ -736,20 +736,22 @@ void FextTransactionDialog::showTableMenu(QTableView* view, FextTransactionTable
     if (!index.isValid()) index = view->currentIndex();
     if (!index.isValid()) return;
     const int row{index.row()};
-    QMenu menu(this);
-    QAction* const address{menu.addAction(tr("Copy address"))};
-    QAction* const amount{menu.addAction(tr("Copy amount"))};
-    QAction* const script{menu.addAction(tr("Copy script as hex"))};
-    QAction* previous{nullptr};
-    if (model == m_inputs) previous = menu.addAction(tr("Copy previous output"));
-    address->setEnabled(!model->addressAt(row).isEmpty());
-    amount->setEnabled(!model->amountAt(row).isEmpty());
-    script->setEnabled(!model->scriptHexAt(row).isEmpty());
-    if (previous) previous->setEnabled(!model->previousOutputAt(row).isEmpty());
-    const QAction* const chosen{menu.exec(view->viewport()->mapToGlobal(view->visualRect(index).center()))};
-    if (!chosen) return;
-    if (chosen == address) fext::CopyToClipboard(model->addressAt(row));
-    if (chosen == amount) fext::CopyToClipboard(model->amountAt(row));
-    if (chosen == script) fext::CopyToClipboard(model->scriptHexAt(row));
-    if (chosen && chosen == previous) fext::CopyToClipboard(model->previousOutputAt(row));
+    // The window deletes itself when it is closed, and it can be closed while its menu is open: the desktop may ask
+    // any window to close at any time. So the menu is not a local object shown with exec(). exec() would wait here
+    // in an event loop of its own, and the window deleted in that loop would delete the menu, its child, as if it
+    // were made with new, while this function still uses both. popup() returns at once instead: the menu deletes
+    // itself when it closes, or goes with the window, and each entry keeps the text that it copies.
+    QMenu* const menu{new QMenu(this)};
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    const auto add = [menu](const QString& label, const QString& text) {
+        QAction* const action{menu->addAction(label)};
+        // An entry for something the row does not have is off.
+        action->setEnabled(!text.isEmpty());
+        fext::SafeConnect(action, &QAction::triggered, menu, GuardPlace::PAGE, [text](bool) { fext::CopyToClipboard(text); });
+    };
+    add(tr("Copy address"), model->addressAt(row));
+    add(tr("Copy amount"), model->amountAt(row));
+    add(tr("Copy script as hex"), model->scriptHexAt(row));
+    if (model == m_inputs) add(tr("Copy previous output"), model->previousOutputAt(row));
+    menu->popup(view->viewport()->mapToGlobal(view->visualRect(index).center()));
 }

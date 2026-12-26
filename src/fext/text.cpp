@@ -297,7 +297,7 @@ bool KeepVariationSelector(uint32_t selector, const Draft& draft)
 //! grapheme cluster, which is never a format character of pass 2.
 bool IsTransparentMark(uint32_t c, Properties p)
 {
-    return p.Joining() == JoiningType::TRANSPARENT && p.Grapheme() == GraphemeBreak::EXTEND && !IsContextFormat(c);
+    return p.Joining() == JoiningType::TRANSPARENT_JOINING && p.Grapheme() == GraphemeBreak::EXTEND && !IsContextFormat(c);
 }
 
 //! Why U+200C or U+200D is kept, if it is.

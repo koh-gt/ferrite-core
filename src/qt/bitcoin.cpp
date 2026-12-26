@@ -180,10 +180,12 @@ void BitcoinCore::initialize()
     }
 }
 
-void BitcoinCore::shutdown()
+void BitcoinCore::shutdown(QThread* wallet_thread)
 {
     try
     {
+        // A wallet that is still being opened or created from the menu needs the node until that is done.
+        if (wallet_thread) wallet_thread->wait();
         qDebug() << __func__ << ": Running Shutdown in thread";
         m_node.appShutdown();
         qDebug() << __func__ << ": Shutdown finished";
@@ -333,6 +335,13 @@ void BitcoinApplication::requestInitialize()
 
 void BitcoinApplication::requestShutdown()
 {
+    // Leave no window open that waits for the user, "Sign message" or a notice for example: the wallet controller lets
+    // a wallet go only when no such window is open, and the node ends only when its wallets were let go. The program
+    // would wait until somebody closes the window.
+    for (QWidget* const window_left : QApplication::topLevelWidgets()) {
+        if (window_left->isVisible()) window_left->hide();
+    }
+
     // Show a simple window indicating shutdown status
     // Do this first as some of the steps may take some time below,
     // for example the RPC console may still be executing a command.
@@ -355,8 +364,13 @@ void BitcoinApplication::requestShutdown()
     delete clientModel;
     clientModel = nullptr;
 
+    QThread* wallet_thread{nullptr};
+#ifdef ENABLE_WALLET
+    if (m_wallet_controller) wallet_thread = m_wallet_controller->endActivities();
+#endif
+
     // Request shutdown from core thread
-    Q_EMIT requestedShutdown();
+    Q_EMIT requestedShutdown(wallet_thread);
 }
 
 void BitcoinApplication::initializeResult(bool success, interfaces::BlockAndHeaderTipInfo tip_info)

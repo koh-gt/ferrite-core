@@ -27,6 +27,8 @@ class AbortNodeTest(BitcoinTestFramework):
 
     def run_test(self):
         self.nodes[0].generate(3)
+        # The block filter index reads the undo file of a block after the block was connected.
+        self.nodes[0].syncwithvalidationinterfacequeue()
         datadir = get_datadir_path(self.options.tmpdir, 0)
 
         # Deleting the undo file will result in reorg failure

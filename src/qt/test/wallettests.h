@@ -22,8 +22,11 @@ class WalletTests : public QObject
 
 private Q_SLOTS:
     void walletTests();
+    void walletBeforeFirstBlock();
     void unsignedPaymentToMWEB();
     void opReturnOutputs();
+    void walletLoadedAtShutdown();
+    void walletOpenedAtShutdown();
     void watchOnlyHiddenByDefault();
     void watchOnlyHiddenAfterUpgrade();
     void watchOnlyShownWhenEnabled();
@@ -31,9 +34,16 @@ private Q_SLOTS:
     void hintWhenHidden();
     void watchOnlyWalletUnchanged();
     void noWatchOnlyNoColumn();
+    void confirmedAmountsArePaid();
+    void psbtWithUnknownCoin();
+    void sendPageRunsNoEventLoop();
+    void resetWithoutAnswer();
+    void unsignedPaymentWithoutAnswer();
     void optionsDialogMaps();
     void columnFollowsWatchOnlyAddresses();
     void transactionsTabUnchanged();
+    void entryRemovedWhileListed();
+    void statusWhileWalletIsBusy();
 };
 
 #endif // BITCOIN_QT_TEST_WALLETTESTS_H

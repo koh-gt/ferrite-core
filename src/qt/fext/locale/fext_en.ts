@@ -1648,7 +1648,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+377"/>
+        <location line="+379"/>
         <source>Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to bring it under the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1886,7 +1886,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+3"/>
-        <source>Without it, a text search looks at the first 64 KiB of a long message</source>
+        <source>Check the full text of confirmed messages in searches and in the plain ASCII filter. When off, both check the first 64 KiB of the output script. Unconfirmed messages always have a 4 KiB limit.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1946,7 +1946,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextStatusLine</name>
     <message>
-        <location filename="../fextsearchbar.cpp" line="+22"/>
+        <location filename="../fextsearchbar.cpp" line="+24"/>
         <source>Search and hiding</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2006,23 +2006,38 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+1"/>
-        <source> %1 long messages were searched only in part.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <location line="+1"/>
+        <location line="+2"/>
         <source> 1 message could not be read.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+1"/>
-        <source> %1 messages could not be read.</source>
+        <location line="-1"/>
+        <source> %1 checks covered only the start of a long message.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+5"/>
+        <location line="+2"/>
+        <source> %1 message reads failed.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> To check long confirmed messages in full, turn on Search whole messages in FEXT settings.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source> Long unconfirmed messages can only be searched in part. Search again after confirmation.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>%1 found. No more messages on this computer before block %2.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Partial results. %1 found.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2033,6 +2048,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="+2"/>
         <source>Searched every message on this computer: %1 found.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Search stopped. %1 found.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2052,6 +2072,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+2"/>
+        <source> Scroll up to search older messages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
         <source>Searched back to %1 (block %2): %3 found.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2061,7 +2086,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+15"/>
+        <location line="+16"/>
         <source>A transaction ID has 64 hexadecimal digits.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2619,7 +2644,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+95"/>
+        <location line="+107"/>
         <source>Copy address</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2634,7 +2659,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+2"/>
+        <location line="+1"/>
         <source>Copy previous output</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2642,7 +2667,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextTransactionTableModel</name>
     <message>
-        <location line="-624"/>
+        <location line="-635"/>
         <location line="+10"/>
         <source>#</source>
         <translation type="unfinished"></translation>

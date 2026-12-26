@@ -196,7 +196,9 @@ class MWEBKernelActivationTest(BitcoinTestFramework):
             if active:
                 assert_equal(self.propose(feature), reason)
             else:
-                with node.assert_debug_log(["ContextualCheckBlock: bad-blk-mweb, BlockValidator::ValidateBlock failed"]):
+                # Before the rule applies, the changed kernel fails at its signature, which covers the feature
+                # bits. The node checks the signatures of a block's MWEB data when it connects the block.
+                with node.assert_debug_log(["Failed to validate Block", "ValidateCrypto: Consensus Error: INVALID_SIG"]):
                     assert_equal(self.propose(feature), 'bad-blk-mweb')
 
     def propose(self, feature):

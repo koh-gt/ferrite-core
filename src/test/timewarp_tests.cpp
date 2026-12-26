@@ -634,8 +634,9 @@ BOOST_FIXTURE_TEST_CASE(miner, ActiveSetup)
 
 namespace {
 
-/** How a test miner stamps its blocks: the earliest valid time, the latest, alternating, or anywhere between. */
-enum class Stamp { EARLIEST, LATEST, ALTERNATE, ALTERNATE_RUNS, RANDOM };
+/** How a test miner stamps its blocks: the earliest valid time, the latest, alternating, or anywhere between.
+ *  (ALTERNATING, not ALTERNATE: the Windows headers, which this file includes, define ALTERNATE as a macro.) */
+enum class Stamp { EARLIEST, LATEST, ALTERNATING, ALTERNATE_RUNS, RANDOM };
 
 /** How the clock moves between blocks: in bursts of fast blocks, at about one block a minute, or a mix. */
 enum class Clock { BURST, MINUTE, MIXED };
@@ -694,7 +695,7 @@ int64_t CheckLiveness(TimewarpChainSetup& setup, const LivenessRun& run, int blo
         switch (run.stamp) {
         case Stamp::EARLIEST: time = earliest_time; break;
         case Stamp::LATEST: time = latest_time; break;
-        case Stamp::ALTERNATE: time = (height % 2) ? latest_time : earliest_time; break;
+        case Stamp::ALTERNATING: time = (height % 2) ? latest_time : earliest_time; break;
         case Stamp::ALTERNATE_RUNS: time = ((height / 23) % 2) ? latest_time : earliest_time; break;
         case Stamp::RANDOM: time = earliest_time + rng.randrange(latest_time - earliest_time + 1); break;
         }
@@ -744,7 +745,7 @@ BOOST_FIXTURE_TEST_CASE(liveness_random_chains, ActiveSetup)
     const std::vector<LivenessRun> runs{
         {Stamp::LATEST, Clock::BURST, 1},
         {Stamp::EARLIEST, Clock::BURST, 2},
-        {Stamp::ALTERNATE, Clock::BURST, 3},
+        {Stamp::ALTERNATING, Clock::BURST, 3},
         {Stamp::ALTERNATE_RUNS, Clock::BURST, 4},
         {Stamp::RANDOM, Clock::MIXED, 5},
         {Stamp::LATEST, Clock::MINUTE, 6},

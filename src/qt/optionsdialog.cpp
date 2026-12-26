@@ -274,7 +274,8 @@ void OptionsDialog::on_resetButton_clicked()
             tr("Client restart required to activate changes.") + "<br><br>" + tr("Client will be shut down. Do you want to proceed?"),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
 
-        if(btnRetVal == QMessageBox::Cancel)
+        // Only when the user says so: when the program ends while it asks, the answer is neither Yes nor Cancel.
+        if (btnRetVal != QMessageBox::Yes)
             return;
 
         /* reset all options and close GUI */

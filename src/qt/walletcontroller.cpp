@@ -31,11 +31,20 @@ WalletController::WalletController(ClientModel& client_model, const PlatformStyl
     : QObject(parent)
     , m_activity_thread(new QThread(this))
     , m_activity_worker(new QObject)
-    , m_client_model(client_model)
+    , m_client_model(&client_model)
     , m_node(client_model.node())
     , m_platform_style(platform_style)
     , m_options_model(client_model.getOptionsModel())
 {
+    // The program deletes the client model when it starts to shut down, and unloads the wallets only later. A wallet
+    // that was loaded a moment before has no page yet that would tell its model so (WalletView::setClientModel), and
+    // another one may still be loading in a different thread.
+    connect(&client_model, &QObject::destroyed, this, [this] {
+        QMutexLocker locker(&m_mutex);
+        m_client_model = nullptr;
+        for (WalletModel* wallet_model : m_wallets) wallet_model->setClientModel(nullptr);
+    });
+
     m_handler_load_wallet = m_node.walletClient().handleLoadWallet([this](std::unique_ptr<interfaces::Wallet> wallet) {
         getOrCreateWallet(std::move(wallet));
     });
@@ -58,6 +67,12 @@ WalletController::~WalletController()
     m_activity_thread->quit();
     m_activity_thread->wait();
     delete m_activity_worker;
+}
+
+QThread* WalletController::endActivities()
+{
+    m_activity_thread->quit();
+    return m_activity_thread;
 }
 
 std::vector<WalletModel*> WalletController::getOpenWallets() const
@@ -127,8 +142,11 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
         }
     }
 
+    // The program is shutting down, and will unload the wallet without having shown it.
+    if (!m_client_model) return nullptr;
+
     // Instantiate model and register it.
-    WalletModel* wallet_model = new WalletModel(std::move(wallet), m_client_model, m_platform_style, nullptr);
+    WalletModel* wallet_model = new WalletModel(std::move(wallet), *m_client_model, m_platform_style, nullptr);
     // Handler callback runs in a different thread so fix wallet model thread affinity.
     wallet_model->moveToThread(thread());
     wallet_model->setParent(this);
@@ -143,7 +161,9 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     connect(wallet_model, &WalletModel::unload, this, [this, wallet_model] {
         // Defer removeAndDeleteWallet when no modal widget is active.
         // TODO: remove this workaround by removing usage of QDiallog::exec.
-        if (QApplication::activeModalWidget()) {
+        // When the program shuts down, no such dialog is left that could still use the model, and the node waits for
+        // it to be deleted. The progress dialog of a wallet that was being opened may be shown even then.
+        if (m_client_model && QApplication::activeModalWidget()) {
             connect(qApp, &QApplication::focusWindowChanged, wallet_model, [this, wallet_model]() {
                 if (!QApplication::activeModalWidget()) {
                     removeAndDeleteWallet(wallet_model);
@@ -264,6 +284,7 @@ void CreateWalletActivity::createWallet()
 void CreateWalletActivity::finish()
 {
     destroyProgressDialog();
+    if (shuttingDown()) return;
 
     if (!m_error_message.empty()) {
         QMessageBox::critical(m_parent_widget, tr("Create wallet failed"), QString::fromStdString(m_error_message.translated));
@@ -305,6 +326,7 @@ OpenWalletActivity::OpenWalletActivity(WalletController* wallet_controller, QWid
 void OpenWalletActivity::finish()
 {
     destroyProgressDialog();
+    if (shuttingDown()) return;
 
     if (!m_error_message.empty()) {
         QMessageBox::critical(m_parent_widget, tr("Open wallet failed"), QString::fromStdString(m_error_message.translated));

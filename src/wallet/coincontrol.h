@@ -59,6 +59,11 @@ public:
     //! walletcreatefundedpsbt, send) and psbtbumpfee, whose PSBT cannot carry an MWEB part.
     //! The GUI's send dialog sets it to false as well for a wallet without private keys, which makes a PSBT.
     bool m_allow_mweb_tx;
+    //! If true, a recipient may have the script of a pegin (a witness version 9 program of 32 bytes), which the wallet
+    //! refuses to pay otherwise (see TxAssembler::VerifyNoPeginScripts). For the calls that only return the transaction:
+    //! fundrawtransaction, walletcreatefundedpsbt, and send where it does not add the transaction to the wallet. Their
+    //! caller may have the MWEB part with the kernel of this pegin, or add it after signing.
+    bool m_allow_pegin_scripts;
 
     CCoinControl()
     {

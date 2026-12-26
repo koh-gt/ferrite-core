@@ -14,6 +14,9 @@ from test_framework.util import (
 )
 
 
+KEEP_POOL_ERROR = "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet"
+
+
 class WalletHDTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
@@ -38,7 +41,7 @@ class WalletHDTest(BitcoinTestFramework):
             assert_equal(change_addrV["hdkeypath"], "m/0'/1'/0'")  #first internal child key
 
         # Import a non-HD private key in the HD wallet
-        non_hd_add = 'rfec1qjgtc00yzwc28lxl88cw7g5773p7xeyp3mxtuuc'
+        non_hd_add = 'rfec1qjgtc00yzwc28lxl88cw7g5773p7xeyp39je9l9'
         non_hd_key = 'cQn6W2TKuDLaRtRgr8BJvuBzRgHwW8yQPxTLwGEgx3TcLaJi1PDT'
         self.nodes[1].importprivkey(non_hd_key)
 
@@ -150,32 +153,25 @@ class WalletHDTest(BitcoinTestFramework):
             assert_equal(self.nodes[1].getaddressinfo(addr)['hdkeypath'], 'm/0\'/0\'/0\'')
             self.nodes[1].keypoolrefill(1)  # Fill keypool with 1 key
 
-            # Set a new HD seed on node 1 without flushing the keypool
-            new_seed = self.nodes[0].dumpprivkey(self.nodes[0].getnewaddress())
-            orig_masterkeyid = new_masterkeyid
-            self.nodes[1].sethdseed(False, new_seed)
-            new_masterkeyid = self.nodes[1].getwalletinfo()['hdseedid']
-            assert orig_masterkeyid != new_masterkeyid
-            addr = self.nodes[1].getnewaddress()
-            assert_equal(orig_masterkeyid, self.nodes[1].getaddressinfo(addr)['hdseedid'])
-            # Make sure the new address continues previous keypool
-            assert_equal(self.nodes[1].getaddressinfo(addr)['hdkeypath'], 'm/0\'/0\'/1\'')
-
-            # Check that the next address is from the new seed
-            self.nodes[1].keypoolrefill(1)
-            next_addr = self.nodes[1].getnewaddress()
-            assert_equal(new_masterkeyid, self.nodes[1].getaddressinfo(next_addr)['hdseedid'])
-            # Make sure the new address is not from previous keypool
-            assert_equal(self.nodes[1].getaddressinfo(next_addr)['hdkeypath'], 'm/0\'/0\'/0\'')
-            assert next_addr != addr
+            # A wallet with MWEB keys does not keep its key pool with a new seed: its MWEB addresses would combine a key
+            # of the old seed with the scan key of the new one, and it could not spend coins sent to them. The call
+            # changes nothing.
+            new_seed_address = self.nodes[0].getnewaddress()
+            new_seed = self.nodes[0].dumpprivkey(new_seed_address)
+            self.nodes[1].keypoolrefill()
+            wallet_info = self.nodes[1].getwalletinfo()
+            for params in ((False,), (False, new_seed)):
+                assert_raises_rpc_error(-4, KEEP_POOL_ERROR, self.nodes[1].sethdseed, *params)
+                assert_equal(self.nodes[1].getwalletinfo(), wallet_info)
+            # The refused calls wrote no key: the wallet does not know the key that would have been the seed.
+            assert_equal(self.nodes[1].getaddressinfo(new_seed_address)['ismine'], False)
 
             # Sethdseed parameter validity
             assert_raises_rpc_error(-1, 'sethdseed', self.nodes[0].sethdseed, False, new_seed, 0)
-            assert_raises_rpc_error(-5, "Invalid private key", self.nodes[1].sethdseed, False, "not_wif")
+            assert_raises_rpc_error(-5, "Invalid private key", self.nodes[1].sethdseed, True, "not_wif")
             assert_raises_rpc_error(-1, "JSON value is not a boolean as expected", self.nodes[1].sethdseed, "Not_bool")
-            assert_raises_rpc_error(-1, "JSON value is not a string as expected", self.nodes[1].sethdseed, False, True)
-            assert_raises_rpc_error(-5, "Already have this key", self.nodes[1].sethdseed, False, new_seed)
-            assert_raises_rpc_error(-5, "Already have this key", self.nodes[1].sethdseed, False, self.nodes[1].dumpprivkey(self.nodes[1].getnewaddress()))
+            assert_raises_rpc_error(-1, "JSON value is not a string as expected", self.nodes[1].sethdseed, True, True)
+            assert_raises_rpc_error(-5, "Already have this key", self.nodes[1].sethdseed, True, self.nodes[1].dumpprivkey(self.nodes[1].getnewaddress()))
 
             self.log.info('Test sethdseed restoring with keys outside of the initial keypool')
             self.nodes[0].generate(10)
@@ -273,6 +269,18 @@ class WalletHDTest(BitcoinTestFramework):
             assert_equal(info['ismine'], True)
             info = restore2_rpc.getaddressinfo(addr)
             assert_equal(info['ismine'], False)
+
+            self.log.info('Test that a blank wallet takes its first seed with either value of newkeypool')
+            for name, params in (("first_seed_kept_pool", (False, seed)), ("first_seed_new_pool", (True,))):
+                self.nodes[1].createwallet(wallet_name=name, blank=True)
+                blank = self.nodes[1].get_wallet_rpc(name)
+                assert "hdseedid" not in blank.getwalletinfo()
+                blank.sethdseed(*params)
+                address = blank.getnewaddress(address_type='mweb')
+                assert_equal(blank.getaddressinfo(address)['ismine'], True)
+                # With a seed it is a wallet with MWEB keys like any other: a new seed needs a new key pool.
+                assert_raises_rpc_error(-4, KEEP_POOL_ERROR, blank.sethdseed, False)
+                blank.sethdseed()
 
 
 if __name__ == '__main__':

@@ -220,7 +220,9 @@ bool FextModeration::save(ListKind kind)
     if (!file.open(QIODevice::WriteOnly)) return false;
     // Before a byte is written, and whatever the file it replaces allowed.
     file.setPermissions(OWNER_ONLY);
-    if (file.write(content.data(), qint64(content.size())) != qint64(content.size())) {
+    // flush() too: write() may keep the bytes in a buffer, and commit() does not say when the buffer could not be
+    // written (a full disk). It would put a file that is cut off in the place of the good one.
+    if (file.write(content.data(), qint64(content.size())) != qint64(content.size()) || !file.flush()) {
         file.cancelWriting();
         return false;
     }

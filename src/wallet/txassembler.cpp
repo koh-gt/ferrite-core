@@ -55,6 +55,7 @@ AssembledTx TxAssembler::CreateTransaction(
     const bool sign)
 {
     VerifyRecipients(recipients);
+    VerifyNoPeginScripts(recipients, coin_control);
     VerifyWitnessV2Destinations(recipients, coin_control);
 
     if (boost::get<StealthAddress>(&coin_control.destChange)) {
@@ -188,11 +189,15 @@ void TxAssembler::CreateTransaction_Locked(
 
         // Calculate transaction size and the total necessary fee amount (includes FEC and MWEB fees)
         new_tx.bytes = CalculateMaximumTxSize(new_tx);
-        new_tx.fee_needed = new_tx.coin_selection_params.m_effective_feerate.GetTotalFee(new_tx.bytes, new_tx.mweb_weight);
+        // Canonical and pegout bytes are charged at the target fee rate; MWEB
+        // weight owes its admission fee (flat, or the mempool minimum fee rate
+        // charge when that minimum has risen).
+        const CAmount mweb_weight_fee = GetMWEBFee(m_wallet, new_tx.mweb_weight);
+        new_tx.fee_needed = new_tx.coin_selection_params.m_effective_feerate.GetFee(new_tx.bytes) + mweb_weight_fee;
 
         // Calculate the portion of the fee that should be paid on the MWEB side (using kernel fees)
         size_t pegout_bytes = MWEB::CalcPegOutBytes(new_tx.mweb_type, new_tx.recipients);
-        new_tx.mweb_fee = new_tx.coin_selection_params.m_effective_feerate.GetTotalFee(pegout_bytes, new_tx.mweb_weight);
+        new_tx.mweb_fee = new_tx.coin_selection_params.m_effective_feerate.GetFee(pegout_bytes) + mweb_weight_fee;
 
         if (new_tx.total_fee < new_tx.fee_needed && !pick_new_inputs) {
             // This shouldn't happen, we should have had enough excess
@@ -282,6 +287,23 @@ void TxAssembler::VerifyRecipients(const std::vector<CRecipient>& recipients)
             throw CreateTxError(_("Transaction amounts must not be negative"));
         }
     }
+}
+
+// A witness version 9 program of 32 bytes is the script of a pegin: it names a kernel in the MWEB part of the same
+// transaction. The wallet adds this output itself where it pegs coins in. As a payment to an address, from MWEB coins or
+// others, it is in no valid block: refused here, it does not tie up the wallet's coins in a transaction that never
+// confirms. Calls that only return the transaction let it pass for a recipient, because their caller may have the MWEB
+// part (see CCoinControl::m_allow_pegin_scripts). The change is never a pegin: a kernel commits to the amount of its
+// pegin, and the amount of the change is known only once the transaction has been funded.
+void TxAssembler::VerifyNoPeginScripts(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control)
+{
+    bool pegin = GetScriptForDestination(coin_control.destChange).IsMWEBPegin();
+    if (!coin_control.m_allow_pegin_scripts) {
+        for (const auto& recipient : recipients) {
+            if (!recipient.IsMWEB() && recipient.GetScript().IsMWEBPegin()) pegin = true;
+        }
+    }
+    if (pegin) throw CreateTxError(_("Witness version 9 addresses are reserved for pegins and cannot be paid"));
 }
 
 // Witness version 2 outputs can be spent by anyone until the P2MR rules (BIP 360) apply, so the wallet does not create
@@ -498,14 +520,24 @@ bool TxAssembler::AttemptCoinSelection(InProcessTx& new_tx, const CAmount& nTarg
             return false;
         }
 
-        // If FEC-to-FEC fails, create a peg-out transaction
+        // If FEC-to-FEC fails, create a peg-out transaction.
+        // Fund it from MWEB inputs alone when they suffice: a canonical input in a peg-out
+        // shares its kernel, which publicly links that input to the peg-out's amount and recipient.
         CoinSelectionParams params_pegout = new_tx.coin_selection_params;
-        params_pegout.input_preference = InputPreference::ANY;
+        params_pegout.input_preference = InputPreference::MWEB_ONLY;
         params_pegout.mweb_change_output_weight = mw::STANDARD_OUTPUT_WEIGHT;
         params_pegout.mweb_nochange_weight = Weight::CalcKernelWeight(true, new_tx.recipients.front().GetScript());
         params_pegout.change_output_size = 0;
         params_pegout.change_spend_size = 0;
         new_tx.tx.vout.clear();
+
+        if (SelectCoins(new_tx, nTargetValue, params_pegout)) {
+            return std::any_of(new_tx.selected_coins.cbegin(), new_tx.selected_coins.cend(), is_mweb);
+        }
+
+        // Only when MWEB inputs can't cover the payment, mix FEC and MWEB inputs.
+        params_pegout.input_preference = InputPreference::ANY;
+        params_pegout.use_bnb = new_tx.coin_selection_params.use_bnb;
 
         if (SelectCoins(new_tx, nTargetValue, params_pegout)) {
             return std::any_of(new_tx.selected_coins.cbegin(), new_tx.selected_coins.cend(), is_mweb);
@@ -615,7 +647,7 @@ uint32_t TxAssembler::GetLocktimeForNewTransaction() const
     // enough, that fee sniping isn't a problem yet, but by implementing a fix
     // now we ensure code won't be written that makes assumptions about
     // nLockTime that preclude a fix later.
-    if (IsCurrentForAntiFeeSniping(m_wallet.chain(), m_wallet.GetLastBlockHash())) {
+    if (m_wallet.HasLastBlock() && IsCurrentForAntiFeeSniping(m_wallet.chain(), m_wallet.GetLastBlockHash())) {
         locktime = m_wallet.GetLastBlockHeight();
 
         // Secondly occasionally randomly pick a nLockTime even further back, so
@@ -628,6 +660,8 @@ uint32_t TxAssembler::GetLocktimeForNewTransaction() const
         // If our chain is lagging behind, we can't discourage fee sniping nor help
         // the privacy of high-latency transactions. To avoid leaking a potentially
         // unique "nLockTime fingerprint", set nLockTime to a constant.
+        // A wallet that has not been given a block yet (CWallet::HasLastBlock())
+        // lags behind by the whole chain.
         locktime = 0;
     }
     assert(locktime < LOCKTIME_THRESHOLD);
@@ -658,7 +692,7 @@ void TxAssembler::ReduceFee(InProcessTx& new_tx) const
     if (new_tx.change_position == -1 && new_tx.subtract_fee_from_amount == 0 && !new_tx.change_on_mweb && !new_tx.change_addr.IsMWEB()) {
         unsigned int output_buffer = 2; // Add 2 as a buffer in case increasing # of outputs changes compact size
         unsigned int tx_size_with_change = new_tx.change_on_mweb ? new_tx.bytes : new_tx.bytes + new_tx.coin_selection_params.change_output_size + output_buffer;
-        CAmount fee_needed_with_change = new_tx.coin_selection_params.m_effective_feerate.GetTotalFee(tx_size_with_change, new_tx.mweb_weight);
+        CAmount fee_needed_with_change = new_tx.coin_selection_params.m_effective_feerate.GetFee(tx_size_with_change) + GetMWEBFee(m_wallet, new_tx.mweb_weight);
 
         CTxOut change_prototype_txout(0, new_tx.change_addr.GetScript());
         CAmount minimum_value_for_change = GetDustThreshold(change_prototype_txout, new_tx.coin_selection_params.m_discard_feerate);

@@ -422,12 +422,12 @@ $ ferrite-cli -regtest decodescript 5220e42e1586f862788cd7cc7d7b081064283ce252c3
   "type": "witness_v2_p2mr",
   "addresses": [
     "rfec1zushptphcvfuge47v04assyry9q7wy5kryztffr6f8dxkl8pl07fqta4rvk"
-  ],
-  "p2sh": "QR8kubEG2JCv2G7btJiNP1r8HDXaaDdue2"
+  ]
 }
 ```
 
-(`p2sh` is the address of the P2SH output that would wrap this script; such an output is not a P2MR output.)
+(There is no `p2sh` field, as there is for other scripts. Never wrap this script in a P2SH: such an output is not a P2MR
+output, so the rules of P2MR do not protect its coins.)
 
 ### 4. Fund the two outputs
 

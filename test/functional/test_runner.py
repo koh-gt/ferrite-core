@@ -24,6 +24,7 @@ import sys
 import tempfile
 import re
 import logging
+import io
 import unittest
 
 # Formatting. Default colors to empty strings.
@@ -187,6 +188,7 @@ BASE_SCRIPTS = [
     'p2p_addr_relay.py',
     'p2p_getaddr_caching.py',
     'p2p_getdata.py',
+    'p2p_unreadable_block.py',
     'p2p_addrfetch.py',
     'p2p_addr_selfannouncement.py',
     'rpc_net.py',
@@ -198,10 +200,12 @@ BASE_SCRIPTS = [
     'rpc_setban.py',
     'rpc_setban_concurrent.py',
     'feature_peersdat_checksum.py',
+    'p2p_block_download.py',
     'p2p_blocksonly.py',
     'mining_prioritisetransaction.py',
     'p2p_invalid_locator.py',
     'p2p_invalid_block.py',
+    'p2p_mutated_blocks.py',
     'p2p_invalid_messages.py',
     'p2p_large_messages.py',
     'p2p_invalid_tx.py',
@@ -275,15 +279,20 @@ BASE_SCRIPTS = [
     'feature_cltv.py',
     'mweb_basic.py',
     'mweb_mempool.py',
+    'mweb_mempool_block_rules.py',
     'mweb_mining.py',
     'mweb_kernel_activation.py',
     'mweb_kernel_roundtrip.py',
     'mweb_reorg.py',
+    'mweb_rewind_activation.py',
     'mweb_dbcrash.py',
     'mweb_duplicate_pegin.py',
     'mweb_p2p.py',
     'mweb_p2p_mutated_compactblock.py',
     'mweb_p2p_mutated_compactblock_inflight.py',
+    'mweb_p2p_mutated_block_attribution.py',
+    'mweb_p2p_mutated_block_duplicate.py',
+    'mweb_p2p_mutated_block_redownload.py',
     'mweb_p2p_mutated_block_submitblock.py',
     'mweb_p2p_mutated_block_unlinked_dup.py',
     'mweb_p2p_large_block.py',
@@ -297,6 +306,7 @@ BASE_SCRIPTS = [
     'mweb_wallet_bumpfee.py',
     'mweb_wallet_fee_share.py',
     'mweb_wallet_input_limit.py',
+    'mweb_wallet_pegin_address.py',
     'mweb_wallet_pegin_dust.py',
     'mweb_wallet_removeprunedfunds.py',
     'mweb_wallet_rescan_conflict.py',
@@ -304,6 +314,9 @@ BASE_SCRIPTS = [
     'mweb_wallet_receipt_replaced.py',
     'mweb_wallet_spend_dropped.py',
     'mweb_wallet_restore.py',
+    'mweb_wallet_restore_keypool.py',
+    'mweb_wallet_passphrase_change.py',
+    'mweb_wallet_sethdseed.py',
     'mweb_wallet_change_type.py',
     'mweb_wallet_upgrade.py',
     'wallet_listwallettransactions.py',
@@ -332,6 +345,7 @@ BASE_SCRIPTS = [
     'feature_opreturn_logs.py',
     'rpc_opreturn.py',
     'tool_opreturn_reader.py',
+    'tool_opreturn_follow.py',
     'p2p_dos_header_tree.py',
     'p2p_unrequested_blocks.py',
     'p2p_blockfilters.py',
@@ -530,6 +544,7 @@ def run_tests(*, test_list, src_dir, build_dir, tmpdir, jobs=1, enable_coverage=
     test_framework_tests = unittest.TestSuite()
     for module in TEST_FRAMEWORK_MODULES:
         test_framework_tests.addTest(unittest.TestLoader().loadTestsFromName("test_framework.{}".format(module)))
+    test_framework_tests.addTest(unittest.TestLoader().loadTestsFromName(__name__))
     result = unittest.TextTestRunner(verbosity=1, failfast=True).run(test_framework_tests)
     if not result.wasSuccessful():
         sys.exit("Early exiting after failure in TestFramework unit tests")
@@ -639,6 +654,16 @@ def print_results(test_results, max_len_name, runtime):
     results += "Runtime: %s s\n" % (runtime)
     print(results)
 
+def read_captured_output(log_file):
+    """Decode a finished test's captured stdout or stderr.
+
+    errors='replace' because a node inherits the test process's stderr, so a node that aborts
+    can put raw bytes there. Decoding strictly would raise inside the handler and take the
+    whole run down before it could report which test produced them.
+    """
+    return log_file.read().decode('utf-8', errors='replace')
+
+
 class TestHandler:
     """
     Trigger the test scripts passed in via the list.
@@ -691,7 +716,7 @@ class TestHandler:
                 (name, start_time, proc, testdir, log_out, log_err) = job
                 if proc.poll() is not None:
                     log_out.seek(0), log_err.seek(0)
-                    [stdout, stderr] = [log_file.read().decode('utf-8') for log_file in (log_out, log_err)]
+                    [stdout, stderr] = [read_captured_output(log_file) for log_file in (log_out, log_err)]
                     log_out.close(), log_err.close()
                     if proc.returncode == TEST_EXIT_PASSED and stderr == "":
                         status = "Passed"
@@ -850,6 +875,18 @@ class RPCCoverage():
                 covered_cmds.update([line.strip() for line in coverage_file.readlines()])
 
         return all_cmds - covered_cmds
+
+
+class TestRunnerUnitTests(unittest.TestCase):
+    def test_captured_output_decodes_utf8(self):
+        self.assertEqual(read_captured_output(io.BytesIO("ok \u2713\n".encode())), "ok \u2713\n")
+
+    def test_captured_output_survives_undecodable_bytes(self):
+        """A node that aborts can leave raw bytes on stderr. Reading them must not raise,
+        or the whole run dies before reporting which test produced them."""
+        decoded = read_captured_output(io.BytesIO(b"Assertion failed\x80\x81 at 0x7f\n"))
+        self.assertIn("Assertion failed", decoded)
+        self.assertIn("at 0x7f", decoded)
 
 
 if __name__ == '__main__':
