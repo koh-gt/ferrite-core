@@ -816,6 +816,9 @@ private:
     void AddMWEBOrigins(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Register a wallet transaction as a carrier of an MWEB kernel ID. */
     void AddMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wallet_tx_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Remove a wallet transaction from the carriers of an MWEB kernel ID, invalidating the cached amounts of the
+     * remaining ones. Returns whether it was one of them. */
+    bool RemoveMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wallet_tx_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Register a wallet transaction as a claimant of an MWEB output ID, invalidating
      * all claimants' cached amounts when the output becomes contested. */
     void AddMWEBOutputOrigin(const mw::Hash& output_id, const uint256& wallet_tx_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1516,14 +1519,23 @@ public:
     const CWalletTx* GetMWEBOutputCreditOwner(const mw::Hash& output_id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMWEBOutputCreditOwner(const uint256& wallet_tx_hash, const mw::Hash& output_id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMWEBOutputCreditOwner(const CWalletTx& wtx, const mw::Hash& output_id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Whether any MWEB output the transaction touches has more than one claimant.
+    /** Whether any MWEB output the transaction touches, or any of its pegouts, has more than one claimant.
      * Cached amounts are only trusted for uncontested transactions: a sole claimant
      * owns its output's credit regardless of transaction state, while a contested
      * output's owner can change with any claimant's state, so contested transactions
      * are recomputed on every read. Claimant-set changes dirty all affected caches. */
     bool HasContestedMWEBOutput(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
+    /**
+     * The wallet transaction that the pegouts of an MWEB kernel are credited to, or nullptr if the wallet has none with
+     * that kernel. More than one can carry it: a payment out of MWEB can be joined with other MWEB transactions on its
+     * way into a block, and a block that holds the joined one holds all of the payment, so that both are confirmed. The
+     * pegouts are listed with one of them only, elected like the credit owner of an MWEB output.
+     */
     const CWalletTx* FindWalletTxByKernelId(const mw::Hash& kernel_id) const;
+    bool IsPegoutCreditOwner(const uint256& wallet_tx_hash, const mw::Hash& kernel_id) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** The pegouts of a transaction without those that are credited to another wallet transaction. */
+    std::vector<PegOutCoin> GetCreditedPegOuts(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     const CWalletTx* FindWalletTx(const OutputIndex& output) const;
     const CWalletTx* FindPrevTx(const CTxInput& input) const;
     CWalletTx* FindPrevTx(const CTxInput& input);

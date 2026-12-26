@@ -66,8 +66,8 @@ void TxList::List(std::vector<WalletTxRecord>& tx_records, const CWalletTx& wtx,
         return;
     }
 
-    // A transaction whose MWEB receives are all credited to another wallet
-    // transaction carrying the same output has nothing to list.
+    // A transaction whose MWEB receives and pegouts are all credited to another
+    // wallet transaction carrying the same ones has nothing to list.
     if (nCredit == 0 && nDebit == 0 && !wtx.IsCoinBase() && !wtx.IsHogEx() && m_wallet.HasContestedMWEBOutput(wtx)) {
         return;
     }
@@ -141,6 +141,10 @@ void TxList::List_Credit(std::vector<WalletTxRecord>& tx_records, const CWalletT
     // Include pegouts to addresses belonging to the wallet.
     if (wtx.tx->HasMWEBTx()) {
         for (const Kernel& kernel : wtx.tx->mweb_tx.m_transaction->GetKernels()) {
+            if (!m_wallet.IsPegoutCreditOwner(wtx.GetHash(), kernel.GetKernelID())) {
+                continue;
+            }
+
             for (size_t i = 0; i < kernel.GetPegOuts().size(); i++) {
                 const PegOutCoin& pegout = kernel.GetPegOuts()[i];
                 if (!(m_wallet.IsMine(DestinationAddr{pegout.GetScriptPubKey()}) & filter_ismine)) {

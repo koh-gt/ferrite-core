@@ -65,17 +65,19 @@ ferrite.conf in new data directories" below lists the lines worth removing from 
 If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
-with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake or counted twice, and a wallet
-that an earlier version restored from its seed or that shares its seed with another wallet (on a pruned node, see "MWEB
-payments in the wallet" under Security Updates). A service that credited deposits to MWEB addresses should look at the
-`confirmations` of each of them again after the rescan. A transaction that an earlier version made but never sent
-can be abandoned with `abandontransaction`; the end of "Wallet and raw transactions" says which transactions these
-are. Two rarer cases have instructions of their own: a wallet with MWEB keys in which an earlier
-version called `sethdseed` with `newkeypool` false (see Security Updates), and coins that were sent to a P2SH address
-which `decodescript` returned for a Taproot, P2MR or MWEB script (see `decodescript` under "Other RPC changes"). The
-Overview tab of ferrite-qt no longer shows watch-only balances in a second column unless you tick a new option (see
-"Watch-only balances on the Overview tab"). The OP_RETURN index, when it is switched on, keeps its files in
-`indexes/opreturn` in the data directory (see "The OP_RETURN index").
+with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake or counted twice, and a
+wallet that an earlier version restored from its seed or that shares its seed with another wallet (on a pruned node,
+see "MWEB payments in the wallet" under Security Updates). Do the same if `listreceivedbyaddress` or the transaction
+list of ferrite-qt shows a payment to a transparent address twice. A service that credited deposits to MWEB addresses
+should look at the `confirmations` of each of them again after the rescan, and one that credited deposits by the
+totals of `listreceivedbyaddress` or `listreceivedbylabel` should compare these totals with the ones from before the
+rescan. A transaction that an earlier version made but never sent can be abandoned with `abandontransaction`; the end
+of "Wallet and raw transactions" says which transactions these are. Two rarer cases have instructions of their own: a
+wallet with MWEB keys in which an earlier version called `sethdseed` with `newkeypool` false (see Security Updates),
+and coins that were sent to a P2SH address which `decodescript` returned for a Taproot, P2MR or MWEB script (see
+`decodescript` under "Other RPC changes"). The Overview tab of ferrite-qt no longer shows watch-only balances in a
+second column unless you tick a new option (see "Watch-only balances on the Overview tab"). The OP_RETURN index, when
+it is switched on, keeps its files in `indexes/opreturn` in the data directory (see "The OP_RETURN index").
 > Downgrading: v3.3.0 reads what v4.0.0 writes (block files, chain state, wallets, `peers.dat` and a `ferrite.conf`
 written by v4.0.0), so going back to v3.3.0 needs no `-reindex`. v3.3.0 then has the problems listed under Security
 Updates again, and it does not check the rules of the soft forks of v4.0.0: if one of them was active while v3.3.0
@@ -911,7 +913,7 @@ In these notes a transparent coin, input or address is one that is not in the MW
   `listreceivedbyaddress`, `listreceivedbylabel`, `listwallettransactions` and the transaction list of ferrite-qt
   showed it twice afterwards; the balance and `getreceivedbyaddress` were right. They now show it once, however the
   wallet gets the block. A wallet that an earlier version left this way needs one `rescanblockchain` with this
-  version.
+  version; ferrite-qt shows the corrected list when the wallet is opened again.
 * An MWEB coin hidden after a reorganisation (Ferrite fix): where a block spent one of the
   wallet's MWEB coins by a transaction that the wallet does not have, such as a payment of another wallet with
   the same seed, and a reorganisation then dropped that spend for good, the wallet kept the coin hidden from
@@ -1199,7 +1201,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   own, and `txcount` in `getwalletinfo` counts it.
 * `gettransaction`, `listtransactions`, `getbalances` and every other call that shows `confirmations`, `trusted` or
   a balance: a transaction with an MWEB part counts as confirmed only when a block holds all of it (was: when a
-  block held one of its kernels or outputs).
+  block held one of its kernels or outputs). If a block holds all of two such transactions because they have a payment
+  in common, both count as confirmed, and the lists of received payments show that payment once, with the transaction
+  that the wallet had first.
 * `listreceivedbyaddress`, `listreceivedbylabel`: for the addresses of the wallet's address book, also count MWEB coins
   that the wallet knows only from a block, as when the node was off when the payment was sent (was: not counted).
   These calls and `listwallettransactions` show a pegout once, also in a wallet that knew the payment and was not

@@ -1156,7 +1156,7 @@ static UniValue ListReceived(const CWallet* const pwallet, const UniValue& param
                 item.fIsWatchonly = true;
         }
 
-        for (const PegOutCoin& pegout : wtx.tx->mweb_tx.GetPegOuts())
+        for (const PegOutCoin& pegout : pwallet->GetCreditedPegOuts(*wtx.tx))
         {
             CTxDestination address;
             if (!::ExtractDestination(pegout.GetScriptPubKey(), address))

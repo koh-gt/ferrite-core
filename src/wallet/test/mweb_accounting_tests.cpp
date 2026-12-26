@@ -5,6 +5,7 @@
 #include <chain.h>
 #include <interfaces/chain.h>
 #include <key.h>
+#include <mw/consensus/Aggregation.h>
 #include <mw/models/block/Block.h>
 #include <mw/models/block/Header.h>
 #include <mw/crypto/Blinds.h>
@@ -21,6 +22,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <memory>
+#include <numeric>
+#include <set>
 #include <vector>
 
 namespace {
@@ -69,6 +72,17 @@ public:
         CKey key;
         key.MakeNewKey(true);
         return GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey()));
+    }
+
+    //! A script that the wallet has the key for.
+    CScript OwnScript()
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        LegacyScriptPubKeyMan* spk_man = m_wallet.GetOrCreateLegacyScriptPubKeyMan();
+        LOCK2(m_wallet.cs_wallet, spk_man->cs_KeyStore);
+        BOOST_REQUIRE(spk_man->AddKeyPubKey(key, key.GetPubKey()));
+        return GetScriptForDestination(PKHash(key.GetPubKey()));
     }
 
     mw::Coin SaveMWEBCoin(const mw::Hash& output_id, CAmount amount, const StealthAddress& address)
@@ -427,6 +441,113 @@ BOOST_AUTO_TEST_CASE(PaymentsOutOfMWEBAreToldApartByTheirKernel)
     BOOST_CHECK(!other.isConfirmed());
     BOOST_CHECK(other.isConflicted());
     BOOST_CHECK_EQUAL(m_wallet.GetBalance().m_mine_trusted, 0);
+}
+
+// A payment can be joined with another MWEB transaction on its way into a block. A block that holds the joined one holds
+// all of the payment, so a wallet that has both confirms both. What both pay to the wallet is received once, with the one
+// that it had first.
+BOOST_AUTO_TEST_CASE(JoinedPaymentIsReceivedOnce)
+{
+    static constexpr CAmount FEE{10000};
+    const CScript script = OwnScript();
+    const StealthAddress address = NewMWEBAddress();
+    const auto add_or_update = [&](const CMutableTransaction& tx, const CWalletTx::Confirmation& confirm) -> const CWalletTx* {
+        const CWalletTx* wtx = m_wallet.AddToWallet(MakeTransactionRef(tx), boost::none, confirm);
+        BOOST_REQUIRE(wtx);
+        return wtx;
+    };
+    const auto zap = [&](const uint256& hash) {
+        std::vector<uint256> remove{hash}, removed;
+        WITH_LOCK(m_wallet.cs_wallet, m_wallet.ZapSelectTx(remove, removed));
+        BOOST_REQUIRE_EQUAL(removed.size(), 1U);
+    };
+
+    // First the payment has a pegout to the wallet and nothing else does. Then it also has a coin for the wallet inside
+    // MWEB, and the transaction it is joined with has a pegout to the wallet as well.
+    for (const bool more : {false, true}) {
+        const std::multiset<CAmount> payment_amounts = more ? std::multiset<CAmount>{6 * COIN, 2 * COIN} : std::multiset<CAmount>{6 * COIN};
+        const std::multiset<CAmount> other_amounts = more ? std::multiset<CAmount>{COIN} : std::multiset<CAmount>{};
+        test::TxBuilder builder;
+        builder.AddInput((more ? 8 : 6) * COIN + FEE).AddPegoutKernel(PegOutCoin{6 * COIN, script}, FEE);
+        if (more) builder.AddOutput(2 * COIN, SecretKey::Random(), address);
+        const CMutableTransaction payment = MWEBOnly(builder.Build().GetTransaction());
+        for (const mw::Hash& output_id : payment.mweb_tx.GetOutputIDs()) {
+            SaveMWEBCoin(output_id, 2 * COIN, address);
+        }
+
+        // The ID of a transaction without a transparent part is that of its first kernel. The other transaction pays out
+        // less, so its kernel is the first of the joined one. The joined one gets the lower ID here: that must not matter.
+        CMutableTransaction joined;
+        do {
+            const PegOutCoin pegout{COIN, more ? script : ExternalScript()};
+            const test::Tx other = test::TxBuilder().AddInput(COIN + FEE).AddPegoutKernel(pegout, FEE).Build();
+            joined = MWEBOnly(Aggregation::Aggregate({payment.mweb_tx.m_transaction, other.GetTransaction()}));
+        } while (!(joined.GetHash() < payment.GetHash()));
+
+        const auto check_received = [&](const CWalletTx* wtx, const std::multiset<CAmount>& expected) {
+            std::multiset<CAmount> entries, rows;
+            std::list<COutputEntry> received, sent;
+            CAmount fee;
+            wtx->GetAmounts(received, sent, fee, ISMINE_ALL);
+            for (const COutputEntry& entry : received) entries.insert(entry.amount);
+            for (const WalletTxRecord& record : History()) {
+                if (&record.GetWTX() == wtx) rows.insert(record.credit);
+            }
+            BOOST_CHECK(entries == expected);
+            BOOST_CHECK(rows == expected);
+            BOOST_CHECK_EQUAL(Credit(*wtx), std::accumulate(expected.begin(), expected.end(), CAmount{0}));
+        };
+        std::multiset<CAmount> all_amounts{payment_amounts};
+        all_amounts.insert(other_amounts.begin(), other_amounts.end());
+
+        const CWalletTx* const payment_wtx = add_or_update(payment, Unconfirmed());
+        check_received(payment_wtx, payment_amounts);
+        const CWalletTx* const joined_wtx = add_or_update(joined, Unconfirmed());
+        check_received(payment_wtx, payment_amounts);
+        check_received(joined_wtx, other_amounts);
+
+        // A block holds the joined one, and with it all of the payment.
+        add_or_update(joined, Confirmed(6));
+        check_received(payment_wtx, {});
+        check_received(joined_wtx, all_amounts);
+        add_or_update(payment, Confirmed(6));
+        BOOST_CHECK(joined_wtx->isConfirmed());
+        BOOST_CHECK(payment_wtx->isConfirmed());
+        check_received(payment_wtx, payment_amounts);
+        check_received(joined_wtx, other_amounts);
+
+        // Without the first one, the other one takes its place.
+        zap(payment.GetHash());
+        check_received(joined_wtx, all_amounts);
+        zap(joined.GetHash());
+        BOOST_CHECK(History().empty());
+    }
+}
+
+// A payment to the wallet was joined with a peg-in, and a block holds only the transparent part of the joined transaction.
+// The payment is then received with its own transaction again.
+BOOST_AUTO_TEST_CASE(PaymentOfAnUnminedMWEBPartIsReceivedWithItsOwnTransaction)
+{
+    static constexpr CAmount PEGOUT_AMOUNT{6 * COIN};
+    static constexpr CAmount PEGIN_AMOUNT{4 * COIN};
+    static constexpr CAmount FEE{10000};
+    const test::Tx payment = test::TxBuilder().AddInput(PEGOUT_AMOUNT + FEE).AddPegoutKernel(PegOutCoin{PEGOUT_AMOUNT, OwnScript()}, FEE).Build();
+    const test::Tx pegin = test::TxBuilder().AddPeginKernel(PEGIN_AMOUNT).AddOutput(PEGIN_AMOUNT).Build();
+
+    CMutableTransaction canonical;
+    canonical.vin.emplace_back(COutPoint{m_tip_hash, 0});
+    canonical.vout.emplace_back(PEGIN_AMOUNT, GetScriptForPegin(pegin.GetKernels().front().GetKernelID()));
+    CMutableTransaction joined = canonical;
+    joined.mweb_tx = MWEB::Tx{Aggregation::Aggregate({payment.GetTransaction(), pegin.GetTransaction()})};
+    const CWalletTx& joined_wtx = AddWalletTx(joined, Unconfirmed(), /* in_mempool */ true);
+    const CWalletTx& payment_wtx = AddWalletTx(MWEBOnly(payment.GetTransaction()), Unconfirmed());
+    BOOST_CHECK_EQUAL(Credit(joined_wtx), PEGOUT_AMOUNT);
+    BOOST_CHECK_EQUAL(Credit(payment_wtx), 0);
+
+    Connect(BlockWith({MakeTransactionRef(canonical)}, pegin.GetTransaction()));
+    BOOST_CHECK(!joined_wtx.tx->HasMWEBTx());
+    BOOST_CHECK_EQUAL(Credit(joined_wtx), 0);
+    BOOST_CHECK_EQUAL(Credit(payment_wtx), PEGOUT_AMOUNT);
 }
 
 // A transaction that an earlier version recorded as confirmed in a block that has only its kernel is not confirmed any
