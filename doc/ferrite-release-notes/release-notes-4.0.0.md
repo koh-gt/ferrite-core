@@ -125,9 +125,10 @@ What lock-in tells you, and what it does not:
 * If part of the hash rate still runs an older version when `coinbasematurity` applies, the chain can split at the
   first block in which an older node spends a new coinbase too early (see "What not upgrading costs" below), and once
   `timewarp` applies, at the first block of an older node whose time the rule refuses (see "Block times" below).
-  Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work. For a block
-  that breaks the maturity rule they also disconnect peers that build on it. As a rule they show no warning about
-  the other chain. Older nodes follow the chain with more work.
+  Upgraded nodes then stay on the chain that keeps the rule, also while the other chain has more work. They also
+  disconnect a peer that builds on a block which breaks the maturity rule, and, later, a peer that keeps announcing
+  blocks built on a block refused for its time. As a rule they show no warning about the other chain. Older nodes
+  follow the chain with more work.
   The two chains differ for a few blocks if the large majority of the hash rate has upgraded, and for as long as it
   has not otherwise.
 
@@ -177,7 +178,8 @@ points before block 1,250,000:
   the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock, as it is when the
   block 23 below the next block has a time ahead of that clock; `curtime` can then be up to two hours ahead. An older
   node does not know the rule, so upgraded nodes refuse a block that it builds with a time earlier than that of the
-  block 23 below it.
+  block 23 below it. The older node keeps such a block as its tip and reports no error: the block is lost once the
+  other nodes have built on another one.
 
 #### Exchanges and services
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
