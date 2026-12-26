@@ -93,7 +93,7 @@ only refuse what was valid before.
 |-|-|-|-|-|
 | `coinbasematurity` | a coinbase output created under the rule can be spent only 100 blocks after its block, instead of 10 | 7 | 1,250,000 | 1,270,200 |
 | `p2mr` | Pay to Merkle Root outputs (BIP 360): witness version 2 outputs that commit to a tree of scripts and have no key path | 6 | 1,300,000 | 1,320,200 |
-| `timewarp` | a block's time must be at least 480 seconds after the time of the block 23 below it | 8 | 1,250,000 | 1,270,200 |
+| `timewarp` | a block's time must not be earlier than the time of the block 23 below it | 8 | 1,250,000 | 1,270,200 |
 
 At the block spacing observed when this release was made (about 65 seconds, with block 1,149,000 on 25 December
 2026), block 1,250,000 is expected around 11 March 2027, block 1,270,200 around 26 March 2027, block 1,300,000 around
@@ -174,11 +174,10 @@ points before block 1,250,000:
   in `count`, and `possible`), then `locked_in` with `activation_height`, then `active` with `height`.
 * **Block times.** Once `timewarp` is active, `curtime` of `getblocktemplate` already follows its rule, and `mintime`
   is the earliest time a block may have. Use `curtime`, or the later of `mintime` and your clock: software that sets
-  the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock, as it can be after
-  many blocks within a few minutes; `curtime` can then be up to two hours ahead. In the rare case that no time fits
-  yet, `getblocktemplate` fails with an error that names `time-too-new`, for at most eight minutes: ask again. An
-  older node does not know the rule, so upgraded nodes can refuse the blocks that it builds. A miner with much more
-  hash rate than the others that starts on an older node can get there within minutes.
+  the block time itself must not go below `mintime`, also when `mintime` is ahead of its clock, as it is when the
+  block 23 below the next block has a time ahead of that clock; `curtime` can then be up to two hours ahead. An older
+  node does not know the rule, so upgraded nodes refuse a block that it builds with a time earlier than that of the
+  block 23 below it.
 
 #### Exchanges and services
 * Do not pay to, and do not accept deposits to, `fec1z` addresses (witness version 2) before `p2mr` is active
@@ -347,11 +346,12 @@ chain on which the rule applies from an earlier height, the mempool drops the sp
 mature on that chain.
 
 #### Block time rule
-Once `timewarp` (bit 8) is active for a block, the block's time must be at least 480 seconds after the time of the
-block 23 below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into
-the future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
-sends it. At the usual pace 23 blocks take about 23 minutes, so the rule mostly touches a block when blocks come
-about three times as fast. The rule is not scheduled on testnet; regtest can switch it on with `-vbparams`.
+Once `timewarp` (bit 8) is active for a block, the block's time must not be earlier than the time of the block 23
+below it. The rule tightens the block timestamps the difficulty calculation uses; the limit of two hours into the
+future is unchanged. A node refuses an earlier block with `time-timewarp-span`, without penalty for the peer that
+sends it. A block that carries the time of its miner's clock keeps the rule, unless the block 23 below it has a time
+ahead of that clock; Ferrite Core then gives the block that later time. The rule is not scheduled on testnet; regtest
+can switch it on with `-vbparams`.
 
 #### Testnet and regtest
 <!-- Release candidate: replace by the testnet start heights if they are set. -->
@@ -425,8 +425,8 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   `coinbasematurity`, 8 for `timewarp`, 6 for `p2mr`) and `vbavailable` lists it, for example `"timewarp": 8`, also
   for clients that request only `segwit`; once active, the name is listed under `rules`, without `!`, so clients need
   not know the rules. The help texts of `mintime` and `curtime` gain a sentence: "Once the timewarp rules are active,
-  also at least 480 seconds after the time of the block 23 below the next block." and "Once the timewarp rules are
-  active, at least mintime, so it can be ahead of the node's clock."
+  also not earlier than the time of the block 23 below the next block." and "Once the timewarp rules are active, at
+  least mintime, so it can be ahead of the node's clock."
 * Output type `witness_v2_p2mr` for `OP_2 <32 bytes>`, in place of `witness_unknown`, in every result that describes
   a script: `decodescript`, `decoderawtransaction`, `getrawtransaction`, `getblock`, `gettxout`, `gettransaction`,
   `decodepsbt`, the REST interface and `ferrite-tx -json`; and in the `script` field of `getaddressinfo` for a P2SH or
@@ -472,8 +472,9 @@ No RPC is added or removed, and no RPC gains or loses an argument.
 * With `timewarp` active: the miner, the `curtime` of `getblocktemplate` and the generate RPCs use the later of the
   earliest valid time and the node's clock, and `mintime` is the earliest valid time; `submitblock`, `submitheader`
   (error -25) and block proposals refuse an earlier block with `time-timewarp-span`, without penalty for the peer that
-  sends it; while no time is valid yet, templates and the generate RPCs fail with error -1 "CreateNewBlock:
-  TestBlockValidity failed: time-too-new, block timestamp too far in the future".
+  sends it. As before, templates and the generate RPCs fail with error -1 "CreateNewBlock: TestBlockValidity failed:
+  time-too-new, block timestamp too far in the future" while the earliest valid time is more than two hours ahead of
+  the node's clock; with the rule that takes a clock that went back since the node accepted the block 23 below.
 * `-vbparams` (regtest only): the sixth field and the default heights described under "Testnet and regtest"; its help
   text now reads "Use given start/end times, start/end block heights and number of locked-in periods (default: 1) for
   specified version bits deployment (regtest-only)".
