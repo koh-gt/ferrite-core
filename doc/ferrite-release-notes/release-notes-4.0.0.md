@@ -638,7 +638,8 @@ on for the first time on a node that has the chain, the index records new blocks
 disk, newest first, in the background. `-reindex` and `-reindex-chainstate` keep it. The index fails alone: if it
 cannot read or write its files, it stops, the node and its wallet go on, and the node shows the warning "The OP_RETURN
 index has failed and is no longer updated. See getopreturninfo." Restarting the node opens it again; if it fails
-again, `-opreturnindex` together with `-opreturnreindex` for one start rebuilds it.
+again, `-opreturnindex` together with `-opreturnreindex` for one start rebuilds it. Rebuild it once as well if a build
+of v4.0.0 from before this release has kept it: it can lack outputs of a few blocks without reporting them.
 
 #### Pruned nodes
 The index works on pruned nodes and keeps the outputs it has recorded after their blocks are deleted, up to its size

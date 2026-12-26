@@ -105,7 +105,9 @@ the script has one), "coinbase" (new coins), "hogex" (the HogEx, whose first inp
 block before), "unavailable" (the node's undo data of the block was deleted by pruning or could not be read, so the
 coin is not known) or "pending" (not looked up yet), which an answer of order "asc" never holds. The address is the
 node's own encoding of the script: for a pay-to-public-key script it is the address of that key's hash; a bare
-multisig script (also one of a single key), a script of MWEB or a script that is not standard has none.
+multisig script (also one of a single key), a script of MWEB or a script that is not standard has none. A script
+longer than 520 bytes, which no ordinary coin has, is left out, and `script_size` gives its size instead:
+`gettxopreturns` at verbosity 2 gives it as the first of its `prevouts`.
 
 ## States
 
@@ -469,9 +471,9 @@ reads.
 For a client:
 
 - An answer stops after `count` outputs or after 1048576 bytes of scripts, whichever comes first, and then has
-  `more` true. The bytes are counted before hex: the paying script of each output (`paid_by.script`), at verbosity 1
-  and 2 its whole output script, which is read to find the data (a script can be much longer than its data), and at
-  verbosity 2 its data once more.
+  `more` true. The bytes are counted before hex: the paying script given with each output (`paid_by.script`), at
+  verbosity 1 and 2 its whole output script, which is read to find the data (a script can be much longer than its
+  data), and at verbosity 2 its data once more.
 - The byte limit never leaves an answer empty: its first output is returned whole however large, so one output near
   the block size adds about 2 MB of hex.
 - An answer lists at most 100 gaps, and stops there with `more` true.
@@ -1005,11 +1007,10 @@ transaction whose outputs would take it above 1048576 bytes of scripts, counted 
 output, at verbosity 1 and 2 its kept script (the data is taken from it), and at verbosity 2 its data once more. Its
 first transaction is returned whole, whatever its number of outputs and its size. The answer to `since` 0 is never
 cut, so that a client that starts again after `resync` is up to date after one call: it holds the whole list, up to
-5024 outputs and 12 MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2 twice. Each row also
-holds its transaction's paying script, which can have up to 10000 bytes and which the list's limit on scripts
-counts once for a transaction. Where transactions are standard, as on the main network, read from 0 at verbosity 0
-for a small first answer, and use `gettxopreturns` for the data of a transaction. Besides the answer, the call
-sorts the list's changed entries (at most 1356) by sequence number and searches the removals it remembers once.
+5024 outputs and 12 MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2 twice. Read from 0 at
+verbosity 0 for a small first answer, and use `gettxopreturns` for the data of a transaction. Besides the answer,
+the call sorts the list's changed entries (at most 1356) by sequence number and searches the removals it remembers
+once.
 
 A client follows the list as [the complete client](#following-the-chain-and-the-mempool-a-complete-client) does: it
 calls with 0, which returns the whole list; then with the `next` of the answer before, at once while `more` is true,

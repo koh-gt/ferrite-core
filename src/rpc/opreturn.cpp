@@ -708,6 +708,12 @@ void PushAddress(UniValue& object, const CScript& script)
     CTxDestination destination;
     if (ExtractDestination(script, destination)) object.pushKV("address", EncodeDestination(destination));
 }
+
+//! The bytes of script that PaidByToUniv writes, counted before hex.
+size_t PaidByBytes(const TxBrief& tx)
+{
+    return tx.paid_by_kind == PaidByKind::SCRIPT && tx.paid_by.size() <= MAX_PAID_BY_SCRIPT ? tx.paid_by.size() : 0;
+}
 } // namespace
 
 UniValue PaidByToUniv(const TxBrief& tx)
@@ -717,7 +723,11 @@ UniValue PaidByToUniv(const TxBrief& tx)
     case PaidByKind::SCRIPT: {
         paid_by.pushKV("type", "script");
         PushAddress(paid_by, tx.paid_by);
-        paid_by.pushKV("script", HexStr(tx.paid_by));
+        if (tx.paid_by.size() <= MAX_PAID_BY_SCRIPT) {
+            paid_by.pushKV("script", HexStr(tx.paid_by));
+        } else {
+            paid_by.pushKV("script_size", uint64_t(tx.paid_by.size()));
+        }
         return paid_by;
     }
     case PaidByKind::COINBASE: paid_by.pushKV("type", "coinbase"); return paid_by;
@@ -1088,7 +1098,7 @@ private:
         // whole script counts, not only its data: it is read and held to find the data, and a script of pushes of no
         // bytes holds no data at all. Verbosity 2 adds the data once more, as it writes both.
         const size_t bytes = (m_args.verbosity >= 1 ? size_t(row.script_size) : 0) + (m_args.verbosity >= 2 ? size_t(row.data_size) : 0) +
-                             (row.tx.paid_by_kind == PaidByKind::SCRIPT ? row.tx.paid_by.size() : 0);
+                             PaidByBytes(row.tx);
         if (!m_page.rows.empty() && m_bytes + bytes > MAX_ANSWER_BYTES) {
             m_page.more = true;
             return false;
@@ -1458,8 +1468,11 @@ std::vector<RPCResult> TxResults(const std::string& pending, const std::string& 
                     "\"unavailable\" (" + unavailable + ")"},
                 {RPCResult::Type::STR, "address", /* optional */ true, "The address of that script, "
                     "when it has one"},
-                {RPCResult::Type::STR_HEX, "script", /* optional */ true, "The script of the spent coin "
-                    "(type \"script\" only)"},
+                {RPCResult::Type::STR_HEX, "script", /* optional */ true, strprintf("The script of the spent coin "
+                    "(type \"script\" only). Left out when it is longer than %d bytes: gettxopreturns gives it at "
+                    "verbosity 2, as the first of its \"prevouts\"", MAX_PAID_BY_SCRIPT)},
+                {RPCResult::Type::NUM, "script_size", /* optional */ true, "The size of that script in bytes, when it is "
+                    "left out"},
             }},
     };
 }
@@ -2091,7 +2104,7 @@ UniValue TxViewToUniv(const TxView& view, int verbosity, const Optional<TxPlace>
     const TxBrief paid_by = PaidBy(view);
     answer.pushKV("paid_by", PaidByToUniv(paid_by));
     bool more{false};
-    answer.pushKV("rows", TxRowsToUniv(view, verbosity, paid_by.paid_by.size(), more));
+    answer.pushKV("rows", TxRowsToUniv(view, verbosity, PaidByBytes(paid_by), more));
     answer.pushKV("more", more);
     if (verbosity >= 2) {
         answer.pushKV("hex", TxHex(view));
@@ -2380,8 +2393,7 @@ UniValue RemovalToUniv(const MempoolRemoval& removal)
 size_t MempoolOutputBytes(const MempoolEntry& entry, const MempoolOutput& output, int verbosity)
 {
     const size_t kept = output.script_prefix.size();
-    return (entry.tx.paid_by_kind == PaidByKind::SCRIPT ? entry.tx.paid_by.size() : 0) + (verbosity >= 1 ? kept : 0) +
-           (verbosity >= 2 ? std::min<size_t>(output.data_size, kept) : 0);
+    return PaidByBytes(entry.tx) + (verbosity >= 1 ? kept : 0) + (verbosity >= 2 ? std::min<size_t>(output.data_size, kept) : 0);
 }
 
 //! The changes one answer of getmempoolopreturns takes from a snapshot of the list, which they point into.
@@ -2563,13 +2575,10 @@ RPCHelpMan getmempoolopreturns()
                 "output, at verbosity 1 and 2 its kept script, from which the data is taken, and at verbosity 2 its data "
                 "once more), and holds its first transaction whatever its number of outputs and size. An answer also ends "
                 "at %d removals. These limits do not apply to since 0: that answer holds the whole list, up to %d "
-                "outputs and %d MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2 twice. Each row "
-                "also holds its transaction's paying script, which can have up to %d bytes and which the list's limit on "
-                "scripts counts once for a transaction. Where transactions are standard, as on the main network, call "
-                "with since 0 at verbosity 0 for a small first answer, and use gettxopreturns for the data of a "
-                "transaction.", MAX_COUNT, MAX_ANSWER_BYTES, MAX_ANSWER_REMOVALS,
-                MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS, (MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES) >> 20,
-                MAX_SCRIPT_SIZE)},
+                "outputs and %d MiB of kept scripts, which verbosity 1 writes once in hex and verbosity 2 twice. Call with "
+                "since 0 at verbosity 0 for a small first answer, and use gettxopreturns for the data of a transaction.",
+                MAX_COUNT, MAX_ANSWER_BYTES, MAX_ANSWER_REMOVALS, MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS,
+                (MEMPOOL_MAX_BYTES + MEMPOOL_MAX_NEW_BYTES) >> 20)},
             {"verbosity", RPCArg::Type::NUM, /* default */ strprintf("%d", DEFAULT_VERBOSITY), strprintf("0 for neither data "
                 "nor output script, 1 to add the data in hex, 2 to also add the output script in hex; both are taken from "
                 "the first %d bytes of the script", SCRIPT_HEAD_SIZE)},
