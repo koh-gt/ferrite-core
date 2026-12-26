@@ -84,13 +84,14 @@ P2WSH_TRUE = CScript([OP_0, sha256(TRUE_SCRIPT)])
 COINBASE_SCRIPTS = [P2SH_TRUE, P2WSH_TRUE, TRUE_SCRIPT]
 V2_COINBASE_HEIGHT = 131
 
-# Blocks dated ahead of the others, by seconds. With 60-second blocks around them, the lead of each
-# is this offset minus 360 s. TIP - 5 lies in the last 11 blocks, which have no lead.
-# Blocks dated ahead of their place in the row, by this many seconds. Blocks 340 and 350 are 1,380 and 1,381
-# seconds ahead, the time that 23 blocks take and one second more: block 363 then has exactly the time of the
-# block 23 below it, and block 373 is one second earlier than the block 23 below it.
-AHEAD = {200: 1000, 340: 1380, 350: 1381, 500: 5000, 530: 3800, 560: 2500, 610: 960, 625: 961, 640: 1560, 655: 1561,
-         670: 2160, 685: 2161, 700: 3960, 715: 3961, TIP - 5: 5000}
+# Blocks dated ahead of their place in the row, by this many seconds. With 60-second blocks around them, the lead
+# of each is this offset minus 360 s. TIP - 5 lies in the last 11 blocks, which have no lead.
+# The block 23 above a block that is A seconds ahead is 1,380 - A seconds after it, 1,380 seconds being the time
+# that 23 blocks take. So block 363 has exactly the time of the block 23 below it (block 340), and block 373 is one
+# second earlier than the block 23 below it. Blocks 253, 263, 273 and 283 are 600, 601, 3,600 and 3,601 seconds
+# earlier than the blocks 23 below them: the edges of the groups in which the report counts such blocks.
+AHEAD = {200: 1000, 230: 1980, 240: 1981, 250: 4980, 260: 4981, 340: 1380, 350: 1381, 500: 5000, 530: 3800, 560: 2500,
+         610: 960, 625: 961, 640: 1560, 655: 1561, 670: 2160, 685: 2161, 700: 3960, 715: 3961, TIP - 5: 5000}
 MIN_SPAN = 0
 
 # The early coinbase spends: (height of the coinbase, depth of the spend)
@@ -766,7 +767,7 @@ class CountScriptsTest(BitcoinTestFramework):
                 len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < MIN_SPAN]),
                 len([h for h in range(24, TIP + 1) if self.times[h] - self.times[h - 23] < MIN_SPAN]) * 100000 / (TIP - 23),
                 1380 - 5000),
-            "RESULT: ahead_over_600=13 ahead_over_1200=8 ahead_over_1800=6 ahead_over_3600=2 largest_lead=4640",
+            "RESULT: ahead_over_600=17 ahead_over_1200=12 ahead_over_1800=8 ahead_over_3600=4 largest_lead=4640",
             "RESULT: mean_interval=%d" % ((self.times[TIP] - self.times[24]) // (TIP - 24)),
             "RESULT: range=24-760 complete",
         ])
@@ -775,10 +776,13 @@ class CountScriptsTest(BitcoinTestFramework):
         assert_equal((spans[363], spans[373]), (0, -1))
         assert_equal([spans[h] for h in (123, 223)], [460, 380])
         assert_equal(sorted(self.lead(h) for h in AHEAD if h < TIP - 10),
-                     [600, 601, 640, 1020, 1021, 1200, 1201, 1800, 1801, 2140, 3440, 3600, 3601, 4640])
+                     [600, 601, 640, 1020, 1021, 1200, 1201, 1620, 1621, 1800, 1801, 2140, 3440, 3600, 3601, 4620, 4621, 4640])
         assert_equal(self.lead(200), 640)
         # The blocks 23 above a block dated ahead by more than the time of 23 blocks, where they follow the row.
-        assert_equal([h for h in range(24, TIP + 1) if spans[h] < MIN_SPAN], [373, 523, 553, 583, 663, 678, 693, 708, 723, 738])
+        assert_equal([h for h in range(24, TIP + 1) if spans[h] < MIN_SPAN],
+                     [253, 263, 273, 283, 373, 523, 553, 583, 663, 678, 693, 708, 723, 738])
+        # The edges of the groups of the report: 600 and 601 seconds earlier, 3,600 and 3,601.
+        assert_equal([spans[h] for h in (253, 263, 273, 283)], [-600, -601, -3600, -3601])
 
     def test_census(self):
         self.log.info("p2mr_census.py: the whole chain, directly and through a recording proxy")

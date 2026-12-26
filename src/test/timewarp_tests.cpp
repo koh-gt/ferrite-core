@@ -829,7 +829,8 @@ BOOST_FIXTURE_TEST_CASE(liveness_random_chains, ActiveSetup)
 
 BOOST_FIXTURE_TEST_CASE(liveness_across_activation, ActivationSetup)
 {
-    // The same checks on a chain on which the rules apply from block 432, with blocks stamped two hours ahead and at their earliest times in turns of 23 blocks around that height.
+    // The same checks on a chain on which the rules apply from block 432, with blocks stamped two hours ahead and at
+    // their earliest times in turns of 23 blocks around that height.
     std::vector<int64_t> accepted{BASE_TIME};
     const int64_t longest_wait = CheckLiveness(*this, {Stamp::ALTERNATE_RUNS, Clock::BURST, 9}, ACTIVATION_HEIGHT + 60, accepted);
     BOOST_CHECK_LE(longest_wait, std::max<int64_t>(TIMEWARP_MIN_SPAN, 1));
