@@ -4506,6 +4506,7 @@ void FextViewTests::unconfirmedTransaction()
     opreturn::TxView view{MakeTxView(-1, 600, {Script("waiting")}, {{7000, KeyScript(3)}}, {KnownCoin(601, 8000, KeyScript(4), 50)})};
     view.key = {-1, 0};
     view.fee = 1000;
+    view.version = -1; // four bytes 0xff, which the consensus rules read as an unsigned number
     record.SetMempoolTransaction(Txid(600), view);
     f.page->attachRecord(f.record);
     f.messages();
@@ -4514,6 +4515,7 @@ void FextViewTests::unconfirmedTransaction()
     QVERIFY(window);
     QVERIFY(window->details() && window->details()->read);
     QVERIFY(LabelTexts(*window).contains("Unconfirmed, first seen " + GUIUtil::dateTimeStr(1800000000)));
+    QVERIFY(LabelTexts(*window).contains("version 4,294,967,295 · lock time 0 (none)"));
     QVERIFY(LabelTexts(*window).contains("1 input, 8,000 atoms · 2 outputs, 7,000 atoms"));
     QCOMPARE(window->outputsModel()->index(0, FextTransactionTableModel::OUT_ADDRESS).data().toString(), QString{"waiting"});
     QCOMPARE(window->inputsModel()->index(0, FextTransactionTableModel::IN_ADDRESS).data().toString(), AddressOf(KeyScript(4)));
