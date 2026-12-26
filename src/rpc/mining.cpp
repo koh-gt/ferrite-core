@@ -25,6 +25,7 @@
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <shutdown.h>
+#include <timedata.h>
 #include <txmempool.h>
 #include <univalue.h>
 #include <util/fees.h>
@@ -767,8 +768,21 @@ static RPCHelpMan getblocktemplate()
     static CBlockIndex* pindexPrev;
     static int64_t nStart;
     static std::unique_ptr<CBlockTemplate> pblocktemplate;
-    if (pindexPrev != ::ChainActive().Tip() ||
-        (mempool.GetTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - nStart > 5))
+    const auto stale_template = [&mempool] {
+        if (mempool.GetTransactionsUpdated() != nTransactionsUpdatedLast) {
+            // A backwards clock step must not extend the five-second wait for new transactions.
+            const int64_t age = GetTime() - nStart;
+            if (age < 0 || age > 5) return true;
+        }
+        // UpdateTime only raises a cached timestamp. Rebuild if it is now too
+        // far ahead or a fresh template would use an earlier time. A valid
+        // mintime ahead of the adjusted clock can still be reused.
+        const int64_t now = GetAdjustedTime();
+        const int64_t cached = pblocktemplate->block.GetBlockTime();
+        return cached > now && (cached > now + MAX_FUTURE_BLOCK_TIME ||
+                                cached > GetMinimumBlockTime(pindexPrev, Params().GetConsensus()));
+    };
+    if (!pindexPrev || pindexPrev != ::ChainActive().Tip() || stale_template())
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
         pindexPrev = nullptr;
