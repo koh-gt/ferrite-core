@@ -67,8 +67,11 @@ public:
 
     bool Open(bilingual_str& error);
     void Close();
-    void Flush(bool fShutdown);
-    void CheckpointLSN(const std::string& strFile);
+    /** Move the data of the log files to the wallet files that are not in use. With fShutdown, also close the environment
+     *  if no wallet file is in use, and remove the log files. They stay if this returns false: a wallet file needs them.
+     */
+    bool Flush(bool fShutdown);
+    bool CheckpointLSN(const std::string& strFile);
 
     void CloseDb(const std::string& strFile);
     /** Close and open the environment again. This removes its log files and clears its cache. Returns false if the

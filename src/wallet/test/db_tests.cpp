@@ -184,6 +184,45 @@ BOOST_AUTO_TEST_CASE(failed_batch_does_not_use_database)
     BOOST_CHECK(database->MakeBatch()->Write(std::string("a"), 1));
 }
 
+// If the data of the log files cannot be moved to the wallet file, the log files stay. The next start needs them.
+BOOST_AUTO_TEST_CASE(log_files_stay_while_file_needs_them)
+{
+    const fs::path dir = GetDataDir() / "needed_logs";
+    std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+    const auto write = [&](int first) {
+        bool written{true};
+        for (int i = first; i < first + 100; ++i) written &= database->MakeBatch()->Write(i, std::string(100, 'x'));
+        return written;
+    };
+    // While another file is in its place, the wallet file cannot get the data.
+    const auto replace_file = [&] {
+        database->env->CloseDb("wallet.dat");
+        fs::rename(dir / "wallet.dat", dir / "away.dat");
+        fsbridge::ofstream(dir / "wallet.dat") << "not a wallet file";
+    };
+    const auto restore_file = [&] { fs::rename(dir / "away.dat", dir / "wallet.dat"); };
+
+    BOOST_CHECK(write(0));
+    replace_file();
+    BOOST_CHECK(!database->Backup((dir / "backup.dat").string()));
+    BOOST_CHECK(!database->Rewrite());
+    BOOST_CHECK(database->PeriodicFlush());
+    BOOST_CHECK(!database->ReloadDbEnv());
+    restore_file();
+    BOOST_CHECK(write(100));
+
+    replace_file();
+    database->Close();
+    BOOST_CHECK(fs::exists(dir / "database"));
+    restore_file();
+    database.reset();
+    database = OpenDatabase(dir);
+    BOOST_CHECK(write(200));
+    for (int i = 0; i < 300; ++i) BOOST_CHECK(database->MakeBatch()->Exists(i));
+    database->Close();
+    BOOST_CHECK(!fs::exists(dir / "database"));
+}
+
 // The environment of a directory goes with the last database there. Another thread can open one at that moment.
 BOOST_AUTO_TEST_CASE(database_is_opened_while_last_one_is_closed)
 {

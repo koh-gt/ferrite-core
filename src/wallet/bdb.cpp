@@ -302,12 +302,14 @@ bool BerkeleyDatabase::Verify(bilingual_str& errorStr)
     return true;
 }
 
-void BerkeleyEnvironment::CheckpointLSN(const std::string& strFile)
+bool BerkeleyEnvironment::CheckpointLSN(const std::string& strFile)
 {
-    dbenv->txn_checkpoint(0, 0, 0);
-    if (fMockDb)
-        return;
-    dbenv->lsn_reset(strFile.c_str(), 0);
+    int ret = dbenv->txn_checkpoint(0, 0, 0);
+    if (ret == 0 && !fMockDb)
+        ret = dbenv->lsn_reset(strFile.c_str(), 0);
+    if (ret != 0)
+        LogPrintf("BerkeleyEnvironment::CheckpointLSN: Error %d moving the data of the log files to %s: %s\n", ret, strFile, DbEnv::strerror(ret));
+    return ret == 0;
 }
 
 BerkeleyDatabase::~BerkeleyDatabase()
@@ -465,9 +467,9 @@ bool BerkeleyEnvironment::ReloadDbEnv()
         CloseDb(filename);
     }
     // Reset the environment
-    Flush(true); // This will flush and close the environment, and remove its log files
+    const bool complete = Flush(true); // This will flush and close the environment, and remove its log files
     boost::system::error_code ec;
-    if (!fMockDb) {
+    if (complete && !fMockDb) {
         // On Windows, a log file stays for a moment if another program has it open, such as a virus scanner.
         const fs::path log_dir = fs::path(strPath) / "database";
         fs::remove_all(log_dir, ec);
@@ -478,7 +480,7 @@ bool BerkeleyEnvironment::ReloadDbEnv()
     }
     Reset();
     bilingual_str open_err;
-    return Open(open_err) && !ec;
+    return Open(open_err) && complete && !ec;
 }
 
 bool BerkeleyDatabase::Rewrite(const char* pszSkip)
@@ -489,7 +491,7 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
             if (m_refcount <= 0) {
                 // Flush log data to the dat file
                 env->CloseDb(strFile);
-                env->CheckpointLSN(strFile);
+                if (!env->CheckpointLSN(strFile)) return false;
                 m_refcount = -1;
 
                 bool fSuccess = true;
@@ -578,16 +580,17 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
 }
 
 
-void BerkeleyEnvironment::Flush(bool fShutdown)
+bool BerkeleyEnvironment::Flush(bool fShutdown)
 {
     int64_t nStart = GetTimeMillis();
     // Flush log data to the actual data file on all files that are not in use
     LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: [%s] Flush(%s)%s\n", strPath, fShutdown ? "true" : "false", fDbEnvInit ? "" : " database not started");
     if (!fDbEnvInit)
-        return;
+        return false;
     {
         LOCK(cs_db);
         bool no_dbs_accessed = true;
+        bool complete = true;
         for (auto& db_it : m_databases) {
             std::string strFile = db_it.first;
             int nRefCount = db_it.second.get().m_refcount;
@@ -597,10 +600,7 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
                 // Move log data to the dat file
                 CloseDb(strFile);
                 LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s checkpoint\n", strFile);
-                dbenv->txn_checkpoint(0, 0, 0);
-                LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s detach\n", strFile);
-                if (!fMockDb)
-                    dbenv->lsn_reset(strFile.c_str(), 0);
+                if (!CheckpointLSN(strFile)) complete = false;
                 LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s closed\n", strFile);
                 nRefCount = -1;
             } else {
@@ -613,7 +613,8 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
             if (no_dbs_accessed) {
                 dbenv->log_archive(&listp, DB_ARCH_REMOVE);
                 Close();
-                if (!fMockDb) {
+                // If a wallet file does not have all of its data, the next start gets the rest from the log files.
+                if (complete && !fMockDb) {
                     // Another program can have a log file open. That is no reason to stop here, with the environment closed.
                     boost::system::error_code ec;
                     fs::remove_all(fs::path(strPath) / "database", ec);
@@ -621,6 +622,7 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
                 }
             }
         }
+        return no_dbs_accessed && complete;
     }
 }
 
@@ -643,8 +645,7 @@ bool BerkeleyDatabase::PeriodicFlush()
 
     // Flush wallet file so it's self contained
     env->CloseDb(strFile);
-    env->CheckpointLSN(strFile);
-    m_refcount = -1;
+    if (env->CheckpointLSN(strFile)) m_refcount = -1;
 
     LogPrint(BCLog::WALLETDB, "Flushed %s %dms\n", strFile, GetTimeMillis() - nStart);
 
@@ -661,7 +662,7 @@ bool BerkeleyDatabase::Backup(const std::string& strDest) const
             {
                 // Flush log data to the dat file
                 env->CloseDb(strFile);
-                env->CheckpointLSN(strFile);
+                if (!env->CheckpointLSN(strFile)) return false;
 
                 // Copy wallet file
                 fs::path pathSrc = env->Directory() / strFile;
