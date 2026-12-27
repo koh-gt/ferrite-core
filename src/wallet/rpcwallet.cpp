@@ -2305,7 +2305,11 @@ static RPCHelpMan encryptwallet()
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, "Error: Failed to encrypt the wallet.");
     }
 
-    return "wallet encrypted; The keypool has been flushed and a new HD seed was generated (if you are using HD). You need to make a new backup.";
+    std::string result = "wallet encrypted; The wallet keeps its keys and its HD seed, so earlier backups still give access to it without the passphrase. "
+                         "Check that walletpassphrase unlocks the wallet, and make a new backup, before you delete the earlier ones.";
+    const bilingual_str warning = pwallet->GetUnencryptedKeysWarning();
+    if (!warning.empty()) result += " Warning: " + warning.original;
+    return result;
 },
     };
 }

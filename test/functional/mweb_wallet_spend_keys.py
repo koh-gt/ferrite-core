@@ -10,6 +10,7 @@ a payment. The address can come from an earlier HD seed of the wallet, which
 gets a new one with sethdseed.
 """
 import os
+import shutil
 
 from test_framework.bdb import BTREE_LEAF, PAGESIZE, dump_leaf_page, extract_kv_pairs
 from test_framework.fec_util import setup_mweb_chain
@@ -57,10 +58,10 @@ class MWEBWalletSpendKeysTest(BitcoinTestFramework):
     def wallet_path(self, *names):
         return os.path.join(self.nodes[0].datadir, self.chain, 'wallets', *names)
 
-    def files_hold_unencrypted_key(self):
+    def files_hold_unencrypted_key(self, wallet_name='spender'):
         """Whether a file in the wallet's directory holds a private key that is not encrypted, also outside a record."""
         found = False
-        for directory, _, names in os.walk(self.wallet_path('spender')):
+        for directory, _, names in os.walk(self.wallet_path(wallet_name)):
             for name in names:
                 with open(os.path.join(directory, name), 'rb') as f:
                     found = found or UNENCRYPTED_KEY in f.read()
@@ -93,7 +94,7 @@ class MWEBWalletSpendKeysTest(BitcoinTestFramework):
         assert self.files_hold_unencrypted_key()
 
         self.log.info("Encrypting the wallet removes the keys, and it stores none for a coin that it receives while locked")
-        self.wallet.encryptwallet('passphrase')
+        assert "Warning" not in self.wallet.encryptwallet('passphrase')
         assert not self.files_hold_unencrypted_key()
         self.check_no_spend_keys(2)
         self.wallet.walletpassphrase('passphrase', 6000)
@@ -128,6 +129,21 @@ class MWEBWalletSpendKeysTest(BitcoinTestFramework):
         node.generate(1)
         assert_equal(self.wallet.gettransaction(txid)['confirmations'], 1)
         assert_equal(self.wallet.getbalance(), 0)
+
+        self.log.info("If the keys from before the encryption cannot be removed from the file, the user is told until it works")
+        node.createwallet(wallet_name='retry', descriptors=False)
+        in_the_way = self.wallet_path('retry', 'wallet.dat.rewrite.tmp')
+        os.makedirs(os.path.join(in_the_way, 'directory'))
+        warning = "can still hold private keys that are not encrypted, because removing them did not work"
+        assert warning in node.get_wallet_rpc('retry').encryptwallet('passphrase')
+        assert_raises_rpc_error(-15, "running with an encrypted wallet", node.get_wallet_rpc('retry').encryptwallet, 'passphrase')
+        node.unloadwallet('retry')
+        assert warning in node.loadwallet('retry')['warning']
+        assert self.files_hold_unencrypted_key('retry')
+        node.unloadwallet('retry')
+        shutil.rmtree(in_the_way)
+        assert_equal(node.loadwallet('retry')['warning'], '')
+        assert not self.files_hold_unencrypted_key('retry')
 
 
 if __name__ == '__main__':

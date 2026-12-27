@@ -13,7 +13,9 @@
 #include <qt/guiutil.h>
 #include <qt/walletmodel.h>
 
+#include <interfaces/wallet.h>
 #include <support/allocators/secure.h>
+#include <util/translation.h>
 
 #include <QKeyEvent>
 #include <QMessageBox>
@@ -135,14 +137,17 @@ void AskPassphraseDialog::accept()
                     assert(model != nullptr);
                     if(model->setWalletEncrypted(true, newpass1))
                     {
+                        const QString warning = GUIUtil::HtmlEscape(model->wallet().getUnencryptedKeysWarning().translated);
                         QMessageBox::warning(this, tr("Wallet encrypted"),
                                              "<qt>" +
                                              tr("Your wallet is now encrypted. ") + encryption_reminder +
                                              "<br><br><b>" +
-                                             tr("IMPORTANT: Any previous backups you have made of your wallet file "
-                                             "should be replaced with the newly generated, encrypted wallet file. "
-                                             "For security reasons, previous backups of the unencrypted wallet file "
-                                             "will become useless as soon as you start using the new, encrypted wallet.") +
+                                             tr("IMPORTANT: The wallet keeps its keys, so previous backups of the "
+                                             "unencrypted wallet file still give access to all of its coins, including "
+                                             "those that you receive later, without the passphrase. Check that the "
+                                             "passphrase unlocks the wallet, and make a new backup, before you delete "
+                                             "the previous ones.") +
+                                             (warning.isEmpty() ? "" : "<br><br>" + warning) +
                                              "</b></qt>");
                     }
                     else
