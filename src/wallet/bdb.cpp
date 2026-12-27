@@ -266,22 +266,33 @@ bool BerkeleyDatabase::Verify(bilingual_str& errorStr)
     LogPrintf("Using BerkeleyDB version %s\n", BerkeleyDatabaseVersion());
     LogPrintf("Using wallet %s\n", file_path.string());
 
-    if (!env->Open(errorStr)) {
-        return false;
-    }
-
-    if (fs::exists(file_path))
     {
-        assert(m_refcount == 0);
-
-        Db db(env->dbenv.get(), 0);
-        int result = db.verify(strFile.c_str(), nullptr, nullptr, 0);
-        if (result != 0) {
-            errorStr = strprintf(_("%s corrupt. Try using the wallet tool bitcoin-wallet to salvage or restoring a backup."), file_path);
+        LOCK(cs_db);
+        if (!env->Open(errorStr)) {
             return false;
         }
+
+        // also return true if files does not exists
+        if (!fs::exists(file_path)) {
+            return true;
+        }
+
+        // Another thread can load or unload another wallet file of the same directory meanwhile, and close the
+        // environment. It does not while a database is in use.
+        assert(m_refcount == 0);
+        AddRef();
     }
-    // also return true if files does not exists
+
+    int result;
+    {
+        Db db(env->dbenv.get(), 0);
+        result = db.verify(strFile.c_str(), nullptr, nullptr, 0);
+    }
+    RemoveRef();
+    if (result != 0) {
+        errorStr = strprintf(_("%s corrupt. Try using the wallet tool bitcoin-wallet to salvage or restoring a backup."), file_path);
+        return false;
+    }
     return true;
 }
 
@@ -302,6 +313,8 @@ BerkeleyDatabase::~BerkeleyDatabase()
         size_t erased = env->m_databases.erase(strFile);
         assert(erased == 1);
         env->m_fileids.erase(strFile);
+        // The last database takes the environment with it. Nobody finds that half gone, as this needs the lock too.
+        env.reset();
     }
 }
 
