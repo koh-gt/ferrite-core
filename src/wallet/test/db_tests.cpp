@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <atomic>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -89,6 +90,32 @@ BOOST_AUTO_TEST_CASE(getwalletenv_g_dbenvs_free_instance)
 
     BOOST_CHECK(env_1_a != env_1_b);
     BOOST_CHECK(env_2_a == env_2_b);
+}
+
+// The library writes whole pages to a file. The parts of a page that hold no record do not show what was in the memory
+// before that the library uses for the page.
+BOOST_AUTO_TEST_CASE(file_holds_no_earlier_memory)
+{
+    const std::string text = "in memory, but in no record";
+    // Leave the text behind in memory that is free again. The blocks between keep that memory in the program.
+    std::vector<std::string> blocks(2000, std::string(6000, ' '));
+    for (std::string& block : blocks) {
+        for (size_t pos = 0; pos + text.size() <= block.size(); pos += text.size()) block.replace(pos, text.size(), text);
+    }
+    for (size_t i = 0; i < blocks.size(); i += 2) std::string().swap(blocks[i]);
+    const fs::path dir = GetDataDir() / "earlier_memory";
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+    for (int i = 0; i < 1000; ++i) BOOST_REQUIRE(database->MakeBatch()->Write(i, std::string(100, 'x')));
+    const auto file_holds_text = [&] {
+        database->Flush();
+        fsbridge::ifstream file(dir / "wallet.dat", std::ios::binary);
+        const std::string content{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        BOOST_CHECK(content.find(std::string(100, 'x')) != std::string::npos);
+        return content.find(text) != std::string::npos;
+    };
+    BOOST_CHECK(!file_holds_text());
+    BOOST_CHECK(database->Rewrite());
+    BOOST_CHECK(!file_holds_text());
 }
 
 // Rewrite() writes a new file, which takes the place of the old one when it is complete.

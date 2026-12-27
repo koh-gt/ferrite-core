@@ -9,6 +9,7 @@
 #include <util/strencodings.h>
 #include <util/translation.h>
 
+#include <cstdlib>
 #include <stdint.h>
 
 #ifndef WIN32
@@ -109,6 +110,13 @@ void BerkeleyEnvironment::Close()
 
 void BerkeleyEnvironment::Reset()
 {
+    // The library writes whole pages to its files, including the parts of a page that hold no record. Those would show
+    // what was in the memory before that the library gets for the page, which can be a private key that is not
+    // encrypted. So the library only gets memory that is zero. It also uses its own memory again, for a page of another
+    // file in the same directory. The option --enable-umrw, with which depends builds the library, clears that.
+    static const int result = db_env_set_func_malloc([](size_t size) { return std::calloc(1, size); });
+    assert(result == 0);
+
     dbenv.reset(new DbEnv(DB_CXX_NO_EXCEPTIONS));
     fDbEnvInit = false;
     fMockDb = false;

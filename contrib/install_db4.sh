@@ -85,7 +85,7 @@ cp -f "${DEPENDS_DIR}/config.guess" "${DEPENDS_DIR}/config.sub" dist/
 cd build_unix/
 
 "${BDB_PREFIX}/${BDB_VERSION}/dist/configure" \
-  --enable-cxx --disable-shared --disable-replication --with-pic --prefix="${BDB_PREFIX}" \
+  --enable-cxx --disable-shared --disable-replication --enable-umrw --with-pic --prefix="${BDB_PREFIX}" \
   "${@}"
 
 make install

@@ -35,7 +35,8 @@ This will build ferrite-qt as well, if the dependencies are met.
 
 These binaries use the build machine's shared libraries (Boost, libevent, and BerkeleyDB 5.3 with
 `--with-incompatible-bdb`, among others), whatever `LDFLAGS="-static"` suggests, so they run only
-where the same library versions are installed. For binaries to distribute, build the dependencies
+where the same library versions are installed. With that BerkeleyDB, keep each wallet in a directory of
+its own (see [Berkeley DB](#berkeley-db)). For binaries to distribute, build the dependencies
 with [depends](/depends/README.md), as for Windows. depends downloads the sources with `curl` and
 runs `python3`, both in the build requirements below; the library packages below are for building without depends:
 
@@ -235,6 +236,12 @@ like so:
 ```
 
 from the root of the repository.
+
+The script and `depends` build the library with the option `--enable-umrw`, with which it clears a page of a file before
+it uses it. Without this option, a wallet file can hold data of another wallet file from the same directory, in parts
+that are not in use. With a library that is built without it, keep each wallet in a directory of its own, as
+`createwallet` does. They also apply a patch without which a wallet can be impossible to load if a write to the disk
+failed and the program then ended without a normal stop.
 
 **Note**: You only need Berkeley DB if the wallet is enabled (see [*Disable-wallet mode*](/doc/build-unix.md#disable-wallet-mode)).
 

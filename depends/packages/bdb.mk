@@ -7,7 +7,7 @@ $(package)_build_subdir=build_unix
 $(package)_patches=clang_cxx_11.patch aborted_commit_checksum.patch
 
 define $(package)_set_vars
-$(package)_config_opts=--disable-shared --enable-cxx --disable-replication --enable-option-checking
+$(package)_config_opts=--disable-shared --enable-cxx --disable-replication --enable-umrw --enable-option-checking
 $(package)_config_opts_mingw32=--enable-mingw
 $(package)_config_opts_linux=--with-pic
 $(package)_cflags+=-Wno-error=implicit-function-declaration
