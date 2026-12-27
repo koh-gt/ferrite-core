@@ -64,6 +64,15 @@ become active (see "Upgrading after a soft fork has become active"). Your `ferri
 ferrite.conf in new data directories" below lists the lines worth removing from a file that an earlier version wrote.
 If you upgrade from v3.2.x or older, the v3.3.0 release notes apply as well.
 
+Keep a backup of every wallet, made with `backupwallet` or copied while the program is stopped. If a wallet has a
+passphrase, make a new backup after its first start with v4.0.0 (see "Encrypted wallets" under Security Updates). If
+somebody else may have a copy of a wallet file, treat its keys as known to them, even if the wallet has a passphrase:
+create a new wallet and send all coins to it.
+
+To restore a backup, stop the program, move the wallet file and the folder `database` beside it to another place, and
+copy the backup to where the wallet file was. Log files that are left in that folder belong to the old file: the
+program would apply them to the backup, which can damage it. Earlier versions do the same. Keep the backup itself.
+
 Most wallets without MWEB coins need nothing more. If a wallet has received MWEB payments, run `rescanblockchain` once
 with v4.0.0: it corrects a payment that an earlier version showed as confirmed by mistake or counted twice, and a
 wallet that an earlier version restored from its seed or that shares its seed with another wallet (on a pruned node,
@@ -85,6 +94,11 @@ ran, v4.0.0 can show the warning described under "Upgrading after a soft fork ha
 on that data directory again. Under v3.3.0 a wallet can again show a spent MWEB coin as unspent, or hide an unspent one;
 see "A wallet restored from its seed" and "An MWEB coin hidden after a reorganisation". Going back to a version older
 than v3.3.0 needs `-reindex`, because of the block undo files, as the v3.3.0 release notes describe.
+
+If an encrypted wallet got a new seed with `sethdseed` and v4.0.0 has loaded it since, v3.3.0 can no longer spend the
+MWEB coins of the earlier seed: it stops when it tries. v4.0.0 can spend them. If you use an encrypted wallet with
+v3.3.0 again, and a wallet without a passphrase is loaded too, private keys of that wallet can get into the file of the
+encrypted one (see "Encrypted wallets" under Security Updates). v4.0.0 does not notice that later.
 
 ### Soft forks
 v4.0.0 contains three soft forks. Miners switch each of them on by signalling with a version bit, as for the
@@ -535,6 +549,21 @@ blocks are valid.
 * Passphrase change (Ferrite fix): after `walletpassphrasechange` on an unlocked wallet with MWEB keys, the next MWEB
   key that the wallet derived, for an MWEB address or when it refilled its key pool, stopped the node. The wallet now
   loads its MWEB keys again.
+* Encrypted wallets (Ferrite fix): the file of an encrypted wallet could hold private keys that were not encrypted, so
+  that whoever had the file could take coins without the passphrase. These were the keys that spend the wallet's MWEB
+  coins, and keys from before the wallet was encrypted, in parts of the file that are not in use. Where several wallet
+  files are in one directory, they could also be keys of another one of these wallets. The wallet no longer stores such
+  keys. It calculates the key of an MWEB coin when it spends the coin. When this version loads an encrypted wallet for
+  the first time, it writes the file again without them. Only a key that the wallet could not calculate again stays, so
+  that you do not lose the coin. For a moment this needs as much free disk space as the file takes. If it is not
+  possible, the wallet works as before, the program says so, and the next start tries again. As after `encryptwallet` in
+  earlier versions, only the user who runs the program can read the new file. If another user has to, for example to
+  make backups, give them access again.
+  **Copies of the file from before can still hold such keys, your backups too.** Check that `walletpassphrase` unlocks
+  the wallet, make a new backup, and only then delete the old ones. If somebody else may have such a copy, create a new
+  wallet with a passphrase and send all coins to it: a wallet keeps its keys, so the copy can also give access to coins
+  that the wallet receives later. The file of a wallet without a passphrase is not written again. If it is in one
+  directory with the files of other wallets, it can hold keys of these from before, until you encrypt that wallet too.
 * `sethdseed` with `newkeypool` false (Ferrite fix): in a wallet with MWEB keys that has a seed, the MWEB addresses that
   the wallet handed out next combined keys of the old and the new seed, and it could not spend coins sent to them.
   Such a call is now refused; with a new key pool, `sethdseed` works as before. An upgrade does not repair a wallet in
@@ -999,6 +1028,26 @@ In these notes a transparent coin, input or address is one that is not in the MW
   and mined coins as "Generated but not accepted". Both follow the blocks as they arrive, as they do during
   any `-reindex`. The eight calls now first wait until the wallet has caught up with the node's blocks, as
   most wallet calls already did.
+* The end of `encryptwallet` (Ferrite fix): it writes the wallet file again, and it removed the old file before
+  the new one had its name. If the program was stopped in that moment, the wallet did not load any more. The
+  new file now takes the place of the old one in one step. If all that is left of a wallet from an earlier
+  version is a file whose name ends in `.rewrite`, stop the program and give that file the name of the wallet
+  file, such as `wallet.dat`. If there is a file of that name again, a new and empty one, first give it another
+  name. If such a file lies beside a wallet that loads and shows all of its coins, delete it: it can hold private
+  keys that are not encrypted.
+* Loading wallets (Ferrite fix): loading two wallet files of one directory at the same time, for example with two
+  calls of `loadwallet`, could stop the program. So could loading a wallet while the last wallet of the same
+  directory was unloaded. After a failed attempt to open a wallet file, for example because the disk was full,
+  a call such as `encryptwallet` could wait without end, and the program did not stop any more.
+* Wallet files on a disk that is full or fails (Ferrite fix): at its end, the program moves the last changes to a
+  wallet from the log files of the database into the wallet file, and removes the log files. It also removed them if
+  the first step had failed. The wallet could then be impossible to load ("corrupt") and lack private keys, also keys
+  that it had before. The log files now stay in that case, and the next start completes the wallet file from them once
+  the disk has room again. Also, if a change could not be written and the program then ended without a normal stop,
+  the wallet could be impossible to load, because Berkeley DB 4.8 had written a wrong record into the log files.
+  `depends` and `contrib/install_db4.sh` now build that library with the correction from its later versions. A wallet
+  that an earlier version left in this state still does not load: restore a backup as "How to upgrade" describes, and
+  keep the damaged file. The error for such a file now says what to do with the log files before that.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
@@ -1084,6 +1133,10 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
 * Rows of the Transactions list (Ferrite fix): while another part of the program was using the wallet, for example
   during a rescan, a row whose status had not been read yet could show arbitrary values. It now shows "Unconfirmed"
   until then.
+* The message after a wallet was encrypted (Ferrite fix) said that earlier backups of the wallet become useless. They do
+  not, as `encryptwallet` under "Other RPC changes" explains, and the message now says so.
+* "Increase transaction fee" now asks for the passphrase before it makes the new transaction, because that can take MWEB
+  coins to pay the fee.
 
 ### Network
 * Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for connections
@@ -1253,6 +1306,13 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 #### Other RPC changes
 * `sethdseed` with `newkeypool` false now fails with error -4 for a wallet with MWEB keys that has a seed, as
   "Security Updates" explains.
+* `backupwallet` (Ferrite fix) now fails if the last changes to the wallet could not be moved into its file, for
+  example because the disk is full. Before, it made an incomplete copy.
+* `encryptwallet` (Ferrite fix): the text that it returns no longer says that a new HD seed was generated. The wallet
+  keeps its seed and its keys, in earlier versions too, so a backup from before still gives access to all of its coins
+  without the passphrase, also to coins that it receives later. The text now says so. If the keys from before could not
+  be removed from the wallet file (see "Encrypted wallets" under Security Updates), the text also has a warning, which
+  `loadwallet` then gives too, until they are removed.
 * `decodescript` no longer returns `p2sh` for a witness program of version 1 or higher (Taproot, P2MR, MWEB and unknown
   versions). The rules of these versions hold only for native outputs: coins sent to a P2SH address of such a script
   are not protected by them. Do not use an address that an earlier version returned there. Coins that were sent to
@@ -1297,6 +1357,10 @@ The other programs are built the same way with or without it, and the Windows in
 them alone, as before. The installer of a build with it is compressed with a dictionary of 64 MiB instead of 8 MiB:
 the second GUI program shares most of its code with the first, and so adds only a part of its size. Making that
 installer takes about ten times as much memory as the dictionary.
+
+`depends` and `contrib/install_db4.sh` build Berkeley DB with the option `--enable-umrw`, so that a wallet file does not
+get data of another wallet file from the same directory. If you build with a Berkeley DB from elsewhere, such as a
+package of your system, keep each wallet in a directory of its own (see `doc/build-unix.md`).
 
 `depends` builds Qt 5.9.8 for Windows with newer mingw-w64 headers too, such as those of Ubuntu 24.04. The release is
 built on Ubuntu 22.04, as `doc/build-windows.md` describes.
