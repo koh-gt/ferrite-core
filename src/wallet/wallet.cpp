@@ -702,6 +702,11 @@ void CWallet::AddMWEBOrigins(const CWalletTx& wtx)
     for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
         AddMWEBKernelOrigin(kernel_id, wtx.GetHash());
     }
+
+    // A HogEx transaction has no kernel of its own. It pays the pegouts of these.
+    for (const auto& pegout_index : wtx.pegout_indices) {
+        if (!pegout_index.first.IsZero()) AddMWEBKernelOrigin(pegout_index.first, wtx.GetHash());
+    }
 }
 
 void CWallet::AddMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wallet_tx_hash)
@@ -714,6 +719,25 @@ void CWallet::AddMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wall
         }
     }
     mapKernelsMWEB.emplace(kernel_id, wallet_tx_hash);
+}
+
+bool CWallet::RemoveMWEBKernelOrigin(const mw::Hash& kernel_id, const uint256& wallet_tx_hash)
+{
+    AssertLockHeld(cs_wallet);
+    bool erased = false;
+    const auto range = mapKernelsMWEB.equal_range(kernel_id);
+    for (auto origin = range.first; origin != range.second;) {
+        if (origin->second == wallet_tx_hash) {
+            origin = mapKernelsMWEB.erase(origin);
+            erased = true;
+        } else {
+            // A remaining carrier may get the credit for the kernel's pegouts.
+            const auto tx_iter = mapWallet.find(origin->second);
+            if (tx_iter != mapWallet.end()) tx_iter->second.MarkDirty();
+            ++origin;
+        }
+    }
+    return erased;
 }
 
 void CWallet::AddMWEBOutputOrigin(const mw::Hash& output_id, const uint256& wallet_tx_hash)
@@ -782,15 +806,10 @@ bool CWallet::EraseMWEBOrigins(const CWalletTx& wtx)
         erase_output_origin(wtx.mweb_wtx_info->received_coin->output_id);
     }
     for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
-        const auto range = mapKernelsMWEB.equal_range(kernel_id);
-        for (auto it = range.first; it != range.second;) {
-            if (it->second == hash) {
-                it = mapKernelsMWEB.erase(it);
-                erased = true;
-            } else {
-                ++it;
-            }
-        }
+        if (RemoveMWEBKernelOrigin(kernel_id, hash)) erased = true;
+    }
+    for (const auto& pegout_index : wtx.pegout_indices) {
+        if (RemoveMWEBKernelOrigin(pegout_index.first, hash)) erased = true;
     }
     return erased;
 }
@@ -1616,10 +1635,7 @@ void CWallet::SyncCanonicalBlockTransaction(const CTransactionRef& tx, const CBl
                         RemoveMWEBOutputOrigin(wtx.mweb_wtx_info->received_coin->output_id, wallet_txid);
                     }
                     for (const mw::Hash& kernel_id : wtx.tx->mweb_tx.GetKernelIDs()) {
-                        const auto range = mapKernelsMWEB.equal_range(kernel_id);
-                        for (auto kernel = range.first; kernel != range.second;) {
-                            kernel = kernel->second == wallet_txid ? mapKernelsMWEB.erase(kernel) : std::next(kernel);
-                        }
+                        RemoveMWEBKernelOrigin(kernel_id, wallet_txid);
                     }
                     for (const mw::Hash& spent_id : wtx.tx->mweb_tx.GetSpentIDs()) {
                         const auto range = mapTxSpends.equal_range(spent_id);
@@ -1647,6 +1663,39 @@ void CWallet::SyncMWEBBlock(const CBlock& block, const uint256& block_hash, int 
 {
     AssertLockHeld(cs_wallet);
     assert(!block.mweb_block.IsNull());
+
+    // Note for the block's HogEx transaction which kernel each peg-out comes from. The lists of received payments leave
+    // such an output out when the wallet also has an MWEB transaction with that kernel that the block confirms, or they
+    // would show the payment twice. A rescan needs this as well: the wallet can have seen the MWEB transaction in the
+    // memory pool and get the block only when it is loaded again.
+    CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
+    if (hogex_wtx != nullptr) {
+        std::multimap<PegOutCoin, std::pair<mw::Hash, size_t>> pegout_kernels;
+        for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
+            const auto& kernel_pegouts = kernel.GetPegOuts();
+            for (size_t pegout_idx = 0; pegout_idx < kernel_pegouts.size(); pegout_idx++) {
+                pegout_kernels.insert({kernel_pegouts[pegout_idx], {kernel.GetKernelID(), pegout_idx}});
+            }
+        }
+
+        // One entry for each output of the HogEx. The first output, the HogAddr, has no kernel. Every other output of a valid
+        // block has one.
+        std::vector<std::pair<mw::Hash, size_t>> pegout_indices(hogex_wtx->tx->vout.size(), {mw::Hash(), 0});
+        for (size_t i = 1; i < pegout_indices.size(); i++) {
+            const CTxOut& hogex_out = hogex_wtx->tx->vout[i];
+            const auto iter = pegout_kernels.find(PegOutCoin{hogex_out.nValue, hogex_out.scriptPubKey});
+            if (iter == pegout_kernels.end()) continue;
+            pegout_indices[i] = iter->second;
+            pegout_kernels.erase(iter);
+        }
+
+        if (hogex_wtx->pegout_indices != pegout_indices) {
+            EraseMWEBOrigins(*hogex_wtx);
+            hogex_wtx->pegout_indices = std::move(pegout_indices);
+            AddMWEBOrigins(*hogex_wtx);
+            WalletBatch(*database).WriteTx(*hogex_wtx);
+        }
+    }
 
     const std::set<mw::Hash> block_kernel_ids = block.mweb_block.GetKernelIDs();
     const std::vector<mw::Hash> output_ids = block.mweb_block.GetOutputIDs();
@@ -1940,35 +1989,6 @@ void CWallet::blockConnected(const CBlock& block, int height)
     }
 
     if (!block.mweb_block.IsNull()) {
-        CWalletTx* hogex_wtx = GetWalletTx(block.vtx.back()->GetHash());
-        if (hogex_wtx != nullptr) {
-            hogex_wtx->pegout_indices.clear();
-            hogex_wtx->pegout_indices.push_back({mw::Hash(), 0}); // HogAddr doesn't have a corresponding kernel
-
-            std::multimap<PegOutCoin, std::pair<mw::Hash, size_t>> pegout_kernels;
-            for (const Kernel& kernel : block.mweb_block.m_block->GetKernels()) {
-                const auto& kernel_pegouts = kernel.GetPegOuts();
-                for (size_t pegout_idx = 0; pegout_idx < kernel_pegouts.size(); pegout_idx++) {
-                    pegout_kernels.insert({kernel_pegouts[pegout_idx], {kernel.GetKernelID(), pegout_idx}});
-                }
-            }
-
-            for (size_t i = 1; i < hogex_wtx->tx->vout.size(); i++) {
-                const auto& hogex_out = hogex_wtx->tx->vout[i];
-                PegOutCoin pegout{hogex_out.nValue, hogex_out.scriptPubKey};
-                auto iter = pegout_kernels.find(pegout);
-                if (iter != pegout_kernels.end()) {
-                    hogex_wtx->pegout_indices.push_back(iter->second);
-                    pegout_kernels.erase(iter);
-                } else {
-                    assert(false);
-                }
-            }
-
-            assert(hogex_wtx->tx->vout.size() == hogex_wtx->pegout_indices.size());
-            WalletBatch(*database).WriteTx(*hogex_wtx);
-        }
-
         SyncMWEBBlock(block, block_hash, height, /* update_tx */ true, /* update_mempool_status */ true);
     }
 }
@@ -2301,8 +2321,7 @@ CAmount CWallet::GetCredit(const CTransaction& tx, const boost::optional<MWEB::W
             throw std::runtime_error(std::string(__func__) + ": value out of range");
     }
 
-    for (const PegOutCoin& pegout : tx.mweb_tx.GetPegOuts()) {
-        LOCK(cs_wallet);
+    for (const PegOutCoin& pegout : GetCreditedPegOuts(tx)) {
         if (IsMine(DestinationAddr(pegout.GetScriptPubKey())) & filter) {
             nCredit += pegout.GetAmount();
             if (!MoneyRange(nCredit))
@@ -2332,8 +2351,7 @@ CAmount CWallet::GetChange(const CTransaction& tx, const boost::optional<MWEB::W
             throw std::runtime_error(std::string(__func__) + ": value out of range");
     }
 
-    for (const PegOutCoin& pegout : tx.mweb_tx.GetPegOuts()) {
-        LOCK(cs_wallet);
+    for (const PegOutCoin& pegout : GetCreditedPegOuts(tx)) {
         if (IsChange(DestinationAddr{pegout.GetScriptPubKey()})) {
             nChange += pegout.GetAmount();
             if (!MoneyRange(nChange))
@@ -2610,32 +2628,37 @@ void CWalletTx::GetAmounts(std::list<COutputEntry>& listReceived,
     }
 
     // MWEB: Treat pegouts as outputs
-    for (const PegOutCoin& pegout : tx->mweb_tx.GetPegOuts()) {
-        DestinationAddr dest_addr{pegout.GetScriptPubKey()};
+    if (!tx->HasMWEBTx()) return;
+    for (const Kernel& kernel : tx->mweb_tx.m_transaction->GetKernels()) {
+        // A pegout that several wallet transactions carry is only received by its credit owner.
+        const bool receive_pegouts = pwallet->IsPegoutCreditOwner(GetHash(), kernel.GetKernelID());
+        for (const PegOutCoin& pegout : kernel.GetPegOuts()) {
+            DestinationAddr dest_addr{pegout.GetScriptPubKey()};
 
-        isminetype fIsMine = pwallet->IsMine(dest_addr);
-        // Only need to handle txouts if AT LEAST one of these is true:
-        //   1) they debit from us (sent)
-        //   2) the output is to us (received)
-        if (nDebit > 0) {
-            // Don't report 'change' txouts
-            if (pwallet->IsChange(dest_addr))
+            isminetype fIsMine = pwallet->IsMine(dest_addr);
+            // Only need to handle txouts if AT LEAST one of these is true:
+            //   1) they debit from us (sent)
+            //   2) the output is to us (received)
+            if (nDebit > 0) {
+                // Don't report 'change' txouts
+                if (pwallet->IsChange(dest_addr))
+                    continue;
+            } else if (!(fIsMine & filter))
                 continue;
-        } else if (!(fIsMine & filter))
-            continue;
 
-        CTxDestination address;
-        dest_addr.ExtractDestination(address);
+            CTxDestination address;
+            dest_addr.ExtractDestination(address);
 
-        COutputEntry output = {address, pegout.GetAmount(), mw::Hash()};
+            COutputEntry output = {address, pegout.GetAmount(), mw::Hash()};
 
-        // If we are debited by the transaction, add the output as a "sent" entry
-        if (nDebit > 0)
-            listSent.push_back(output);
+            // If we are debited by the transaction, add the output as a "sent" entry
+            if (nDebit > 0)
+                listSent.push_back(output);
 
-        // If we are receiving the output, add it as a "received" entry
-        if (fIsMine & filter)
-            listReceived.push_back(output);
+            // If we are receiving the output, add it as a "received" entry
+            if (receive_pegouts && (fIsMine & filter))
+                listReceived.push_back(output);
+        }
     }
 }
 
@@ -5304,25 +5327,79 @@ bool CWallet::ExtractDestinationScript(const CTxOutput& output, DestinationAddr&
     return true;
 }
 
+// Whether @p candidate rather than @p owner gets the credit for an MWEB output or a pegout that both carry.
+static bool HasBetterMWEBClaim(const CWalletTx& candidate, const CWalletTx* owner)
+{
+    if (owner == nullptr) return true;
+
+    // A partial receive is created from the block's actual output. Give
+    // it precedence over a full transaction that may only share the ID.
+    // Outside any block and the mempool it is only what a block has
+    // left behind, and the transaction is what the user knows.
+    // A HogEx transaction pays every pegout of its block. It stands for a
+    // pegout only where the block confirms no transaction of the wallet with
+    // it: the wallet has none, or has the payment only as part of a joined
+    // transaction, and the payment was mined without the rest of that one.
+    const auto get_rank = [](const CWalletTx& wtx) {
+        if (wtx.IsHogEx()) return wtx.isConfirmed() ? 5 : -1;
+        return wtx.isConfirmed() ? (wtx.IsPartialMWEB() ? 7 : 6)
+             : wtx.InMempool() ? (wtx.IsPartialMWEB() ? 4 : 3)
+             : wtx.isConflicted() || wtx.isAbandoned() ? 0
+             : wtx.IsPartialMWEB() ? 1 : 2;
+    };
+    const int candidate_rank = get_rank(candidate);
+    const int owner_rank = get_rank(*owner);
+    if (candidate_rank != owner_rank) return candidate_rank > owner_rank;
+
+    // Of two that are alike, the one that the wallet had first keeps the credit: a payment that was listed under its
+    // transaction ID is not listed as a new one when the other transaction is confirmed as well.
+    return std::make_pair(candidate.nOrderPos, candidate.GetHash()) < std::make_pair(owner->nOrderPos, owner->GetHash());
+}
+
 const CWalletTx* CWallet::FindWalletTxByKernelId(const mw::Hash& kernel_id) const
 {
     LOCK(cs_wallet);
+    const CWalletTx* owner = nullptr;
     const auto range = mapKernelsMWEB.equal_range(kernel_id);
-    for (auto kernel_iter = range.first; kernel_iter != range.second; ++kernel_iter) {
-        auto tx_iter = mapWallet.find(kernel_iter->second);
-        if (tx_iter != mapWallet.end()) {
-            return &tx_iter->second;
+    for (auto origin = range.first; origin != range.second; ++origin) {
+        const auto tx_iter = mapWallet.find(origin->second);
+        if (tx_iter != mapWallet.end() && HasBetterMWEBClaim(tx_iter->second, owner)) {
+            owner = &tx_iter->second;
         }
     }
+    return owner;
+}
 
-    return nullptr;
+bool CWallet::IsPegoutCreditOwner(const uint256& wallet_tx_hash, const mw::Hash& kernel_id) const
+{
+    AssertLockHeld(cs_wallet);
+    // A transaction not yet added to the wallet has no competing claimants.
+    if (mapWallet.count(wallet_tx_hash) == 0) {
+        return true;
+    }
+
+    const CWalletTx* owner = FindWalletTxByKernelId(kernel_id);
+    return owner == nullptr || owner->GetHash() == wallet_tx_hash;
+}
+
+std::vector<PegOutCoin> CWallet::GetCreditedPegOuts(const CTransaction& tx) const
+{
+    AssertLockHeld(cs_wallet);
+    std::vector<PegOutCoin> pegouts;
+    if (!tx.HasMWEBTx()) return pegouts;
+
+    for (const Kernel& kernel : tx.mweb_tx.m_transaction->GetKernels()) {
+        if (IsPegoutCreditOwner(tx.GetHash(), kernel.GetKernelID())) {
+            pegouts.insert(pegouts.end(), kernel.GetPegOuts().begin(), kernel.GetPegOuts().end());
+        }
+    }
+    return pegouts;
 }
 
 const CWalletTx* CWallet::GetMWEBOutputCreditOwner(const mw::Hash& output_id) const
 {
     AssertLockHeld(cs_wallet);
     const CWalletTx* owner = nullptr;
-    int owner_rank = -1;
     const auto range = mapOutputsMWEB.equal_range(output_id);
     for (auto origin = range.first; origin != range.second; ++origin) {
         const auto tx_iter = mapWallet.find(origin->second);
@@ -5333,17 +5410,8 @@ const CWalletTx* CWallet::GetMWEBOutputCreditOwner(const mw::Hash& output_id) co
                               candidate.mweb_wtx_info->received_coin->output_id == output_id;
         if (!received && !HasMWEBOutput(*candidate.tx, output_id)) continue;
 
-        // A partial receive is created from the block's actual output. Give
-        // it precedence over a full transaction that may only share the ID.
-        // Outside any block and the mempool it is only what a block has
-        // left behind, and the transaction is what the user knows.
-        const int rank = candidate.isConfirmed() ? (candidate.IsPartialMWEB() ? 6 : 5)
-                       : candidate.InMempool() ? (candidate.IsPartialMWEB() ? 4 : 3)
-                       : candidate.isConflicted() || candidate.isAbandoned() ? 0
-                       : candidate.IsPartialMWEB() ? 1 : 2;
-        if (rank > owner_rank || (rank == owner_rank && candidate.GetHash() < owner->GetHash())) {
+        if (HasBetterMWEBClaim(candidate, owner)) {
             owner = &candidate;
-            owner_rank = rank;
         }
     }
     return owner;
@@ -5372,6 +5440,9 @@ bool CWallet::HasContestedMWEBOutput(const CWalletTx& wtx) const
     if (wtx.tx->HasMWEBTx()) {
         for (const Output& output : wtx.tx->mweb_tx.m_transaction->GetOutputs()) {
             if (mapOutputsMWEB.count(output.GetOutputID()) > 1) return true;
+        }
+        for (const Kernel& kernel : wtx.tx->mweb_tx.m_transaction->GetKernels()) {
+            if (!kernel.GetPegOuts().empty() && mapKernelsMWEB.count(kernel.GetKernelID()) > 1) return true;
         }
     }
 

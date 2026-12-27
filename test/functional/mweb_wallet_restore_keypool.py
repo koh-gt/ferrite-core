@@ -76,6 +76,15 @@ class MWEBWalletRestoreKeypoolTest(BitcoinTestFramework):
         assert_equal(restored.getbalance(), Decimal('4'))
         assert_equal(restored.getnewaddress('', 'mweb'), next_address)
 
+        self.log.info("The seed restores the coins but the received lists still use the address book")
+        address = paid[0]
+        assert_equal(restored.listreceivedbyaddress(address_filter=address), [])
+        assert_equal(restored.listreceivedbylabel(), [])
+        restored.setlabel(address, 'deposit')
+        assert_equal([row['amount'] for row in restored.listreceivedbyaddress(address_filter=address)], [Decimal('1')])
+        assert_equal([row['amount'] for row in restored.listreceivedbylabel() if row['label'] == 'deposit'], [Decimal('1')])
+        assert_equal(restored.getbalance(), Decimal('4'))
+
         self.log.info("A copy that sees the coins only in blocks finds every one of them as they arrive")
         follower_node.syncwithvalidationinterfacequeue()
         assert_equal(follower_node.getmempoolinfo()['size'], 0)

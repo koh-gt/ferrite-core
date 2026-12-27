@@ -72,6 +72,10 @@ static constexpr int64_t MAX_HEIGHT_ARG{2147483647};
 //! The default verbosity, and the highest.
 static constexpr int DEFAULT_VERBOSITY{1};
 static constexpr int MAX_VERBOSITY{2};
+//! The longest paying script that `paid_by` gives. Each output of a transaction repeats it, so this limit keeps the
+//! answers about a block in proportion to the block. The scripts of ordinary coins are far shorter; of a longer one
+//! `paid_by` gives the size.
+static constexpr size_t MAX_PAID_BY_SCRIPT{520};
 //! The most bytes of scripts an answer holds, counted before hex: each row's paying script (`paid_by.script`), from
 //! verbosity 1 on its whole output script, which is read and held to find the data, and at verbosity 2 its data once
 //! more (`data` and `script` are both written). An answer always holds at least one row, so its first row can be
@@ -406,11 +410,9 @@ UniValue InfoAnswer(interfaces::OpReturnRecord& record);
  * copy); the entries changed after `since` sorted by sequence, at most MEMPOOL_MAX_TXS + MEMPOOL_MAX_NEW +
  * MEMPOOL_MAX_OWN pointers; one search among at most MEMPOOL_REMOVALS_KEPT removals. The answer to `since` 0 holds the
  * whole list: at most MEMPOOL_MAX_OUTPUTS + MEMPOOL_MAX_NEW_OUTPUTS outputs and MEMPOOL_MAX_BYTES +
- * MEMPOOL_MAX_NEW_BYTES of kept scripts. Each row also holds its transaction's paying script, which can have up to
- * MAX_SCRIPT_SIZE bytes and which the list's limit on scripts counts once for a transaction. The help's advice for a
- * small first answer (since 0 at verbosity 0, then gettxopreturns) holds where transactions are standard, as on the
- * main network. Any other answer holds at most `count` outputs, or the outputs of its first entry when they are more,
- * at most MAX_ANSWER_BYTES of scripts or the first entry's, and at most MAX_ANSWER_REMOVALS removals.
+ * MEMPOOL_MAX_NEW_BYTES of kept scripts, and with each row its transaction's paying script of at most
+ * MAX_PAID_BY_SCRIPT bytes. Any other answer holds at most `count` outputs, or the outputs of its first entry when
+ * they are more, at most MAX_ANSWER_BYTES of scripts or the first entry's, and at most MAX_ANSWER_REMOVALS removals.
  */
 UniValue MempoolAnswer(interfaces::OpReturnRecord& record, const UniValue& params);
 

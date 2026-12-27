@@ -165,7 +165,7 @@ row, and `searchopreturns` can filter by it.
 | `paid_by.type` | What it is | What it means for an indexer |
 |---|---|---|
 | "script", with `address` | the first input spends a coin with this script, and the node made `address` from it | the sender's address. For a script of one public key, `address` is that of the key's hash, which the reference reader takes as the sender's (see below) |
-| "script", without `address` | a script that has no address: a bare multisig script, also one of a single key, or a script that is not standard | `script` (hex) is all there is: no sender's address for the reference reader (see below), so a mint or a transfer is void; whether a deploy counts is open (see the [table](#the-fec-20-rules-point-by-point)) |
+| "script", without `address` | a script that has no address: a bare multisig script, also one of a single key, or a script that is not standard | `script` (hex), or `script_size` for one longer than 520 bytes, is all there is: no sender's address for the reference reader (see below), so a mint or a transfer is void; whether a deploy counts is open (see the [table](#the-fec-20-rules-point-by-point)) |
 | "coinbase" | the transaction is a coinbase: new coins, no input | no sender's address: as above |
 | "hogex" | the output belongs to the block's MWEB integrating transaction (the HogEx): data sent out of MWEB with a peg-out | no sender's address the chain shows, as the coins came from MWEB: as above |
 | "unavailable" | the node no longer has the coin's data (pruned undo data, or undo data that could not be read) | the indexer cannot decide: it stops, and runs on a node that does not prune |

@@ -158,6 +158,17 @@ class TimewarpTest(BitcoinTestFramework):
         assert_equal(tmpl['mintime'], time_2 + MIN_SPAN)
         assert tmpl['mintime'] > node.getblockheader(node.getbestblockhash())['mediantime'] + 1
         assert_equal(tmpl['curtime'], tmpl['mintime'])
+        # The same mintime is still valid after a clock rollback. A new transaction
+        # must not wait for the clock to catch up to the old template's creation time.
+        previous_clock = self.clock
+        self.set_clock(previous_clock - 30)
+        txid = node.sendtoaddress(self.address, 1)
+        self.set_clock(self.clock + 6)
+        refreshed = self.check_template()
+        assert_equal(refreshed['curtime'], tmpl['curtime'])
+        assert txid in [tx['txid'] for tx in refreshed['transactions']]
+        assert refreshed['longpollid'] != tmpl['longpollid']
+        self.set_clock(previous_clock)
         self.mine(1, 1)
         assert_equal(self.time_of(25), time_2 + MIN_SPAN)
 
@@ -178,6 +189,9 @@ class TimewarpTest(BitcoinTestFramework):
         second = self.template()
         assert_equal(second['previousblockhash'], first['previousblockhash'])
         assert_equal((first['curtime'], second['curtime']), (self.clock - 30, self.clock))
+        # A small backwards clock adjustment on the same tip also takes effect.
+        self.set_clock(self.clock - 1)
+        assert_equal(self.check_template()['curtime'], self.clock)
         self.mine(30, 60)
         assert_equal(node.getblockheader(node.getbestblockhash())['time'], self.clock)
 
@@ -239,8 +253,7 @@ class TimewarpTest(BitcoinTestFramework):
         self.mine(22, 1, propose=False)
         assert_equal(self.floor(), c0 + MAX_FUTURE + MIN_SPAN)
         descriptor = node.getdescriptorinfo("addr(%s)" % self.address)['descriptor']
-        # A clock one second behind the moment from which the time is valid. (No template is asked for before this:
-        # getblocktemplate would answer from the one it keeps for a few seconds, without making a new block.)
+        # A clock one second behind the moment from which the time is valid, with no cached template yet.
         self.set_clock(c0 + MIN_SPAN - 1)
         assert_raises_rpc_error(-1, NO_VALID_TIME, node.generatetoaddress, 1, self.address)
         assert_raises_rpc_error(-1, NO_VALID_TIME, node.generatetodescriptor, 1, descriptor)
@@ -249,6 +262,12 @@ class TimewarpTest(BitcoinTestFramework):
         self.set_clock(c0 + MIN_SPAN)
         tmpl = self.check_template()
         assert_equal(tmpl['curtime'], c0 + MAX_FUTURE + MIN_SPAN)
+        # Repeat on this same tip with a cached template. It must fail just like a new one, then recover
+        # at the exact boundary without waiting for another block or a mempool change.
+        self.set_clock(self.clock - 1)
+        assert_raises_rpc_error(-1, NO_VALID_TIME, node.getblocktemplate, NORMAL_GBT_REQUEST_PARAMS)
+        self.set_clock(self.clock + 1)
+        assert_equal(self.check_template()['previousblockhash'], tmpl['previousblockhash'])
         block_hash = node.generatetoaddress(1, self.address)[0]
         assert_equal(node.getblockheader(block_hash)['time'], c0 + MAX_FUTURE + MIN_SPAN)
         # generatetodescriptor and generateblock stamp the earliest valid time too. Here that is the median time

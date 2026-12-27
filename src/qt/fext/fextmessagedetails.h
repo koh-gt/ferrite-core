@@ -213,7 +213,7 @@ struct FextTransactionDetails {
     //! The transaction was found and read; otherwise only `status` says anything.
     bool read{false};
     uint256 txid;
-    int32_t version{0};
+    uint32_t version{0}; //!< as the consensus rules read it
     uint32_t locktime{0};
     uint32_t size{0};
     uint32_t vsize{0};

@@ -286,7 +286,7 @@ fext::DisplayText MessagePreview(const opreturn::TxOutView& output)
 void SetTransaction(const opreturn::TxView& view, const FextMessageId& id, FextTransactionDetails& details)
 {
     details.txid = view.txid;
-    details.version = view.version;
+    details.version = static_cast<uint32_t>(view.version);
     details.locktime = view.locktime;
     details.size = view.size;
     details.vsize = view.vsize;

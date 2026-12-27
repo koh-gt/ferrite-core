@@ -308,15 +308,12 @@ BOOST_AUTO_TEST_CASE(registration)
                                           "forward, but\ndoes not replace the timer: the list shows a change up to 250 ms after "
                                           "it, and a fee or payer that becomes known,\n\"full\", \"confirmed\", \"mined\" and "
                                           "\"gone\" come without one.") != std::string::npos);
-    // The answer to since 0 is never cut: what it can hold, the paying script that every row of a transaction holds,
-    // and where a client keeps it small.
+    // The answer to since 0 is never cut: what it can hold, and how a client keeps it small.
     BOOST_CHECK(mempool_help.message.find("An answer also ends at 1000 removals. These limits do not apply to since 0: that "
                                           "answer holds the whole list, up to 5024 outputs and 12 MiB of kept scripts, which "
-                                          "verbosity 1 writes once in hex and verbosity 2 twice. Each row also holds its "
-                                          "transaction's paying script, which can have up to 10000 bytes and which the list's "
-                                          "limit on scripts counts once for a transaction. Where transactions are standard, as "
-                                          "on the main network, call with since 0 at verbosity 0 for a small first answer, and "
-                                          "use gettxopreturns for the data of a transaction.") != std::string::npos);
+                                          "verbosity 1 writes once in hex and verbosity 2 twice. Call with since 0 at verbosity 0 "
+                                          "for a small first answer, and use gettxopreturns for the data of a transaction.") !=
+                std::string::npos);
     BOOST_CHECK(mempool_help.message.find("call again at once. Always false when since is 0") != std::string::npos);
     BOOST_CHECK(mempool_help.message.find("Apply an answer's removals before its rows") != std::string::npos);
     // The client's rule: the answer to since 0 starts the copy whatever its epoch, so that a client reads the whole list
@@ -1295,6 +1292,29 @@ BOOST_FIXTURE_TEST_CASE(limits, ChainSetup)
     if (before > 0) BOOST_CHECK_LT(peak - before, 16U << 20);
     answer = List(ListParams("asc", answer["next"], NullUniValue, UniValue(35)));
     BOOST_CHECK(Keys(answer) == std::vector<std::string>{"36:0"});
+}
+
+BOOST_FIXTURE_TEST_CASE(long_paying_script_is_given_by_its_size, ChainSetup)
+{
+    // Each output of a transaction repeats its paying script. A row gives one of up to MAX_PAID_BY_SCRIPT bytes. Of a
+    // longer one it gives the size, and the byte budget does not count it: the outputs below fit into one answer.
+    constexpr uint32_t OUTPUTS{300};
+    TxBrief tx = Brief(TxidOf({30, 0}));
+    for (const size_t size : {MAX_PAID_BY_SCRIPT, MAX_PAID_BY_SCRIPT + 1, size_t(MAX_SCRIPT_SIZE)}) {
+        const std::vector<unsigned char> script(size, OP_NOP);
+        tx.paid_by = CScript(script.begin(), script.end());
+        for (uint32_t n = 0; n < OUTPUTS; ++n) index.AddRow({30, n}, TextScript("x"), tx);
+        index.Show({{0, 40}});
+        const std::string expected = size <= MAX_PAID_BY_SCRIPT ? "{\"type\":\"script\",\"script\":\"" + HexStr(script) + "\"}" :
+                                                                 "{\"type\":\"script\",\"script_size\":" + std::to_string(size) + "}";
+        for (const int verbosity : {0, 1, 2}) {
+            const UniValue answer = List(ListParams("asc", NullUniValue, UniValue(1000), NullUniValue, NullUniValue, UniValue(verbosity)));
+            BOOST_REQUIRE_EQUAL(answer["rows"].size(), OUTPUTS);
+            BOOST_CHECK(!answer["more"].get_bool());
+            for (const UniValue& row : answer["rows"].getValues()) BOOST_CHECK_EQUAL(row["paid_by"].write(), expected);
+        }
+        Erase(30, 30);
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(byte_budget_counts_scripts_read, ChainSetup)
@@ -3095,7 +3115,9 @@ BOOST_FIXTURE_TEST_CASE(payer_read_whole, TxSetup)
         for (const int verbosity : {0, 1, 2}) {
             const size_t reads = index.SpentScriptLimits().size();
             const UniValue answer = Tx(tx.GetHash(), UniValue(verbosity));
-            BOOST_CHECK_EQUAL(answer["paid_by"]["script"].get_str(), HexStr(payer));
+            const bool given{payer.size() <= MAX_PAID_BY_SCRIPT};
+            BOOST_CHECK_EQUAL(answer["paid_by"].write(), given ? "{\"type\":\"script\",\"script\":\"" + HexStr(payer) + "\"}" :
+                                                                 "{\"type\":\"script\",\"script_size\":" + std::to_string(payer.size()) + "}");
             const std::vector<size_t> limits = index.SpentScriptLimits();
             BOOST_REQUIRE_EQUAL(limits.size(), reads + 1);
             BOOST_CHECK_EQUAL(limits.back(), verbosity >= 2 ? MAX_ANSWER_BYTES : size_t(MAX_SCRIPT_SIZE));
