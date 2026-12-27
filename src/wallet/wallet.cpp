@@ -876,6 +876,35 @@ void CWallet::EraseMWEBReceiptsOfAllTxs()
     }
 }
 
+void CWallet::RemoveUnencryptedKeys()
+{
+    AssertLockHeld(cs_wallet);
+
+    bool removed{false};
+    try {
+        // The keys that spend the wallet's MWEB coins are private keys too. If there are any, the wallet loses the flag.
+        removed = mweb_wallet->RemoveSpendKeys();
+        if (IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) return;
+
+        // Need to completely rewrite the wallet file; if we don't, bdb might keep bits of the unencrypted private keys in
+        // slack space in the database file, and also in its log files, which ReloadDbEnv() removes. The flag says that
+        // all of this is done, so it is set last. If a step fails, the next load of the wallet does it again.
+        removed = removed && database->Rewrite() && database->ReloadDbEnv();
+        if (removed) SetWalletFlag(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED);
+    } catch (const std::runtime_error& e) {
+        WalletLogPrintf("%s: %s\n", __func__, e.what());
+    }
+    WalletLogPrintf("%s the file of the encrypted wallet\n", removed ? "Rewrote" : "Could not rewrite");
+}
+
+bilingual_str CWallet::GetUnencryptedKeysWarning() const
+{
+    if (!IsCrypted() || IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) return {};
+    return strprintf(_("The wallet file %s can still hold private keys that are not encrypted, because removing them did not work. "
+                       "Often the disk has too little free space. The next time the wallet is loaded, this is tried again. "
+                       "A backup made before that can hold these keys too."), database->Filename());
+}
+
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 {
     if (IsCrypted())
@@ -966,15 +995,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         //}
         Lock();
 
-        // Need to completely rewrite the wallet file; if we don't, bdb might keep
-        // bits of the unencrypted private key in slack space in the database file.
-        database->Rewrite();
-
-        // BDB seems to have a bad habit of writing old data into
-        // slack space in .dat files; that is bad if the old data is
-        // unencrypted private keys. So:
-        database->ReloadDbEnv();
-
+        RemoveUnencryptedKeys();
     }
     NotifyStatusChanged(this);
 
@@ -3386,9 +3407,8 @@ std::map<CTxDestination, std::vector<COutputCoin>> CWallet::ListCoins() const
                 if (ExtractOutputDestination(FindNonChangeParentOutput(*wtx->tx, output_idx), address)) {
                     if (output_idx.type() == typeid(mw::Hash)) {
                         mw::Coin coin;
-                        if (GetCoin(boost::get<mw::Hash>(output_idx), coin) && coin.IsMine() && coin.HasSpendKey()) {
-                            StealthAddress stealth_address;
-                            mweb_wallet->GetStealthAddress(coin, stealth_address);
+                        StealthAddress stealth_address;
+                        if (GetCoin(boost::get<mw::Hash>(output_idx), coin) && coin.IsMine() && mweb_wallet->GetStealthAddress(coin, stealth_address)) {
                             result[address].emplace_back(MWOutput{coin, depth, stealth_address, wtx});
                         }
                     } else {
@@ -3846,6 +3866,10 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
     // confirmed.
     if (HaveChain() && (nLoadWalletRet == DBErrors::LOAD_OK || nLoadWalletRet == DBErrors::NONCRITICAL_ERROR)) {
         EraseMWEBReceiptsOfAllTxs();
+
+        // Earlier versions left private keys that are not encrypted in the file of an encrypted wallet. Where this
+        // rewrites the file, a record that did not load stays as it is.
+        if (IsCrypted()) RemoveUnencryptedKeys();
     }
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
@@ -4484,6 +4508,9 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
             return nullptr;
         }
     }
+
+    const bilingual_str unencrypted_keys_warning = walletInstance->GetUnencryptedKeysWarning();
+    if (!unencrypted_keys_warning.empty()) warnings.push_back(unencrypted_keys_warning);
 
     if (fFirstRun)
     {

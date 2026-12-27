@@ -253,6 +253,9 @@ public:
 
     bool WriteCScript(const uint160& hash, const CScript& redeemScript);
     bool WriteMWEBCoin(const mw::Coin& coin);
+    /// Removes the spend key from the MWEB coin in the stored entry of a coin that the wallet received. The rest of the
+    /// stored entry does not change. It can differ from the entry in memory, which says whether the chain has its block.
+    bool RemoveSpendKeyFromTx(const uint256& hash);
 
     bool WriteWatchOnly(const CScript &script, const CKeyMetadata &keymeta);
     bool EraseWatchOnly(const CScript &script);

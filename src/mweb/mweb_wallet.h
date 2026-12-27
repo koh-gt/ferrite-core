@@ -31,9 +31,19 @@ public:
     bool GetCoin(const mw::Hash& output_id, mw::Coin& coin) const;
 
     // Loops through the transactions in the wallet and attempts to fill
-    // in missing information for mw::Coin's, in particular the spend key.
+    // in missing information for mw::Coin's.
     // Intended to be called after unlocking an encrypted wallet.
     bool UpgradeCoins();
+
+    // An encrypted wallet stores no private key in clear, and so it does not store the keys that spend its coins:
+    // it calculates them when it needs them, which it can only while it is unlocked.
+    // Adds the key to 'coin', which may be a copy. Returns false if the coin still has no key, as in a locked wallet.
+    bool AddSpendKey(mw::Coin& coin) const;
+
+    // Removes the spend keys from the stored coins of an encrypted wallet, except for a key that AddSpendKey() could
+    // not calculate again. If there are any, the wallet first loses the flag WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED.
+    // Returns false if the file could not be written.
+    bool RemoveSpendKeys();
 
     std::vector<mw::Coin> RewindOutputs(const CTransaction& tx);
     bool RewindOutput(const Output& output, mw::Coin& coin);

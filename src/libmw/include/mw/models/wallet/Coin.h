@@ -43,7 +43,7 @@ struct Coin : public Traits::ISerializable {
 
     // The private key needed in order to spend the coin.
     // Will be empty for watch-only wallets.
-    // May be empty for locked wallets. Upon unlock, spend_key will get populated.
+    // Will be empty for encrypted wallets, which calculate it when they spend the coin (see MWEB::Wallet).
     boost::optional<SecretKey> spend_key;
 
     // The blinding factor of the coin's output.
