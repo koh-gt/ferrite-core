@@ -183,6 +183,12 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
                              DB_RECOVER |
                              nEnvFlags,
                          S_IRUSR | S_IWUSR);
+    if (ret == 0) {
+        // Opening the environment applies the log files to the wallet file and ends with a checkpoint. If the disk is too
+        // full for that, the library opens the environment all the same. Do not use it then: what goes into the log
+        // files next can make it impossible to apply the records before it, which the wallet file still needs.
+        ret = dbenv->txn_checkpoint(0, 0, DB_FORCE);
+    }
     if (ret != 0) {
         LogPrintf("BerkeleyEnvironment::Open: Error %d opening database environment: %s\n", ret, DbEnv::strerror(ret));
         int ret2 = dbenv->close(0);
@@ -191,7 +197,9 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
         }
         Reset();
         err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
-        if (ret == DB_RUNRECOVERY) {
+        if (!CheckDiskSpace(pathIn)) {
+            err += Untranslated(" ") + strprintf(_("The disk is almost full: make room and try again. Do not delete the folder %s, it can hold the last changes to the wallet."), pathLogDir);
+        } else if (ret == DB_RUNRECOVERY) {
             err += Untranslated(" ") + _("This error could occur if this wallet was not shutdown cleanly and was last loaded using a build with a newer version of Berkeley DB. If so, please use the software that last loaded this wallet");
         }
         return false;

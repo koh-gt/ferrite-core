@@ -1043,11 +1043,13 @@ In these notes a transparent coin, input or address is one that is not in the MW
   wallet from the log files of the database into the wallet file, and removes the log files. It also removed them if
   the first step had failed. The wallet could then be impossible to load ("corrupt") and lack private keys, also keys
   that it had before. The log files now stay in that case, and the next start completes the wallet file from them once
-  the disk has room again. Also, if a change could not be written and the program then ended without a normal stop,
-  the wallet could be impossible to load, because Berkeley DB 4.8 had written a wrong record into the log files.
-  `depends` and `contrib/install_db4.sh` now build that library with the correction from its later versions. A wallet
-  that an earlier version left in this state still does not load: restore a backup as "How to upgrade" describes, and
-  keep the damaged file. The error for such a file now says what to do with the log files before that.
+  the disk has room again. Until then the program does not load the wallet, and the error says that the disk is almost
+  full. Earlier versions could load it at that point, and then never again. Also, if a change could not be written and
+  the program then ended without a normal stop, the wallet could be impossible to load, because Berkeley DB 4.8 had
+  written a wrong record into the log files. `depends` and `contrib/install_db4.sh` now build that library with the
+  correction from its later versions. A wallet that an earlier version left in this state still does not load: restore
+  a backup as "How to upgrade" describes, and keep the damaged file. The error for such a file now says what to do with
+  the log files before that.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
