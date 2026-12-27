@@ -100,7 +100,7 @@ public:
      */
     void Flush() override {}
     bool PeriodicFlush() override { return false; }
-    void ReloadDbEnv() override {}
+    bool ReloadDbEnv() override { return true; }
 
     void IncrementUpdateCounter() override { ++nUpdateCounter; }
 

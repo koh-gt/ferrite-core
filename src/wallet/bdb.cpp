@@ -444,7 +444,7 @@ void BerkeleyEnvironment::CloseDb(const std::string& strFile)
     }
 }
 
-void BerkeleyEnvironment::ReloadDbEnv()
+bool BerkeleyEnvironment::ReloadDbEnv()
 {
     // Make sure that no Db's are in use
     AssertLockNotHeld(cs_db);
@@ -465,10 +465,20 @@ void BerkeleyEnvironment::ReloadDbEnv()
         CloseDb(filename);
     }
     // Reset the environment
-    Flush(true); // This will flush and close the environment
+    Flush(true); // This will flush and close the environment, and remove its log files
+    boost::system::error_code ec;
+    if (!fMockDb) {
+        // On Windows, a log file stays for a moment if another program has it open, such as a virus scanner.
+        const fs::path log_dir = fs::path(strPath) / "database";
+        fs::remove_all(log_dir, ec);
+        for (int i = 0; ec && i < 20; ++i) {
+            UninterruptibleSleep(std::chrono::milliseconds{100});
+            fs::remove_all(log_dir, ec);
+        }
+    }
     Reset();
     bilingual_str open_err;
-    Open(open_err);
+    return Open(open_err) && !ec;
 }
 
 bool BerkeleyDatabase::Rewrite(const char* pszSkip)
@@ -484,23 +494,43 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
 
                 bool fSuccess = true;
                 LogPrintf("BerkeleyBatch::Rewrite: Rewriting %s...\n", strFile);
-                std::string strFileRes = strFile + ".rewrite";
+                // The new file is written next to the old one, outside the database environment, and then takes its
+                // place in one step. So there is a complete wallet file at any time, also if a step fails or the
+                // program is stopped. (Earlier versions removed the old file first. If there is a file that ends in
+                // ".rewrite", it is from them and can be the only complete one, so it stays.)
+                fs::path pathFile = env->Directory() / strFile;
+                if (fs::is_symlink(pathFile)) pathFile = fs::canonical(pathFile);
+                const fs::path pathDir = pathFile.parent_path();
+                const std::string strFileTmp = pathFile.filename().string() + ".rewrite.tmp";
+                const std::string strFileRes = (pathDir / strFileTmp).string();
+                // An interrupted rewrite can have left the new file behind, or the file with "__db." before its name in
+                // which the library creates it. The library would wait for that one to disappear, and then give up.
+                boost::system::error_code ec;
+                fs::remove(strFileRes, ec);
+                fs::remove(pathDir / ("__db." + strFileTmp), ec);
+                const auto check = [&](int ret) {
+                    if (ret == 0) return;
+                    LogPrintf("BerkeleyBatch::Rewrite: Error %d writing %s: %s\n", ret, strFileRes, DbEnv::strerror(ret));
+                    fSuccess = false;
+                };
                 { // surround usage of db with extra {}
                     BerkeleyBatch db(*this, true);
-                    std::unique_ptr<Db> pdbCopy = MakeUnique<Db>(env->dbenv.get(), 0);
+                    std::unique_ptr<Db> pdbCopy = MakeUnique<Db>(nullptr, DB_CXX_NO_EXCEPTIONS);
+                    // The library's own messages go to the environment's file db.log, as those about other files do.
+                    FILE* error_file;
+                    env->dbenv->get_errfile(&error_file);
+                    pdbCopy->set_errfile(error_file);
 
-                    int ret = pdbCopy->open(nullptr,               // Txn pointer
-                                            strFileRes.c_str(), // Filename
-                                            "main",             // Logical db name
-                                            DB_BTREE,           // Database type
-                                            DB_CREATE,          // Flags
-                                            0);
-                    if (ret > 0) {
-                        LogPrintf("BerkeleyBatch::Rewrite: Can't create database file %s\n", strFileRes);
+                    check(pdbCopy->open(nullptr,            // Txn pointer
+                                        strFileRes.c_str(), // Filename
+                                        "main",             // Logical db name
+                                        DB_BTREE,           // Database type
+                                        DB_CREATE,          // Flags
+                                        0));
+
+                    if (!db.StartCursor()) {
                         fSuccess = false;
-                    }
-
-                    if (db.StartCursor()) {
+                    } else {
                         while (fSuccess) {
                             CDataStream ssKey(SER_DISK, CLIENT_VERSION);
                             CDataStream ssValue(SER_DISK, CLIENT_VERSION);
@@ -522,31 +552,24 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
                             }
                             Dbt datKey(ssKey.data(), ssKey.size());
                             Dbt datValue(ssValue.data(), ssValue.size());
-                            int ret2 = pdbCopy->put(nullptr, &datKey, &datValue, DB_NOOVERWRITE);
-                            if (ret2 > 0)
-                                fSuccess = false;
+                            check(pdbCopy->put(nullptr, &datKey, &datValue, DB_NOOVERWRITE));
                         }
                         db.CloseCursor();
                     }
                     if (fSuccess) {
                         db.Close();
                         env->CloseDb(strFile);
-                        if (pdbCopy->close(0))
-                            fSuccess = false;
-                    } else {
-                        pdbCopy->close(0);
                     }
+                    check(pdbCopy->close(0));
                 }
-                if (fSuccess) {
-                    Db dbA(env->dbenv.get(), 0);
-                    if (dbA.remove(strFile.c_str(), nullptr, 0))
-                        fSuccess = false;
-                    Db dbB(env->dbenv.get(), 0);
-                    if (dbB.rename(strFileRes.c_str(), nullptr, strFile.c_str(), 0))
-                        fSuccess = false;
+                if (fSuccess && !RenameOver(strFileRes, pathFile)) {
+                    LogPrintf("BerkeleyBatch::Rewrite: Can't rename %s to %s\n", strFileRes, pathFile.string());
+                    fSuccess = false;
                 }
-                if (!fSuccess)
+                if (!fSuccess) {
                     LogPrintf("BerkeleyBatch::Rewrite: Failed to rewrite database file %s\n", strFileRes);
+                    fs::remove(strFileRes, ec);
+                }
                 return fSuccess;
             }
         }
@@ -591,7 +614,10 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
                 dbenv->log_archive(&listp, DB_ARCH_REMOVE);
                 Close();
                 if (!fMockDb) {
-                    fs::remove_all(fs::path(strPath) / "database");
+                    // Another program can have a log file open. That is no reason to stop here, with the environment closed.
+                    boost::system::error_code ec;
+                    fs::remove_all(fs::path(strPath) / "database", ec);
+                    if (ec) LogPrintf("BerkeleyEnvironment::Flush: Can't remove the log files in %s: %s\n", strPath, ec.message());
                 }
             }
         }
@@ -672,9 +698,9 @@ void BerkeleyDatabase::Close()
     env->Flush(true);
 }
 
-void BerkeleyDatabase::ReloadDbEnv()
+bool BerkeleyDatabase::ReloadDbEnv()
 {
-    env->ReloadDbEnv();
+    return env->ReloadDbEnv();
 }
 
 bool BerkeleyBatch::StartCursor()

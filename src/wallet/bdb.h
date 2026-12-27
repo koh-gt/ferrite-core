@@ -71,7 +71,10 @@ public:
     void CheckpointLSN(const std::string& strFile);
 
     void CloseDb(const std::string& strFile);
-    void ReloadDbEnv();
+    /** Close and open the environment again. This removes its log files and clears its cache. Returns false if the
+     *  environment did not open, or if there are still log files from before.
+     */
+    bool ReloadDbEnv();
 
     DbTxn* TxnBegin(int flags = DB_TXN_WRITE_NOSYNC)
     {
@@ -112,7 +115,8 @@ public:
     /** Open the database if it is not already opened. */
     void Open() override;
 
-    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero
+    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero.
+     *  If this fails or is interrupted, the database is as it was before.
      */
     bool Rewrite(const char* pszSkip=nullptr) override;
 
@@ -138,7 +142,7 @@ public:
 
     void IncrementUpdateCounter() override;
 
-    void ReloadDbEnv() override;
+    bool ReloadDbEnv() override;
 
     /** Verifies the environment and database file */
     bool Verify(bilingual_str& error);

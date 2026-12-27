@@ -118,7 +118,8 @@ public:
     /** Indicate that database user has stopped using the database and that it could be flushed or closed. Decrement m_refcount */
     virtual void RemoveRef() = 0;
 
-    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero
+    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero.
+     *  If this fails or is interrupted, the database is as it was before.
      */
     virtual bool Rewrite(const char* pszSkip=nullptr) = 0;
 
@@ -139,7 +140,8 @@ public:
 
     virtual void IncrementUpdateCounter() = 0;
 
-    virtual void ReloadDbEnv() = 0;
+    /** Remove the log files and what is in memory of the database. Returns false if that was not possible. */
+    virtual bool ReloadDbEnv() = 0;
 
     /** Return path to main database file for logs and error messages. */
     virtual std::string Filename() = 0;
@@ -190,7 +192,7 @@ public:
     void Flush() override {}
     bool PeriodicFlush() override { return true; }
     void IncrementUpdateCounter() override { ++nUpdateCounter; }
-    void ReloadDbEnv() override {}
+    bool ReloadDbEnv() override { return true; }
     std::string Filename() override { return "dummy"; }
     std::string Format() override { return "dummy"; }
     std::unique_ptr<DatabaseBatch> MakeBatch(bool flush_on_close = true) override { return MakeUnique<DummyBatch>(); }

@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -88,6 +89,51 @@ BOOST_AUTO_TEST_CASE(getwalletenv_g_dbenvs_free_instance)
 
     BOOST_CHECK(env_1_a != env_1_b);
     BOOST_CHECK(env_2_a == env_2_b);
+}
+
+// Rewrite() writes a new file, which takes the place of the old one when it is complete.
+BOOST_AUTO_TEST_CASE(rewrite_replaces_file_when_new_one_is_complete)
+{
+    const fs::path dir = GetDataDir() / "rewrite";
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+    for (const std::string key : {"a", "b"}) BOOST_REQUIRE(database->MakeBatch()->Write(key, 1));
+    const auto value = [&](const std::string& key) {
+        int value{0};
+        database->MakeBatch()->Read(key, value);
+        return value;
+    };
+    const auto touch = [&](const std::string& name) { fsbridge::ofstream(dir / name) << "text"; };
+
+    // An interrupted rewrite leaves its new file behind, or the file in which the library creates that one. They do not
+    // stop the next rewrite, which removes them. Earlier versions gave the new file another name, and could leave
+    // nothing but that file behind. It stays.
+    touch("wallet.dat.rewrite.tmp");
+    touch("__db.wallet.dat.rewrite.tmp");
+    touch("wallet.dat.rewrite");
+    BOOST_CHECK(database->Rewrite("\x01" "b"));
+    BOOST_CHECK(!fs::exists(dir / "wallet.dat.rewrite.tmp"));
+    BOOST_CHECK(!fs::exists(dir / "__db.wallet.dat.rewrite.tmp"));
+    BOOST_CHECK_EQUAL(fs::file_size(dir / "wallet.dat.rewrite"), 4U);
+    BOOST_CHECK_EQUAL(value("a"), 1);
+    BOOST_CHECK_EQUAL(value("b"), 0);
+
+#ifndef WIN32
+    // There is a wallet file at any time.
+    std::atomic<bool> done{false};
+    size_t missing{0};
+    std::thread observer([&] { while (!done) missing += !fs::exists(dir / "wallet.dat"); });
+    for (int i = 0; i < 20; ++i) BOOST_CHECK(database->Rewrite());
+    done = true;
+    observer.join();
+    BOOST_CHECK_EQUAL(missing, 0U);
+#endif
+
+    // If the new file cannot be written, the old one stays as it is and in use.
+    fs::create_directories(dir / "wallet.dat.rewrite.tmp" / "in the way");
+    BOOST_CHECK(!database->Rewrite("\x01" "a"));
+    BOOST_CHECK_EQUAL(value("a"), 1);
+    BOOST_CHECK(database->MakeBatch()->Write(std::string("b"), 2));
+    BOOST_CHECK_EQUAL(value("b"), 2);
 }
 
 // The wallet files of one directory share a database environment. While one of them is opened, another thread can load or
