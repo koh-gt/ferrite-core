@@ -297,6 +297,9 @@ bool BerkeleyDatabase::Verify(bilingual_str& errorStr)
     RemoveRef();
     if (result != 0) {
         errorStr = strprintf(_("%s corrupt. Try using the wallet tool bitcoin-wallet to salvage or restoring a backup."), file_path);
+        // The next start applies the log files that are left to the file that has the name of the wallet file. If that is
+        // a backup by then, they do not fit: the program stops, and the file can be damaged.
+        errorStr += Untranslated(" ") + strprintf(_("Before you put a backup in its place, stop the program and move the folder %s away. Copy the backup, do not move it."), walletDir / "database");
         return false;
     }
     return true;

@@ -223,6 +223,18 @@ BOOST_AUTO_TEST_CASE(log_files_stay_while_file_needs_them)
     BOOST_CHECK(!fs::exists(dir / "database"));
 }
 
+// The log files that are left belong to the damaged file. They can damage a backup that is put in its place.
+BOOST_AUTO_TEST_CASE(error_for_damaged_file_names_folder_of_log_files)
+{
+    const fs::path dir = GetDataDir() / "damaged";
+    fs::create_directories(dir);
+    fsbridge::ofstream(dir / "wallet.dat") << "not a wallet file";
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir, /* verify */ false);
+    bilingual_str error;
+    BOOST_CHECK(!database->Verify(error));
+    BOOST_CHECK(error.original.find((dir / "database").string()) != std::string::npos);
+}
+
 // The environment of a directory goes with the last database there. Another thread can open one at that moment.
 BOOST_AUTO_TEST_CASE(database_is_opened_while_last_one_is_closed)
 {

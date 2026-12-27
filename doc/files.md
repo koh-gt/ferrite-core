@@ -83,6 +83,8 @@ Wallets are Berkeley DB (BDB) or SQLite databases.
 
 5. Any copy or backup of the wallet should be done through a `backupwallet` call in order to update and lock the wallet, preventing any file corruption caused by updates during the copy.
 
+6. To restore a backup of a Berkeley DB wallet, stop the program, move the wallet file and the `database/` subdirectory beside it to another place, and copy the backup to where the wallet file was. Log files that are left in `database/` belong to the old file: the program would apply them to the backup, which can damage it. Keep the backup itself.
+
 
 ### Berkeley DB database based wallets
 
