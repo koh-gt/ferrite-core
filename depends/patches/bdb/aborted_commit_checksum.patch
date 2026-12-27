@@ -1,0 +1,22 @@
+Write the right checksum into the log record of a commit that failed
+
+If the record of a commit cannot be written to the log file, for example
+because the disk is full, Berkeley DB 4.8 changes the record into that of an
+aborted transaction and writes it as soon as this is possible again.
+__db_chksum() stores the new checksum in the header that it is given, but the
+record got the contents of a variable that was never set. When the database
+is recovered, the log then seems to end at this record: the changes after it
+are lost, and a database file that already has some of them cannot be opened
+any more. Berkeley DB 5 has the same correction.
+
+--- a/txn/txn.c
++++ b/txn/txn.c
+@@ -1620,7 +1620,7 @@
+ 		return (__env_panic(env, ret));
+ 
+ 	__db_chksum(&hdr, buffer + hdrsize, rec_len, key, chksum);
+-	memcpy(buffer + SSZA(HDR, chksum), chksum, sum_len);
++	memcpy(buffer + SSZA(HDR, chksum), hdr.chksum, sum_len);
+ 
+ 	return (0);
+ }

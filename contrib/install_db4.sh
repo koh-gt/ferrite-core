@@ -20,7 +20,7 @@ expand_path() {
   cd "${1}" && pwd -P
 }
 
-# The patch and the config.guess and config.sub below come from depends, which builds BDB the same way.
+# The patches and the config.guess and config.sub below come from depends, which builds BDB the same way.
 DEPENDS_DIR="$(expand_path "$(dirname "${0}")")/../depends"
 
 BDB_PREFIX="$(expand_path ${1})/db4"; shift;
@@ -73,6 +73,9 @@ cd "${BDB_PREFIX}/${BDB_VERSION}/"
 # Apply a patch necessary when building with clang and c++11 (see https://community.oracle.com/thread/3952592).
 # It also renames the __atomic_compare_exchange that recent GCC versions reject as a builtin.
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/clang_cxx_11.patch"
+
+# Without this patch, a write error can leave a log file from which the database cannot be recovered.
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/aborted_commit_checksum.patch"
 
 # The packaged config.guess and config.sub are ancient (2009) and can cause build issues.
 # Replace them with modern versions.
