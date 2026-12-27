@@ -74,8 +74,9 @@ cd "${BDB_PREFIX}/${BDB_VERSION}/"
 # It also renames the __atomic_compare_exchange that recent GCC versions reject as a builtin.
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/clang_cxx_11.patch"
 
-# Without this patch, a write error can leave a log file from which the database cannot be recovered.
+# Without these patches, a write error can leave a log file or a page in memory that damages the database.
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/aborted_commit_checksum.patch"
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/failed_root_split.patch"
 
 # The packaged config.guess and config.sub are ancient (2009) and can cause build issues.
 # Replace them with modern versions.
