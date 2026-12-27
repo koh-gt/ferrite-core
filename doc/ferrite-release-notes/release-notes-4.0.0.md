@@ -1111,6 +1111,8 @@ the exported CSV file still give the hex. The change is in both ferrite-qt and f
 
 #### Fixes
 v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
+* Start on Windows (Ferrite fix): the program did not start when the path of its data directory had a letter outside
+  ASCII, for example because of a user name such as Jürgen. It now does, and so does `ferrited`.
 * Amounts in the send confirmation (Ferrite fix): with "Subtract fee from amount", the box that asks to confirm a
   payment could show wrong amounts. With a custom change address it could show the amount of the change in place of a
   recipient's, and a wrong total; a payment to an address of the wallet that is not in its address book was shown

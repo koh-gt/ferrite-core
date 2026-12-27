@@ -13,6 +13,14 @@
 #endif
 namespace
 {
+// The path in the form that opens the file whatever letters its name has. On Windows the file streams and CreateFileA()
+// read a narrow path as text in the code page of the system, but FilePath gives UTF-8.
+#if defined(_WIN32)
+std::wstring NativePath(const FilePath& path) { return path.ToBoost().wstring(); }
+#else
+std::string NativePath(const FilePath& path) { return path.ToString(); }
+#endif
+
 void CommitParentDirectory(const FilePath& path)
 {
 #if defined(_WIN32)
@@ -68,12 +76,12 @@ void File::Create()
 {
     m_path.GetParent().CreateDir();
 
-    std::ifstream inFile(m_path.m_path, std::ios::in | std::ifstream::ate | std::ifstream::binary);
+    std::ifstream inFile(NativePath(m_path).c_str(), std::ios::in | std::ifstream::ate | std::ifstream::binary);
     if (inFile.is_open()) {
         inFile.close();
     } else {
         LOG_INFO_F("File {} does not exist. Creating it now.", m_path);
-        std::ofstream outFile(m_path.m_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        std::ofstream outFile(NativePath(m_path).c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
         if (!outFile.is_open()) {
             ThrowFile_F("Failed to create file: {}", m_path);
         }
@@ -91,8 +99,8 @@ void File::Truncate(const uint64_t size)
     bool success = false;
 
 #if defined(WIN32)
-    HANDLE hFile = CreateFile(
-        m_path.ToString().c_str(),
+    HANDLE hFile = CreateFileW(
+        NativePath(m_path).c_str(),
         GENERIC_WRITE,
         FILE_SHARE_READ,
         NULL,
@@ -134,7 +142,7 @@ std::vector<uint8_t> File::ReadBytes(const size_t startIndex, const size_t numBy
         ThrowFile_F("{} not found", *this);
     }
 
-    std::ifstream file(m_path.m_path, std::ios::in | std::ios::binary);
+    std::ifstream file(NativePath(m_path).c_str(), std::ios::in | std::ios::binary);
     if (!file.is_open()) {
         ThrowFile_F("Failed to open {} for reading", *this);
     }
@@ -158,7 +166,7 @@ void File::Write(const std::vector<uint8_t>& bytes)
         Create();
     }
 
-    std::ofstream file(m_path.m_path, std::ios::out | std::ios::binary | std::ios::app);
+    std::ofstream file(NativePath(m_path).c_str(), std::ios::out | std::ios::binary | std::ios::app);
     if (!file.is_open()) {
         ThrowFile_F("Failed to open {} for writing", m_path);
     }
@@ -178,7 +186,7 @@ void File::Write(const size_t startIndex, const std::vector<uint8_t>& bytes, con
     }
     
     if (!bytes.empty()) {
-        std::fstream file(m_path.m_path, std::ios::in | std::ios::out | std::ios::binary);
+        std::fstream file(NativePath(m_path).c_str(), std::ios::in | std::ios::out | std::ios::binary);
         if (!file.is_open()) {
             ThrowFile_F("Failed to open {} for writing", m_path);
         }
@@ -199,7 +207,7 @@ void File::Write(const size_t startIndex, const std::vector<uint8_t>& bytes, con
 
 void File::WriteBytes(const std::unordered_map<uint64_t, uint8_t>& bytes)
 {
-    std::fstream file(m_path.m_path, std::ios_base::binary | std::ios_base::out | std::ios_base::in);
+    std::fstream file(NativePath(m_path).c_str(), std::ios_base::binary | std::ios_base::out | std::ios_base::in);
     if (!file.is_open()) {
         ThrowFile_F("Failed to open {} for writing", m_path);
     }
