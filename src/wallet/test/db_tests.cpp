@@ -17,9 +17,10 @@
 #include <wallet/bdb.h>
 
 
-static std::unique_ptr<BerkeleyDatabase> OpenDatabase(const fs::path& path)
+static std::unique_ptr<BerkeleyDatabase> OpenDatabase(const fs::path& path, bool verify = true)
 {
     DatabaseOptions options;
+    options.verify = verify;
     DatabaseStatus status;
     bilingual_str error;
     std::unique_ptr<BerkeleyDatabase> database = MakeBerkeleyDatabase(path, options, status, error);
@@ -116,6 +117,25 @@ BOOST_AUTO_TEST_CASE(file_is_opened_while_another_one_is_reloaded)
     }
     done = true;
     reload.join();
+}
+
+// A batch that could not open the database does not count as a user of it. Else nothing could close the database any more.
+BOOST_AUTO_TEST_CASE(failed_batch_does_not_use_database)
+{
+    const fs::path dir = GetDataDir() / "failed_batch";
+    fs::create_directories(dir);
+    fsbridge::ofstream(dir / "database") << "a file in the place of the directory for the log files";
+    DatabaseOptions options;
+    DatabaseStatus status;
+    bilingual_str error;
+    BOOST_CHECK(!MakeBerkeleyDatabase(dir, options, status, error));
+    BOOST_CHECK(status == DatabaseStatus::FAILED_VERIFY);
+    BOOST_CHECK(!error.empty());
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir, /* verify */ false);
+    BOOST_CHECK_THROW(database->MakeBatch(), std::runtime_error);
+    BOOST_CHECK_EQUAL(database->m_refcount, 0);
+    fs::remove(dir / "database");
+    BOOST_CHECK(database->MakeBatch()->Write(std::string("a"), 1));
 }
 
 // The environment of a directory goes with the last database there. Another thread can open one at that moment.

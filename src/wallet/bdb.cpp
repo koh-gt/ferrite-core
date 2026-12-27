@@ -141,7 +141,13 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
     }
 
     fs::path pathLogDir = pathIn / "database";
-    TryCreateDirectories(pathLogDir);
+    try {
+        TryCreateDirectories(pathLogDir);
+    } catch (const fs::filesystem_error& e) {
+        LogPrintf("BerkeleyEnvironment::Open: Can't create the directory for the log files: %s\n", fsbridge::get_filesystem_error_message(e));
+        err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
+        return false;
+    }
     fs::path pathErrorFile = pathIn / "db.log";
     LogPrintf("BerkeleyEnvironment::Open: LogDir=%s ErrorFile=%s\n", pathLogDir.string(), pathErrorFile.string());
 
@@ -320,8 +326,11 @@ BerkeleyDatabase::~BerkeleyDatabase()
 
 BerkeleyBatch::BerkeleyBatch(BerkeleyDatabase& database, const bool read_only, bool fFlushOnCloseIn) : pdb(nullptr), activeTxn(nullptr), m_cursor(nullptr), m_database(database)
 {
-    database.AddRef();
-    database.Open();
+    {
+        LOCK(cs_db); // Until this counts as a user of the database, nobody may close it.
+        database.Open();
+        database.AddRef();
+    }
     fReadOnly = read_only;
     fFlushOnClose = fFlushOnCloseIn;
     env = database.env.get();
