@@ -18,6 +18,11 @@
 #include <util/translation.h>
 #include <wallet/bdb.h>
 
+#ifndef WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#endif
+
 
 static std::unique_ptr<BerkeleyDatabase> OpenDatabase(const fs::path& path, bool verify = true)
 {
@@ -249,6 +254,41 @@ BOOST_AUTO_TEST_CASE(log_files_stay_while_file_needs_them)
     database->Close();
     BOOST_CHECK(!fs::exists(dir / "database"));
 }
+
+#ifndef WIN32
+// The wallet file must not get a change whose record is not in the log files, also not while the database is closed.
+BOOST_AUTO_TEST_CASE(file_gets_no_change_that_log_files_do_not_have)
+{
+    const fs::path dir = GetDataDir() / "unlogged";
+    std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+    const auto write = [&](int key, size_t size) { return database->MakeBatch()->Write(key, std::string(size, 'x')); };
+    for (int i = 0; i < 60; ++i) BOOST_CHECK(write(0, 3000));
+
+    // As on a full disk, the log file cannot get longer now. The wallet file is shorter than the limit. Do not use the test
+    // macros until the limit is gone, because it also applies to a file that they write to.
+    rlimit before;
+    BOOST_REQUIRE_EQUAL(getrlimit(RLIMIT_FSIZE, &before), 0);
+    rlimit limit = before;
+    limit.rlim_cur = 100000;
+    const auto handler = signal(SIGXFSZ, SIG_IGN);
+    const bool limited = setrlimit(RLIMIT_FSIZE, &limit) == 0;
+    // The long value has a page of its own, the last one of the file. The library cannot free it, but has already changed
+    // the first page of the file in memory.
+    const bool written = write(0, 1);
+    database->Close();
+    database.reset();
+    const bool restored = setrlimit(RLIMIT_FSIZE, &before) == 0;
+    signal(SIGXFSZ, handler);
+
+    BOOST_REQUIRE(limited && restored);
+    BOOST_CHECK(!written);
+    database = OpenDatabase(dir);
+    std::string value;
+    BOOST_CHECK(database->MakeBatch()->Read(0, value));
+    BOOST_CHECK_EQUAL(value.size(), 3000);
+    BOOST_CHECK(write(0, 1));
+}
+#endif
 
 // The log files that are left belong to the damaged file. They can damage a backup that is put in its place.
 BOOST_AUTO_TEST_CASE(error_for_damaged_file_names_folder_of_log_files)

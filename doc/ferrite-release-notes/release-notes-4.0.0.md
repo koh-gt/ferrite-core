@@ -1042,14 +1042,14 @@ In these notes a transparent coin, input or address is one that is not in the MW
 * Wallet files on a disk that is full or fails (Ferrite fix): at its end, the program moves the last changes to a
   wallet from the log files of the database into the wallet file, and removes the log files. It also removed them if
   the first step had failed. The wallet could then be impossible to load ("corrupt") and lack private keys, also keys
-  that it had before. The log files now stay in that case, and the next start completes the wallet file from them once
-  the disk has room again. Until then the program does not load the wallet, and the error says that the disk is almost
-  full. Earlier versions could load it at that point, and then never again. Also, if a change could not be written and
-  the program then ended without a normal stop, the wallet could be impossible to load, because Berkeley DB 4.8 had
-  written a wrong record into the log files. `depends` and `contrib/install_db4.sh` now build that library with the
-  correction from its later versions. A wallet that an earlier version left in this state still does not load: restore
-  a backup as "How to upgrade" describes, and keep the damaged file. The error for such a file now says what to do with
-  the log files before that.
+  that it had before. The log files now stay in that case, the wallet file gets no change that they do not have, and the
+  next start completes it from them once the disk has room again. Until then the program does not load the wallet, and
+  the error says that the disk is almost full. Earlier versions could load it at that point, and then never again. Also,
+  after a change that could not be written, Berkeley DB 4.8 could put a wrong record into the log files or a wrong page
+  into the wallet file, and the wallet could then be impossible to load. `depends` and `contrib/install_db4.sh` now build
+  that library with the corrections from its later versions. A wallet that an earlier version left in one of these states
+  still does not load: restore a backup as "How to upgrade" describes, and keep the damaged file. The error for such a
+  file now says what to do with the log files before that.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs

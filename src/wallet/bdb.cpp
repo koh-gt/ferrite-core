@@ -97,6 +97,10 @@ void BerkeleyEnvironment::Close()
     FILE* error_file = nullptr;
     dbenv->get_errfile(&error_file);
 
+    // When it closes, the library writes all changed pages that it still has in memory to the wallet files, also if it could
+    // not write the records of these changes to the log files, for example because the disk is full. No later start could use
+    // such a wallet file. With this flag, the library only closes its files. The next start applies the log files.
+    if (dbenv->log_flush(nullptr) != 0) dbenv->set_flags(DB_PANIC_ENVIRONMENT, 1);
     int ret = dbenv->close(0);
     if (ret != 0)
         LogPrintf("BerkeleyEnvironment::Close: Error %d closing database environment: %s\n", ret, DbEnv::strerror(ret));
@@ -188,6 +192,7 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
         // full for that, the library opens the environment all the same. Do not use it then: what goes into the log
         // files next can make it impossible to apply the records before it, which the wallet file still needs.
         ret = dbenv->txn_checkpoint(0, 0, DB_FORCE);
+        if (ret != 0) dbenv->set_flags(DB_PANIC_ENVIRONMENT, 1); // See Close().
     }
     if (ret != 0) {
         LogPrintf("BerkeleyEnvironment::Open: Error %d opening database environment: %s\n", ret, DbEnv::strerror(ret));
