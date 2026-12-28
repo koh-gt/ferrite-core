@@ -67,11 +67,11 @@ public:
     fs::path Directory() const { return strPath; }
 
     bool Open(bilingual_str& error);
-    void Close();
+    void Close(bool release_lock = true);
     /** Move the data of the log files to the wallet files that are not in use. With fShutdown, also close the environment
      *  if no wallet file is in use, and remove the log files. They stay if this returns false: a wallet file needs them.
      */
-    bool Flush(bool fShutdown);
+    bool Flush(bool fShutdown, bool reloading = false);
     bool CheckpointLSN(const std::string& strFile);
     /** Call this before a change to a wallet file. Returns false if the change must not be made now.
      *  CheckpointLSN() ends by changing every page of the wallet file, without a record in the log files. If the disk has no

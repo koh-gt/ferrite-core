@@ -849,12 +849,30 @@ size_t CWallet::EraseMWEBReceiptsOf(WalletBatch& batch, const CWalletTx& wtx)
         if (!receipt.IsPartialMWEB() || !receipt.mweb_wtx_info->received_coin) {
             continue;
         }
+        // The receipt of an old coin can still hold a spend key. Keep the receipt if it is the only
+        // place that can supply that key. Otherwise schedule a rewrite before erasing the record, since
+        // the bytes can remain in unused space in the database.
+        const bool has_key = IsCrypted() && receipt.mweb_wtx_info->received_coin->HasSpendKey();
+        if (has_key) {
+            mw::Coin coin;
+            const LegacyScriptPubKeyMan* spk_man = GetLegacyScriptPubKeyMan();
+            if (!mweb_wallet->GetCoin(output_id, coin)) continue;
+            const bool can_calculate = coin.HasSharedSecret() && coin.HasAddress() && spk_man && spk_man->HaveKey(coin.address->B().GetID());
+            if (!coin.HasSpendKey() && !can_calculate) continue;
+            try {
+                UnsetWalletFlagWithDB(batch, WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED);
+            } catch (const std::runtime_error& e) {
+                WalletLogPrintf("%s: %s\n", __func__, e.what());
+                continue;
+            }
+        }
         const uint256 hash = it->first;
         WalletLogPrintf("MWEB output %s: transaction %s replaces wallet entry %s\n", output_id.ToHex(), wtx.GetHash().ToString(), hash.ToString());
         // An entry that stays in the file is erased again by a later load of the wallet at which the transaction is
         // confirmed.
         if (!batch.EraseTx(hash)) {
             WalletLogPrintf("Could not erase wallet entry %s from the wallet file\n", hash.ToString());
+            if (has_key) continue; // The warning must still describe the record on disk.
         }
         // The entry has no inputs, so mapTxSpends does not name it.
         wtxOrdered.erase(receipt.m_it_wtxOrdered);

@@ -480,6 +480,28 @@ BOOST_AUTO_TEST_CASE(KeyThatStaysInEntryIsReported)
         Unload();
     }
     Load();
+    // A full transaction now takes the place of the receipt. The stored coin has all it needs to
+    // calculate its key. The warning has to stay until the next load rewrites the file.
+    ReceiveInTransaction(output);
+    {
+        LOCK(m_wallet->cs_wallet);
+        CTransactionRef tx;
+        for (const auto& item : m_wallet->mapWallet) {
+            if (item.second.tx->HasMWEBTx()) tx = item.second.tx;
+        }
+        BOOST_REQUIRE(tx);
+        const auto block_hash = WITH_LOCK(cs_main, return ::ChainActive()[1]->GetBlockHash());
+        const CWalletTx::Confirmation confirm{CWalletTx::Status::CONFIRMED, 1, block_hash, 0};
+        BOOST_REQUIRE(m_wallet->AddToWallet(tx, boost::none, confirm));
+        BOOST_CHECK_EQUAL(m_wallet->mapWallet.count(uint256(output.GetOutputID().vec())), 0U);
+    }
+    BOOST_CHECK(!m_wallet->GetUnencryptedKeysWarning().empty());
+    Unload();
+    BOOST_CHECK(Load());
+    BOOST_CHECK(!FilesHold(key));
+    BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());
+    BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
+    BOOST_CHECK(SpendKey(output) == key);
 }
 
 // The file can be a copy that somebody made while a program had the wallet open. Its pages name places in log files that
