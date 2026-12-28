@@ -1054,6 +1054,19 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   not choose the coins. `abandontransaction` frees the coins of such a payment.
 
 ### GUI
+#### Address type on the Receive tab
+The Receive tab has one selector, "Address type", in place of the two boxes "Generate legacy address" and "Generate MWEB
+address". It offers:
+* Native SegWit (`fec1q`), recommended and the default as before;
+* Compatibility (P2SH-SegWit), for payers whose wallet does not support native SegWit: this is what "Generate legacy
+  address" made, although its name said otherwise;
+* Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before;
+* MWEB.
+
+The selector begins with the type that `-addresstype` sets. Before, the tab began with P2SH-SegWit for each setting other
+than `bech32`, also for `legacy` and `mweb`. Addresses that a wallet has given out stay valid, and the RPCs are unchanged.
+The change is in both ferrite-qt and ferrite-qt-fext.
+
 #### OP_RETURN outputs in the Transactions list
 The Transactions list and its tooltips, the recent transactions on the Overview tab and the notification of a sent
 transaction show an OP_RETURN output as "OP_RETURN data (N bytes)", N being the size of its script, instead of the hex

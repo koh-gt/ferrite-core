@@ -27,6 +27,7 @@
 #include <qt/walletview.h>
 #include <consensus/consensus.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <psbt.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
@@ -43,7 +44,9 @@
 #include <algorithm>
 #include <future>
 #include <memory>
+#include <set>
 #include <thread>
+#include <utility>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -627,6 +630,45 @@ struct WatchOnlyChain {
     }
 };
 
+//! The Receive page of a new wallet with a seed and without coins, that has this default address type (-addresstype).
+struct ReceivePageOfWallet {
+    std::shared_ptr<CWallet> wallet;
+    std::unique_ptr<WalletModel> model;
+    ReceiveCoinsDialog page;
+    QComboBox* const types;
+
+    ReceivePageOfWallet(interfaces::Chain& chain, OutputType address_type, ClientModel& client_model, const PlatformStyle* platform_style)
+        : wallet{std::make_shared<CWallet>(&chain, "", CreateMockWalletDatabase())}, page{platform_style}, types{page.findChild<QComboBox*>("addressType")}
+    {
+        bool first_run;
+        wallet->LoadWallet(first_run);
+        wallet->SetMinVersion(FEATURE_LATEST);
+        wallet->m_default_address_type = address_type;
+        {
+            LOCK(wallet->cs_wallet);
+            const bool has_seed{wallet->GetOrCreateLegacyScriptPubKeyMan()->SetupGeneration()};
+            assert(has_seed);
+            wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
+        }
+        AddWallet(wallet);
+        model = std::make_unique<WalletModel>(interfaces::MakeWallet(wallet), client_model, platform_style);
+        RemoveWallet(wallet, nullopt);
+        page.setModel(model.get());
+    }
+
+    OutputType selected() const { return static_cast<OutputType>(types->currentData().toInt()); }
+
+    //! Press "Create new receiving address" and return what the window that opens shows as the address and as the URI, in
+    //! which a bech32 address is in capital letters.
+    std::pair<std::string, QString> createAddress()
+    {
+        page.findChild<QPushButton*>("receiveButton")->click();
+        std::unique_ptr<ReceiveRequestDialog> request{page.findChild<ReceiveRequestDialog*>()};
+        if (!request) return {};
+        return {request->findChild<QLabel*>("address_content")->text().toStdString(), request->findChild<QLabel*>("uri_content")->text()};
+    }
+};
+
 //! The models the GUI makes for a loaded wallet, and its Overview page.
 struct OverviewOfWallet {
     std::shared_ptr<CWallet> wallet;
@@ -966,6 +1008,49 @@ void WalletTests::walletTests()
     }
 #endif
     TestGUI(m_node);
+}
+
+//! The Receive page has one selector for the address type. It begins with the type that -addresstype sets, and each
+//! entry makes an address of the type it names, "Legacy" a P2PKH address. The choice stays for the next address.
+void WalletTests::receiveAddressTypes()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test;
+    m_node.setContext(&test.m_node);
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+
+    for (const OutputType address_type : {OutputType::BECH32, OutputType::P2SH_SEGWIT, OutputType::LEGACY, OutputType::MWEB}) {
+        ReceivePageOfWallet receive{*test.m_node.chain, address_type, client_model, platform_style.get()};
+        QVERIFY2(receive.selected() == address_type, FormatOutputType(address_type).c_str());
+        const std::string address{receive.createAddress().first};
+        const CTxDestination dest{DecodeDestination(address)};
+        QVERIFY2(IsValidDestination(dest), address.c_str());
+        LOCK(receive.wallet->cs_wallet);
+        QCOMPARE(receive.wallet->IsMine(dest), ISMINE_SPENDABLE);
+    }
+
+    ReceivePageOfWallet receive{*test.m_node.chain, DEFAULT_ADDRESS_TYPE, client_model, platform_style.get()};
+    QVERIFY(receive.types->itemText(0).contains("rfec1q"));
+    QVERIFY(receive.selected() == OutputType::BECH32);
+    std::set<OutputType> seen;
+    for (int i = 0; i < receive.types->count(); ++i) {
+        receive.types->setCurrentIndex(i);
+        const OutputType type{receive.selected()};
+        seen.insert(type);
+        const std::pair<std::string, QString> request{receive.createAddress()};
+        QVERIFY2(request.second.contains(QString::fromStdString("ferrite:" + request.first), Qt::CaseInsensitive), request.first.c_str());
+        const CTxDestination dest{DecodeDestination(request.first)};
+        switch (type) {
+        case OutputType::BECH32: QVERIFY(boost::get<WitnessV0KeyHash>(&dest) != nullptr); break;
+        case OutputType::P2SH_SEGWIT: QVERIFY(boost::get<ScriptHash>(&dest) != nullptr); break;
+        case OutputType::LEGACY: QVERIFY(boost::get<PKHash>(&dest) != nullptr); break;
+        case OutputType::MWEB: QVERIFY(boost::get<StealthAddress>(&dest) != nullptr); break;
+        }
+        QVERIFY(receive.selected() == type);
+    }
+    QCOMPARE(seen.size(), size_t{4});
 }
 
 //! A wallet that the node loaded while its chain had no tip (the first start of a data directory, a start with

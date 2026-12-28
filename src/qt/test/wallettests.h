@@ -22,6 +22,7 @@ class WalletTests : public QObject
 
 private Q_SLOTS:
     void walletTests();
+    void receiveAddressTypes();
     void walletBeforeFirstBlock();
     void unsignedPaymentToMWEB();
     void opReturnOutputs();
