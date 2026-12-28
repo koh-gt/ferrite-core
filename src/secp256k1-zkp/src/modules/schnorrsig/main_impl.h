@@ -11,6 +11,18 @@
 #include "include/secp256k1_schnorrsig.h"
 #include "hash.h"
 
+/* Overwrites memory that held a secret. Unlike a plain memset before a return, the compiler does not leave it out. */
+static void secp256k1_schnorrsig_cleanse(void *ptr, size_t len) {
+#if defined(__GNUC__)
+    memset(ptr, 0, len);
+    /* The compiler has to assume that this reads the memory. */
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#else
+    void *(*volatile const volatile_memset)(void *, int, size_t) = memset;
+    volatile_memset(ptr, 0, len);
+#endif
+}
+
 /* Initializes SHA256 with fixed midstate. This midstate was computed by applying
  * SHA256 to SHA256("BIP0340/nonce")||SHA256("BIP0340/nonce"). */
 static void secp256k1_nonce_function_bip340_sha256_tagged(secp256k1_sha256* sha)
@@ -85,6 +97,7 @@ static int nonce_function_bip340(unsigned char* nonce32, const unsigned char* ms
     /* Hash (masked-)key||pk||msg using the tagged hash as per the spec */
     if (data != NULL) {
         secp256k1_sha256_write(&sha, masked_key, 32);
+        secp256k1_schnorrsig_cleanse(masked_key, sizeof(masked_key));
     } else {
         secp256k1_sha256_write(&sha, key32, 32);
     }
@@ -271,10 +284,10 @@ int secp256k1_schnorrsig_sign_bip340(const secp256k1_context* ctx, unsigned char
     secp256k1_scalar_get_b32(&sig64[32], &e);
 
     memczero(sig64, 64, !ret);
-    secp256k1_scalar_clear(&k);
-    secp256k1_scalar_clear(&sk);
-    memset(buf, 0, sizeof(buf));
-    memset(seckey, 0, sizeof(seckey));
+    secp256k1_schnorrsig_cleanse(&k, sizeof(k));
+    secp256k1_schnorrsig_cleanse(&sk, sizeof(sk));
+    secp256k1_schnorrsig_cleanse(buf, sizeof(buf));
+    secp256k1_schnorrsig_cleanse(seckey, sizeof(seckey));
 
     return ret;
 }
