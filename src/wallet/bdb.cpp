@@ -18,6 +18,9 @@
 
 namespace {
 
+//! Up to this many directories can be left from rewrites of a wallet file that were interrupted, before one fails.
+constexpr int MAX_REWRITE_DIRS{100};
+
 //! Make sure database has a unique fileid within the environment. If it
 //! doesn't, throw an error. BDB caches do not work properly when more than one
 //! open database has the same fileid (values written to one database may show
@@ -540,14 +543,20 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
                 // ".rewrite", it is from them and can be the only complete one, so it stays.)
                 fs::path pathFile = env->Directory() / strFile;
                 if (fs::is_symlink(pathFile)) pathFile = fs::canonical(pathFile);
-                const fs::path pathDir = pathFile.parent_path();
-                const std::string strFileTmp = pathFile.filename().string() + ".rewrite.tmp";
-                const std::string strFileRes = (pathDir / strFileTmp).string();
-                // An interrupted rewrite can have left the new file behind, or the file with "__db." before its name in
-                // which the library creates it. The library would wait for that one to disappear, and then give up.
+                // It gets a directory of its own, which did not exist before. So nothing that is already there is
+                // changed or removed, whatever its name is: it can be a backup of the user.
+                fs::path pathDir;
+                bool fDirCreated = false;
                 boost::system::error_code ec;
-                fs::remove(strFileRes, ec);
-                fs::remove(pathDir / ("__db." + strFileTmp), ec);
+                for (int i = 1; i <= MAX_REWRITE_DIRS && !fDirCreated; ++i) {
+                    pathDir = fs::path(strprintf("%s.rewrite-%d", pathFile.string(), i));
+                    fDirCreated = fs::create_directory(pathDir, ec);
+                }
+                if (!fDirCreated) {
+                    LogPrintf("BerkeleyBatch::Rewrite: Can't create a directory for the new file, such as %s: %s\n", pathDir.string(), ec.message());
+                    return false;
+                }
+                const std::string strFileRes = (pathDir / "new.dat").string();
                 const auto check = [&](int ret) {
                     if (ret == 0) return;
                     LogPrintf("BerkeleyBatch::Rewrite: Error %d writing %s: %s\n", ret, strFileRes, DbEnv::strerror(ret));
@@ -610,6 +619,7 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
                     LogPrintf("BerkeleyBatch::Rewrite: Failed to rewrite database file %s\n", strFileRes);
                     fs::remove(strFileRes, ec);
                 }
+                fs::remove(pathDir, ec);
                 return fSuccess;
             }
         }

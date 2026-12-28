@@ -94,6 +94,7 @@ Subdirectory | File(s)           | Description
 `./`         | `db.log`          | BDB error file
 `./`         | `wallet.dat`      | Personal wallet (a BDB database) with keys and transactions
 `./`         | `.walletlock`     | BDB wallet lock file
+`wallet.dat.rewrite-1/` | `new.dat` | New wallet file, while the program writes the wallet file again. If the program was stopped meanwhile, the directory can stay, and the next one gets another number. The wallet does not need it, and a user can delete it.
 
 ### SQLite database based wallets
 

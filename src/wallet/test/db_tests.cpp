@@ -7,6 +7,7 @@
 #include <chrono>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -163,18 +164,25 @@ BOOST_AUTO_TEST_CASE(rewrite_replaces_file_when_new_one_is_complete)
         database->MakeBatch()->Read(key, value);
         return value;
     };
-    const auto touch = [&](const std::string& name) { fsbridge::ofstream(dir / name) << "text"; };
+    const auto names = [&] {
+        std::set<std::string> names;
+        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(dir)) names.insert(entry.path().string());
+        return names;
+    };
 
-    // An interrupted rewrite leaves its new file behind, or the file in which the library creates that one. They do not
-    // stop the next rewrite, which removes them. Earlier versions gave the new file another name, and could leave
-    // nothing but that file behind. It stays.
-    touch("wallet.dat.rewrite.tmp");
-    touch("__db.wallet.dat.rewrite.tmp");
-    touch("wallet.dat.rewrite");
+    // Whatever is there already stays as it is: a backup of the user, the new file of an earlier version, which can be the
+    // only complete one, or what an interrupted rewrite left behind.
+    std::vector<fs::path> files;
+    for (const std::string name : {"wallet.dat.rewrite", "wallet.dat.rewrite.tmp", "__db.wallet.dat.rewrite.tmp", "wallet.dat.rewrite-1",
+                                   "wallet.dat.rewrite-2/new.dat", "wallet.dat.rewrite-2/__db.new.dat", "new.dat", "__db.new.dat"}) {
+        files.push_back(dir / name);
+        fs::create_directories(files.back().parent_path());
+        fsbridge::ofstream(files.back()) << "text";
+    }
+    const std::set<std::string> names_before = names();
     BOOST_CHECK(database->Rewrite("\x01" "b"));
-    BOOST_CHECK(!fs::exists(dir / "wallet.dat.rewrite.tmp"));
-    BOOST_CHECK(!fs::exists(dir / "__db.wallet.dat.rewrite.tmp"));
-    BOOST_CHECK_EQUAL(fs::file_size(dir / "wallet.dat.rewrite"), 4U);
+    BOOST_CHECK(names() == names_before);
+    for (const fs::path& file : files) BOOST_CHECK_MESSAGE(fs::exists(file) && fs::file_size(file) == 4, file.string());
     BOOST_CHECK_EQUAL(value("a"), 1);
     BOOST_CHECK_EQUAL(value("b"), 0);
 
@@ -190,11 +198,24 @@ BOOST_AUTO_TEST_CASE(rewrite_replaces_file_when_new_one_is_complete)
 #endif
 
     // If the new file cannot be written, the old one stays as it is and in use.
-    fs::create_directories(dir / "wallet.dat.rewrite.tmp" / "in the way");
+    const auto check_failure = [&](int number) {
+        BOOST_CHECK_EQUAL(value("a"), 1);
+        BOOST_CHECK(database->MakeBatch()->Write(std::string("b"), number));
+        BOOST_CHECK_EQUAL(value("b"), number);
+    };
+#ifndef WIN32
+    bool rewritten;
+    {
+        const FileSizeLimit limit{1};
+        rewritten = database->Rewrite("\x01" "a");
+    }
+    BOOST_CHECK(!rewritten);
+    BOOST_CHECK(names() == names_before);
+    check_failure(2);
+#endif
+    for (int i = 3; i <= 100; ++i) fs::create_directory(dir / strprintf("wallet.dat.rewrite-%d", i));
     BOOST_CHECK(!database->Rewrite("\x01" "a"));
-    BOOST_CHECK_EQUAL(value("a"), 1);
-    BOOST_CHECK(database->MakeBatch()->Write(std::string("b"), 2));
-    BOOST_CHECK_EQUAL(value("b"), 2);
+    check_failure(3);
 }
 
 // The wallet files of one directory share a database environment. While one of them is opened, another thread can load or

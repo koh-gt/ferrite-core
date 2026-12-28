@@ -87,6 +87,15 @@ struct SpendKeyTestingSetup : public TestChain100Setup {
         m_wallet.reset();
     }
 
+    //! Put directories in the way, so that the wallet file cannot be rewritten, or remove them.
+    void BlockRewrite(bool block) const
+    {
+        for (int i = 1; i <= 100; ++i) {
+            const fs::path directory = m_directory / strprintf("wallet.dat.rewrite-%d", i);
+            BOOST_REQUIRE(block ? fs::create_directory(directory) : fs::remove(directory));
+        }
+    }
+
     //! Every record of the wallet file. The wallet must not be loaded.
     Records ReadRecords() const
     {
@@ -293,8 +302,7 @@ BOOST_AUTO_TEST_CASE(EncryptedWalletStoresNoSpendKeys)
 BOOST_AUTO_TEST_CASE(FileIsRewrittenUntilNoUnencryptedKeyIsLeft)
 {
     BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());
-    const fs::path in_the_way = m_directory / "wallet.dat.rewrite.tmp";
-    fs::create_directories(in_the_way / "directory");
+    BlockRewrite(true);
     BOOST_REQUIRE(m_wallet->EncryptWallet(PASSPHRASE));
     BOOST_CHECK(!m_wallet->GetUnencryptedKeysWarning().empty());
     BOOST_CHECK(FilesHold(UNENCRYPTED_KEY));
@@ -304,7 +312,7 @@ BOOST_AUTO_TEST_CASE(FileIsRewrittenUntilNoUnencryptedKeyIsLeft)
     BOOST_CHECK(FilesHold(UNENCRYPTED_KEY));
     BOOST_CHECK(m_wallet->Unlock(PASSPHRASE));
     Unload();
-    fs::remove_all(in_the_way);
+    BlockRewrite(false);
     BOOST_CHECK(Load());
     BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());
     BOOST_CHECK(!FilesHold(UNENCRYPTED_KEY));
@@ -369,14 +377,13 @@ BOOST_AUTO_TEST_CASE(StoredSpendKeysRemovedOnLoad)
         BOOST_CHECK(ReadRecords() == records);
 
         // If the file cannot be rewritten, the keys are out of its records, but still in the file. The next load knows.
-        const fs::path in_the_way = m_directory / "wallet.dat.rewrite.tmp";
-        fs::create_directories(in_the_way / "directory");
+        BlockRewrite(true);
         BOOST_CHECK(!Load());
         BOOST_CHECK(!StoredCoin(in_transaction).HasSpendKey());
         BOOST_CHECK(FilesHold(key1));
         BOOST_CHECK(!m_wallet->GetUnencryptedKeysWarning().empty());
         Unload();
-        fs::remove_all(in_the_way);
+        BlockRewrite(false);
 
         BOOST_CHECK(Load());
         BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());

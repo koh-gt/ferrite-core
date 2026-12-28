@@ -1034,7 +1034,9 @@ In these notes a transparent coin, input or address is one that is not in the MW
   version is a file whose name ends in `.rewrite`, stop the program and give that file the name of the wallet
   file, such as `wallet.dat`. If there is a file of that name again, a new and empty one, first give it another
   name. If such a file lies beside a wallet that loads and shows all of its coins, delete it: it can hold private
-  keys that are not encrypted.
+  keys that are not encrypted. If this version is stopped while it writes the new file, a folder can stay whose
+  name is that of the wallet file with `.rewrite-1` or another number at its end. The wallet does not need it:
+  delete it.
 * Loading wallets (Ferrite fix): loading two wallet files of one directory at the same time, for example with two
   calls of `loadwallet`, could stop the program. So could loading a wallet while the last wallet of the same
   directory was unloaded. After a failed attempt to open a wallet file, for example because the disk was full,

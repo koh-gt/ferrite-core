@@ -10,7 +10,6 @@ a payment. The address can come from an earlier HD seed of the wallet, which
 gets a new one with sethdseed.
 """
 import os
-import shutil
 
 from test_framework.bdb import BTREE_LEAF, PAGESIZE, dump_leaf_page, extract_kv_pairs
 from test_framework.fec_util import setup_mweb_chain
@@ -132,8 +131,9 @@ class MWEBWalletSpendKeysTest(BitcoinTestFramework):
 
         self.log.info("If the keys from before the encryption cannot be removed from the file, the user is told until it works")
         node.createwallet(wallet_name='retry', descriptors=False)
-        in_the_way = self.wallet_path('retry', 'wallet.dat.rewrite.tmp')
-        os.makedirs(os.path.join(in_the_way, 'directory'))
+        in_the_way = [self.wallet_path('retry', 'wallet.dat.rewrite-{}'.format(i)) for i in range(1, 101)]
+        for path in in_the_way:
+            os.mkdir(path)
         warning = "can still hold private keys that are not encrypted, because removing them did not work"
         assert warning in node.get_wallet_rpc('retry').encryptwallet('passphrase')
         assert_raises_rpc_error(-15, "running with an encrypted wallet", node.get_wallet_rpc('retry').encryptwallet, 'passphrase')
@@ -141,7 +141,8 @@ class MWEBWalletSpendKeysTest(BitcoinTestFramework):
         assert warning in node.loadwallet('retry')['warning']
         assert self.files_hold_unencrypted_key('retry')
         node.unloadwallet('retry')
-        shutil.rmtree(in_the_way)
+        for path in in_the_way:
+            os.rmdir(path)
         assert_equal(node.loadwallet('retry')['warning'], '')
         assert not self.files_hold_unencrypted_key('retry')
 
