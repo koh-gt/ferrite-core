@@ -12,9 +12,18 @@
 #include <util/string.h>
 #include <util/system.h>
 
+#include <secp256k1.h>
+#include <secp256k1_extrakeys.h>
+#include <secp256k1_schnorrsig.h>
+
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
+
+#ifdef __linux__
+#include <pthread.h>
+#endif
 
 #include <boost/test/unit_test.hpp>
 
@@ -333,5 +342,93 @@ BOOST_AUTO_TEST_CASE(bip340_test_vectors)
     unsigned char sig[64];
     BOOST_CHECK(!CKey().SignSchnorr(uint256(), sig, uint256()));
 }
+
+#ifdef __linux__
+namespace {
+struct SignJob {
+    void (*function)(SignJob&);
+    const secp256k1_context* ctx;
+    secp256k1_keypair keypair;
+    uint256 msg;
+    uint256 aux;
+    unsigned char sig[64];
+    bool result;
+};
+
+void Sign(SignJob& job)
+{
+    job.result = secp256k1_schnorrsig_sign_bip340(job.ctx, job.sig, job.msg.begin(), &job.keypair, job.aux.begin());
+}
+
+//! Leaves the auxiliary data on its stack, which shows that the search below finds what a function leaves there.
+void Leave(SignJob& job)
+{
+    volatile unsigned char copy[32];
+    std::copy_n(job.aux.begin(), sizeof(copy), copy);
+}
+
+//! Calls the function far enough down the stack that the end of the thread does not overwrite what it leaves.
+void* RunJob(void* arg)
+{
+    volatile unsigned char space[1 << 14];
+    space[0] = 0;
+    SignJob& job = *static_cast<SignJob*>(arg);
+    job.function(job);
+    return space[0] == 0 ? nullptr : arg;
+}
+} // namespace
+
+// The signing function leaves no copy of the secret key on the stack. It runs in a thread whose stack is memory of this
+// test, which stays readable after the thread has ended.
+BOOST_AUTO_TEST_CASE(schnorr_sign_clears_key)
+{
+    constexpr size_t STACK_SIZE{1 << 20};
+    constexpr size_t STACK_ALIGNMENT{4096};
+    std::vector<unsigned char> memory(STACK_SIZE + STACK_ALIGNMENT);
+    unsigned char* const stack = memory.data() + STACK_ALIGNMENT - reinterpret_cast<uintptr_t>(memory.data()) % STACK_ALIGNMENT;
+    const auto run = [&](void (*function)(SignJob&), SignJob& job) {
+        job.function = function;
+        std::fill_n(stack, STACK_SIZE, 0);
+        pthread_attr_t attr;
+        BOOST_REQUIRE_EQUAL(pthread_attr_init(&attr), 0);
+        BOOST_REQUIRE_EQUAL(pthread_attr_setstack(&attr, stack, STACK_SIZE), 0);
+        pthread_t thread;
+        BOOST_REQUIRE_EQUAL(pthread_create(&thread, &attr, RunJob, &job), 0);
+        BOOST_REQUIRE_EQUAL(pthread_join(thread, nullptr), 0);
+        BOOST_REQUIRE_EQUAL(pthread_attr_destroy(&attr), 0);
+    };
+    // As bytes, and in the order in which a little-endian machine keeps the limbs of a number
+    const auto found = [&](const unsigned char* secret) {
+        std::array<unsigned char, 32> reversed;
+        std::reverse_copy(secret, secret + 32, reversed.begin());
+        return std::search(stack, stack + STACK_SIZE, secret, secret + 32) != stack + STACK_SIZE ||
+               std::search(stack, stack + STACK_SIZE, reversed.begin(), reversed.end()) != stack + STACK_SIZE;
+    };
+
+    secp256k1_context* const ctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN);
+    for (int i = 0; i < 16; ++i) {
+        CKey key;
+        key.MakeNewKey(true);
+        SignJob job{};
+        job.ctx = ctx;
+        job.msg = InsecureRand256();
+        job.aux = InsecureRand256();
+        BOOST_REQUIRE(secp256k1_keypair_create(ctx, &job.keypair, key.begin()));
+        // The function signs with this one if the public key has an odd y coordinate
+        std::array<unsigned char, 32> negated;
+        std::copy(key.begin(), key.end(), negated.begin());
+        BOOST_REQUIRE(secp256k1_ec_seckey_negate(ctx, negated.data()));
+
+        run(Leave, job);
+        BOOST_CHECK(found(job.aux.begin()));
+        run(Sign, job);
+        BOOST_CHECK(job.result);
+        BOOST_CHECK(XOnlyPubKey(key.GetPubKey()).VerifySchnorr(job.msg, job.sig));
+        BOOST_CHECK_MESSAGE(!found(key.begin()), "a copy of the key is left");
+        BOOST_CHECK_MESSAGE(!found(negated.data()), "a copy of the negated key is left");
+    }
+    secp256k1_context_destroy(ctx);
+}
+#endif // __linux__
 
 BOOST_AUTO_TEST_SUITE_END()
