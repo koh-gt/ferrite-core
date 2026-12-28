@@ -211,10 +211,11 @@ one of these addresses is yours knows that the message is.
   stays, and nothing is stored or spent. With `-walletbroadcast=0` the tab still sends: pressing Send is what gives the
   message to the node's peers.
 
-**A message that never confirms** keeps its coin and its change waiting. To use them again, start the program once with
-`-walletbroadcast=0 -persistmempool=0`, choose the transaction in the Transactions tab and then **Abandon transaction**
-in its menu, and start the program again without the two options. Nodes that already have the message may still
-bring it into a block, as long as the coin is not spent in another transaction.
+**A message that never confirms** keeps its coin and its change waiting. To use them again, close the program and delete
+the file `mempool.dat` in the data directory: it holds only transactions that wait for a block, this message among them,
+and the program writes a new one. Start the program once with `-walletbroadcast=0`, choose the transaction in the
+Transactions tab and then **Abandon transaction** in its menu, and start the program again without the option. Nodes
+that already have the message may still bring it into a block, as long as the coin is not spent in another transaction.
 
 ## The list: table and chat cards
 
