@@ -379,8 +379,11 @@ Wallet options:
 .HP
 \fB\-addresstype\fR
 .IP
-What type of addresses to use ("legacy", "p2sh\-segwit", or "bech32",
-default: "bech32")
+What type of addresses to use ("legacy", "p2sh\-segwit", "bech32",
+"mweb", or "p2mr", default: "bech32"). With "p2mr" the wallet
+gives no address of the default type until the p2mr soft fork
+has been active for 10 blocks; its change is "bech32" unless
+\fB\-changetype\fR says otherwise
 .HP
 \fB\-avoidpartialspends\fR
 .IP
@@ -393,7 +396,9 @@ selection may result due to the added limitation (default: 0
 .HP
 \fB\-changetype\fR
 .IP
-What type of change to use ("legacy", "p2sh\-segwit", or "bech32").
+What type of change to use ("legacy", "p2sh\-segwit", "bech32", or
+"p2mr", which is "bech32" until the p2mr soft fork has been
+active for 10 blocks).
 Default is same as \fB\-addresstype\fR, except when
 \fB\-addresstype\fR=\fI\,p2sh\-segwit\/\fR a native segwit output is used when
 sending to a native segwit address. "mweb" is not a type of
