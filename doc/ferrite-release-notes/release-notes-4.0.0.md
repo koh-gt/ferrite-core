@@ -1044,12 +1044,14 @@ In these notes a transparent coin, input or address is one that is not in the MW
   the first step had failed. The wallet could then be impossible to load ("corrupt") and lack private keys, also keys
   that it had before. The log files now stay in that case, the wallet file gets no change that they do not have, and the
   next start completes it from them once the disk has room again. Until then the program does not load the wallet, and
-  the error says that the disk is almost full. Earlier versions could load it at that point, and then never again. Also,
-  after a change that could not be written, Berkeley DB 4.8 could put a wrong record into the log files or a wrong page
-  into the wallet file, and the wallet could then be impossible to load. `depends` and `contrib/install_db4.sh` now build
-  that library with the corrections from its later versions. A wallet that an earlier version left in one of these states
-  still does not load: restore a backup as "How to upgrade" describes, and keep the damaged file. The error for such a
-  file now says what to do with the log files before that.
+  the error says that the disk is almost full. Earlier versions could load it at that point, and then never again. While
+  the program runs, it also moves changes into the wallet file. If only a part of the file could be written then, it now
+  changes the wallet no further before the rest is written; before, a change that it had reported as done could be lost.
+  Also, after a change that could not be written, Berkeley DB 4.8 could put a wrong record into the log files or a wrong
+  page into the wallet file, and the wallet could then be impossible to load. `depends` and `contrib/install_db4.sh` now
+  build that library with the corrections from its later versions. A wallet that an earlier version left in one of these
+  states still does not load: restore a backup as "How to upgrade" describes, and keep the damaged file. The error for
+  such a file now says what to do with the log files before that.
 * Passphrases on a disk that is full (Ferrite fix): `walletpassphrasechange` and the window reported success also if the
   new passphrase could not be saved, and after the next start only the old one worked. Now this is an error, and the old
   passphrase stays valid. If `encryptwallet` could not save its changes after another wallet had been unloaded, the

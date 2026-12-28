@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <algorithm>
 #include <atomic>
 #include <iterator>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <fs.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <tinyformat.h>
 #include <util/time.h>
 #include <util/translation.h>
 #include <wallet/bdb.h>
@@ -305,6 +307,60 @@ BOOST_AUTO_TEST_CASE(file_gets_no_change_that_log_files_do_not_have)
     BOOST_CHECK(database->MakeBatch()->Read(0, value));
     BOOST_CHECK_EQUAL(value.size(), 3000);
     BOOST_CHECK(write(0, 1));
+}
+
+// The data of the log files is moved to the wallet file in two steps, and the second one changes every page of the file
+// without a record. If it cannot write some of the pages, they have to get into the file before the next change is made. Else
+// that change would be lost if the program is killed, or the wallet file would be impossible to open.
+BOOST_AUTO_TEST_CASE(next_change_waits_for_rest_of_failed_move)
+{
+    constexpr int KEYS{3000}, CHANGED{10}; // Every key that CHANGED divides gets a new value.
+    const auto text = [](char value) { return std::string(1000, value); };
+    const fs::path dir = GetDataDir() / "failed_move";
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+
+    for (const bool room_for_change : {false, true}) {
+        {
+            const std::unique_ptr<DatabaseBatch> batch = database->MakeBatch();
+            for (int i = 0; i < KEYS; ++i) BOOST_REQUIRE(batch->Write(i, text('a')));
+        }
+        BOOST_REQUIRE_GT(fs::file_size(dir / "wallet.dat"), 3U << 20);
+        const char value = room_for_change ? 'c' : 'b';
+        std::vector<bool> written;
+        const auto change = [&] {
+            const std::unique_ptr<DatabaseBatch> batch = database->MakeBatch(/* flush_on_close */ false);
+            for (int i = 0; i < KEYS; i += CHANGED) written.push_back(batch->Write(i, text(value)));
+        };
+        bool moved;
+        {
+            // The end of the wallet file cannot be written now. The log files are shorter than the limit.
+            const FileSizeLimit limit{fs::file_size(dir / "wallet.dat") - (1 << 18)};
+            database->env->CloseDb("wallet.dat");
+            moved = database->env->CheckpointLSN("wallet.dat");
+            if (!room_for_change) change();
+        }
+        if (room_for_change) change();
+        BOOST_CHECK(!moved);
+
+        // Open the files as they would be if the program was killed now.
+        const fs::path copy = GetDataDir() / strprintf("failed_move_%c", value);
+        fs::create_directories(copy / "database");
+        fs::copy_file(dir / "wallet.dat", copy / "wallet.dat");
+        for (const fs::directory_entry& file : fs::directory_iterator(dir / "database")) {
+            fs::copy_file(file.path(), copy / "database" / file.path().filename());
+        }
+        const std::unique_ptr<BerkeleyDatabase> after_kill = OpenDatabase(copy);
+        const std::unique_ptr<DatabaseBatch> batch = after_kill->MakeBatch();
+        size_t lost{0};
+        for (int i = 0; i < KEYS; ++i) {
+            std::string found;
+            BOOST_REQUIRE(batch->Read(i, found));
+            const bool changed = i % CHANGED == 0 && written[i / CHANGED];
+            lost += found != text(changed ? value : 'a');
+        }
+        BOOST_CHECK_EQUAL(lost, 0U);
+        BOOST_CHECK_EQUAL(std::count(written.begin(), written.end(), true), room_for_change ? KEYS / CHANGED : 0);
+    }
 }
 
 // If a transaction cannot be written, the program gets that as a result, also after another environment was closed.

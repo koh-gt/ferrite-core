@@ -126,6 +126,7 @@ void BerkeleyEnvironment::Reset()
     dbenv.reset(new DbEnv(DB_CXX_NO_EXCEPTIONS));
     fDbEnvInit = false;
     fMockDb = false;
+    m_lsn_reset_failed = false;
 }
 
 BerkeleyEnvironment::BerkeleyEnvironment(const fs::path& dir_path) : strPath(dir_path.string())
@@ -331,11 +332,21 @@ bool BerkeleyDatabase::Verify(bilingual_str& errorStr)
 bool BerkeleyEnvironment::CheckpointLSN(const std::string& strFile)
 {
     int ret = dbenv->txn_checkpoint(0, 0, 0);
-    if (ret == 0 && !fMockDb)
+    if (ret == 0 && !fMockDb) {
         ret = dbenv->lsn_reset(strFile.c_str(), 0);
+        if (ret != 0) m_lsn_reset_failed = true;
+    }
     if (ret != 0)
         LogPrintf("BerkeleyEnvironment::CheckpointLSN: Error %d moving the data of the log files to %s: %s\n", ret, strFile, DbEnv::strerror(ret));
     return ret == 0;
+}
+
+bool BerkeleyEnvironment::PrepareChange()
+{
+    if (!m_lsn_reset_failed) return true;
+    LOCK(cs_db);
+    if (m_lsn_reset_failed && dbenv->txn_checkpoint(0, 0, DB_FORCE) == 0) m_lsn_reset_failed = false;
+    return !m_lsn_reset_failed;
 }
 
 BerkeleyDatabase::~BerkeleyDatabase()
@@ -828,6 +839,8 @@ bool BerkeleyBatch::WriteKey(CDataStream&& key, CDataStream&& value, bool overwr
         return false;
     if (fReadOnly)
         assert(!"Write called on database in read-only mode");
+    if (!env->PrepareChange())
+        return false;
 
     SafeDbt datKey(key.data(), key.size());
 
@@ -843,6 +856,8 @@ bool BerkeleyBatch::EraseKey(CDataStream&& key)
         return false;
     if (fReadOnly)
         assert(!"Erase called on database in read-only mode");
+    if (!env->PrepareChange())
+        return false;
 
     SafeDbt datKey(key.data(), key.size());
 
