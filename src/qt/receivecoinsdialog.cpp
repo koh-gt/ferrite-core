@@ -8,6 +8,7 @@
 #include <qt/forms/ui_receivecoinsdialog.h>
 
 #include <chainparams.h>
+#include <interfaces/node.h>
 #include <outputtype.h>
 #include <qt/addresstablemodel.h>
 #include <qt/optionsmodel.h>
@@ -18,8 +19,10 @@
 
 #include <QAction>
 #include <QCursor>
+#include <QLocale>
 #include <QMessageBox>
 #include <QScrollBar>
+#include <QStandardItemModel>
 #include <QTextDocument>
 
 ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
@@ -73,6 +76,8 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
         tr("The oldest type of address. Spending what it receives costs the highest fees. Use it only where nothing else is accepted."));
     addAddressType(OutputType::MWEB, tr("MWEB - privacy"),
         tr("Receives coins inside the MimbleWimble Extension Block, which does not show their amounts. The payer's wallet must support MWEB."));
+    addAddressType(OutputType::P2MR, "",
+        tr("Pay-to-Merkle-Root (BIP 360): the public key stays hidden until the coins are spent. Spending them takes a Schnorr signature, which is not a post-quantum signature."));
 }
 
 void ReceiveCoinsDialog::addAddressType(OutputType type, const QString& name, const QString& tooltip)
@@ -85,6 +90,38 @@ void ReceiveCoinsDialog::selectAddressType(OutputType type)
 {
     const int index = ui->addressType->findData(static_cast<int>(type));
     if (index != -1) ui->addressType->setCurrentIndex(index);
+}
+
+//! The entry for P2MR addresses can be chosen from the moment the wallet can make them. Until then it is disabled, and a
+//! notice says when that will be.
+void ReceiveCoinsDialog::updateP2MRState()
+{
+    if (!model) return;
+    const bool available = model->wallet().canGetP2MRAddresses();
+    const QString name = tr("P2MR (%1)").arg(QString::fromStdString(Params().Bech32HRP()) + "1z");
+
+    QString text = name;
+    QString notice;
+    if (!available) {
+        const Optional<int> height = model->node().getP2MRActivationHeight();
+        text = tr("%1 - not available").arg(name);
+        if (model->wallet().privateKeysDisabled()) {
+            notice = tr("P2MR addresses are not available in a wallet without private keys.");
+        } else if (height) {
+            text = tr("%1 - pending activation").arg(name);
+            notice = tr("P2MR addresses will become available following network activation, expected no earlier than block %1.").arg(QLocale().toString(*height));
+        } else {
+            notice = tr("P2MR addresses are not available on this network.");
+        }
+    }
+    const int index = ui->addressType->findData(static_cast<int>(OutputType::P2MR));
+    ui->addressType->setItemText(index, text);
+    qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(available);
+    // A reorganisation can take the soft fork back while the entry is chosen
+    if (!available && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
+
+    ui->p2mrNotice->setText(notice);
+    ui->p2mrNotice->setVisible(!notice.isEmpty());
 }
 
 void ReceiveCoinsDialog::setModel(WalletModel *_model)
@@ -117,6 +154,7 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
 
         // Begin with the type that -addresstype sets, which is native SegWit unless the user chose another one.
         selectAddressType(model->wallet().getDefaultAddressType());
+        updateP2MRState();
 
         // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
@@ -124,6 +162,7 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         // Enable/disable the receive button if the wallet is now able/unable to give out new addresses.
         connect(model, &WalletModel::canGetAddressesChanged, [this] {
             ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
+            updateP2MRState();
         });
     }
 }
@@ -256,6 +295,13 @@ void ReceiveCoinsDialog::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     columnResizingFixer->stretchColumnWidth(RecentRequestsTableModel::Message);
+}
+
+void ReceiveCoinsDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    // The height in the notice rises as long as the network does not activate the soft fork
+    updateP2MRState();
 }
 
 QModelIndex ReceiveCoinsDialog::selectedRow()

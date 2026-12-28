@@ -274,6 +274,9 @@ public:
     // Return whether the wallet is blank.
     virtual bool canGetAddresses() = 0;
 
+    // Return whether the wallet can make P2MR addresses at this time.
+    virtual bool canGetP2MRAddresses() = 0;
+
     // Return whether private keys enabled.
     virtual bool privateKeysDisabled() = 0;
 

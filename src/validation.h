@@ -335,6 +335,12 @@ bool IsMWEBKernelRuleEnabled(const CBlockIndex* pindexPrev, const Consensus::Par
 /** Check whether the P2MR rules (the p2mr deployment) apply to the block after pindexPrev. */
 bool IsP2MREnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params);
 
+/** Height of the first block to which the P2MR rules apply on the chain of pindexPrev. As long as the p2mr deployment is
+ *  not locked in, this is the lowest height that is still possible, which rises with each window of blocks that does not
+ *  lock it in. nullopt if the deployment is not scheduled or has failed. For display: whether the rules apply is for
+ *  IsP2MREnabled() to say. */
+Optional<int> P2MRActivationHeight(const CBlockIndex* pindexPrev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
 /** Check whether the block time rules (the timewarp deployment) apply to the block after pindexPrev. */
 bool IsTimewarpEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params);
 

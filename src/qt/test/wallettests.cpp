@@ -25,6 +25,7 @@
 #include <mw/models/crypto/PublicKey.h>
 #include <qt/walletmodeltransaction.h>
 #include <qt/walletview.h>
+#include <chainparams.h>
 #include <consensus/consensus.h>
 #include <key_io.h>
 #include <outputtype.h>
@@ -56,6 +57,7 @@
 #include <QComboBox>
 #include <QDataWidgetMapper>
 #include <QDir>
+#include <QLocale>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -1036,6 +1038,7 @@ void WalletTests::receiveAddressTypes()
     QVERIFY(receive.selected() == OutputType::BECH32);
     std::set<OutputType> seen;
     for (int i = 0; i < receive.types->count(); ++i) {
+        if (!(receive.types->model()->flags(receive.types->model()->index(i, 0)) & Qt::ItemIsEnabled)) continue;
         receive.types->setCurrentIndex(i);
         const OutputType type{receive.selected()};
         seen.insert(type);
@@ -1047,10 +1050,100 @@ void WalletTests::receiveAddressTypes()
         case OutputType::P2SH_SEGWIT: QVERIFY(boost::get<ScriptHash>(&dest) != nullptr); break;
         case OutputType::LEGACY: QVERIFY(boost::get<PKHash>(&dest) != nullptr); break;
         case OutputType::MWEB: QVERIFY(boost::get<StealthAddress>(&dest) != nullptr); break;
+        case OutputType::P2MR: QVERIFY2(false, "chosen before the p2mr soft fork is active"); break;
         }
         QVERIFY(receive.selected() == type);
     }
     QCOMPARE(seen.size(), size_t{4});
+}
+
+//! The entry for P2MR addresses shows from the start and can be chosen as soon as the p2mr soft fork is active, without
+//! a restart: a notice under the selector says when that can be, and goes away then. A reorganisation that takes the
+//! soft fork back disables the entry again, and a wallet without private keys never has it.
+void WalletTests::receiveP2MR()
+{
+    if (SkipOnMacMinimal()) return;
+    TestChain100Setup test; // on this network the p2mr deployment is not scheduled
+    m_node.setContext(&test.m_node);
+    const std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    OptionsModel options_model;
+    ClientModel client_model{m_node, &options_model};
+    const auto schedule = [](const std::string& deployment) {
+        gArgs.ForceSetArg("-vbparams", deployment);
+        SelectParams(CBaseChainParams::REGTEST);
+    };
+
+    ReceivePageOfWallet receive{*test.m_node.chain, OutputType::P2MR, client_model, platform_style.get()};
+    const int entry{receive.types->findData(static_cast<int>(OutputType::P2MR))};
+    QVERIFY(entry != -1);
+    const auto enabled = [&] { return bool(receive.types->model()->flags(receive.types->model()->index(entry, 0)) & Qt::ItemIsEnabled); };
+    const QLabel* const notice{receive.page.findChild<QLabel*>("p2mrNotice")};
+    //! What the page shows once the wallet has heard of another block.
+    const auto next_block = [&] {
+        receive.wallet->blockConnected(CBlock{}, ::ChainActive().Height() + 1);
+        qApp->processEvents();
+    };
+
+    // Not scheduled
+    QVERIFY(!enabled());
+    QVERIFY(receive.selected() == OutputType::BECH32);
+    QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z) - not available"));
+    QCOMPARE(notice->text(), QString("P2MR addresses are not available on this network."));
+    QVERIFY(!notice->isHidden());
+
+    // Scheduled: signalling from block 1440, locked in from block 1584, active three windows of 144 blocks later. The
+    // page finds the height when it is shown.
+    schedule("p2mr:0:0:1440:99999999:3");
+    receive.page.show();
+    QVERIFY(!enabled());
+    QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z) - pending activation"));
+    QCOMPARE(notice->text(), QString("P2MR addresses will become available following network activation, expected no earlier than block %1.").arg(QLocale().toString(2016)));
+    QVERIFY(notice->isVisible());
+    next_block();
+    QVERIFY(!enabled());
+
+    // Active: the next block that reaches the wallet enables the entry and takes the notice away
+    schedule("p2mr:-1:0");
+    next_block();
+    QVERIFY(enabled());
+    QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z)"));
+    QVERIFY(notice->text().isEmpty());
+    QVERIFY(notice->isHidden());
+    receive.types->setCurrentIndex(entry);
+    const std::pair<std::string, QString> request{receive.createAddress()};
+    QVERIFY2(request.first.substr(0, 6) == "rfec1z", request.first.c_str());
+    QVERIFY(request.second.contains(QString::fromStdString("ferrite:" + request.first), Qt::CaseInsensitive));
+    uint256 root;
+    QVERIFY(GetP2MRRoot(DecodeDestination(request.first), root));
+    QCOMPARE(WITH_LOCK(receive.wallet->cs_wallet, return receive.wallet->IsMine(DecodeDestination(request.first))), ISMINE_SPENDABLE);
+    // A page that is opened now begins with the type that -addresstype=p2mr sets
+    {
+        ReceivePageOfWallet later{*test.m_node.chain, OutputType::P2MR, client_model, platform_style.get()};
+        QVERIFY(later.selected() == OutputType::P2MR);
+        QVERIFY(later.page.findChild<QLabel*>("p2mrNotice")->isHidden());
+    }
+
+    // Not active any more, as after a reorganisation
+    schedule("p2mr:0:0:1440:99999999:3");
+    next_block();
+    QVERIFY(!enabled());
+    QVERIFY(notice->isVisible());
+    QVERIFY(receive.selected() == OutputType::BECH32);
+    QCOMPARE(WITH_LOCK(receive.wallet->cs_wallet, return receive.wallet->IsMine(DecodeDestination(request.first))), ISMINE_NO);
+
+    // A wallet without private keys
+    schedule("p2mr:-1:0");
+    const auto watching = std::make_shared<CWallet>(test.m_node.chain.get(), "", CreateMockWalletDatabase());
+    bool first_run;
+    watching->LoadWallet(first_run);
+    watching->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    AddWallet(watching);
+    WalletModel watching_model(interfaces::MakeWallet(watching), client_model, platform_style.get());
+    RemoveWallet(watching, nullopt);
+    ReceiveCoinsDialog page{platform_style.get()};
+    page.setModel(&watching_model);
+    QCOMPARE(page.findChild<QComboBox*>("addressType")->itemText(entry), QString("P2MR (rfec1z) - not available"));
+    QCOMPARE(page.findChild<QLabel*>("p2mrNotice")->text(), QString("P2MR addresses are not available in a wallet without private keys."));
 }
 
 //! A wallet that the node loaded while its chain had no tip (the first start of a data directory, a start with

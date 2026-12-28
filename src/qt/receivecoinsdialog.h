@@ -59,9 +59,11 @@ private:
 
     void addAddressType(OutputType type, const QString& name, const QString& tooltip);
     void selectAddressType(OutputType type);
+    void updateP2MRState();
     QModelIndex selectedRow();
     void copyColumnToClipboard(int column);
     virtual void resizeEvent(QResizeEvent *event) override;
+    virtual void showEvent(QShowEvent *event) override;
 
 private Q_SLOTS:
     void on_receiveButton_clicked();

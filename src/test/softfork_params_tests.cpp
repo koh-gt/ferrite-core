@@ -292,6 +292,55 @@ BOOST_AUTO_TEST_CASE(predicates)
     }
 }
 
+BOOST_AUTO_TEST_CASE(p2mr_activation_height)
+{
+    // The height that the wallet names before the p2mr soft fork is active. It is never above the height at which the
+    // rules begin to apply, it rises as long as blocks do not signal, and it does not change from the lock-in on.
+    const int period = 144;
+    const int first_signalling = 5 * period;
+    std::vector<CBlockIndex> chain(12 * period);
+    for (int height = 0; height < (int)chain.size(); ++height) {
+        chain[height].nHeight = height;
+        chain[height].pprev = height > 0 ? &chain[height - 1] : nullptr;
+        chain[height].nVersion = VERSIONBITS_TOP_BITS | (height >= first_signalling ? 1 << 6 : 0);
+        chain[height].BuildSkip();
+    }
+    LOCK(cs_main);
+    ScopedVersionBitsCacheClear clear_cache_at_end;
+    {
+        // Signalling can begin with block 432, the first window from block 300 on. Three windows between lock-in and
+        // activation.
+        const auto params = RegtestParams("p2mr:0:0:300:99999999:3");
+        const Consensus::Params& consensus = params->GetConsensus();
+        versionbitscache.Clear();
+        const int locked_in = first_signalling + period;
+        const int active = locked_in + 3 * period;
+        BOOST_CHECK(P2MRActivationHeight(nullptr, consensus) == 432 + 4 * period);
+        for (int height = 1; height <= (int)chain.size(); ++height) {
+            const CBlockIndex* prev = &chain[height - 1];
+            const int window = height / period * period;
+            const int expected = height < 432 ? 432 + 4 * period : height < locked_in ? window + 4 * period : active;
+            const Optional<int> got = P2MRActivationHeight(prev, consensus);
+            BOOST_CHECK_MESSAGE(got && *got == expected, strprintf("block %d: %d, expected %d", height, got ? *got : -1, expected));
+            BOOST_CHECK_EQUAL(IsP2MREnabled(prev, consensus), height >= active);
+        }
+    }
+    {
+        // On mainnet, before signalling begins
+        ArgsManager args;
+        const auto params = CreateChainParams(args, CBaseChainParams::MAIN);
+        versionbitscache.Clear();
+        BOOST_CHECK(P2MRActivationHeight(nullptr, params->GetConsensus()) == 1320200);
+        BOOST_CHECK(P2MRActivationHeight(&chain.back(), params->GetConsensus()) == 1320200);
+    }
+    {
+        // Not scheduled, and always active
+        versionbitscache.Clear();
+        BOOST_CHECK(!P2MRActivationHeight(&chain.back(), RegtestParams("")->GetConsensus()));
+        BOOST_CHECK(P2MRActivationHeight(&chain.back(), RegtestParams("p2mr:-1:0")->GetConsensus()) == 0);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(constants)
 {
     // P2MR (BIP 360). The script flag has a bit of its own. It is one of the flags transactions are relayed with,

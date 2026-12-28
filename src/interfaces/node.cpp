@@ -197,6 +197,11 @@ public:
     }
     bool isInitialBlockDownload() override { return ::ChainstateActive().IsInitialBlockDownload(); }
     bool isMWEBActive() override { return ::ChainstateActive().IsMWEBActive(); }
+    Optional<int> getP2MRActivationHeight() override
+    {
+        LOCK(::cs_main);
+        return P2MRActivationHeight(::ChainActive().Tip(), Params().GetConsensus());
+    }
     bool getReindex() override { return ::fReindex; }
     bool getImporting() override { return ::fImporting; }
     void setNetworkActive(bool active) override
