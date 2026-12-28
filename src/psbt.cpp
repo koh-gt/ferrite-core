@@ -285,12 +285,15 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
     } else {
         // BIP 174 requires the exact type when the PSBT specifies one. DEFAULT commits
         // to the same fields as ALL but has a different digest and witness encoding.
+        // With another type than the PSBT's, the input gets no signature, but still the data that its signer needs.
+        bool no_signature = false;
         if (IsP2MRScript(utxo.scriptPubKey)) {
-            if (input.sighash_type != 0 && input.sighash_type != sighash) return false;
+            no_signature = input.sighash_type != 0 && input.sighash_type != sighash;
             if (input.sighash_type == 0 && sighash == SIGHASH_ALL) sighash = SIGHASH_DEFAULT;
         }
+        const HidingSigningProvider public_provider(&provider, /* hide_secret */ true, /* hide_origin */ false);
         MutableTransactionSignatureCreator creator(&tx, index, utxo.nValue, sighash, txdata);
-        sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
+        sig_complete = ProduceSignature(no_signature ? public_provider : provider, creator, utxo.scriptPubKey, sigdata);
     }
     // Verify that a witness signature was produced in case one was required.
     if (require_witness_sig && !sigdata.witness) return false;

@@ -1977,7 +1977,11 @@ BOOST_AUTO_TEST_CASE(sign_psbt)
         // Unspecified ALL uses the compact default, but the PSBT can mandate an explicit ALL.
         auto requested = psbt;
         requested.inputs[0].sighash_type = SIGHASH_ALL;
-        BOOST_CHECK(!SignPSBTInput(keystore, requested, 0, SIGHASH_NONE, nullptr, false, &txdata));
+        SignatureData other_type;
+        BOOST_CHECK(!SignPSBTInput(keystore, requested, 0, SIGHASH_NONE, &other_type, false, &txdata));
+        BOOST_CHECK(!PSBTInputSigned(requested.inputs[0]) && requested.inputs[0].partial_sigs.empty());
+        // The call says what is missing, as for an input without a type
+        BOOST_CHECK(other_type.missing_sigs == std::vector<CKeyID>{key.GetPubKey().GetID()});
         BOOST_REQUIRE(SignPSBTInput(keystore, requested, 0, SIGHASH_ALL, nullptr, false, &txdata));
         const auto& explicit_stack = requested.inputs[0].final_script_witness.stack;
         BOOST_REQUIRE(!explicit_stack.empty());
