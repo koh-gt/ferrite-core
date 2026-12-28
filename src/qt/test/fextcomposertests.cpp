@@ -540,7 +540,7 @@ void FextComposerTests::nothingCutOff()
 }
 
 //! A page without a publisher has no composer. With one, its controls have names for a screen reader, and Tab goes from
-//! the list and its header to the box, and from there to Send.
+//! the list to the box, with at most the list's header between them, and from there to Send.
 void FextComposerTests::namesAndTabOrder()
 {
     PageFixture without;
@@ -555,8 +555,10 @@ void FextComposerTests::namesAndTabOrder()
     QVERIFY(QTest::qWaitForWindowActive(f.page.get()));
     f.page->tableView()->setFocus();
     QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
-    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.page->tableView()->horizontalHeader()));
-    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+    // Newer versions of Qt keep the list's header right after the list; the Qt of the release builds goes on to the box.
+    if (QApplication::focusWidget() == f.page->tableView()->horizontalHeader()) {
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+    }
     QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.composer().edit()));
     QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
     QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.composer().sendButton()));
