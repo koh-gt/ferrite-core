@@ -259,7 +259,7 @@ static RPCHelpMan getnewaddress()
                 "so payments received with the address will be associated with 'label'.\n",
                 {
                     {"label", RPCArg::Type::STR, /* default */ "\"\"", "The label name for the address to be linked to. It can also be set to the empty string \"\" to represent the default label. The label does not need to exist, it will be created if there is no label by the given name."},
-                    {"address_type", RPCArg::Type::STR, /* default */ "set by -addresstype", "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\", and \"mweb\"."},
+                    {"address_type", RPCArg::Type::STR, /* default */ "set by -addresstype", "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", \"mweb\", and \"p2mr\" (only once the p2mr soft fork is active, see getblockchaininfo)."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The new ferrite address"
@@ -300,6 +300,9 @@ static RPCHelpMan getnewaddress()
 
     CTxDestination dest;
     std::string error;
+    if (output_type == OutputType::P2MR && !pwallet->CanGetP2MRAddresses(error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, error);
+    }
     if (!pwallet->GetNewDestination(output_type, label, dest, error)) {
         throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, error);
     }
@@ -315,7 +318,7 @@ static RPCHelpMan getrawchangeaddress()
                 "\nReturns a new Ferrite address, for receiving change.\n"
                 "This is for use with raw transactions, NOT normal use.\n",
                 {
-                    {"address_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
+                    {"address_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The address type to use. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"p2mr\" (only once the p2mr soft fork is active, see getblockchaininfo)."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The address"
@@ -336,11 +339,18 @@ static RPCHelpMan getrawchangeaddress()
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
     }
 
+    std::string error;
     OutputType output_type = pwallet->m_default_change_type.get_value_or(pwallet->m_default_address_type);
     if (!request.params[0].isNull()) {
         if (!ParseOutputType(request.params[0].get_str(), output_type)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
         }
+        if (output_type == OutputType::P2MR && !pwallet->CanGetP2MRAddresses(error)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, error);
+        }
+    } else if (output_type == OutputType::P2MR && (!pwallet->m_default_change_type || !pwallet->CanGetP2MRAddresses(error))) {
+        // As for the change of a payment, see TxAssembler::GetChangeType()
+        output_type = OutputType::BECH32;
     }
 
     if (output_type == OutputType::MWEB) {
@@ -348,7 +358,6 @@ static RPCHelpMan getrawchangeaddress()
     }
 
     CTxDestination dest;
-    std::string error;
     if (!pwallet->GetNewChangeDestination(output_type, dest, error)) {
         throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, error);
     }
@@ -3321,7 +3330,7 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
             // The calls that fund here keep only the transparent part of a transaction, so their change is a
             // transparent output, and an MWEB address has no output script for one.
             if (out_type == OutputType::MWEB) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "This call cannot send change to an MWEB address. Use the change type \"legacy\", \"p2sh-segwit\" or \"bech32\".");
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "This call cannot send change to an MWEB address. Use the change type \"legacy\", \"p2sh-segwit\", \"bech32\" or \"p2mr\".");
             }
             coinControl.m_change_type.emplace(out_type);
         }
@@ -3406,7 +3415,7 @@ static RPCHelpMan fundrawtransaction()
                             {"add_inputs", RPCArg::Type::BOOL, /* default */ "true", "For a transaction with existing inputs, automatically include more if they are not enough."},
                             {"changeAddress", RPCArg::Type::STR, /* default */ "pool address", "The ferrite address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
+                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"p2mr\" (only once the p2mr soft fork is active); \"mweb\" is refused, since the change of this call is transparent."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only.\n"
                                                           "Only solvable inputs can be used. Watch-only destinations are solvable if the public key and/or output script was imported,\n"
                                                           "e.g. with 'importpubkey' or 'importmulti' with the 'pubkeys' or 'desc' field."},
@@ -3957,7 +3966,17 @@ public:
         return obj;
     }
 
-    UniValue operator()(const WitnessUnknown& id) const { return UniValue(UniValue::VOBJ); }
+    UniValue operator()(const WitnessUnknown& id) const
+    {
+        UniValue obj(UniValue::VOBJ);
+        uint256 root;
+        CKeyID keyid;
+        CPubKey pubkey;
+        if (provider && GetP2MRRoot(id, root) && provider->GetP2MRKey(root, keyid) && provider->GetPubKey(keyid, pubkey)) {
+            obj.pushKV("pubkey", HexStr(pubkey));
+        }
+        return obj;
+    }
 };
 
 static UniValue DescribeWalletAddress(const CWallet* const pwallet, const CTxDestination& dest)
@@ -4262,7 +4281,7 @@ static RPCHelpMan send()
                     {"add_to_wallet", RPCArg::Type::BOOL, /* default */ "true", "When false, returns a serialized transaction which will not be added to the wallet or broadcast"},
                     {"change_address", RPCArg::Type::STR_HEX, /* default */ "pool address", "The ferrite address to receive the change"},
                     {"change_position", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                    {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
+                    {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if change_address is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"p2mr\" (only once the p2mr soft fork is active); \"mweb\" is refused, since the change of this call is transparent."},
                     {"conf_target", RPCArg::Type::NUM, /* default */ "wallet -txconfirmtarget", "Confirmation target in blocks"},
                     {"estimate_mode", RPCArg::Type::STR, /* default */ "unset", std::string() + "The fee estimate mode, must be one of (case insensitive):\n"
             "       \"" + FeeModes("\"\n\"") + "\""},
@@ -4618,7 +4637,7 @@ static RPCHelpMan walletcreatefundedpsbt()
                             {"add_inputs", RPCArg::Type::BOOL, /* default */ "false", "If inputs are specified, automatically include more if they are not enough."},
                             {"changeAddress", RPCArg::Type::STR_HEX, /* default */ "pool address", "The ferrite address to receive the change"},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"; \"mweb\" is refused, since the change of this call is transparent."},
+                            {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", \"bech32\", and \"p2mr\" (only once the p2mr soft fork is active); \"mweb\" is refused, since the change of this call is transparent."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only"},
                             {"lockUnspents", RPCArg::Type::BOOL, /* default */ "false", "Lock selected unspent outputs"},
                             {"fee_rate", RPCArg::Type::AMOUNT, /* default */ "not set, fall back to wallet fee estimation", "Specify a fee rate in " + CURRENCY_ATOM + "/vB."},

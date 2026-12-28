@@ -23,7 +23,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 NO_MWEB_ERROR = ("This call cannot spend MWEB coins, and the wallet's available transparent (non-MWEB) coins are not enough. Use "
                  "sendtoaddress or sendmany, or first send MWEB coins to a transparent address of this wallet.")
-CHANGE_TYPE_ERROR = 'This call cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32".'
+CHANGE_TYPE_ERROR = 'This call cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit", "bech32" or "p2mr".'
 CHANGE_ADDRESS_ERROR = "Custom MWEB change addresses not yet supported"
 MWEB_COIN = Decimal('1')
 

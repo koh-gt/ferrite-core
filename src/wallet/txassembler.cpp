@@ -323,6 +323,13 @@ void TxAssembler::VerifyWitnessV2Destinations(const std::vector<CRecipient>& rec
     if (witness_v2 && !m_wallet.chain().isP2MRActiveForNextBlock()) {
         throw CreateTxError(_("Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"));
     }
+    // A change type "p2mr" given in the call is refused as long as the wallet cannot make P2MR addresses. As the setting
+    // -changetype it waits, see GetChangeType().
+    if (coin_control.m_change_type && *coin_control.m_change_type == OutputType::P2MR) {
+        LOCK(m_wallet.cs_wallet);
+        std::string error;
+        if (!m_wallet.CanGetP2MRAddresses(error)) throw CreateTxError(Untranslated(error));
+    }
 }
 
 // Adds an output for each non-MWEB recipient.
@@ -781,12 +788,18 @@ void TxAssembler::UpdateChangeAddress(InProcessTx& new_tx) const
 // "mweb" (-changetype=mweb) counts as not given, and where the rule below ends at the wallet's default address type
 // and that is MWEB, the change is bech32. This does not decide whether the change goes into the MWEB: the change of a
 // transaction with an MWEB part goes to the wallet's MWEB change address inside the MWEB part, whatever this returns.
+//
+// P2MR change is only made when the change type asks for it; -addresstype=p2mr alone gives bech32 change. With
+// -changetype=p2mr the change is bech32 as long as the wallet cannot make P2MR addresses, that is, until the p2mr soft
+// fork is active.
 OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
 {
     Optional<OutputType> change_type = new_tx.coin_control.m_change_type ? *new_tx.coin_control.m_change_type : m_wallet.m_default_change_type;
 
     // If -changetype is specified, always use that change type.
     if (change_type && *change_type != OutputType::MWEB) {
+        std::string error;
+        if (*change_type == OutputType::P2MR && !m_wallet.CanGetP2MRAddresses(error)) return OutputType::BECH32;
         return *change_type;
     }
 
@@ -807,8 +820,8 @@ OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
         }
     }
 
-    // else use m_default_address_type for change (bech32 in place of MWEB, see above)
-    if (m_wallet.m_default_address_type == OutputType::MWEB) {
+    // else use m_default_address_type for change (bech32 in place of MWEB and P2MR, see above)
+    if (m_wallet.m_default_address_type == OutputType::MWEB || m_wallet.m_default_address_type == OutputType::P2MR) {
         return OutputType::BECH32;
     }
     return m_wallet.m_default_address_type;

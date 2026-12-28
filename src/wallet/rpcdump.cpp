@@ -56,12 +56,20 @@ static std::string DecodeDumpString(const std::string &str) {
     return ret.str();
 }
 
+//! All destinations of a key that the wallet can own, and if p2mr is set also its P2MR destination.
+static std::vector<CTxDestination> GetWalletDestinationsForKey(const CPubKey& pubkey, const SecretKey& scan_secret, bool p2mr)
+{
+    std::vector<CTxDestination> dests = GetAllDestinationsForKey(pubkey, scan_secret);
+    if (p2mr && pubkey.IsCompressed()) dests.push_back(GetDestinationForKey(pubkey, OutputType::P2MR, scan_secret));
+    return dests;
+}
+
 static bool GetWalletAddressesForKey(LegacyScriptPubKeyMan* spk_man, const CWallet* const pwallet, const CKeyID& keyid, std::string& strAddr, std::string& strLabel) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
     bool fLabelFound = false;
     CKey key;
     spk_man->GetKey(keyid, key);
-    for (const auto& dest : GetAllDestinationsForKey(key.GetPubKey(), spk_man->GetScanSecret())) {
+    for (const auto& dest : GetWalletDestinationsForKey(key.GetPubKey(), spk_man->GetScanSecret(), /* p2mr */ true)) {
         const auto* address_book_entry = pwallet->FindAddressBookEntry(dest);
         if (address_book_entry) {
             if (!strAddr.empty()) {
@@ -76,7 +84,10 @@ static bool GetWalletAddressesForKey(LegacyScriptPubKeyMan* spk_man, const CWall
         if (spk_man->mapKeyMetadata[keyid].hdKeypath.find('x') == 0) {
             strAddr = EncodeDestination(GetDestinationForKey(key.GetPubKey(), OutputType::MWEB, spk_man->GetScanSecret()));
         } else {
-            strAddr = EncodeDestination(GetDestinationForKey(key.GetPubKey(), pwallet->m_default_address_type, spk_man->GetScanSecret()));
+            // Name no P2MR address that the wallet did not give out: anyone can spend what is paid to it before the
+            // p2mr soft fork is active.
+            const OutputType type = pwallet->m_default_address_type == OutputType::P2MR ? OutputType::BECH32 : pwallet->m_default_address_type;
+            strAddr = EncodeDestination(GetDestinationForKey(key.GetPubKey(), type, spk_man->GetScanSecret()));
         }
     }
     return fLabelFound;
@@ -174,7 +185,7 @@ RPCHelpMan importprivkey()
             // We don't know which corresponding address will be used;
             // label all new addresses, and label existing addresses if a
             // label was passed.
-            for (const auto& dest : GetAllDestinationsForKey(pubkey, spk_man.GetScanSecret())) {
+            for (const auto& dest : GetWalletDestinationsForKey(pubkey, spk_man.GetScanSecret(), pwallet->IsP2MRActive())) {
                 if (!request.params[1].isNull() || !pwallet->FindAddressBookEntry(dest)) {
                     pwallet->SetAddressBook(dest, strLabel, "receive");
                 }
@@ -494,7 +505,7 @@ RPCHelpMan importpubkey()
         LOCK(pwallet->cs_wallet);
 
         std::set<DestinationAddr> script_pub_keys;
-        for (const auto& dest : GetAllDestinationsForKey(pubKey, spk_man.GetScanSecret())) {
+        for (const auto& dest : GetWalletDestinationsForKey(pubKey, spk_man.GetScanSecret(), pwallet->IsP2MRActive())) {
             script_pub_keys.insert(DestinationAddr(dest));
         }
 

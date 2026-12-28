@@ -1981,6 +1981,7 @@ void CWallet::blockConnected(const CBlock& block, int height)
     const uint256& block_hash = block.GetHash();
     LOCK(cs_wallet);
 
+    UpdateP2MRState();
     m_last_block_processed_height = height;
     m_last_block_processed = block_hash;
     for (size_t index = 0; index < block.vtx.size(); index++) {
@@ -2001,6 +2002,7 @@ void CWallet::blockDisconnected(const CBlock& block, int height)
     // be unconfirmed, whether or not the transaction is added back to the mempool.
     // User may have to call abandontransaction again. It may be addressed in the
     // future with a stickier abandoned state or even removing abandontransaction call.
+    UpdateP2MRState();
     m_last_block_processed_height = height - 1;
     m_last_block_processed = block.hashPrevBlock;
     const uint256 block_hash = block.GetHash();
@@ -2097,6 +2099,16 @@ bool CWallet::ErasePartialMWEBSpend(const uint256& wallet_tx_hash, WalletBatch& 
 void CWallet::updatedBlockTip()
 {
     m_best_block_time = GetTime();
+}
+
+void CWallet::UpdateP2MRState()
+{
+    AssertLockHeld(cs_wallet);
+    const bool active = HaveChain() && chain().isP2MRActiveForNextBlock();
+    if (m_p2mr_active.exchange(active) == active) return;
+    WalletLogPrintf("P2MR addresses are %s\n", active ? "available: the p2mr soft fork is active" : "not available: the p2mr soft fork is not active");
+    MarkDirty();
+    NotifyCanGetAddressesChanged();
 }
 
 
@@ -4007,10 +4019,26 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+bool CWallet::CanGetP2MRAddresses(std::string& error)
+{
+    AssertLockHeld(cs_wallet);
+    UpdateP2MRState();
+    if (!IsP2MRActive()) {
+        error = _("P2MR addresses are not available until the p2mr soft fork is active, because anyone can spend coins sent to one before then").translated;
+        return false;
+    }
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        error = _("P2MR addresses are not available in a wallet without private keys").translated;
+        return false;
+    }
+    return true;
+}
+
 bool CWallet::GetNewDestination(const OutputType type, const std::string label, CTxDestination& dest, std::string& error)
 {
     LOCK(cs_wallet);
     error.clear();
+    if (type == OutputType::P2MR && !CanGetP2MRAddresses(error)) return false;
 
     bool result = false;
     auto spk_man = GetScriptPubKeyMan(type, false /* internal */);
@@ -4031,6 +4059,7 @@ bool CWallet::GetNewChangeDestination(const OutputType type, CTxDestination& des
 {
     LOCK(cs_wallet);
     error.clear();
+    if (type == OutputType::P2MR && !CanGetP2MRAddresses(error)) return false;
 
     ReserveDestination reservedest(this, type);
     if (!reservedest.GetReservedDestination(dest, true)) {
@@ -4545,6 +4574,9 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
         if (out_type == OutputType::MWEB) {
             walletInstance->WalletLogPrintf("-changetype=mweb is not a type of transparent change; payments choose the change type as without -changetype (bech32 where that would be mweb)\n");
         }
+        if (out_type == OutputType::P2MR) {
+            walletInstance->WalletLogPrintf("-changetype=p2mr takes effect when P2MR addresses are available; until then change is bech32\n");
+        }
         walletInstance->m_default_change_type = out_type;
     }
 
@@ -4685,6 +4717,8 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
         walletInstance->m_last_block_processed.SetNull();
         walletInstance->m_last_block_processed_height = -1;
     }
+    // Before the rescan below, which looks for outputs that are ours
+    walletInstance->UpdateP2MRState();
 
     if (tip_height && *tip_height != rescan_height)
     {
@@ -5132,6 +5166,7 @@ void CWallet::SetupDescriptorScriptPubKeyMans()
 
     for (bool internal : {false, true}) {
         for (OutputType t : OUTPUT_TYPES) {
+            if (t == OutputType::P2MR) continue; // no descriptor describes a P2MR output
             auto spk_manager = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, internal));
             if (IsCrypted()) {
                 if (IsLocked()) {

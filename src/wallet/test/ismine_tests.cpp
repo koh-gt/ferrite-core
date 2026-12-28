@@ -2,11 +2,16 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
+#include <chainparamsbase.h>
 #include <key.h>
 #include <node/context.h>
+#include <outputtype.h>
 #include <script/script.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
+#include <util/system.h>
+#include <validation.h>
 #include <wallet/ismine.h>
 #include <wallet/wallet.h>
 
@@ -473,6 +478,75 @@ BOOST_AUTO_TEST_CASE(ismine_standard)
         scriptPubKey = GetScriptForDestination(PKHash(normal_key.GetPubKey()));
         BOOST_CHECK_EQUAL(spk_man->IsMine(scriptPubKey), ISMINE_SPENDABLE);
     }
+}
+
+// A P2MR output (BIP 360) that pays the one-leaf script tree of a key of the wallet is ours while the p2mr soft fork is
+// active, and not before, when anyone can spend it. The wallet asks the node with every block.
+BOOST_FIXTURE_TEST_CASE(ismine_p2mr, TestChain100Setup)
+{
+    const auto schedule = [](const std::string& deployment) {
+        gArgs.ForceSetArg("-vbparams", deployment);
+        SelectParams(CBaseChainParams::REGTEST);
+    };
+    const auto p2mr_script = [](const CKey& key) { return GetScriptForDestination(GetP2MRDestination(GetP2MRRootForKey(key.GetPubKey()))); };
+
+    CKey key, mweb_key, watched_key, unknown_key;
+    for (CKey* new_key : {&key, &mweb_key, &watched_key, &unknown_key}) new_key->MakeNewKey(true);
+    const std::unique_ptr<interfaces::Chain> chain = interfaces::MakeChain(m_node);
+    CWallet wallet(chain.get(), "", CreateMockWalletDatabase());
+    wallet.SetupLegacyScriptPubKeyMan();
+    LegacyScriptPubKeyMan& spk_man = *wallet.GetLegacyScriptPubKeyMan();
+    LOCK2(wallet.cs_wallet, spk_man.cs_KeyStore);
+    BOOST_REQUIRE(spk_man.AddKey(key) && spk_man.AddKey(mweb_key));
+    CKeyMetadata metadata;
+    metadata.mweb_index = 1;
+    spk_man.LoadKeyMetadata(mweb_key.GetPubKey().GetID(), metadata);
+    BOOST_REQUIRE(spk_man.AddWatchOnly(p2mr_script(watched_key), /* create_time */ 1));
+
+    const CScript own = p2mr_script(key);
+    const uint256 root = GetP2MRRootForKey(key.GetPubKey());
+    BOOST_REQUIRE(spk_man.AddCScript(own));
+    const std::vector<CScript> never_ours{
+        p2mr_script(unknown_key),
+        p2mr_script(mweb_key),
+        GetScriptForDestination(ScriptHash(own)),
+        GetScriptForDestination(WitnessV0ScriptHash(own)),
+        CScript() << OP_1 << ToByteVector(root),
+        CScript() << OP_3 << ToByteVector(root),
+        CScript() << OP_2 << std::vector<unsigned char>(root.begin(), root.begin() + 20),
+    };
+
+    // Regtest does not schedule the soft fork; the second state is locked in, or on its way there; then it is active, and
+    // then a reorganisation has taken it back.
+    int height = ::ChainActive().Height();
+    for (const std::string deployment : {"", "p2mr:0:0:0:99999999:3", "p2mr:-1:0", "p2mr:0:0:0:99999999:3"}) {
+        if (!deployment.empty()) schedule(deployment);
+        wallet.blockConnected(CBlock{}, ++height);
+        const bool active = deployment == "p2mr:-1:0";
+        BOOST_CHECK_EQUAL(wallet.IsP2MRActive(), active);
+        BOOST_CHECK_EQUAL(spk_man.IsMine(own), active ? ISMINE_SPENDABLE : ISMINE_NO);
+        BOOST_CHECK_EQUAL(spk_man.IsMine(p2mr_script(watched_key)), ISMINE_WATCH_ONLY);
+        for (const CScript& script : never_ours) BOOST_CHECK_EQUAL(spk_man.IsMine(script), ISMINE_NO);
+        // The other outputs of the key do not depend on it
+        BOOST_CHECK_EQUAL(spk_man.IsMine(GetScriptForDestination(PKHash(key.GetPubKey()))), ISMINE_SPENDABLE);
+        // The wallet can sign for its key in both states
+        SignatureData sigdata;
+        BOOST_CHECK(spk_man.CanProvide(own, sigdata));
+
+        CTxDestination dest;
+        std::string error;
+        BOOST_CHECK_EQUAL(wallet.GetNewDestination(OutputType::P2MR, "", dest, error), active);
+        BOOST_CHECK_EQUAL(error.empty(), active);
+        if (active) BOOST_CHECK_EQUAL(wallet.IsMine(dest), ISMINE_SPENDABLE);
+        BOOST_CHECK_EQUAL(wallet.GetNewChangeDestination(OutputType::P2MR, dest, error), active);
+    }
+
+    // The key is watched as well, for example since a time when the wallet did not have it
+    BOOST_REQUIRE(spk_man.AddWatchOnly(own, /* create_time */ 1));
+    BOOST_CHECK_EQUAL(spk_man.IsMine(own), ISMINE_WATCH_ONLY);
+    schedule("p2mr:-1:0");
+    wallet.blockConnected(CBlock{}, ++height);
+    BOOST_CHECK_EQUAL(spk_man.IsMine(own), ISMINE_SPENDABLE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
