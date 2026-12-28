@@ -14,6 +14,8 @@
 #include <interfaces/wallet.h>
 #include <key.h>
 #include <key_io.h>
+#include <mw/models/wallet/Coin.h>
+#include <mweb/mweb_wallet.h>
 #include <logging.h>
 #include <node/context.h>
 #include <node/transaction.h>
@@ -680,6 +682,8 @@ public:
                     fee = dialog->findChild<QLabel*>("feeLabel")->text();
                     const QLabel* const payer_label{dialog->findChild<QLabel*>("payerLabel")};
                     payer = payer_label ? payer_label->text() : QString{};
+                    const QLabel* const linked_label{dialog->findChild<QLabel*>("linkedLabel")};
+                    linked = linked_label ? linked_label->text() : QString{};
                     fexttest::Shot(*dialog->parentWidget()->window(), "window-composer");
                     fexttest::Shot(*dialog, "window-confirmation");
                     if (at_confirmation) at_confirmation();
@@ -699,6 +703,7 @@ public:
     int confirmed{0};
     QString fee;
     QString payer;
+    QString linked;
 
 private:
     QTimer m_timer;
@@ -1032,6 +1037,90 @@ void FextHookTests::coinsThatPay()
     QCOMPARE(QString::fromStdString(f.wrong(*tx, "one coin")), QString{});
     QCOMPARE(int(tx->vin.size()), 1);
     QVERIFY(tx->vin[0].prevout == COutPoint(txid, 1));
+    QVERIFY(confirmer.linked.isEmpty());
+}
+
+//! Where no coin covers the fee alone, coins of several addresses pay together, and the confirmation says so.
+void FextHookTests::severalAddressesPay()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"several"});
+    QVERIFY(f.start());
+    CMutableTransaction coins;
+    coins.vin.emplace_back(COutPoint(f.wallets.test.m_coinbase_txns[0]->GetHash(), 0));
+    LegacyScriptPubKeyMan& spk_man{*f.wallet().GetOrCreateLegacyScriptPubKeyMan()};
+    for (int i = 0; i < 10; ++i) {
+        CKey key;
+        key.MakeNewKey(true /* fCompressed */);
+        {
+            LOCK2(f.wallet().cs_wallet, spk_man.cs_KeyStore);
+            QVERIFY(spk_man.AddKeyPubKey(key, key.GetPubKey()));
+        }
+        coins.vout.emplace_back(40000, GetScriptForDestination(PKHash(key.GetPubKey())));
+    }
+    {
+        FillableSigningProvider keys;
+        keys.AddKey(f.wallets.test.coinbaseKey);
+        std::map<COutPoint, Coin> spent;
+        spent[coins.vin[0].prevout] = Coin(f.wallets.test.m_coinbase_txns[0]->vout[0], 1, true, false);
+        std::map<int, std::string> errors;
+        QVERIFY(::SignTransaction(coins, &keys, spent, SIGHASH_ALL, errors));
+    }
+    f.wallets.test.CreateAndProcessBlock({coins}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    {
+        LOCK(f.wallet().cs_wallet);
+        for (const CTransactionRef& coinbase : f.wallets.test.m_coinbase_txns) f.wallet().LockCoin(COutPoint(coinbase->GetHash(), 0));
+    }
+    f.wallet().m_pay_tx_fee = CFeeRate(100000);
+    MessageConfirmer confirmer;
+    f.send(QString(500, 'x'));
+    QCOMPARE(confirmer.confirmed, 1);
+    QCOMPARE(int(f.pool().size()), 1);
+    const CTransactionRef tx{f.pool()[0]};
+    QCOMPARE(QString::fromStdString(f.wrong(*tx, std::string(500, 'x'))), QString{});
+    QVERIFY(tx->vin.size() > 1);
+    // Each of the coins has its own address.
+    QVERIFY2(confirmer.linked.startsWith(QString("Coins of %1 addresses of this wallet pay").arg(tx->vin.size())), qPrintable(confirmer.linked));
+}
+
+//! In a wallet with MWEB coins, the tab names them as the reason only where the wallet's other coins do not cover the
+//! fee. Any other reason of the wallet reaches the user as it is.
+void FextHookTests::reasonBesideMwebCoins()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"mweb"});
+    QVERIFY(f.start());
+    CWallet& wallet{f.wallet()};
+    mw::Coin coin;
+    coin.address_index = 1;
+    coin.amount = 5 * COIN;
+    coin.output_id = mw::Hash::FromHex(std::string(64, '1'));
+    coin.address = StealthAddress(PublicKey::From(SecretKey::Random()), PublicKey::From(SecretKey::Random()));
+    wallet.GetMWWallet()->SaveToWallet({coin});
+    CWalletTx::Confirmation confirm;
+    {
+        LOCK(cs_main);
+        const CBlockIndex& tip{*::ChainActive().Tip()};
+        confirm = {CWalletTx::Status::CONFIRMED, tip.nHeight, tip.GetBlockHash(), 0};
+    }
+    QVERIFY(wallet.AddToWallet(MakeTransactionRef(), boost::make_optional<MWEB::WalletTxInfo>(coin), confirm));
+    MessageConfirmer confirmer;
+    const QString mweb_reason{"MWEB coins do not pay for a message"};
+
+    const CAmount max_fee{wallet.m_default_max_tx_fee};
+    wallet.m_default_max_tx_fee = 100;
+    f.send("too low a limit");
+    QVERIFY2(f.page->composer()->note().startsWith("Nothing was sent: ") && !f.page->composer()->note().contains(mweb_reason), qPrintable(f.page->composer()->note()));
+    wallet.m_default_max_tx_fee = max_fee;
+    {
+        LOCK(wallet.cs_wallet);
+        for (const CTransactionRef& coinbase : f.wallets.test.m_coinbase_txns) wallet.LockCoin(COutPoint(coinbase->GetHash(), 0));
+    }
+    f.send("only the MWEB coin is free");
+    QVERIFY2(f.page->composer()->note().contains(mweb_reason), qPrintable(f.page->composer()->note()));
+    QCOMPARE(confirmer.confirmed, 0);
+    QVERIFY(f.pool().empty());
 }
 
 //! Automatic selection cannot pay for a public message with a coin the wallet excludes for address reuse.

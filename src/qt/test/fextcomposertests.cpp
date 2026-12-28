@@ -59,6 +59,7 @@ public:
         PublishResult prepare_result{PublishResult::DONE};
         PublishResult publish_result{PublishResult::DONE};
         QString reason;
+        int payers{1};
         //! Called by publish.
         std::function<void()> at_publish;
         std::vector<std::vector<unsigned char>> prepared;
@@ -77,6 +78,7 @@ public:
         prepared.vsize = 165;
         prepared.change = 124998350;
         prepared.payer_address = PAYER;
+        prepared.payers = m_state->payers;
         reason = fext::DataText(m_state->reason);
         return m_state->prepare_result;
     }
@@ -313,6 +315,7 @@ void FextComposerTests::sentOnceConfirmed()
         QCOMPARE(dialog.findChild<FextTextView*>()->toPlainText(), QString("Testing the FEXT tab. ferrite:x?amount=5 <b>bold</b>"));
         QVERIFY(dialog.findChild<QLabel*>("feeLabel")->text().startsWith("0.00001650 FEC (10.00 atom/vB for 165 vB)"));
         QCOMPARE(dialog.findChild<QLabel*>("payerLabel")->text(), PAYER);
+        QVERIFY(!dialog.findChild<QLabel*>("linkedLabel"));
         QVERIFY(dialog.findChild<QLabel*>("notesLabel")->text().contains("public for good"));
         QVERIFY(!dialog.mayNeverConfirm());
         QVERIFY(!dialog.findChild<QLabel*>("broadcastLabel"));
@@ -352,7 +355,8 @@ void FextComposerTests::sentOnceConfirmed()
     QCOMPARE(f.composer().note(), QString("5 of 80 bytes that every node passes on."));
 }
 
-//! A message that older nodes do not take needs a tick, also after the wait; one of 80 bytes does not.
+//! A message that older nodes do not take needs a tick, also after the wait; one of 80 bytes does not. The confirmation
+//! says when coins of several addresses pay.
 void FextComposerTests::longMessageNeedsTheTick()
 {
     ComposerFixture f;
@@ -374,8 +378,12 @@ void FextComposerTests::longMessageNeedsTheTick()
     confirmation.reset();
 
     f.type(QString(80, 'x'));
+    f.publisher->payers = 3;
     Confirmation short_one{[](FextSendDialog& dialog) {
         QVERIFY(!dialog.mayNeverConfirm());
+        const QLabel* const linked{dialog.findChild<QLabel*>("linkedLabel")};
+        QVERIFY(linked && linked->text().startsWith("Coins of 3 addresses of this wallet pay"));
+        fexttest::Shot(dialog, "send-linked");
         dialog.reject();
     }};
     f.composer().send();

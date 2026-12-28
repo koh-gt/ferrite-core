@@ -675,10 +675,11 @@ data directory. The window's title begins with "Ferrite Core FEXT", and the tab'
 * **Sending a message.** Under the list is a box to write a message in. The wallet that the window shows pays for it:
   the program shows the message, the fee and the address that readers will see, and sends nothing until the user
   confirms. The transaction holds the message in an OP_RETURN output without value and returns the change to the
-  wallet. The smallest confirmed coin that covers the fee pays alone where one does, and MWEB coins never pay. Every
-  node passes on a message of up to 80 bytes; nodes and miners of older versions do not take a longer one, so it may
-  never confirm, which the program says before it sends one. A message is public for good and leads back to the coins
-  that paid for it.
+  wallet. The smallest confirmed coin that covers the fee pays alone where one does, and MWEB coins never pay. Where
+  coins of several addresses pay, the program says so before it sends: everyone can then see that these addresses
+  belong together. Every node passes on a message of up to 80 bytes; nodes and miners of older versions do not take a
+  longer one, so it may never confirm, which the program says before it sends one. A message is public for good and
+  leads back to the coins that paid for it.
 * **The index.** ferrite-qt-fext keeps the OP_RETURN index by default, except with `-disablewallet`, which also
   removes the tab. The index takes about 700 bytes of disk for each short message. Its options are the index's:
   `-opreturnindex`, `-opreturnmaxsize`, `-opreturnmempool` and `-opreturnreindex`, or `-fextindex`, `-fextmaxsize`,

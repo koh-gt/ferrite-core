@@ -192,6 +192,13 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
         add_fact(tr("Paid by"), payer);
     }
     layout->addLayout(facts);
+    if (prepared.payers > 1) {
+        QLabel* const linked{PlainLabel(this)};
+        linked->setObjectName(QStringLiteral("linkedLabel"));
+        linked->setText(tr("Coins of %1 addresses of this wallet pay for this message, so everyone can see that these addresses belong together.")
+                            .arg(fext::NumberText(int64_t(prepared.payers))));
+        layout->addWidget(linked);
+    }
 
     QLabel* const notes{PlainLabel(this)};
     notes->setObjectName(QStringLiteral("notesLabel"));

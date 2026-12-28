@@ -51,6 +51,7 @@ struct PreparedMessage {
     int64_t vsize{0};
     CAmount change{0};     //!< what comes back to the wallet
     QString payer_address; //!< of the coin that the first input spends: Paid by; empty for a script without one
+    int payers{1};         //!< the scripts whose coins pay; with more than one, the message links them
     bool wallet_broadcast{true}; //!< false with -walletbroadcast=0, which sending a message does not follow
 };
 

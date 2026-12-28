@@ -74,6 +74,8 @@ private Q_SLOTS:
     void lockedWalletIsUnlockedForOne();
     void longestMessage();
     void coinsThatPay();
+    void severalAddressesPay();
+    void reasonBesideMwebCoins();
     void respectAvoidReuse();
     void nothingLeftByARefusal();
     void walletsThatCannotPay();

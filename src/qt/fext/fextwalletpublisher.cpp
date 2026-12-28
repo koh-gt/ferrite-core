@@ -22,6 +22,7 @@
 #include <wallet/wallet.h>
 
 #include <algorithm>
+#include <set>
 #include <string>
 
 namespace {
@@ -92,6 +93,12 @@ COutPoint SmallestCoin(interfaces::Wallet& wallet, CAmount amount)
         }
     }
     return smallest;
+}
+
+//! Whether the wallet could not find enough coins to pay for a message, as txassembler.cpp says it.
+bool LacksCoins(const bilingual_str& error)
+{
+    return error.original == "Insufficient funds" || error.original.rfind("This call cannot spend MWEB coins", 0) == 0;
 }
 
 //! Whether the wallet has MWEB coins, which never pay for a message.
@@ -180,7 +187,7 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         }
         if (!tx) {
             // The wallet's own reason would be that it has no funds, beside a balance that says otherwise.
-            reason = HasMwebCoins(wallet) ? fext::DataText(tr("MWEB coins do not pay for a message, and the wallet's other coins do not cover the fee")) : NodeText(error.translated);
+            reason = LacksCoins(error) && HasMwebCoins(wallet) ? fext::DataText(tr("MWEB coins do not pay for a message, and the wallet's other coins do not cover the fee")) : NodeText(error.translated);
             return PublishResult::FAILED;
         }
         if (!PaysOnlyFor(wallet, *tx, script)) {
@@ -192,6 +199,11 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         if (!first.empty() && first[0].depth_in_main_chain >= 0 && ExtractDestination(first[0].txout.GetScriptPubKey(), payer)) {
             prepared.payer_address = fext::AddressText(payer);
         }
+        std::vector<OutputIndex> spent;
+        for (const CTxIn& input : tx->vin) spent.push_back(input.prevout);
+        std::set<CScript> payers;
+        for (const interfaces::WalletTxOut& coin : wallet.getCoins(spent)) payers.insert(coin.txout.GetScriptPubKey());
+        prepared.payers = int(payers.size());
     }
     prepared.tx = tx;
     prepared.fee = fee;

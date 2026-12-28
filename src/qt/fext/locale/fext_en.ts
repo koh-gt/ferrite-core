@@ -265,7 +265,7 @@
 <context>
     <name>FextComposer</name>
     <message>
-        <location filename="../fextcomposer.cpp" line="+267"/>
+        <location filename="../fextcomposer.cpp" line="+274"/>
         <source>Write a public message</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1954,7 +1954,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextSendDialog</name>
     <message>
-        <location filename="../fextcomposer.cpp" line="-312"/>
+        <location filename="../fextcomposer.cpp" line="-319"/>
         <location line="+1"/>
         <source>Send this message?</source>
         <translation type="unfinished"></translation>
@@ -2018,6 +2018,11 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     <message>
         <location line="-1"/>
         <source>The address that readers see as Paid by</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Coins of %1 addresses of this wallet pay for this message, so everyone can see that these addresses belong together.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -3084,7 +3089,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+141"/>
+        <location filename="../fextwalletpublisher.cpp" line="+148"/>
         <source>the node is still catching up with the chain</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3099,7 +3104,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+21"/>
+        <location line="+26"/>
         <source>the wallet was closed</source>
         <translation type="unfinished"></translation>
     </message>
