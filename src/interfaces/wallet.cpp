@@ -187,19 +187,6 @@ public:
     bool getNewDestination(const OutputType type, const std::string label, CTxDestination& dest) override
     {
         LOCK(m_wallet->cs_wallet);
-        // An imported key can be watched only in one form, for example sh(wpkh(...)).
-        // Check the actual script before consuming the key or recording a receive request.
-        if (privateKeysDisabled() && m_wallet->GetLegacyScriptPubKeyMan() &&
-            (type == OutputType::BECH32 || type == OutputType::P2SH_SEGWIT || type == OutputType::LEGACY)) {
-            ReserveDestination candidate(m_wallet.get(), type);
-            CTxDestination address;
-            if (!candidate.GetReservedDestination(address, /* internal */ false) || m_wallet->IsMine(address) == ISMINE_NO) {
-                return false; // the reservation automatically returns to the same pool
-            }
-            candidate.KeepDestination();
-            dest = address;
-            return m_wallet->SetAddressBook(dest, label, "receive");
-        }
         std::string error;
         return m_wallet->GetNewDestination(type, label, dest, error);
     }
