@@ -211,6 +211,8 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         QString message = tr("Could not generate new %1 address.").arg(QString::fromStdString(FormatOutputType(address_type)));
         if (address_type == OutputType::MWEB) {
             message += tr("\nTry upgrading your wallet.");
+        } else if (model->wallet().privateKeysDisabled()) {
+            message += tr("\nChoose the address type you imported for the next key in this watch-only wallet.");
         }
 
         QMessageBox::critical(this, windowTitle(), message, QMessageBox::Ok, QMessageBox::Ok);

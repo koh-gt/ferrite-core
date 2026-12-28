@@ -1064,6 +1064,30 @@ void WalletTests::receiveAddressTypes()
     RemoveWallet(watching, nullopt);
     ReceiveCoinsDialog page{platform_style.get()};
     page.setModel(&watching_model);
+
+    watching->SetMinVersion(FEATURE_LATEST);
+    // The fallback to native SegWit must not issue an address that the wallet does not watch.
+    // A sh(wpkh(...)) key remains available for a Compatibility request.
+    CKey receive_key;
+    receive_key.MakeNewKey(true);
+    const CPubKey pubkey = receive_key.GetPubKey();
+    const CScript redeem = GetScriptForDestination(WitnessV0KeyHash(pubkey.GetID()));
+    const CTxDestination wrapped = ScriptHash(redeem);
+    {
+        LOCK(watching->cs_wallet);
+        QVERIFY(watching->GetOrCreateLegacyScriptPubKeyMan());
+        QVERIFY(watching->ImportScripts({redeem}, 1));
+        QVERIFY(watching->ImportPubKeys({pubkey.GetID()}, {{pubkey.GetID(), pubkey}}, {}, true, false, 1));
+        QVERIFY(watching->ImportScriptPubKeys("", {DestinationAddr(wrapped)}, true, false, 1));
+        QCOMPARE(watching->GetKeyPoolSize(), 1U);
+    }
+    CTxDestination dest;
+    QVERIFY(!watching_model.wallet().getNewDestination(OutputType::BECH32, "", dest));
+    QCOMPARE(WITH_LOCK(watching->cs_wallet, return watching->GetKeyPoolSize()), 1U);
+    QVERIFY(watching_model.wallet().getNewDestination(OutputType::P2SH_SEGWIT, "", dest));
+    QVERIFY(dest == wrapped);
+    QCOMPARE(WITH_LOCK(watching->cs_wallet, return watching->IsMine(dest)), ISMINE_WATCH_ONLY);
+
     const QComboBox* const types{page.findChild<QComboBox*>("addressType")};
     QVERIFY(static_cast<OutputType>(types->currentData().toInt()) == OutputType::BECH32);
     for (int i = 0; i < types->count(); ++i) {
