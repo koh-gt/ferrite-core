@@ -353,6 +353,11 @@ WitnessUnknown GetP2MRDestination(const uint256& root)
     return dest;
 }
 
+bool IsP2MRScript(const CScript& script)
+{
+    return script.size() == 2 + WITNESS_V2_P2MR_SIZE && script[0] == OP_2 && script[1] == WITNESS_V2_P2MR_SIZE;
+}
+
 bool GetP2MRRoot(const CTxDestination& dest, uint256& root)
 {
     const WitnessUnknown* witness = boost::get<WitnessUnknown>(&dest);

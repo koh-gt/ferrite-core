@@ -237,6 +237,7 @@ BASE_SCRIPTS = [
     'wallet_p2mr.py --legacy-wallet',
     'wallet_p2mr.py --descriptors',
     'wallet_p2mr_receive.py',
+    'wallet_p2mr_early_spend.py',
     'feature_coinbase_maturity_activation.py',
     'feature_coinbase_maturity_activation.py --locked-in-windows=3',
     'feature_coinbase_maturity.py',

@@ -797,6 +797,9 @@ private:
     //! As long as it does not: the lowest height from which the rules can apply, or -1 if they are not scheduled
     std::atomic<int> m_p2mr_height{-1};
 
+    //! P2MR outputs to our keys that are spent, though no transaction of the wallet spends them, see FindSpentP2MROutputs()
+    std::set<COutPoint> m_p2mr_spent GUARDED_BY(cs_wallet);
+
     /**
      * Ask the node whether the p2mr soft fork is active, with interfaces::P2MR_WALLET_DEPTH blocks to spare. This is done
      * when the wallet is loaded, for each block that is connected or disconnected, and before an address is made. It
@@ -804,6 +807,14 @@ private:
      * cached amounts of the transactions are dropped.
      */
     void UpdateP2MRState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    /**
+     * Find the P2MR outputs to our keys that somebody else spent while the wallet did not count them as its own: before
+     * the p2mr soft fork was active, when anyone could, or while an earlier version ran the wallet. The wallet did not keep
+     * the transactions that spent them, so it asks the node which of its P2MR outputs still exist. IsSpent() then says of
+     * the others that they are spent.
+     */
+    void FindSpentP2MROutputs() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**
      * Used to keep track of spent outpoints, and

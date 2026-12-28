@@ -634,6 +634,11 @@ void CWallet::SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator> ran
  */
 bool CWallet::IsSpent(const OutputIndex& idx) const
 {
+    if (!m_p2mr_spent.empty()) {
+        const COutPoint* outpoint = boost::get<COutPoint>(&idx);
+        if (outpoint && m_p2mr_spent.count(*outpoint)) return true;
+    }
+
     std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range;
     range = mapTxSpends.equal_range(idx);
 
@@ -2061,6 +2066,9 @@ void CWallet::blockDisconnected(const CBlock& block, int height)
             );
         }
     }
+
+    // One of these outputs may exist again without this block
+    if (!m_p2mr_spent.empty()) FindSpentP2MROutputs();
 }
 
 bool CWallet::ErasePartialMWEBSpend(const uint256& wallet_tx_hash, WalletBatch& batch)
@@ -2109,7 +2117,35 @@ void CWallet::UpdateP2MRState()
     if (m_p2mr_active.exchange(active) == active) return;
     WalletLogPrintf("P2MR addresses are %s\n", active ? "available" : "not available any more after a reorganisation");
     MarkDirty();
+    FindSpentP2MROutputs();
     NotifyCanGetAddressesChanged();
+}
+
+void CWallet::FindSpentP2MROutputs()
+{
+    AssertLockHeld(cs_wallet);
+    std::set<COutPoint> before;
+    before.swap(m_p2mr_spent); // IsSpent() below goes by the transactions of the wallet alone
+    if (IsP2MRActive()) {
+        std::map<COutPoint, Coin> coins;
+        for (const auto& entry : mapWallet) {
+            const std::vector<CTxOut>& vout = entry.second.tx->vout;
+            for (uint32_t n = 0; n < vout.size(); ++n) {
+                if (!IsP2MRScript(vout[n].scriptPubKey) || IsMine(DestinationAddr{vout[n].scriptPubKey}) == ISMINE_NO) continue;
+                const COutPoint outpoint{entry.first, n};
+                if (entry.second.GetDepthInMainChain() > 0 && !IsSpent(outpoint)) coins[outpoint];
+            }
+        }
+        if (!coins.empty()) chain().findCoins(coins);
+        for (const auto& coin : coins) {
+            if (coin.second.IsSpent()) m_p2mr_spent.insert(coin.first);
+        }
+    }
+    if (m_p2mr_spent == before) return;
+    if (!m_p2mr_spent.empty()) {
+        WalletLogPrintf("%u P2MR outputs were spent by transactions that the wallet does not have (rescanblockchain finds them)\n", m_p2mr_spent.size());
+    }
+    MarkDirty();
 }
 
 Optional<int> CWallet::GetP2MRActivationHeight() const

@@ -236,14 +236,6 @@ IsMineResult IsMineInner(const LegacyScriptPubKeyMan& keystore, const CScript& s
     return ret;
 }
 
-//! Whether a script is a P2MR output (BIP 360).
-bool IsP2MRScript(const CScript& script)
-{
-    int version;
-    valtype program;
-    return script.IsWitnessProgram(version, program) && version == 2 && program.size() == WITNESS_V2_P2MR_SIZE;
-}
-
 } // namespace
 
 isminetype LegacyScriptPubKeyMan::IsMine(const DestinationAddr& script) const

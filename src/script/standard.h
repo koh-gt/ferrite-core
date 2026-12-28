@@ -287,6 +287,9 @@ uint256 GetP2MRRootForKey(const CPubKey& pubkey);
 /** The destination OP_2 <root> of a P2MR output. */
 WitnessUnknown GetP2MRDestination(const uint256& root);
 
+/** Whether a script is a P2MR output script: OP_2 and a push of exactly 32 bytes. */
+bool IsP2MRScript(const CScript& script);
+
 /** Whether a destination is a P2MR output, which is witness version 2 with a program of exactly 32 bytes; gives its root. */
 bool GetP2MRRoot(const CTxDestination& dest, uint256& root);
 
