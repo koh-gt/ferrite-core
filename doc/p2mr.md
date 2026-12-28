@@ -25,8 +25,10 @@ What the soft fork means for miners, pools, exchanges and node operators is in t
   output. Do not pay to a P2MR address before `getblockchaininfo` shows `p2mr` as active.
 - Every spend runs the leaf it reveals, also in a tree with a single leaf: such a tree is as safe as its leaf. (BIP 360
   versions 0.12.0 and 0.12.1 let anyone spend a tree with a single leaf; version 0.13.0 and this release do not.)
-- The wallet of this release does not create P2MR addresses and cannot sign P2MR inputs. Build them as the worked
-  example below does.
+- Once the rules apply, the wallet gives out P2MR addresses of its own, with `getnewaddress "" p2mr` or on the Receive
+  tab, and spends what they receive (see [P2MR addresses of the wallet](#p2mr-addresses-of-the-wallet)). Each has a tree
+  with one leaf, which holds a key of the wallet. The wallet cannot sign for other trees: build and spend those as the
+  worked example below does.
 
 ## What a P2MR output is
 
@@ -125,8 +127,7 @@ Taproot output shows a public key.
   payment only: once any output of an address has been spent, the key of the leaf that was used is public, and
   every other output paid to that address, earlier or later, is exposed while it stays unspent.
 - *Coins in other outputs.* The soft fork changes nothing for outputs of other types. Coins stay where they are until
-  their owners move them, and the wallet of this release cannot sign for a P2MR output, so it cannot hold coins in
-  one.
+  their owners move them; the wallet of this release does not move them on its own.
 - *Outputs before activation.* Anyone can spend them until the rules apply; see
   [Activation](#activation-and-why-outputs-are-unsafe-before-it).
 - *Privacy.* The Merkle root is a hash, not encryption. Amounts and addresses are public as for any output, and a
@@ -172,6 +173,8 @@ before activation is protected from then on, provided nobody spent it first.
 So, until `p2mr` is active:
 
 - do not pay to P2MR addresses, and do not publish one;
+- the wallet of v4.0.0 gives out no P2MR address, neither for receiving nor for change (see
+  [P2MR addresses of the wallet](#p2mr-addresses-of-the-wallet));
 - the wallet of v4.0.0 refuses to pay to any witness version 2 address, or to use one as a change address. On a
   regtest node without `-vbparams`, with a wallet loaded (an empty one is enough):
 
@@ -287,6 +290,51 @@ are not consensus rules: a block may contain a spend that they refuse.
 Nodes that do not require standard transactions (testnet, or `-acceptnonstdtxn` on regtest) skip the checks of the
 inputs and of the witness above, but still apply the script rules: before and after activation they relay a valid
 spend whose leaf version is 0xc0, at depth zero too, and refuse invalid spends and other leaf versions.
+
+## P2MR addresses of the wallet
+
+The wallet makes P2MR addresses for its own keys. Each has a script tree with a single leaf, `<32-byte public key>
+OP_CHECKSIG` with leaf version 0xc0, like tree 2 of the worked example below, so the leaf hash is the witness program.
+An input that spends such an output has about 67 virtual bytes, one that spends a `fec1q` address of a key 68.
+
+**What they add for you.** For a single key, a P2MR address protects as much as a `fec1q` address, and no more: both
+show only a hash until they are spent, and spending either publishes the key. A `fec1q` address that you use once is
+as good. What P2MR adds over it, trees with several leaves and room for later kinds of leaves, is not used by this
+wallet.
+
+**When.** From the moment the rules apply to the next block, which is when `getblockchaininfo` shows `p2mr` with
+`"active": true`. Being locked in, or a block height, is not enough. The wallet needs no restart and no setting: it
+takes the state from the chain with every block, also while the node synchronises. A reorganisation that takes the
+chain back to before activation takes the addresses back too, and the balance does not count P2MR outputs until the
+rules apply again. Before the rules apply:
+
+- `getnewaddress` and `getrawchangeaddress` with the type `p2mr`, and the change type `p2mr` of `fundrawtransaction`,
+  `walletcreatefundedpsbt` and `send`, fail with error -4 "P2MR addresses are not available until the p2mr soft fork
+  is active, because anyone can spend coins sent to one before then";
+- the Receive tab of `ferrite-qt` shows the entry P2MR, which cannot be chosen, and a line with the lowest height at
+  which it can become available. That height rises when blocks do not signal;
+- an output that pays the P2MR address of one of the wallet's keys does not count as the wallet's own.
+
+**How to get one.** `getnewaddress "" p2mr`, or P2MR under "Address type" on the Receive tab. With `-addresstype=p2mr`
+it is the default type; `getnewaddress` without a type then fails until the rules apply. Change stays on `bech32`
+addresses, unless the change type is `p2mr`, in the call or with `-changetype=p2mr`; with that setting change is
+`bech32` until the rules apply. `getaddressinfo` shows the public key and the derivation path of the wallet's own
+addresses, and the descriptor `addr(...)`, since no descriptor describes a P2MR output.
+
+**Backups.** The keys come from the seed and the key pool, like those of the other addresses. The wallet file has no
+new record, and a wallet that is restored from a backup, from a dump or from its seed finds the coins when it rescans.
+A version before v4.0.0 opens the same wallet file, but does not show or spend coins on P2MR addresses. `dumpprivkey`
+gives the key of a P2MR address, and `importprivkey` finds the coins of its P2MR address once the rules apply.
+
+**Signing.** `signrawtransactionwithwallet`, `signrawtransactionwithkey` and `walletprocesspsbt` sign such inputs. A
+signature commits to every output that the transaction spends, so they sign only when all of these are known with
+their amounts; for a PSBT that others also sign, `utxoupdatepsbt` adds them. The signature type `ALL` is made as
+`SIGHASH_DEFAULT`, which covers the same data and saves a byte. The nonce follows BIP 340 with 32 zero bytes of
+auxiliary data, so the same transaction always gets the same signature.
+
+**What does not work.** Multi-signature addresses, addresses for several leaves, and wallets without private keys:
+these do not give out P2MR addresses. Once the rules apply, `importpubkey` makes such a wallet watch the P2MR address
+of a key, and it can then fund PSBTs that another wallet signs.
 
 ## Worked example on regtest
 
@@ -492,8 +540,9 @@ $ ferrite-cli -regtest createrawtransaction '[{"txid":"4b438779089e2208d5b44e0ab
 0200000001bde1be1b37abc5b2088a5fd5088a2e2bc7fe5fbf0a4eb4d508229e087987434b0000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326000000000
 ```
 
-The signing RPCs cannot sign a P2MR input: they do not know the tree. Given the spent output in `prevtxs`,
-`signrawtransactionwithkey` only reports that the input has no witness:
+The signing RPCs know only the trees that the wallet makes, whose single leaf holds the key they sign with. They cannot
+sign for tree 1. Given the spent output in `prevtxs`, `signrawtransactionwithkey` only reports that the input has no
+witness:
 
 ```
 $ ferrite-cli -regtest signrawtransactionwithkey 0200000001bde1be1b37abc5b2088a5fd5088a2e2bc7fe5fbf0a4eb4d508229e087987434b0000000000ffffffff01605d0a54020000002200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc3326000000000 '[]' '[{"txid":"4b438779089e2208d5b44e0abf5ffec72b2e8a08d55f8a08b2c5ab371bbee1bd","vout":0,"scriptPubKey":"5220e42e1586f862788cd7cc7d7b081064283ce252c32096948f493b4d6f9c3f7f92","amount":100}]'
@@ -764,19 +813,23 @@ other transaction IDs, and so the transactions, the message hash and the signatu
 
 - **The wallet** pays to P2MR addresses once `p2mr` is active (`sendtoaddress`, `sendmany`, `send`,
   `fundrawtransaction`, `walletcreatefundedpsbt`, `bumpfee`, `psbtbumpfee` and the send dialog of `ferrite-qt`)
-  and refuses until then. It does not create P2MR addresses (`getnewaddress` has no such type), does not count P2MR
-  outputs as its own (`getaddressinfo` shows `"ismine": false`) and cannot sign for them.
+  and refuses until then. From then on it also gives out addresses of its own, whose tree has one leaf with a key of
+  the wallet (see [P2MR addresses of the wallet](#p2mr-addresses-of-the-wallet)). It does not know other trees: their
+  outputs do not count as its own (`getaddressinfo` shows `"ismine": false`), and it cannot sign for them.
 - **`createrawtransaction`** and **`createpsbt`** build transactions that pay to or spend P2MR outputs, at any time.
-- **`signrawtransactionwithkey`** and **`signrawtransactionwithwallet`** cannot make a P2MR witness. They keep a
-  witness that the transaction already has, byte for byte, and check it: the input is complete when the witness is
-  valid. A signature can be checked only when every output the transaction spends is known with its amount, from
-  the UTXO set, the mempool, the wallet or `prevtxs`: when another output that the transaction spends is not known,
-  the P2MR input reports `unknown error`. When `prevtxs` gives the P2MR input without its amount, the call fails
-  with `Missing amount for CTxOut(...)`. `ferrite-tx sign` keeps the witness as well.
+- **`signrawtransactionwithkey`** and **`signrawtransactionwithwallet`** make the witness of a P2MR input whose tree
+  has one leaf, `<public key> OP_CHECKSIG` with a key they have, and no other. For the other trees they keep a witness
+  that the transaction already has, byte for byte, and check it: the input is complete when the witness is valid. A
+  signature can be checked only when every output the transaction spends is known with its amount, from the UTXO set,
+  the mempool, the wallet or `prevtxs`: when another output that the transaction spends is not known, the P2MR input
+  reports `unknown error`. When `prevtxs` gives the P2MR input without its amount, the call fails with `Missing amount
+  for CTxOut(...)`. `ferrite-tx sign` makes no P2MR witness, but keeps one that the transaction has.
 - **`combinerawtransaction`** keeps, for a P2MR input, the first witness that one of the given transactions has.
-- **PSBT**: the PSBT format of this release has no fields for Taproot or P2MR leaves and control blocks; build the
-  witness outside the PSBT as above. `walletprocesspsbt` and `finalizepsbt` add the `witness_utxo` of a P2MR input
-  that comes with its previous transaction only.
+- **PSBT**: `walletprocesspsbt` signs the P2MR inputs of the wallet's own addresses when the PSBT has the spent
+  outputs of all inputs, and stores the finished witness, since the PSBT format of this release has no fields for
+  Taproot or P2MR leaves and control blocks. For other trees, build the witness outside the PSBT as above.
+  `walletprocesspsbt` and `finalizepsbt` add the `witness_utxo` of a P2MR input that comes with its previous
+  transaction only.
 - **`decodescript`** and **`decoderawtransaction`** show what a script or a transaction holds, and
   **`testmempoolaccept`** checks a transaction against the rules and the relay policy without sending it.
 - **The functional test framework** (`test/functional/test_framework/`) has what the example uses: `p2mr_construct`
@@ -821,5 +874,6 @@ other transaction IDs, and so the transactions, the message hash and the signatu
   [release-notes-4.0.0.md](ferrite-release-notes/release-notes-4.0.0.md).
 - [BIPs implemented by Ferrite Core](bips.md).
 - Tests: [feature_p2mr_guide.py](../test/functional/feature_p2mr_guide.py) (this example),
-  [feature_p2mr.py](../test/functional/feature_p2mr.py), [wallet_p2mr.py](../test/functional/wallet_p2mr.py) and the
+  [feature_p2mr.py](../test/functional/feature_p2mr.py), [wallet_p2mr.py](../test/functional/wallet_p2mr.py),
+  [wallet_p2mr_receive.py](../test/functional/wallet_p2mr_receive.py) (the wallet's own addresses) and the
   unit tests in [p2mr_tests.cpp](../src/test/p2mr_tests.cpp), which include the test vectors of BIP 360.

@@ -11,9 +11,9 @@ should upgrade: wallets, miners, pools and exchanges included.
   so no public key is on the chain while it is unspent: someone who could one day derive a private key from a public
   key, as a large quantum computer might, has nothing to work on until the output is spent, provided its keys are
   published nowhere else. This is a first step. It does not protect a spend while it waits for confirmation, v4.0.0
-  contains no post-quantum signature scheme, and the wallet does not create P2MR addresses, so the coins in your
-  wallet are exactly as exposed as before. Until `p2mr` is active anyone can spend a P2MR output: do not pay to a
-  `fec1z` address before then.
+  contains no post-quantum signature scheme, and it moves no coins, so the coins in your wallet are exactly as exposed
+  as before. Until `p2mr` is active anyone can spend a P2MR output: do not pay to a `fec1z` address before then. The
+  wallet gives out P2MR addresses of its own as soon as `p2mr` is active, and none before.
 * **The OP_RETURN index**: an index of every OP_RETURN output of the chain, for block explorers, messengers and
   indexers of tokens, read through six new RPC calls (`getopreturninfo`, `listopreturns`, `searchopreturns`,
   `getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`), experimental in this release. ferrited and
@@ -194,9 +194,9 @@ points before block 1,250,000:
 * Once `p2mr` is active, a P2MR output can be spent only by a valid P2MR spend, which runs the leaf script it reveals,
   also when the tree has a single leaf: such a tree is as safe as its leaf. Only leaves of version 0xc0 are run: a
   leaf of another version, or one with an `OP_SUCCESSx` opcode, lets anyone who knows it spend the output, so do not
-  use one. Use a new P2MR address for every payment you receive (see "P2MR outputs"). The wallet of this release does
-  not create P2MR addresses. `doc/p2mr.md` explains how to build and spend P2MR outputs and what they do and do not
-  protect.
+  use one. Use a new P2MR address for every payment you receive (see "P2MR outputs"). The wallet gives out such
+  addresses, with one key each, once `p2mr` is active (see "P2MR addresses of the wallet"). `doc/p2mr.md` explains how
+  to build and spend other P2MR outputs and what they do and do not protect.
 * If your service credits or forwards coinbase outputs, for example pay-outs made straight from coinbases: once
   `coinbasematurity` is active, a coinbase created under the rule cannot be spent before it is 100 blocks deep, and
   a payment that spends it earlier is refused.
@@ -209,13 +209,16 @@ points before block 1,250,000:
 * Until `p2mr` is active, the wallet refuses to pay to a `fec1z` address (witness version 2), to use one as the
   change address, or to peg out to one from MWEB, with the message "Witness version 2 outputs can be spent by anyone
   until the p2mr soft fork is active". The send dialog of ferrite-qt shows it. Once `p2mr` is active, the wallet
-  pays to such addresses; it does not create them. It then also pays a `fec1z` address whose program is not 32 bytes
-  long, which is not a P2MR output: check an address that you did not make yourself.
+  pays to such addresses. It then also pays a `fec1z` address whose program is not 32 bytes long, which is not a P2MR
+  output: check an address that you did not make yourself.
+* The wallet gives out P2MR addresses of its own once `p2mr` is active, without a restart. Until then the Receive tab
+  shows "P2MR (fec1z) - pending activation", which cannot be chosen, and from which block it can be available at the
+  earliest (see "P2MR addresses of the wallet").
 * Once `coinbasematurity` is active, coinbase rewards created under the rule show as immature until they have 101
   confirmations (11 before), in the balances, the transaction list, `listunspent` and coin selection.
-* Nothing else changes for wallets. The wallet creates the same address types as before, none of them a P2MR
-  address, so the coins in your wallet are exactly as exposed as they were. This release does not make them safe
-  against computers that could derive a private key from a public key.
+* Nothing else changes for wallets. Native SegWit (`fec1q`) stays the default address type, and the coins in your
+  wallet are exactly as exposed as they were. This release does not make them safe against computers that could derive
+  a private key from a public key.
 
 #### Node operators
 * Upgrade before block 1,250,000. A node that is upgraded before a soft fork becomes active needs nothing else for
@@ -308,9 +311,9 @@ signature scheme, and P2MR does not protect a spend while it waits for confirmat
   * The protection holds only for a key that is published nowhere else. Use each P2MR address for one payment: once
     one output of an address has been spent, the key of the leaf it used is public, and every other output paid to
     that address is exposed for as long as it stays unspent.
-  * Coins in other outputs are not changed. v4.0.0 moves no coins, and the wallet creates the same address types as
-    before. An address of those types that has never been spent from (`fec1q`, P2PKH, P2SH) also shows only a hash
-    of its key or script; an address that has been spent from, and every Taproot output, shows the key.
+  * Coins in other outputs are not changed, and v4.0.0 moves no coins. A `fec1q`, P2PKH or P2SH address that has never
+    been spent from also shows only a hash of its key or script; an address that has been spent from, and every Taproot
+    output, shows the key.
   * Further script rules, such as new signature schemes, would be separate soft forks, and none is scheduled. The
     leaves of a P2MR output are fixed when it is created: coins in a P2MR output made today would have to be moved
     again to use such a rule.
@@ -332,6 +335,28 @@ signature scheme, and P2MR does not protect a spend while it waits for confirmat
   and treats a spend of a P2MR output as valid whatever its witness, as before.
 * **Older versions** show P2MR outputs as `witness_unknown`, do not relay or mine spends of them, and accept such
   spends in blocks without checking them.
+
+#### P2MR addresses of the wallet
+Once `p2mr` is active, the wallet gives out P2MR addresses, shows what they receive, and spends it.
+* **When.** From the moment `getblockchaininfo` shows `p2mr` with `"active": true`, without a restart or a setting;
+  being locked in is not enough. The wallet follows the chain in this, also while the node synchronises and when a
+  reorganisation goes back to before activation: then it gives out no P2MR address, and its balance does not count
+  P2MR outputs, until the rules apply again.
+* **How.** `getnewaddress "" p2mr`, or "P2MR (fec1z)" under "Address type" on the Receive tab of ferrite-qt and
+  ferrite-qt-fext. Native SegWit stays the default type; `-addresstype=p2mr` changes that. Change goes to a P2MR address
+  only with the change type `p2mr`.
+* **What the address is.** Its script tree has one leaf, a key of the wallet and `OP_CHECKSIG`. For a single key it
+  protects as much as a `fec1q` address, and no more: both show only a hash until they are spent, and spending either
+  publishes the key.
+* **Backups.** The keys come from the same seed and key pool as before. The wallet file has no new record, and a
+  wallet restored from a backup, a dump or its seed finds the coins. A version before v4.0.0 opens the same wallet
+  file, but does not show or spend coins on P2MR addresses.
+* **Signing.** `signrawtransactionwithwallet`, `signrawtransactionwithkey` and `walletprocesspsbt` sign for these
+  addresses when all the outputs that the transaction spends are known.
+* **Not included**: multi-signature P2MR addresses, trees with more than one leaf, and P2MR addresses from wallets
+  without private keys.
+
+`doc/p2mr.md` has the details.
 
 #### Coinbase maturity 100
 Once `coinbasematurity` is active, a coinbase output created in a block at or above the activation height can be
@@ -461,20 +486,36 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   `change_address` (or `changeAddress` for the last two) and no change output is needed; `bumpfee` and `psbtbumpfee`
   with error -4, after "Unable to create transaction. ". `createrawtransaction`, `createpsbt`,
   `sendrawtransaction`, the signing RPCs, `generatetoaddress` and `ferrite-tx` are not affected.
+* Address type `p2mr` (new): `getnewaddress`, `getrawchangeaddress`, the `change_type` of `fundrawtransaction`,
+  `walletcreatefundedpsbt` and `send`, and the settings `-addresstype` and `-changetype` take it. Until `p2mr` is
+  active the calls fail with error -4 "P2MR addresses are not available until the p2mr soft fork is active, because
+  anyone can spend coins sent to one before then"; in a wallet without private keys, with error -4 "P2MR addresses are
+  not available in a wallet without private keys". Before, the type was unknown: error -5 "Unknown address type
+  'p2mr'". A node with one of the two settings starts at any time. With `-addresstype=p2mr`, `getnewaddress` without a
+  type fails until `p2mr` is active, and change is bech32; with `-changetype=p2mr`, change is bech32 until then and
+  P2MR from then on. `createmultisig` and `addmultisigaddress` refuse the type with error -5 "P2MR address type not
+  supported for multi-sig".
+* Once `p2mr` is active, the wallet counts an output that pays the P2MR address of one of its keys as its own:
+  `getaddressinfo` shows `ismine`, `solvable`, `pubkey` and the derivation path, and balances, `listunspent` and the
+  lists of transactions contain it. `importprivkey` and `importpubkey` include the P2MR address of the key,
+  `dumpprivkey` takes one, and `dumpwallet` lists those that the wallet has given out.
 * Wallet: once `coinbasematurity` is active, a coinbase created under the rule is immature until 101 confirmations in
   `getbalance`, `getbalances` (`immature`), `getwalletinfo` (`immature_balance`), `listunspent`, coin selection and
   the categories of `listtransactions`, `listwallettransactions`, `listsinceblock` and `gettransaction`, whose help
   now reads: "generate" means "Coinbase transactions received with more than 10 confirmations, or more than 100 for a
   coinbase at or above the activation height of the coinbasematurity deployment." and "immature" "Coinbase
   transactions received with fewer confirmations." (before: more than 100, and 100 or fewer).
-* Signing (Bitcoin Core #21365): `signrawtransactionwithkey`, `signrawtransactionwithwallet` and `ferrite-tx sign` keep
-  the witness of a native Taproot or P2MR input, which they cannot sign, byte for byte, and check it: the input is
-  complete when the witness is valid. A signature can be checked only when every output the transaction spends is known
-  with its amount: when another output that the transaction spends is not known, the input reports "unknown error". When
-  such an input with a witness has no amount, the call fails with error -3 "Missing amount for CTxOut(...)", as for any
-  input with a witness. `combinerawtransaction` keeps, for a native Taproot or P2MR input, the first witness that one of
-  the given transactions has. `walletprocesspsbt` and `finalizepsbt` add the `witness_utxo` of a native Taproot or P2MR
-  input that comes with its previous transaction only.
+* Signing: `signrawtransactionwithkey`, `signrawtransactionwithwallet` and `walletprocesspsbt` sign a native P2MR
+  input whose script tree has one leaf, `<public key> OP_CHECKSIG` with a key they have, when every output that the
+  transaction spends is known with its amount.
+* Signing (Bitcoin Core #21365): `signrawtransactionwithkey`, `signrawtransactionwithwallet` and `ferrite-tx sign`
+  keep the witness of any other native Taproot or P2MR input, which they cannot sign, byte for byte, and check it: the
+  input is complete when the witness is valid. A signature can be checked only when every output the transaction
+  spends is known with its amount: when another output that the transaction spends is not known, the input reports
+  "unknown error". When such an input with a witness has no amount, the call fails with error -3 "Missing amount for
+  CTxOut(...)", as for any input with a witness. `combinerawtransaction` keeps, for a native Taproot or P2MR input,
+  the first witness that one of the given transactions has. `walletprocesspsbt` and `finalizepsbt` add the
+  `witness_utxo` of a native Taproot or P2MR input that comes with its previous transaction only.
 * With `timewarp` active: the miner, the `curtime` of `getblocktemplate` and the generate RPCs use the later of the
   earliest valid time and the node's clock, and `mintime` is the earliest valid time; `submitblock`, `submitheader`
   (error -25) and block proposals refuse an earlier block with `time-timewarp-span`, without penalty for the peer that
@@ -1061,7 +1102,9 @@ address". It offers:
 * Compatibility (P2SH-SegWit), for payers whose wallet does not support native SegWit: this is what "Generate legacy
   address" made, although its name said otherwise;
 * Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before;
-* MWEB.
+* MWEB;
+* P2MR (`fec1z`), which can be chosen once the soft fork `p2mr` is active. Until then a line under the selector says
+  from which block that is possible at the earliest.
 
 The selector begins with the type that `-addresstype` sets. Before, the tab began with P2SH-SegWit for each setting other
 than `bech32`, also for `legacy` and `mweb`. Addresses that a wallet has given out stay valid, and the RPCs are unchanged.
@@ -1239,7 +1282,7 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
 * `getmempoolinfo`: `usage` counts the MWEB data of transactions, and so does the limit `-maxmempool` (was: not
   counted). A mempool full of MWEB transactions therefore holds fewer of them than before.
 * `fundrawtransaction`, `walletcreatefundedpsbt`, `send`: `change_type` "mweb" now gives error -5 "This call
-  cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit" or "bech32"." (was:
+  cannot send change to an MWEB address. Use the change type "legacy", "p2sh-segwit", "bech32" or "p2mr"." (was:
   error -1, "Internal bug detected"). The help of `change_type` says so.
 * `generatetoaddress`, `generatetodescriptor`, `generateblock`: an MWEB address, an `addr()` descriptor of one
   or an `mweb()` descriptor now gives error -5 "The block reward cannot be paid to an MWEB address. Use a
@@ -1383,5 +1426,7 @@ Uploaded on <date>.
   (#81 to #97) in https://github.com/koh-gt/ferrite-core/pull/98
 * the block time rule on mainnet in https://github.com/koh-gt/ferrite-core/pull/99
 * the last corrections (#100 and #101) in https://github.com/koh-gt/ferrite-core/pull/101
+* the address types of the Receive tab and the P2MR addresses of the wallet (#103 and #104) in
+  https://github.com/koh-gt/ferrite-core/pull/104
 
 **Full Changelog**: https://github.com/koh-gt/ferrite-core/compare/v3.3.0...v4.0.0
