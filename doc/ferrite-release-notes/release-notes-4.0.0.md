@@ -348,7 +348,8 @@ Once `p2mr` has been active for 10 blocks, the wallet gives out P2MR addresses, 
   until the wallet can use them again.
 * **Payments from before.** Whoever knows a public key of the wallet can pay the P2MR address of that key before
   activation, and anyone can take such a payment back. The wallet counts only what still exists when it begins to count
-  P2MR outputs. `rescanblockchain` then completes the list of transactions, and finds payments to such addresses alone.
+  P2MR outputs, also after a rescan of a part of the chain and after `importprunedfunds`. `rescanblockchain` completes
+  the list of transactions, and finds payments to such addresses alone.
 * **How.** `getnewaddress "" p2mr`, or "P2MR (fec1z)" under "Address type" on the Receive tab of ferrite-qt and
   ferrite-qt-fext. Native SegWit stays the default type; `-addresstype=p2mr` changes that. Change goes to a P2MR address
   only with the change type `p2mr`.

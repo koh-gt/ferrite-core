@@ -809,14 +809,6 @@ private:
     void UpdateP2MRState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**
-     * Find the P2MR outputs to our keys that somebody else spent while the wallet did not count them as its own: before
-     * the p2mr soft fork was active, when anyone could, or while an earlier version ran the wallet. The wallet did not keep
-     * the transactions that spent them, so it asks the node which of its P2MR outputs still exist. IsSpent() then says of
-     * the others that they are spent.
-     */
-    void FindSpentP2MROutputs() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-
-    /**
      * Used to keep track of spent outpoints, and
      * detect and report conflicts (double-spends or
      * mutated transactions where the mutant gets mined).
@@ -1276,6 +1268,14 @@ public:
     //! The lowest height from which the P2MR rules can apply, as of the last block that the wallet knows about; nullopt if
     //! they are not scheduled, or if IsP2MRActive(). For display only.
     Optional<int> GetP2MRActivationHeight() const;
+
+    /**
+     * Find the P2MR outputs to our keys that somebody else spent while the wallet did not count them as its own: before
+     * the p2mr soft fork was active, when anyone could, or while an earlier version ran the wallet. The wallet did not keep
+     * the transactions that spent them, so it asks the node which of its P2MR outputs still exist. IsSpent() then says of
+     * the others that they are spent. Call this after transactions were added that are not the newest ones, as a rescan does.
+     */
+    void FindSpentP2MROutputs() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool GetNewDestination(const OutputType type, const std::string label, CTxDestination& dest, std::string& error);
     bool GetNewChangeDestination(const OutputType type, CTxDestination& dest, std::string& error);

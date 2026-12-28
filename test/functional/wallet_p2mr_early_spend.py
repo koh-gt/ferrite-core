@@ -97,6 +97,13 @@ class WalletP2MREarlySpendTest(BitcoinTestFramework):
         block = node.generateblock(self.elsewhere, [payment, self.take(outpoints[taken], 50)])['hash']
         assert_equal(node.gettxout(*outpoints[taken]), None)
         assert node.gettxout(*outpoints[left]) is not None
+        # Two payments that the wallet has no reason to keep, each in a block of its own, and taken back in a later one
+        later = {amount: self.key_address()[1] for amount in (20, 30)}
+        payments, paid_in = {}, {}
+        for amount in later:
+            payments[amount] = self.pay({later[amount]: amount})
+            paid_in[amount] = node.generateblock(self.elsewhere, [payments[amount][0]])['hash']
+        node.generateblock(self.elsewhere, [self.take(payments[amount][1][later[amount]], amount) for amount in later])
         node.sendrawtransaction(self.pay({unseen: 4})[0])
         self.mine_to(ACTIVATION_HEIGHT - 2)
         self.check([5])
@@ -132,12 +139,24 @@ class WalletP2MREarlySpendTest(BitcoinTestFramework):
         node.reconsiderblock(tip)
         self.check([3, 5])
 
-        self.log.info("A rescan finds the payment that the wallet had no reason to keep, and the spend that it did not have")
+        self.log.info("A rescan that ends before the spend finds a payment, but does not count what it paid")
         assert_equal(len(self.wallet.listtransactions("*", 100)), 3)
+        height = node.getblockheader(paid_in[20])['height']
+        assert_equal(self.wallet.rescanblockchain(height, height), {'start_height': height, 'stop_height': height})
+        assert_equal(len(self.wallet.listtransactions("*", 100)), 4)
+        self.check([3, 5])
+
+        self.log.info("... and so does importprunedfunds")
+        txid = payments[30][1][later[30]][0]
+        self.wallet.importprunedfunds(payments[30][0], node.gettxoutproof([txid], paid_in[30]))
+        assert_equal(len(self.wallet.listtransactions("*", 100)), 5)
+        self.check([3, 5])
+
+        self.log.info("A rescan finds the payment that the wallet had no reason to keep, and the spends that it did not have")
         self.wallet.rescanblockchain()
         self.check([3, 4, 5])
         sent = [entry for entry in self.wallet.listtransactions("*", 100) if entry['category'] == 'send']
-        assert_equal([entry['amount'] for entry in sent], [-(50 - FEE)])
+        assert_equal(sorted(entry['amount'] for entry in sent), [-(50 - FEE), -(30 - FEE), -(20 - FEE)])
 
         self.log.info("A payment of the whole balance reaches the memory pool and a block")
         txid = self.wallet.sendtoaddress(self.elsewhere, self.wallet.getbalance(), "", "", True)

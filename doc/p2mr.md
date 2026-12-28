@@ -326,7 +326,9 @@ P2MR outputs until the chain has passed it again. Before that point:
 time, although the wallet has not given it out. Before activation anyone can also take such a payment back. When the
 wallet begins to count P2MR outputs, it asks the node which of them still exist, and counts only those. Its list of
 transactions shows a payment that was taken, but not the transaction that took it; and a payment to P2MR addresses alone
-is not in the wallet at all, because the wallet had no reason to keep it. `rescanblockchain` adds both.
+is not in the wallet at all, because the wallet had no reason to keep it. `rescanblockchain` adds both. A rescan of a
+part of the chain and `importprunedfunds` can add the payment alone; the wallet then asks the node again, and does not
+count what was taken.
 
 **How to get one.** `getnewaddress "" p2mr`, or P2MR under "Address type" on the Receive tab. With `-addresstype=p2mr`
 it is the default type; `getnewaddress` without a type then fails until P2MR addresses are available. Change stays on

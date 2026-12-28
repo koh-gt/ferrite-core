@@ -396,6 +396,7 @@ RPCHelpMan importprunedfunds()
     CTransactionRef tx_ref = MakeTransactionRef(tx);
     if (pwallet->IsMine(*tx_ref, boost::none)) {
         pwallet->AddToWallet(std::move(tx_ref), boost::none, confirm);
+        pwallet->FindSpentP2MROutputs(); // the import does not tell whether an output is spent
         return NullUniValue;
     }
 
