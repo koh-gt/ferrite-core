@@ -1,0 +1,49 @@
+Do not keep the log position of a change on a page if it cannot be logged
+
+Each page of a database holds the position of its last change in the log.
+Berkeley DB 4.8 sets the new position when the record of a change is in the
+log buffer. The record of a freed page at the end of the file must also be in
+the log file before the file gets shorter. If it cannot be written there, for
+example because the disk is full, the change is not made, but the first page
+of the file keeps the new position, and the next change refers to it. If the
+file does not get its last changes before the program ends, because it is
+killed or because the disk is full again, the database cannot be recovered
+("Log sequence error"), or it loses data. Berkeley DB 5 sets the position only
+when the record has been written.
+
+--- a/log/log_put.c
++++ b/log/log_put.c
+@@ -86,7 +86,7 @@
+ 	DBT *dbt, t;
+ 	DB_CIPHER *db_cipher;
+ 	DB_LOG *dblp;
+-	DB_LSN lsn, old_lsn;
++	DB_LSN lsn, old_lsn, prev_lsn;
+ 	DB_REP *db_rep;
+ 	HDR hdr;
+ 	LOG *lp;
+@@ -175,6 +175,7 @@
+ 	 * during commit this will be a TXN_DETAIL visible_lsn field, and MVCC
+ 	 * relies on reading the fields atomically.
+ 	 */
++	prev_lsn = *lsnp;
+ 	lsnp->file = lsn.file;
+ 	lsnp->offset = lsn.offset;
+ 
+@@ -295,8 +296,15 @@
+ 			LOG_SYSTEM_LOCK(env);
+ 			lock_held = 1;
+ 		}
+-		if ((ret = __log_flush_commit(env, &lsn, flags)) != 0)
++		if ((ret = __log_flush_commit(env, &lsn, flags)) != 0) {
++			/*
++			 * It may be the LSN of a page.  Do not leave the one of
++			 * a change there that is not made.
++			 */
++			if (!LF_ISSET(DB_LOG_COMMIT))
++				*lsnp = prev_lsn;
+ 			goto panic_check;
++		}
+ 	}
+ 
+ 	/*

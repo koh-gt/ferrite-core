@@ -77,6 +77,7 @@ patch -p1 < "${DEPENDS_DIR}/patches/bdb/clang_cxx_11.patch"
 # Without these patches, a write error can leave a log file or a page in memory that damages the database.
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/aborted_commit_checksum.patch"
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/failed_root_split.patch"
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/failed_log_write.patch"
 
 # The packaged config.guess and config.sub are ancient (2009) and can cause build issues.
 # Replace them with modern versions.
