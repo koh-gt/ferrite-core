@@ -18,10 +18,14 @@
 #include <util/error.h>
 #include <util/system.h>
 #include <util/translation.h>
+#include <validationinterface.h>
 #include <wallet/coincontrol.h>
 #include <wallet/wallet.h>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
+#include <memory>
 #include <set>
 #include <string>
 
@@ -33,6 +37,9 @@ using fext::PublishState;
 //! Room for the rest of a message's transaction, in virtual bytes: one input of the largest kind the wallet spends by
 //! itself (148), one change output (34) and the transaction's own fields.
 constexpr size_t REST_OF_TRANSACTION{250};
+
+//! How long the window waits until the wallet knows a message that was sent. Mostly that takes no time.
+constexpr std::chrono::seconds LONGEST_WAIT{1};
 
 //! The script of a message's output.
 CScript MessageScript(const std::vector<unsigned char>& message)
@@ -148,6 +155,10 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         reason = fext::DataText(tr("the node is still catching up with the chain"));
         return PublishResult::FAILED;
     }
+    if (m_wallet_told.valid() && m_wallet_told.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+        reason = fext::DataText(tr("the wallet does not know your last message yet; try again in a moment"));
+        return PublishResult::FAILED;
+    }
 
     const CScript script{MessageScript(message)};
     const std::vector<CRecipient> recipients{{script, 0 /* nAmount */, false /* fSubtractFeeFromAmount */}};
@@ -235,11 +246,19 @@ PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared
             return PublishResult::FAILED;
         }
     }
-    // The node tests the transaction before it takes it, so a refusal leaves nothing behind. It tells the wallet of
-    // the transaction before this returns, so that the next message does not spend the same coins.
+    // The node tests the transaction before it takes it, so a refusal leaves nothing behind.
     std::string error_text;
-    const TransactionError error{BroadcastTransaction(*node, prepared.tx, error_text, m_signer->wallet().getDefaultMaxTxFee(), true /* relay */, true /* wait_callback */)};
-    if (error == TransactionError::OK) return PublishResult::DONE;
+    const TransactionError error{BroadcastTransaction(*node, prepared.tx, error_text, wallet.getDefaultMaxTxFee(), true /* relay */, false /* wait_callback */)};
+    if (error == TransactionError::OK) {
+        // The wallet should know the transaction before this returns. Another thread tells it, and that thread can be
+        // waiting for this one, to show a message box: so do not wait for good. Until the wallet knows, prepare()
+        // makes no other message, which could spend the same coins.
+        const auto told{std::make_shared<std::promise<void>>()};
+        m_wallet_told = told->get_future();
+        CallFunctionInValidationInterfaceQueue([told] { told->set_value(); });
+        m_wallet_told.wait_for(LONGEST_WAIT);
+        return PublishResult::DONE;
+    }
     const std::string known{TransactionErrorString(error).translated};
     reason = NodeText(error_text.empty() ? known : known + " (" + error_text + ")");
     return PublishResult::FAILED;

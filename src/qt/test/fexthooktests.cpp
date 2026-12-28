@@ -81,10 +81,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -950,6 +952,44 @@ void FextHookTests::coinLockedWhileConfirming()
     QVERIFY(f.pool().empty());
     QCOMPARE(f.page->composer()->edit()->toPlainText(), QString("remember this text"));
     QVERIFY(f.page->composer()->note().contains("locked"));
+}
+
+//! The thread that tells the wallet of transactions can be waiting for the window, to show a message box. So the window
+//! does not wait for it for good, and no other message is made until the wallet knows the last one and its coins.
+void FextHookTests::sendingDoesNotWaitForGood()
+{
+    if (SkipOnMacMinimal()) return;
+    std::atomic<bool> gave_up{false};
+    SendingFixture f(*this, {"nowait"});
+    QVERIFY(f.start());
+    SyncWithValidationInterfaceQueue();
+    std::promise<void> go_on;
+    const std::shared_future<void> until{go_on.get_future()};
+    CallFunctionInValidationInterfaceQueue([&gave_up, until] {
+        if (until.wait_for(std::chrono::seconds{20}) != std::future_status::ready) gave_up = true;
+    });
+    MessageConfirmer confirmer;
+    f.send("the first");
+    QVERIFY(!gave_up);
+    QVERIFY2(f.page->composer()->note().startsWith("Sent."), qPrintable(f.page->composer()->note()));
+    f.send("the second");
+    QVERIFY(!gave_up);
+    QVERIFY2(f.page->composer()->note().contains("does not know your last message yet"), qPrintable(f.page->composer()->note()));
+    QCOMPARE(f.page->composer()->edit()->toPlainText(), QString{"the second"});
+    QCOMPARE(confirmer.confirmed, 1);
+    QCOMPARE(int(f.pool().size()), 1);
+    go_on.set_value();
+    SyncWithValidationInterfaceQueue();
+    f.page->composer()->send();
+    QVERIFY2(f.page->composer()->note().startsWith("Sent."), qPrintable(f.page->composer()->note()));
+    QCOMPARE(confirmer.confirmed, 2);
+    QCOMPARE(int(f.pool().size()), 2);
+    LOCK(f.wallet().cs_wallet);
+    std::set<COutPoint> spent;
+    for (const CTransactionRef& tx : f.pool()) {
+        for (const CTxIn& in : tx->vin) QVERIFY(spent.insert(in.prevout).second);
+        QVERIFY(f.wallet().GetWalletTx(tx->GetHash()));
+    }
 }
 
 //! A locked wallet asks for its passphrase and is locked again before the confirmation shows; without the passphrase

@@ -71,6 +71,7 @@ private Q_SLOTS:
     void unreadOnTheButton();
     void coinLockedWhileConfirming();
     void messageSentAndShown();
+    void sendingDoesNotWaitForGood();
     void lockedWalletIsUnlockedForOne();
     void longestMessage();
     void coinsThatPay();

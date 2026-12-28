@@ -3089,8 +3089,13 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+148"/>
+        <location filename="../fextwalletpublisher.cpp" line="+155"/>
         <source>the node is still catching up with the chain</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>the wallet does not know your last message yet; try again in a moment</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

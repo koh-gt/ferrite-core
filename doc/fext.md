@@ -207,9 +207,9 @@ one of these addresses is yours knows that the message is.
   a miner that takes it hears of it, and it may never. You are asked to confirm that you know. This node takes up to
   99,750 bytes, or fewer with a lower `-datacarriersize`.
 - **When it cannot be sent.** The tab sends nothing while no wallet is open, while the node is still catching up with
-  the chain, or with `-datacarrier=0`. When the node refuses a message, its reason shows under the box, the text
-  stays, and nothing is stored or spent. With `-walletbroadcast=0` the tab still sends: pressing Send is what gives the
-  message to the node's peers.
+  the chain, with `-datacarrier=0`, or for the moment in which the wallet does not know your last message yet. When the
+  node refuses a message, its reason shows under the box, the text stays, and nothing is stored or spent. With
+  `-walletbroadcast=0` the tab still sends: pressing Send is what gives the message to the node's peers.
 
 **A message that never confirms** keeps its coin and its change waiting. To use them again, close the program and delete
 the file `mempool.dat` in the data directory: it holds only transactions that wait for a block, this message among them,

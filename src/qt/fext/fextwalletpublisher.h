@@ -7,6 +7,7 @@
 
 #include <qt/fext/fextpublisher.h>
 
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -52,6 +53,8 @@ private:
     //! The wallet that signed the message prepared last: it may be closed before the user confirms.
     QPointer<WalletModel> m_signer;
     std::unique_ptr<QObject> m_unload_watch;
+    //! Ready once the wallet knows the message that was sent last.
+    std::future<void> m_wallet_told;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H
