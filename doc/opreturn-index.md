@@ -1364,9 +1364,9 @@ and only if the index's own thread fails to read the same data does the index fa
 
 ## Why the search compares bytes only
 
-`searchopreturns` compares bytes exactly: no case folding, no handling of invisible characters and no pattern
-language. The text and pattern searches of the FEXT tab need the GUI's Unicode tables and its pattern language. Over
-RPC that language would become an interface that other programs depend on and that would have to stay stable, with
-every rule about which characters count as equal, so this release offers byte-exact keys only. A client that needs
-more searches with byte-exact keys that cover every form it wants, or reads the outputs with `listopreturns` and
-tests them itself. Further keys can be added later without changing the call.
+`searchopreturns` compares bytes exactly. The [FEXT text search](fext.md#search) uses Unicode tables to ignore
+letter case and invisible characters. Neither search interprets regular expressions. For example, the RPC filter
+`{"text":"FEC.*"}` looks for the five bytes `FEC.*`, including the dot and star.
+
+Keeping the RPC comparison byte-exact lets clients rely on the same result across changes to the GUI's Unicode
+tables. A client that needs a pattern can read the outputs with `listopreturns` and apply its own matching rules.

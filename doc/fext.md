@@ -196,8 +196,10 @@ The table has these columns:
 | Transaction, Output | where the message is (hidden at first) |
 | Burned | coins the output destroys, which no one can spend (hidden at first) |
 
-A right click on the column headers shows or hides columns. In a narrow window, Size and Fee give way first. A message
-with nothing to see is shown as "(no visible text)", or as "(no visible text, 3 spaces)".
+A right click on the column headers shows or hides columns. The headers do not sort the list. To read confirmed
+outputs in either order, use [searchopreturns](opreturn-index.md#searchopreturns) with `asc` or `desc`.
+In a narrow window, Size and Fee give way first. A message with nothing to see is shown as "(no visible text)",
+or as "(no visible text, 3 spaces)".
 
 The chat cards (Chat, or Ctrl+Shift+V) show one card per message: a grey line with the time, the payer, the size and
 the fee rate, and the message on one line under it. The message is drawn only in its own line, so it can never look
@@ -217,7 +219,8 @@ Ctrl+F goes to the search box. The box beside it chooses one of four kinds:
 
 - **Text** finds the messages whose text holds what you typed. Letter case and invisible characters do not count, and
   every white-space character counts as a space. Otherwise it compares characters exactly: letters that only look
-  alike, such as a Latin "a" and a Cyrillic "а", are different, and two spaces do not match one. For confirmed
+  alike, such as a Latin "a" and a Cyrillic "а", are different, and two spaces do not match one.
+  The box takes plain text. In `FEC.*` the dot and star are literal characters. For confirmed
   messages, FEXT checks the data in the first 64 KiB of each output script. To check all of it, open More,
   then FEXT settings, and turn on **Search whole messages**. FEXT runs the search again. This can take longer.
 - **Transaction ID** (64 hexadecimal digits) goes to that transaction's message. In Text, a typed or pasted
