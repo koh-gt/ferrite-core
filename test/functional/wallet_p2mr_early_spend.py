@@ -189,6 +189,44 @@ class WalletP2MREarlySpendTest(BitcoinTestFramework):
         self.check([7, 8])
         txid = self.wallet.sendtoaddress(self.elsewhere, 15, "", "", True)
         assert txid in node.getrawmempool()
+        self.mine_to(node.getblockcount() + 1)
+        self.check([])
+
+        self.log.info("A payment to a P2MR address that no block holds yet counts after a restart, and once a block holds it")
+        self.funds.sendtoaddress(self.wallet.getnewaddress("", "p2mr"), 9)
+        assert_equal(self.unspent(), [9])
+        self.restart(self.with_p2mr)  # the wallet is loaded before the memory pool
+        self.wait_until(lambda: node.getmempoolinfo()['loaded'])
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(self.unspent(), [9])
+        assert_equal(self.wallet.getbalances()['mine']['untrusted_pending'], 9)
+        self.mine_to(node.getblockcount() + 1)
+        self.check([9])
+
+        self.log.info("A coin that such a version did not see spent counts again when only the block of the spend is gone")
+        coin = self.wallet.listunspent()[0]
+        # The lock time keeps the spend out of the next block, and out of the memory pool until that block is there
+        raw = node.createrawtransaction([{'txid': coin['txid'], 'vout': coin['vout']}], {self.elsewhere: 9 - FEE}, node.getblockcount() + 1)
+        spend = self.wallet.signrawtransactionwithwallet(raw)
+        assert_equal(spend['complete'], True)
+        txid = node.decoderawtransaction(spend['hex'])['txid']
+        self.restart(self.without_p2mr)
+        self.mine_to(node.getblockcount() + 1)
+        block = node.getbestblockhash()
+        node.generateblock(self.elsewhere, [spend['hex']])
+        self.restart(self.with_p2mr)
+        self.check([])
+        node.invalidateblock(block)
+        assert self.wallet.getnewaddress("", "p2mr").startswith("rfec1z")  # the wallet still counts P2MR outputs
+        assert_equal(node.getrawmempool(), [])
+        # The wallet has the spend now, and expects it in another block until the user gives it up
+        assert_equal(self.wallet.gettransaction(txid)['confirmations'], 0)
+        self.check([])
+        self.wallet.abandontransaction(txid)
+        self.check([9])
+        node.reconsiderblock(block)
+        assert_equal(self.wallet.gettransaction(txid)['confirmations'], 1)
+        self.check([])
 
 
 if __name__ == '__main__':
