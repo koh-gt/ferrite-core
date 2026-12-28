@@ -570,6 +570,10 @@ blocks are valid.
   They no longer stop, and they keep the witness of such an input, as "Signing" under "RPC and command-line changes of
   the soft forks" describes. The signing code also no longer makes or accepts a witness v0 signature for an input
   whose amount is negative, which stands for a missing amount.
+* Private keys and MWEB amounts (libsecp256k1 0.2.0, 0.3.1 and 0.3.2): parts of the library that makes the signatures
+  are written to take the same time whatever the private key or the amount is. Newer compilers, above all clang from
+  version 14 on, could undo this in places. These parts now have the corrections that the authors of the library made
+  for this. Keys, addresses and signatures come out the same as before, and a wallet needs no change.
 * Wallet (from Bitcoin Core #23304): a legacy wallet that has been moved to a new HD seed with `sethdseed` could stop
   the node when it received a payment to some keys of its earlier seed. Such payments are now recorded normally. The
   wallet also derives the next keys of an earlier seed when an encrypted wallet is unlocked or its key pool is
