@@ -215,7 +215,8 @@ struct WitnessUnknown
  *  * WitnessV0ScriptHash: TxoutType::WITNESS_V0_SCRIPTHASH destination (P2WSH)
  *  * WitnessV0KeyHash: TxoutType::WITNESS_V0_KEYHASH destination (P2WPKH)
  *  * WitnessUnknown: TxoutType::WITNESS_UNKNOWN/WITNESS_V1_TAPROOT/WITNESS_V2_P2MR destination (P2W???)
- *    (taproot outputs do not require their own type as long as no wallet support exists)
+ *    (taproot outputs do not require their own type as long as no wallet support exists; for P2MR outputs, see
+ *     GetP2MRDestination() and GetP2MRRoot())
  *  * StealthAddress: MWEB destination
  *  A CTxDestination is the internal data type encoded in a bitcoin address
  */
@@ -269,6 +270,25 @@ CScript GetScriptForDestination(const CTxDestination& dest);
 
 /** Generate a P2PK script for the given pubkey. */
 CScript GetScriptForRawPubKey(const CPubKey& pubkey);
+
+/**
+ * The leaf script of the P2MR outputs (BIP 360) that the wallet makes for a key: <32-byte x-only public key> OP_CHECKSIG,
+ * a tapscript (BIP 342, leaf version 0xc0). It is the only leaf of its script tree.
+ */
+CScript GetP2MRLeafForKey(const CPubKey& pubkey);
+
+/**
+ * The Merkle root of the script tree whose only leaf is GetP2MRLeafForKey(pubkey): the leaf hash of that leaf. The root
+ * is the 32-byte witness program of the output. A tree with a single leaf is as safe as its leaf, which runs like a leaf
+ * at any other depth (BIP 360 from version 0.13.0).
+ */
+uint256 GetP2MRRootForKey(const CPubKey& pubkey);
+
+/** The destination OP_2 <root> of a P2MR output. */
+WitnessUnknown GetP2MRDestination(const uint256& root);
+
+/** Whether a destination is a P2MR output, which is witness version 2 with a program of exactly 32 bytes; gives its root. */
+bool GetP2MRRoot(const CTxDestination& dest, uint256& root);
 
 /** Generate a multisig script. */
 CScript GetScriptForMultisig(int nRequired, const std::vector<CPubKey>& keys);

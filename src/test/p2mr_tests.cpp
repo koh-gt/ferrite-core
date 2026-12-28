@@ -19,6 +19,7 @@
 #include <key_io.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
+#include <psbt.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -1679,8 +1680,9 @@ BOOST_AUTO_TEST_CASE(type_and_policy)
 
 BOOST_AUTO_TEST_CASE(signing)
 {
-    // The signing code cannot sign for Taproot and P2MR outputs. It keeps the witnesses of inputs that spend them,
-    // and it can check their signatures only if it knows every output the transaction spends.
+    // The signing code cannot sign for Taproot outputs, and for P2MR outputs only with the script tree of a key it knows
+    // (see sign_key_leaf). It keeps the witnesses of the other inputs that spend them, and it can check their signatures
+    // only if it knows every output the transaction spends.
     CMutableTransaction signed_tx;
     BOOST_REQUIRE(DecodeHexTx(signed_tx, TAPROOT_AND_P2MR_TX, /* try_no_witness */ false, /* try_witness */ true));
     BOOST_REQUIRE_EQUAL(signed_tx.vin.size(), 2U);
@@ -1792,6 +1794,199 @@ BOOST_AUTO_TEST_CASE(signing)
         for (unsigned int i = 0; i < 2; ++i) {
             CheckError(VerifyInput(tx, spent, i, CONSENSUS_FLAGS), SCRIPT_ERR_OK, strprintf("signed legacy input %u", i));
         }
+    }
+}
+
+/** A transaction that spends these outputs, one input for each. */
+static CMutableTransaction UnsignedSpend(const std::vector<CTxOut>& spent)
+{
+    CMutableTransaction tx;
+    tx.nVersion = 2;
+    for (size_t i = 0; i < spent.size(); ++i) tx.vin.emplace_back(COutPoint(uint256S("55"), i), CScript(), 0xfffffffd);
+    for (size_t i = 0; i < spent.size(); ++i) tx.vout.emplace_back(9000, ProgramScript(OP_0, 20, 0x77));
+    return tx;
+}
+
+static std::map<COutPoint, Coin> CoinsOf(const CMutableTransaction& tx, const std::vector<CTxOut>& spent)
+{
+    std::map<COutPoint, Coin> coins;
+    for (size_t i = 0; i < spent.size(); ++i) coins.emplace(tx.vin[i].prevout, Coin(spent[i], 1, false, false));
+    return coins;
+}
+
+BOOST_AUTO_TEST_CASE(sign_key_leaf)
+{
+    // The P2MR output of a key has a script tree with one leaf, <32-byte x-only key> OP_CHECKSIG. Keys with an even and
+    // with an odd y coordinate, since the leaf holds the x coordinate only.
+    CKey even_key, odd_key;
+    while (!even_key.IsValid() || even_key.GetPubKey()[0] != 0x02) even_key.MakeNewKey(true);
+    while (!odd_key.IsValid() || odd_key.GetPubKey()[0] != 0x03) odd_key.MakeNewKey(true);
+
+    for (const CKey& key : {even_key, odd_key}) {
+        const CPubKey pubkey = key.GetPubKey();
+        FillableSigningProvider keystore;
+        BOOST_REQUIRE(keystore.AddKey(key));
+
+        valtype leaf{0x20};
+        leaf.insert(leaf.end(), pubkey.begin() + 1, pubkey.end());
+        leaf.push_back(OP_CHECKSIG);
+        valtype leaf_data{LEAF_TAPSCRIPT, 34};
+        AppendBytes(leaf_data, leaf);
+        const uint256 root = TaggedSha256("TapLeaf", leaf_data);
+        BOOST_CHECK(GetP2MRLeafForKey(pubkey) == CScript(leaf.begin(), leaf.end()));
+        BOOST_CHECK(GetP2MRRootForKey(pubkey) == root);
+        const CScript script = CScript() << OP_2 << ToByteVector(root);
+        const CTxDestination dest = GetP2MRDestination(root);
+        BOOST_CHECK(GetScriptForDestination(dest) == script);
+        BOOST_CHECK(GetKeyForDestination(keystore, dest) == pubkey.GetID());
+        uint256 found_root;
+        BOOST_CHECK(GetP2MRRoot(dest, found_root) && found_root == root);
+        BOOST_CHECK(IsSolvable(keystore, script));
+
+        const CScript p2wpkh = GetScriptForDestination(WitnessV0KeyHash(pubkey));
+        const std::vector<CTxOut> spent{CTxOut(10000, script), CTxOut(20000, p2wpkh), CTxOut(30000, script)};
+        const CMutableTransaction unsigned_tx = UnsignedSpend(spent);
+
+        // Each type of signature: SIGHASH_ALL is made as SIGHASH_DEFAULT, which has no byte for the type
+        for (const int base : {SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE}) {
+            for (const int type : {base, base | SIGHASH_ANYONECANPAY}) {
+                const std::string context = strprintf("signature type %#x", type);
+                CMutableTransaction tx = unsigned_tx;
+                std::map<int, std::string> errors;
+                BOOST_CHECK_MESSAGE(SignTransaction(tx, &keystore, CoinsOf(tx, spent), type, errors), context + ", errors: " + ErrorsString(errors));
+                for (const unsigned int i : {0, 1, 2}) {
+                    CheckError(VerifyInput(tx, spent, i, CONSENSUS_FLAGS), SCRIPT_ERR_OK, strprintf("%s, input %u (block flags)", context, i));
+                    CheckError(VerifyInput(tx, spent, i, POLICY_FLAGS), SCRIPT_ERR_OK, strprintf("%s, input %u (relay flags)", context, i));
+                }
+                for (const unsigned int i : {0, 2}) {
+                    const std::vector<valtype>& stack = tx.vin[i].scriptWitness.stack;
+                    BOOST_REQUIRE_EQUAL(stack.size(), 3U);
+                    BOOST_CHECK_EQUAL(stack[0].size(), type == SIGHASH_ALL ? 64U : 65U);
+                    if (type != SIGHASH_ALL) BOOST_CHECK_EQUAL(stack[0].back(), type);
+                    BOOST_CHECK(stack[1] == leaf);
+                    BOOST_CHECK(stack[2] == valtype{LEAF_TAPSCRIPT | 1});
+                    BOOST_CHECK(tx.vin[i].scriptSig.empty());
+                }
+                // A signature commits to the amount of the output it spends. Without SIGHASH_ANYONECANPAY it also commits
+                // to the amounts of the other ones.
+                std::vector<CTxOut> changed = spent;
+                changed[0].nValue += 1;
+                CheckError(VerifyInput(tx, changed, 0, CONSENSUS_FLAGS), SCRIPT_ERR_SCHNORR_SIG, context + ", other amount");
+                CheckError(VerifyInput(tx, changed, 2, CONSENSUS_FLAGS), type & SIGHASH_ANYONECANPAY ? SCRIPT_ERR_OK : SCRIPT_ERR_SCHNORR_SIG, context + ", other amount in another input");
+            }
+        }
+
+        // An output that is not known, or whose amount is not known, leaves the P2MR inputs without a signature. The
+        // P2WPKH input is signed as before.
+        for (const bool known : {false, true}) {
+            CMutableTransaction tx = unsigned_tx;
+            tx.vin.emplace_back(COutPoint(uint256S("66"), 0));
+            std::map<COutPoint, Coin> coins = CoinsOf(unsigned_tx, spent);
+            if (known) coins.emplace(tx.vin[3].prevout, Coin(CTxOut(MAX_MONEY, p2wpkh), 1, false, false));
+            std::map<int, std::string> errors;
+            BOOST_CHECK(!SignTransaction(tx, &keystore, coins, SIGHASH_ALL, errors));
+            BOOST_CHECK_EQUAL(errors.size(), 3U);
+            BOOST_CHECK(errors.count(0) == 1 && errors.count(1) == 0 && errors.count(2) == 1 && errors.count(3) == 1);
+            BOOST_CHECK(tx.vin[0].scriptWitness.IsNull() && tx.vin[2].scriptWitness.IsNull());
+            BOOST_CHECK_EQUAL(tx.vin[1].scriptWitness.stack.size(), 2U);
+        }
+
+        // The size that the wallet reserves for the input is the size of the signed input
+        {
+            CMutableTransaction tx = unsigned_tx;
+            std::map<int, std::string> errors;
+            BOOST_CHECK(SignTransaction(tx, &keystore, CoinsOf(tx, spent), SIGHASH_ALL, errors));
+            SignatureData sigdata;
+            BOOST_CHECK(ProduceSignature(keystore, DUMMY_SIGNATURE_CREATOR, script, sigdata));
+            BOOST_CHECK_EQUAL(GetSerializeSize(sigdata.scriptWitness.stack), GetSerializeSize(tx.vin[0].scriptWitness.stack));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(sign_only_own_native_p2mr)
+{
+    CKey key, other_key;
+    key.MakeNewKey(true);
+    other_key.MakeNewKey(true);
+    const uint256 root = GetP2MRRootForKey(key.GetPubKey());
+    const CScript own = GetScriptForDestination(GetP2MRDestination(root));
+    FillableSigningProvider keystore;
+    BOOST_REQUIRE(keystore.AddKey(key));
+    BOOST_REQUIRE(keystore.AddCScript(own));
+
+    // A program of another length or version, a tree of a key that is not known, and the output of a known key inside a
+    // P2SH or P2WSH output, where it is not a P2MR output, are not signed.
+    const std::vector<std::pair<std::string, CScript>> cases{
+        {"20 bytes", CScript() << OP_2 << valtype(root.begin(), root.begin() + 20)},
+        {"33 bytes", CScript() << OP_2 << [&] { valtype program = ToByteVector(root); program.push_back(0); return program; }()},
+        {"witness version 1", CScript() << OP_1 << ToByteVector(root)},
+        {"witness version 3", CScript() << OP_3 << ToByteVector(root)},
+        {"another key", GetScriptForDestination(GetP2MRDestination(GetP2MRRootForKey(other_key.GetPubKey())))},
+        {"inside P2SH", GetScriptForDestination(ScriptHash(own))},
+        {"inside P2WSH", GetScriptForDestination(WitnessV0ScriptHash(own))},
+    };
+    for (const auto& c : cases) {
+        const std::vector<CTxOut> spent{CTxOut(10000, c.second), CTxOut(10000, own)};
+        CMutableTransaction tx = UnsignedSpend(spent);
+        std::map<int, std::string> errors;
+        SignTransaction(tx, &keystore, CoinsOf(tx, spent), SIGHASH_ALL, errors);
+        BOOST_CHECK_MESSAGE(errors.count(0) == 1 && errors.count(1) == 0, c.first + ", errors: " + ErrorsString(errors));
+        BOOST_CHECK_MESSAGE(tx.vin[0].scriptWitness.stack.size() < 3, c.first);
+        BOOST_CHECK_MESSAGE(!IsSolvable(keystore, c.second), c.first);
+        CheckError(VerifyInput(tx, spent, 1, POLICY_FLAGS), SCRIPT_ERR_OK, c.first + ": the input beside it");
+        uint256 found_root;
+        CTxDestination dest;
+        if (c.first != "another key") BOOST_CHECK_MESSAGE(!ExtractDestination(c.second, dest) || !GetP2MRRoot(dest, found_root), c.first);
+    }
+
+    // An uncompressed key has no P2MR output in the key store
+    CKey uncompressed;
+    uncompressed.MakeNewKey(false);
+    FillableSigningProvider other_store;
+    BOOST_REQUIRE(other_store.AddKey(uncompressed));
+    CKeyID keyid;
+    BOOST_CHECK(!other_store.GetP2MRKey(GetP2MRRootForKey(uncompressed.GetPubKey()), keyid));
+}
+
+BOOST_AUTO_TEST_CASE(sign_psbt)
+{
+    CKey key;
+    key.MakeNewKey(true);
+    FillableSigningProvider keystore;
+    BOOST_REQUIRE(keystore.AddKey(key));
+    const CScript own = GetScriptForDestination(GetP2MRDestination(GetP2MRRootForKey(key.GetPubKey())));
+    const std::vector<CTxOut> spent{CTxOut(10000, own), CTxOut(20000, GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey())))};
+
+    const auto make_psbt = [&](size_t known_outputs) {
+        PartiallySignedTransaction psbt(UnsignedSpend(spent));
+        for (size_t i = 0; i < known_outputs; ++i) psbt.inputs[i].witness_utxo = spent[i];
+        return psbt;
+    };
+    {
+        PartiallySignedTransaction psbt = make_psbt(2);
+        const PrecomputedTransactionData txdata = PrecomputePSBTData(psbt);
+        // Without the data of all inputs the P2MR input is not signed
+        BOOST_CHECK(!SignPSBTInput(keystore, psbt, 0, SIGHASH_ALL));
+        BOOST_CHECK(!PSBTInputSigned(psbt.inputs[0]));
+        // Without the private key it is not signed either, and the signature is what is missing
+        SignatureData missing;
+        BOOST_CHECK(!SignPSBTInput(HidingSigningProvider(&keystore, /* hide_secret */ true, /* hide_origin */ false), psbt, 0, SIGHASH_ALL, &missing, false, &txdata));
+        BOOST_CHECK(missing.missing_sigs == std::vector<CKeyID>{key.GetPubKey().GetID()});
+        BOOST_CHECK(!PSBTInputSigned(psbt.inputs[0]));
+
+        BOOST_CHECK(SignPSBTInput(keystore, psbt, 0, SIGHASH_ALL, nullptr, false, &txdata));
+        BOOST_CHECK(SignPSBTInput(keystore, psbt, 1, SIGHASH_ALL, nullptr, false, &txdata));
+        CMutableTransaction tx;
+        BOOST_REQUIRE(FinalizeAndExtractPSBT(psbt, tx));
+        for (unsigned int i = 0; i < 2; ++i) CheckError(VerifyInput(tx, spent, i, POLICY_FLAGS), SCRIPT_ERR_OK, strprintf("PSBT input %u", i));
+    }
+    {
+        // The output of the second input is not in the PSBT
+        PartiallySignedTransaction psbt = make_psbt(1);
+        const PrecomputedTransactionData txdata = PrecomputePSBTData(psbt);
+        BOOST_CHECK(!txdata.m_spent_outputs_ready);
+        BOOST_CHECK(!SignPSBTInput(keystore, psbt, 0, SIGHASH_ALL, nullptr, false, &txdata));
+        BOOST_CHECK(!PSBTInputSigned(psbt.inputs[0]));
     }
 }
 

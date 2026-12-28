@@ -6,6 +6,7 @@
 #include <script/standard.h>
 
 #include <crypto/sha256.h>
+#include <hash.h>
 #include <pubkey.h>
 #include <script/script.h>
 
@@ -327,6 +328,37 @@ CScript GetScriptForDestination(const CTxDestination& dest)
 CScript GetScriptForRawPubKey(const CPubKey& pubKey)
 {
     return CScript() << std::vector<unsigned char>(pubKey.begin(), pubKey.end()) << OP_CHECKSIG;
+}
+
+CScript GetP2MRLeafForKey(const CPubKey& pubkey)
+{
+    return CScript() << ToByteVector(XOnlyPubKey(pubkey)) << OP_CHECKSIG;
+}
+
+uint256 GetP2MRRootForKey(const CPubKey& pubkey)
+{
+    static const CHashWriter hasher_tapleaf = TaggedHash("TapLeaf");
+    CHashWriter leaf_hash = hasher_tapleaf;
+    leaf_hash << TAPROOT_LEAF_TAPSCRIPT << GetP2MRLeafForKey(pubkey);
+    return leaf_hash.GetSHA256();
+}
+
+WitnessUnknown GetP2MRDestination(const uint256& root)
+{
+    static_assert(WITNESS_V2_P2MR_SIZE == 32, "a P2MR program is a 32-byte Merkle root");
+    WitnessUnknown dest;
+    dest.version = 2;
+    dest.length = WITNESS_V2_P2MR_SIZE;
+    std::copy(root.begin(), root.end(), dest.program);
+    return dest;
+}
+
+bool GetP2MRRoot(const CTxDestination& dest, uint256& root)
+{
+    const WitnessUnknown* witness = boost::get<WitnessUnknown>(&dest);
+    if (!witness || witness->version != 2 || witness->length != WITNESS_V2_P2MR_SIZE) return false;
+    std::copy(witness->program, witness->program + WITNESS_V2_P2MR_SIZE, root.begin());
+    return true;
 }
 
 CScript GetScriptForMultisig(int nRequired, const std::vector<CPubKey>& keys)

@@ -14,7 +14,10 @@
 
 typedef std::vector<unsigned char> valtype;
 
-MutableTransactionSignatureCreator::MutableTransactionSignatureCreator(const CMutableTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, int nHashTypeIn) : txTo(txToIn), nIn(nInIn), nHashType(nHashTypeIn), amount(amountIn), checker(txTo, nIn, amountIn, MissingDataBehavior::FAIL) {}
+MutableTransactionSignatureCreator::MutableTransactionSignatureCreator(const CMutableTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, int nHashTypeIn, const PrecomputedTransactionData* txdata)
+    : txTo(txToIn), nIn(nInIn), nHashType(nHashTypeIn), amount(amountIn), m_txdata(txdata),
+      checker(txdata ? MutableTransactionSignatureChecker(txTo, nIn, amountIn, *txdata, MissingDataBehavior::FAIL)
+                     : MutableTransactionSignatureChecker(txTo, nIn, amountIn, MissingDataBehavior::FAIL)) {}
 
 bool MutableTransactionSignatureCreator::CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& address, const CScript& scriptCode, SigVersion sigversion) const
 {
@@ -33,6 +36,34 @@ bool MutableTransactionSignatureCreator::CreateSig(const SigningProvider& provid
     if (!key.Sign(hash, vchSig))
         return false;
     vchSig.push_back((unsigned char)nHashType);
+    return true;
+}
+
+bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const CKeyID& keyid, const uint256& leaf_hash) const
+{
+    CKey key;
+    if (!provider.GetKey(keyid, key)) return false;
+
+    // The signature commits to all spent outputs with their amounts, so it is not made when one of them is not known.
+    if (!m_txdata || !m_txdata->m_bip341_taproot_ready || !m_txdata->m_spent_outputs_ready) return false;
+
+    // SIGHASH_ALL is what a caller gets who asks for no other type. SIGHASH_DEFAULT commits to the same data, and its
+    // signature is a byte shorter because it does not name the type.
+    const int hash_type = nHashType == SIGHASH_ALL ? SIGHASH_DEFAULT : nHashType;
+
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false; // the wallet makes no annex
+    execdata.m_codeseparator_pos_init = true;
+    execdata.m_codeseparator_pos = 0xFFFFFFFF; // the leaf has no OP_CODESEPARATOR
+    execdata.m_tapleaf_hash_init = true;
+    execdata.m_tapleaf_hash = leaf_hash;
+    uint256 hash;
+    if (!SignatureHashSchnorr(hash, execdata, *txTo, nIn, static_cast<uint8_t>(hash_type), SigVersion::TAPSCRIPT, *m_txdata, MissingDataBehavior::FAIL)) return false;
+    sig.resize(64);
+    // The nonce depends on the secret key and on the message, as for the wallet's ECDSA signatures (RFC 6979).
+    if (!key.SignSchnorr(hash, sig, uint256())) return false;
+    if (hash_type != SIGHASH_DEFAULT) sig.push_back(static_cast<unsigned char>(hash_type));
     return true;
 }
 
@@ -90,6 +121,47 @@ static bool CreateSig(const BaseSignatureCreator& creator, SignatureData& sigdat
     // Could not make signature or signature not found, add keyid to missing
     sigdata.missing_sigs.push_back(keyid);
     return false;
+}
+
+/** Find the public key of a P2MR output (BIP 360) that has the script tree of GetP2MRRootForKey(). */
+static bool GetP2MRPubKey(const SigningProvider& provider, const SignatureData& sigdata, const uint256& root, CPubKey& pubkey)
+{
+    CKeyID keyid;
+    if (provider.GetP2MRKey(root, keyid) && provider.GetPubKey(keyid, pubkey)) return true;
+    // Look for it among the keys that a PSBT names for the input
+    for (const auto& entry : sigdata.misc_pubkeys) {
+        if (GetP2MRRootForKey(entry.second.first) == root) {
+            pubkey = entry.second.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Make the witness of a P2MR output whose script tree is the one the wallet makes for a key, see GetP2MRRootForKey(): the
+ * signature, the leaf script and the control block, which is a single byte for a tree with one leaf. Returns false, and
+ * leaves stack alone, if the key is not known or cannot sign.
+ */
+static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator& creator, const uint256& root, SignatureData& sigdata, std::vector<valtype>& stack)
+{
+    CPubKey pubkey;
+    if (!GetP2MRPubKey(provider, sigdata, root, pubkey)) return false;
+
+    const CKeyID keyid = pubkey.GetID();
+    KeyOriginInfo info;
+    if (provider.GetKeyOrigin(keyid, info)) {
+        sigdata.misc_pubkeys.emplace(keyid, std::make_pair(pubkey, std::move(info)));
+    }
+    valtype sig;
+    // The root of a tree with one leaf is the hash of that leaf.
+    if (!creator.CreateSchnorrSig(provider, sig, keyid, /* leaf_hash */ root)) {
+        sigdata.missing_sigs.push_back(keyid);
+        return false;
+    }
+    const CScript leaf = GetP2MRLeafForKey(pubkey);
+    stack = {std::move(sig), valtype(leaf.begin(), leaf.end()), valtype{TAPROOT_LEAF_TAPSCRIPT | 1}};
+    return true;
 }
 
 /**
@@ -245,8 +317,16 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
         result.clear();
     } else if (solved && whichType == TxoutType::WITNESS_UNKNOWN) {
         sigdata.witness = true;
-    } else if (!P2SH && (whichType == TxoutType::WITNESS_V1_TAPROOT || whichType == TxoutType::WITNESS_V2_P2MR)) {
-        // Native Taproot and P2MR inputs are not signed here, but they are witness inputs: their witness is kept.
+    } else if (!P2SH && whichType == TxoutType::WITNESS_V2_P2MR) {
+        // SignStep does not sign P2MR, because it also looks at scripts inside P2SH and P2WSH, which are not P2MR
+        // outputs. A native input that is not signed here, for example one with another script tree, keeps its witness.
+        CTxDestination dest;
+        uint256 root;
+        solved = ExtractDestination(fromPubKey, dest) && GetP2MRRoot(dest, root) && SignP2MR(provider, creator, root, sigdata, sigdata.scriptWitness.stack);
+        sigdata.witness = true;
+        result.clear();
+    } else if (!P2SH && whichType == TxoutType::WITNESS_V1_TAPROOT) {
+        // Native Taproot inputs are not signed here, but they are witness inputs: their witness is kept.
         sigdata.witness = true;
     }
 
@@ -411,6 +491,7 @@ class DummySignatureChecker final : public BaseSignatureChecker
 public:
     DummySignatureChecker() {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return true; }
+    bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, const ScriptExecutionData& execdata, ScriptError* serror) const override { return true; }
 };
 const DummySignatureChecker DUMMY_CHECKER;
 
@@ -434,6 +515,11 @@ public:
         vchSig[5 + m_r_len] = m_s_len;
         vchSig[6 + m_r_len] = 0x01;
         vchSig[6 + m_r_len + m_s_len] = SIGHASH_ALL;
+        return true;
+    }
+    bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const CKeyID& keyid, const uint256& leaf_hash) const override
+    {
+        sig.assign(64, '\000');
         return true;
     }
 };
@@ -501,7 +587,8 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
     // Without all of them the checker gets no transaction data, so such a signature fails without a script error.
     const bool have_all_spent_outputs = spent_outputs.size() == mtx.vin.size();
     PrecomputedTransactionData txdata;
-    if (have_all_spent_outputs) txdata.Init(txConst, std::move(spent_outputs));
+    // The inputs have no witness yet, so what their signatures need is computed for all of them.
+    if (have_all_spent_outputs) txdata.Init(txConst, std::move(spent_outputs), /* force */ true);
     // Sign what we can:
     for (unsigned int i = 0; i < mtx.vin.size(); i++) {
         CTxIn& txin = mtx.vin[i];
@@ -516,7 +603,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         SignatureData sigdata = DataFromTransaction(mtx, i, coin->second.out);
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mtx.vout.size())) {
-            ProduceSignature(*keystore, MutableTransactionSignatureCreator(&mtx, i, amount, nHashType), prevPubKey, sigdata);
+            ProduceSignature(*keystore, MutableTransactionSignatureCreator(&mtx, i, amount, nHashType, have_all_spent_outputs ? &txdata : nullptr), prevPubKey, sigdata);
         }
 
         UpdateInput(txin, sigdata);
