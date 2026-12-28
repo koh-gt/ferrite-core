@@ -81,7 +81,7 @@ std::shared_ptr<BerkeleyEnvironment> GetWalletEnv(const fs::path& wallet_path, s
 // BerkeleyBatch
 //
 
-void BerkeleyEnvironment::Close()
+void BerkeleyEnvironment::Close(bool release_lock)
 {
     if (!fDbEnvInit)
         return;
@@ -114,7 +114,7 @@ void BerkeleyEnvironment::Close()
 
     if (error_file) fclose(error_file);
 
-    UnlockDirectory(strPath, ".walletlock");
+    if (release_lock) UnlockDirectory(strPath, ".walletlock");
 }
 
 void BerkeleyEnvironment::Reset()
@@ -514,7 +514,9 @@ bool BerkeleyEnvironment::ReloadDbEnv()
         CloseDb(filename);
     }
     // Reset the environment
-    const bool complete = Flush(true); // This will flush and close the environment, and remove its log files
+    // A second process must not open this directory while we are still removing its log files.
+    // Open() reuses the lock in this process and releases it if it fails to open the files.
+    const bool complete = Flush(/* fShutdown */ true, /* reloading */ true);
     boost::system::error_code ec;
     if (complete && !fMockDb) {
         // On Windows, a log file stays for a moment if another program has it open, such as a virus scanner.
@@ -634,7 +636,7 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
 }
 
 
-bool BerkeleyEnvironment::Flush(bool fShutdown)
+bool BerkeleyEnvironment::Flush(bool fShutdown, bool reloading)
 {
     int64_t nStart = GetTimeMillis();
     // Flush log data to the actual data file on all files that are not in use
@@ -666,7 +668,7 @@ bool BerkeleyEnvironment::Flush(bool fShutdown)
             char** listp;
             if (no_dbs_accessed) {
                 dbenv->log_archive(&listp, DB_ARCH_REMOVE);
-                Close();
+                Close(/* release_lock */ false);
                 // If a wallet file does not have all of its data, the next start gets the rest from the log files.
                 if (complete && !fMockDb) {
                     // Another program can have a log file open. That is no reason to stop here, with the environment closed.
@@ -674,6 +676,7 @@ bool BerkeleyEnvironment::Flush(bool fShutdown)
                     fs::remove_all(fs::path(strPath) / "database", ec);
                     if (ec) LogPrintf("BerkeleyEnvironment::Flush: Can't remove the log files in %s: %s\n", strPath, ec.message());
                 }
+                if (!reloading) UnlockDirectory(strPath, ".walletlock");
             }
         }
         return no_dbs_accessed && complete;
