@@ -1050,6 +1050,7 @@ In these notes a transparent coin, input or address is one that is not in the MW
   the error says that the disk is almost full. Earlier versions could load it at that point, and then never again. While
   the program runs, it also moves changes into the wallet file. If only a part of the file could be written then, it now
   changes the wallet no further before the rest is written; before, a change that it had reported as done could be lost.
+  It also tries again after a minute, instead of only after the next change.
   Also, after a change that could not be written, Berkeley DB 4.8 could put a wrong record into the log files or a wrong
   page into the wallet file, and the wallet could then be impossible to load. `depends` and `contrib/install_db4.sh` now
   build that library with the corrections from its later versions. A wallet that an earlier version left in one of these

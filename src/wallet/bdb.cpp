@@ -693,7 +693,13 @@ bool BerkeleyDatabase::PeriodicFlush()
 
     // Flush wallet file so it's self contained
     env->CloseDb(strFile);
-    if (env->CheckpointLSN(strFile)) m_refcount = -1;
+    if (!env->CheckpointLSN(strFile)) {
+        // The changes are still in the log files. Try again in a minute, also if there is no new change until then, and
+        // not at once, because each attempt adds lines to debug.log and db.log.
+        nLastWalletUpdate = GetTime() + 60;
+        return false;
+    }
+    m_refcount = -1;
 
     LogPrint(BCLog::WALLETDB, "Flushed %s %dms\n", strFile, GetTimeMillis() - nStart);
 

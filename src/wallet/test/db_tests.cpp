@@ -16,12 +16,15 @@
 #include <boost/test/unit_test.hpp>
 
 #include <fs.h>
+#include <interfaces/chain.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <tinyformat.h>
 #include <util/time.h>
 #include <util/translation.h>
 #include <wallet/bdb.h>
+#include <wallet/wallet.h>
+#include <wallet/walletdb.h>
 
 #ifndef WIN32
 #include <signal.h>
@@ -288,7 +291,7 @@ BOOST_AUTO_TEST_CASE(log_files_stay_while_file_needs_them)
     replace_file();
     BOOST_CHECK(!database->Backup((dir / "backup.dat").string()));
     BOOST_CHECK(!database->Rewrite());
-    BOOST_CHECK(database->PeriodicFlush());
+    BOOST_CHECK(!database->PeriodicFlush());
     BOOST_CHECK(!database->ReloadDbEnv());
     restore_file();
     BOOST_CHECK(write(100));
@@ -303,6 +306,48 @@ BOOST_AUTO_TEST_CASE(log_files_stay_while_file_needs_them)
     for (int i = 0; i < 300; ++i) BOOST_CHECK(database->MakeBatch()->Exists(i));
     database->Close();
     BOOST_CHECK(!fs::exists(dir / "database"));
+}
+
+// If the program cannot move the changes of a wallet to its file, it tries again later, also if there is no new change.
+BOOST_AUTO_TEST_CASE(failed_move_is_tried_again)
+{
+    const fs::path dir = GetDataDir() / "moved_later";
+    const std::unique_ptr<interfaces::Chain> chain = interfaces::MakeChain(m_node);
+    const std::shared_ptr<CWallet> wallet = std::make_shared<CWallet>(chain.get(), "", OpenDatabase(dir));
+    BerkeleyDatabase& database = dynamic_cast<BerkeleyDatabase&>(wallet->GetDatabase());
+    AddWallet(wallet);
+    int64_t now = GetTime();
+    const auto write = [&](int value) { return WalletBatch(database).WriteMinVersion(value); };
+    const auto run_after = [&](int64_t seconds) {
+        SetMockTime(now += seconds);
+        MaybeCompactWalletDB();
+        return database.nLastFlushed == database.nUpdateCounter;
+    };
+    const auto make_backup = [&] { return database.Backup((dir / "backup.dat").string()); };
+
+    BOOST_CHECK(write(1));
+    BOOST_CHECK(!run_after(0));
+    BOOST_CHECK(run_after(2));
+
+    BOOST_CHECK(write(2));
+    database.env->CloseDb("wallet.dat");
+    fs::rename(dir / "wallet.dat", dir / "away.dat");
+    fsbridge::ofstream(dir / "wallet.dat") << "not a wallet file";
+    BOOST_CHECK(!run_after(0));
+    BOOST_CHECK(!run_after(2));
+    BOOST_CHECK(!make_backup());
+    fs::rename(dir / "away.dat", dir / "wallet.dat");
+    BOOST_CHECK(!run_after(2)); // Not at once: each attempt adds lines to files.
+    BOOST_CHECK(run_after(60));
+
+    // The wallet file has the change now, without the log files.
+    fs::create_directories(dir / "copy");
+    fs::copy_file(dir / "wallet.dat", dir / "copy" / "wallet.dat");
+    int value{0};
+    BOOST_CHECK(OpenDatabase(dir / "copy")->MakeBatch()->Read(DBKeys::MINVERSION, value));
+    BOOST_CHECK_EQUAL(value, 2);
+    SetMockTime(0);
+    RemoveWallet(wallet, nullopt);
 }
 
 #ifndef WIN32
