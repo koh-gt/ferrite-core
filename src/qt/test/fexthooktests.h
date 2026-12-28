@@ -68,6 +68,12 @@ private Q_SLOTS:
     void recordConstructedForGuiHost();
     void watchOnlyBalances();
     void unreadOnTheButton();
+    void messageSentAndShown();
+    void lockedWalletIsUnlockedForOne();
+    void longestMessage();
+    void coinsThatPay();
+    void nothingLeftByARefusal();
+    void walletsThatCannotPay();
     void resetClearsFextKeys();
     void cleanupTestCase();
 
