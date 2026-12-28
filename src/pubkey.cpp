@@ -173,6 +173,12 @@ XOnlyPubKey::XOnlyPubKey(Span<const unsigned char> bytes)
     std::copy(bytes.begin(), bytes.end(), m_keydata.begin());
 }
 
+XOnlyPubKey::XOnlyPubKey(const CPubKey& pubkey)
+{
+    assert(pubkey.IsValid());
+    std::copy(pubkey.begin() + 1, pubkey.begin() + 33, m_keydata.begin());
+}
+
 bool XOnlyPubKey::VerifySchnorr(const uint256& msg, Span<const unsigned char> sigbytes) const
 {
     assert(sigbytes.size() == 64);

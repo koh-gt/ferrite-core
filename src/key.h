@@ -9,6 +9,7 @@
 
 #include <pubkey.h>
 #include <serialize.h>
+#include <span.h>
 #include <support/allocators/secure.h>
 #include <uint256.h>
 
@@ -127,6 +128,13 @@ public:
      *                  add 0x04 for compressed keys.
      */
     bool SignCompact(const uint256& hash, std::vector<unsigned char>& vchSig) const;
+
+    /**
+     * Create a BIP 340 Schnorr signature of hash for the x-only public key of this key.
+     * sig must have a size of 64 bytes. aux is the auxiliary data that BIP 340 mixes into the nonce; it need not be
+     * random for the signature to be secure.
+     */
+    bool SignSchnorr(const uint256& hash, Span<unsigned char> sig, const uint256& aux) const;
 
     //! Derive BIP32 child key.
     bool Derive(CKey& keyChild, ChainCode &ccChild, unsigned int nChild, const ChainCode& cc) const;
