@@ -41,6 +41,8 @@ LineLayouts::Line::Line(const QString& text, const QFont& font, Qt::LayoutDirect
     option.setTextDirection(direction);
     option.setAlignment(direction == Qt::RightToLeft ? Qt::AlignRight : Qt::AlignLeft);
     layout.setTextOption(option);
+    // Keep the shaped glyphs with the line. Otherwise Qt discards them at endLayout() and shapes them again to draw.
+    layout.setCacheEnabled(true);
     layout.beginLayout();
     line = layout.createLine();
     if (line.isValid()) line.setLineWidth(width);

@@ -1884,7 +1884,7 @@ double LongestStall(FextPage& page, const std::function<void()>& change, int tim
 
 //! Measurements with a history of a million messages: the first screen after the page gets the index, the time to
 //! paint while scrolling a screen at a time, the memory of a window that holds every row, the time to paint a
-//! screen of long messages of many marks, emoji sequences and Arabic, the first time it is drawn, and the longest
+//! screen of long messages of many marks, emoji sequences and Arabic, both on first draw and on repaint, and the longest
 //! the GUI thread is busy when a window of a million rows is read again, loses half its rows, or is emptied. Run only
 //! with FEXT_MEASURE set; it prints what it measured.
 void FextViewTests::largeHistory()
@@ -1940,7 +1940,7 @@ void FextViewTests::largeHistory()
     // Down a screen at a time through the oldest rows, whose messages are long and each its own text: the paint of
     // each screen the first time it is drawn, with its cells read before (the view does not paint while they are
     // read).
-    std::vector<double> long_frames;
+    std::vector<double> long_frames, repaints;
     QWidget& viewport{*view.viewport()};
     for (int step = 0; step < 50; ++step) {
         viewport.setUpdatesEnabled(false);
@@ -1951,15 +1951,20 @@ void FextViewTests::largeHistory()
         timer.restart();
         viewport.repaint();
         long_frames.push_back(timer.nsecsElapsed() / 1e6);
+        // Paint the same screen again while its lines are still in the delegate's cache.
+        timer.restart();
+        viewport.repaint();
+        repaints.push_back(timer.nsecsElapsed() / 1e6);
     }
     std::sort(long_frames.begin(), long_frames.end());
+    std::sort(repaints.begin(), repaints.end());
     // Formatted in the classic locale, whatever the test's locale.
     const std::string line{strprintf("FEXT measurement, %d messages: first screen %d ms; frames %d: median %.2f ms, max %.2f ms, with a placeholder %d; "
                 "whole history in the window %d ms (%d reads); top screen after %d ms; memory %d KiB more; "
-                "frames of 200 code points (marks, emoji, Arabic) %d: median %.2f ms, max %.2f ms",
+                "frames of 200 code points (marks, emoji, Arabic) %d: median %.2f ms, max %.2f ms; repaint median %.2f ms, max %.2f ms",
                 heights, (long long)first_screen_ms, int(frames.size()), frames[frames.size() / 2], frames.back(), placeholder_frames,
                 (long long)whole_ms, (unsigned long long)record->reads.load(), (long long)top_screen_ms, memory_after - memory_before,
-                int(long_frames.size()), long_frames[long_frames.size() / 2], long_frames.back())};
+                int(long_frames.size()), long_frames[long_frames.size() / 2], long_frames.back(), repaints[repaints.size() / 2], repaints.back())};
     qInfo("%s", line.c_str());
     page.shutdown();
 
