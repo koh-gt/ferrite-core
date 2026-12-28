@@ -104,8 +104,10 @@ void BerkeleyEnvironment::Close()
     int ret = dbenv->close(0);
     if (ret != 0)
         LogPrintf("BerkeleyEnvironment::Close: Error %d closing database environment: %s\n", ret, DbEnv::strerror(ret));
+    // For the transactions of every environment, the library uses the flag that the last object of this kind was made with.
+    // Without this flag, one that fails would throw an exception, where the program expects a result.
     if (!fMockDb)
-        DbEnv((u_int32_t)0).remove(strPath.c_str(), 0);
+        DbEnv(DB_CXX_NO_EXCEPTIONS).remove(strPath.c_str(), 0);
 
     if (error_file) fclose(error_file);
 

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +35,31 @@ static std::unique_ptr<BerkeleyDatabase> OpenDatabase(const fs::path& path, bool
     BOOST_REQUIRE_MESSAGE(database, error.original);
     return database;
 }
+
+#ifndef WIN32
+//! As on a full disk, no file can get longer than the limit, until this is gone. Do not use the test macros before that,
+//! because the limit also applies to a file that they write to.
+class FileSizeLimit
+{
+    rlimit m_before;
+    void (*m_handler)(int);
+
+public:
+    explicit FileSizeLimit(rlim_t size)
+    {
+        if (getrlimit(RLIMIT_FSIZE, &m_before) != 0) throw std::runtime_error("getrlimit failed");
+        rlimit limit = m_before;
+        limit.rlim_cur = size;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) throw std::runtime_error("setrlimit failed");
+        m_handler = signal(SIGXFSZ, SIG_IGN);
+    }
+    ~FileSizeLimit()
+    {
+        setrlimit(RLIMIT_FSIZE, &m_before);
+        signal(SIGXFSZ, m_handler);
+    }
+};
+#endif
 
 BOOST_FIXTURE_TEST_SUITE(db_tests, BasicTestingSetup)
 
@@ -264,29 +290,50 @@ BOOST_AUTO_TEST_CASE(file_gets_no_change_that_log_files_do_not_have)
     const auto write = [&](int key, size_t size) { return database->MakeBatch()->Write(key, std::string(size, 'x')); };
     for (int i = 0; i < 60; ++i) BOOST_CHECK(write(0, 3000));
 
-    // As on a full disk, the log file cannot get longer now. The wallet file is shorter than the limit. Do not use the test
-    // macros until the limit is gone, because it also applies to a file that they write to.
-    rlimit before;
-    BOOST_REQUIRE_EQUAL(getrlimit(RLIMIT_FSIZE, &before), 0);
-    rlimit limit = before;
-    limit.rlim_cur = 100000;
-    const auto handler = signal(SIGXFSZ, SIG_IGN);
-    const bool limited = setrlimit(RLIMIT_FSIZE, &limit) == 0;
-    // The long value has a page of its own, the last one of the file. The library cannot free it, but has already changed
-    // the first page of the file in memory.
-    const bool written = write(0, 1);
-    database->Close();
-    database.reset();
-    const bool restored = setrlimit(RLIMIT_FSIZE, &before) == 0;
-    signal(SIGXFSZ, handler);
-
-    BOOST_REQUIRE(limited && restored);
+    bool written;
+    {
+        const FileSizeLimit limit{100000}; // The log file is longer than this, the wallet file is not.
+        // The long value has a page of its own, the last one of the file. The library cannot free it, but has already
+        // changed the first page of the file in memory.
+        written = write(0, 1);
+        database->Close();
+        database.reset();
+    }
     BOOST_CHECK(!written);
     database = OpenDatabase(dir);
     std::string value;
     BOOST_CHECK(database->MakeBatch()->Read(0, value));
     BOOST_CHECK_EQUAL(value.size(), 3000);
     BOOST_CHECK(write(0, 1));
+}
+
+// If a transaction cannot be written, the program gets that as a result, also after another environment was closed.
+BOOST_AUTO_TEST_CASE(failed_transaction_gives_result_after_other_environment_was_closed)
+{
+    const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(GetDataDir() / "failed_transaction");
+    BOOST_CHECK(database->MakeBatch()->Write(1, 1));
+    const std::unique_ptr<BerkeleyDatabase> other = OpenDatabase(GetDataDir() / "other_environment");
+    BOOST_CHECK(other->MakeBatch()->Write(1, 1));
+    other->Close();
+
+    const std::unique_ptr<DatabaseBatch> batch = database->MakeBatch();
+    BOOST_CHECK(batch->TxnBegin());
+    BOOST_CHECK(batch->Write(1, 2));
+    bool committed{true}, thrown{false};
+    {
+        const FileSizeLimit limit{1};
+        try {
+            committed = batch->TxnCommit();
+        } catch (const std::exception&) {
+            thrown = true;
+        }
+    }
+    BOOST_CHECK(!thrown);
+    BOOST_CHECK(!committed);
+    int value{0};
+    BOOST_CHECK(batch->Read(1, value));
+    BOOST_CHECK_EQUAL(value, 1);
+    BOOST_CHECK(batch->Write(1, 3));
 }
 #endif
 
