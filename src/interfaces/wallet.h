@@ -275,8 +275,8 @@ public:
     // Return whether the wallet is blank.
     virtual bool canGetAddresses() = 0;
 
-    // Return whether the wallet can make P2MR addresses, as of the last block that it knows about. Takes no lock.
-    virtual bool canGetP2MRAddresses() = 0;
+    // Whether P2MR has settled as of the last block the wallet knows about. Takes no lock.
+    virtual bool isP2MRSettled() = 0;
 
     // Return the lowest height from which the P2MR rules can apply, as of the last block that the wallet knows about, or
     // nullopt if they are not scheduled. Takes no lock.

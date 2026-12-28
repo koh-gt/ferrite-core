@@ -341,8 +341,9 @@ the coins of its P2MR address once P2MR addresses are available.
 signature commits to every output that the transaction spends, so they sign only when all of these are known with
 their amounts. For a PSBT that others also sign, `utxoupdatepsbt` adds the outputs of the other inputs if they are
 native SegWit. For a legacy or P2SH-SegWit input only the wallet that signs it adds the output: let that wallet process
-the PSBT first, then call `walletprocesspsbt`. The signature type `ALL` is made as
-`SIGHASH_DEFAULT`, which covers the same data and saves a byte. The nonce follows BIP 340 with 32 zero bytes of
+the PSBT first, then call `walletprocesspsbt`. For P2MR inputs, the wallet uses a 64-byte `SIGHASH_DEFAULT`
+signature for ordinary payments. If a PSBT input specifies `SIGHASH_ALL`, the wallet uses that exact type and
+includes its byte in the 65-byte signature. Both cover the same fields. The nonce follows BIP 340 with 32 zero bytes of
 auxiliary data, so the same transaction always gets the same signature.
 
 **What does not work.** Multi-signature addresses, addresses for several leaves, and wallets without private keys: these
