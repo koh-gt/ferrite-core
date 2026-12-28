@@ -1,0 +1,84 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_FEXT_FEXTPUBLISHER_H
+#define BITCOIN_QT_FEXT_FEXTPUBLISHER_H
+
+#include <amount.h>
+#include <primitives/transaction.h>
+#include <qt/fext/displaytext.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <QString>
+
+/**
+ * How the FEXT tab sends a message of the user: the one door between the tab and a wallet. The composer
+ * (fextcomposer.h) holds the text and asks the user; a FextPublisher holds the wallet. What passes through is the
+ * message's bytes in one direction and facts to show in the other: no address, no amount and no fee can be given to
+ * it, so nothing the tab shows of a stranger's message can reach a payment.
+ *
+ * The one implementation is FextWalletPublisher (fextwalletpublisher.h). The tab's tests have one of their own.
+ */
+namespace fext {
+
+//! The most bytes of a message that every node relays: before v4.0.0 the default of -datacarriersize was a script of 83
+//! bytes. Nodes and miners that keep that limit take no longer message, so one may never confirm.
+static constexpr size_t EVERY_NODE_MAX_BYTES{80};
+
+//! Whether a message can be sent, and what stands in the way.
+enum class PublishState {
+    READY,
+    NO_WALLET,  //!< no wallet is open
+    WATCH_ONLY, //!< the wallet holds no private keys
+    DATA_OFF,   //!< the node relays no OP_RETURN outputs (-datacarrier=0)
+    SYNCING,    //!< the node is still catching up with the chain
+};
+
+struct PublishFacts {
+    PublishState state{PublishState::NO_WALLET};
+    QString wallet;      //!< the name of the wallet that pays, as the window's title has it; empty without one
+    size_t max_bytes{0}; //!< the longest message this node sends
+};
+
+//! A signed transaction that holds one message, and what the user is told before it is sent.
+struct PreparedMessage {
+    CTransactionRef tx;
+    CAmount fee{0};
+    int64_t vsize{0};
+    CAmount change{0};     //!< what comes back to the wallet
+    QString payer_address; //!< of the coin that the first input spends: Paid by; empty for a script without one
+    bool wallet_broadcast{true}; //!< false with -walletbroadcast=0, which sending a message does not follow
+};
+
+enum class PublishResult {
+    DONE,
+    CANCELLED, //!< the user did not unlock the wallet
+    FAILED,    //!< `reason` says why; nothing was sent
+};
+
+} // namespace fext
+
+class FextPublisher
+{
+public:
+    virtual ~FextPublisher() {}
+
+    //! What the composer shows. Waits for no lock of the node, so it cannot say SYNCING: prepare() refuses then.
+    virtual fext::PublishFacts facts() const = 0;
+    /**
+     * Makes and signs the transaction of a message: one OP_RETURN output with these bytes and no value, paid for by
+     * coins of the wallet, whose change goes back to the wallet. Asks for the passphrase of a locked wallet first, in
+     * the wallet's own dialog (a nested event loop: the caller may be gone after it), and locks it again before it
+     * returns. Sends nothing and stores nothing.
+     */
+    virtual fext::PublishResult prepare(const std::vector<unsigned char>& message, fext::PreparedMessage& prepared, fext::DisplayText& reason) = 0;
+    //! Gives a prepared transaction to the node, which sends it to its peers. When the node refuses it, nothing is
+    //! sent or stored, and its coins stay free.
+    virtual fext::PublishResult publish(const fext::PreparedMessage& prepared, fext::DisplayText& reason) = 0;
+};
+
+#endif // BITCOIN_QT_FEXT_FEXTPUBLISHER_H

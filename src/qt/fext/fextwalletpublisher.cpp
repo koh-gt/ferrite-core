@@ -1,0 +1,210 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <qt/fext/fextwalletpublisher.h>
+
+#include <chain.h>
+#include <fext/text.h>
+#include <interfaces/node.h>
+#include <interfaces/wallet.h>
+#include <node/context.h>
+#include <node/transaction.h>
+#include <policy/policy.h>
+#include <qt/walletframe.h>
+#include <qt/walletmodel.h>
+#include <script/standard.h>
+#include <util/error.h>
+#include <util/system.h>
+#include <util/translation.h>
+#include <wallet/coincontrol.h>
+#include <wallet/wallet.h>
+
+#include <algorithm>
+#include <string>
+
+namespace {
+
+using fext::PublishResult;
+using fext::PublishState;
+
+//! Room for the rest of a message's transaction, in virtual bytes: one input of the largest kind the wallet spends by
+//! itself (148), one change output (34) and the transaction's own fields.
+constexpr size_t REST_OF_TRANSACTION{250};
+
+//! The script of a message's output.
+CScript MessageScript(const std::vector<unsigned char>& message)
+{
+    return CScript() << OP_RETURN << message;
+}
+
+//! The longest message that this node relays, and that fits into a standard transaction.
+size_t MaxMessageBytes()
+{
+    if (!fAcceptDatacarrier) return 0;
+    // OP_RETURN and the opcode that pushes this many bytes, with their number.
+    const auto script_size = [](size_t bytes) {
+        return bytes + 1 + (bytes < OP_PUSHDATA1 ? 1 : bytes <= 0xff ? 2 : bytes <= 0xffff ? 3 : 5);
+    };
+    size_t bytes{std::min<size_t>(nMaxDatacarrierBytes, MAX_STANDARD_TX_WEIGHT / WITNESS_SCALE_FACTOR - REST_OF_TRANSACTION)};
+    while (bytes > 0 && script_size(bytes) > nMaxDatacarrierBytes) --bytes;
+    return bytes;
+}
+
+//! A text of the node or the wallet (an error), through the display rules like any other.
+fext::DisplayText NodeText(const std::string& text)
+{
+    std::vector<uint32_t> decoded;
+    fext::DecodeUtf8(MakeUCharSpan(text), decoded);
+    return fext::MakeDisplayText(fext::DisplayMap(decoded, fext::DisplayMode::ONE_LINE));
+}
+
+//! Whether the transaction holds the message's output once, without value, and otherwise pays only this wallet.
+bool PaysOnlyFor(interfaces::Wallet& wallet, const CTransaction& tx, const CScript& message)
+{
+    if (tx.HasMWEBTx()) return false;
+    int messages{0};
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        if (tx.vout[i].scriptPubKey == message && tx.vout[i].nValue == 0) {
+            ++messages;
+        } else if (wallet.txoutIsMine(tx.GetOutput(i)) != ISMINE_SPENDABLE) {
+            return false;
+        }
+    }
+    return messages == 1;
+}
+
+//! The smallest confirmed coin of the wallet that is worth `amount` or more, of those that are not locked and not
+//! MWEB coins. A null outpoint when there is none.
+COutPoint SmallestCoin(interfaces::Wallet& wallet, CAmount amount)
+{
+    COutPoint smallest;
+    CAmount value{0};
+    for (const auto& group : wallet.listCoins()) {
+        for (const auto& coin : group.second) {
+            const OutputIndex& index{std::get<0>(coin)};
+            const interfaces::WalletTxOut& out{std::get<1>(coin)};
+            if (index.type() != typeid(COutPoint) || out.depth_in_main_chain < 1 || out.is_spent) continue;
+            if (out.nValue < amount || (!smallest.IsNull() && out.nValue >= value) || wallet.isLockedCoin(index)) continue;
+            smallest = boost::get<COutPoint>(index);
+            value = out.nValue;
+        }
+    }
+    return smallest;
+}
+
+//! Whether the wallet has MWEB coins, which never pay for a message.
+bool HasMwebCoins(interfaces::Wallet& wallet)
+{
+    for (const auto& group : wallet.listCoins()) {
+        for (const auto& coin : group.second) {
+            if (std::get<0>(coin).type() != typeid(COutPoint)) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+FextWalletPublisher::FextWalletPublisher(WalletFrame& frame) : m_frame(&frame) {}
+
+FextWalletPublisher::~FextWalletPublisher() = default;
+
+WalletModel* FextWalletPublisher::currentWallet() const
+{
+    return m_frame ? m_frame->currentWalletModel() : nullptr;
+}
+
+fext::PublishFacts FextWalletPublisher::facts() const
+{
+    fext::PublishFacts facts;
+    WalletModel* const model{currentWallet()};
+    if (!model) return facts;
+    facts.wallet = model->getDisplayName();
+    facts.max_bytes = MaxMessageBytes();
+    facts.state = model->wallet().privateKeysDisabled() ? PublishState::WATCH_ONLY :
+                  facts.max_bytes == 0 ? PublishState::DATA_OFF :
+                                         PublishState::READY;
+    return facts;
+}
+
+PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& message, fext::PreparedMessage& prepared, fext::DisplayText& reason)
+{
+    prepared = {};
+    m_signer = nullptr;
+    const QPointer<WalletModel> model{currentWallet()};
+    const fext::PublishFacts now{facts()};
+    if (!model || now.state != PublishState::READY || message.empty() || message.size() > now.max_bytes) return PublishResult::FAILED;
+    // The coins of a node that is still catching up may be spent already in blocks it has not seen.
+    if (model->node().isInitialBlockDownload()) {
+        reason = fext::DataText(tr("the node is still catching up with the chain"));
+        return PublishResult::FAILED;
+    }
+
+    const CScript script{MessageScript(message)};
+    const std::vector<CRecipient> recipients{{script, 0 /* nAmount */, false /* fSubtractFeeFromAmount */}};
+    CCoinControl coins;
+    // Named for peg-ins, which take no MWEB coins: neither does a message. And no MWEB part at all.
+    coins.fPegIn = true;
+    coins.m_allow_mweb_tx = false;
+
+    int change_position{-1};
+    CAmount fee{0};
+    bilingual_str error;
+    CTransactionRef tx;
+    {
+        // Asks for the passphrase when the wallet is locked, and locks it again at the end of this block.
+        const WalletModel::UnlockContext unlocked{model->requestUnlock()};
+        if (!unlocked.isValid()) return PublishResult::CANCELLED;
+        interfaces::Wallet& wallet{model->wallet()};
+        const CAmount likely_fee{wallet.getMinimumFee(message.size() + REST_OF_TRANSACTION, 0 /* mweb_weight */, coins, nullptr, nullptr)};
+        const COutPoint one{SmallestCoin(wallet, likely_fee)};
+        if (!one.IsNull()) {
+            CCoinControl one_coin{coins};
+            one_coin.Select(one);
+            tx = wallet.createTransaction(recipients, one_coin, true /* sign */, change_position, fee, error);
+        }
+        if (!tx) {
+            change_position = -1;
+            tx = wallet.createTransaction(recipients, coins, true /* sign */, change_position, fee, error);
+        }
+        if (!tx) {
+            // The wallet's own reason would be that it has no funds, beside a balance that says otherwise.
+            reason = HasMwebCoins(wallet) ? fext::DataText(tr("MWEB coins do not pay for a message, and the wallet's other coins do not cover the fee")) : NodeText(error.translated);
+            return PublishResult::FAILED;
+        }
+        if (!PaysOnlyFor(wallet, *tx, script)) {
+            reason = fext::DataText(tr("the wallet made another transaction than the message's"));
+            return PublishResult::FAILED;
+        }
+        const std::vector<interfaces::WalletTxOut> first{wallet.getCoins({tx->vin.at(0).prevout})};
+        CTxDestination payer;
+        if (!first.empty() && first[0].depth_in_main_chain >= 0 && ExtractDestination(first[0].txout.GetScriptPubKey(), payer)) {
+            prepared.payer_address = fext::AddressText(payer);
+        }
+    }
+    prepared.tx = tx;
+    prepared.fee = fee;
+    prepared.vsize = GetVirtualTransactionSize(*tx);
+    prepared.change = tx->GetValueOut();
+    prepared.wallet_broadcast = gArgs.GetBoolArg("-walletbroadcast", DEFAULT_WALLETBROADCAST);
+    m_signer = model;
+    return PublishResult::DONE;
+}
+
+PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared, fext::DisplayText& reason)
+{
+    NodeContext* const node{m_signer ? m_signer->node().context() : nullptr};
+    if (!prepared.tx || !node || !node->connman || !node->mempool) {
+        reason = fext::DataText(tr("the wallet was closed"));
+        return PublishResult::FAILED;
+    }
+    // The node tests the transaction before it takes it, so a refusal leaves nothing behind. It tells the wallet of
+    // the transaction before this returns, so that the next message does not spend the same coins.
+    std::string error_text;
+    const TransactionError error{BroadcastTransaction(*node, prepared.tx, error_text, m_signer->wallet().getDefaultMaxTxFee(), true /* relay */, true /* wait_callback */)};
+    if (error == TransactionError::OK) return PublishResult::DONE;
+    const std::string known{TransactionErrorString(error).translated};
+    reason = NodeText(error_text.empty() ? known : known + " (" + error_text + ")");
+    return PublishResult::FAILED;
+}

@@ -356,11 +356,13 @@ endif
 # library below: the extension and the formatting of amounts.
 BITCOIN_QT_FEXT_H = \
   qt/fext/fextextension.h \
-  qt/fext/fextunits.h
+  qt/fext/fextunits.h \
+  qt/fext/fextwalletpublisher.h
 
 BITCOIN_QT_FEXT_CPP = \
   qt/fext/fextextension.cpp \
-  qt/fext/fextunits.cpp
+  qt/fext/fextunits.cpp \
+  qt/fext/fextwalletpublisher.cpp
 
 # Every other FEXT file, among them all that handle text from the chain. They are compiled with
 # QT_NO_CAST_FROM_ASCII and QT_NO_CAST_FROM_BYTEARRAY, so that no byte string becomes a QString without an
@@ -370,6 +372,7 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextbanner.h \
   qt/fext/fextbannerarea.h \
   qt/fext/fextcarddelegate.h \
+  qt/fext/fextcomposer.h \
   qt/fext/fexthistorydialog.h \
   qt/fext/fextlinepainter.h \
   qt/fext/fextloader.h \
@@ -383,6 +386,7 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextmoderationdialog.h \
   qt/fext/fextpage.h \
   qt/fext/fextpendingswitch.h \
+  qt/fext/fextpublisher.h \
   qt/fext/fextsearchbar.h \
   qt/fext/fextsettings.h \
   qt/fext/fextsettingsdialog.h \
@@ -400,6 +404,7 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextbanner.cpp \
   qt/fext/fextbannerarea.cpp \
   qt/fext/fextcarddelegate.cpp \
+  qt/fext/fextcomposer.cpp \
   qt/fext/fexthistorydialog.cpp \
   qt/fext/fextlinepainter.cpp \
   qt/fext/fextloader.cpp \
@@ -434,6 +439,7 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextbanner.cpp \
   qt/fext/moc_fextbannerarea.cpp \
   qt/fext/moc_fextcarddelegate.cpp \
+  qt/fext/moc_fextcomposer.cpp \
   qt/fext/moc_fexthistorydialog.cpp \
   qt/fext/moc_fextmessageactions.cpp \
   qt/fext/moc_fextmessagedelegate.cpp \

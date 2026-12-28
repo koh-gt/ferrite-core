@@ -38,7 +38,8 @@ QT_END_NAMESPACE
  *  - the start options of the OP_RETURN index, which attachNode works out with the FEXT tab's stored choices and
  *    hands to the index that init has made, before it hands the index to the page;
  *  - the program's name, in the window title and in the usage line of the command-line help.
- * The Send page is ferrite-qt's: it builds its transaction with WalletModel::prepareTransaction.
+ * The page gets a publisher (fextwalletpublisher.h), with which it sends messages from the window's current wallet. The
+ * Send page is ferrite-qt's: it builds its transaction with WalletModel::prepareTransaction.
  *
  * Who owns what. Each main window owns its FEXT page; the extension keeps only weak pointers to the pages and to
  * the widgets around them, so that a window can go at any time. The index belongs to the node's chain client,
@@ -124,8 +125,9 @@ private:
     };
     //! The tab of a main window, or null.
     Tab* tabOf(const BitcoinGUI& gui);
-    //! The page of each live tab follows the display unit of its window's current wallet, or FEC with none.
-    void followDisplayUnits();
+    //! The page of each live tab follows its window's current wallet: it pays for messages, and its display unit is the
+    //! page's, or FEC with none.
+    void followWallets();
 
     std::vector<Tab> m_tabs;
     //! attachNode has run: a page made after it gets the index at once, and the options the program started with.

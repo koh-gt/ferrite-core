@@ -1,0 +1,54 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H
+#define BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H
+
+#include <qt/fext/fextpublisher.h>
+
+#include <vector>
+
+#include <QCoreApplication>
+#include <QPointer>
+
+class WalletFrame;
+class WalletModel;
+
+/**
+ * Sends the messages of the FEXT tab with the wallet that the main window shows (its wallet selector). The only file
+ * of the FEXT GUI that makes and sends a transaction; the safety lint refuses both everywhere else.
+ *
+ * What it makes can only be a message. The one recipient it gives the wallet is the OP_RETURN script with an amount
+ * of 0, and it checks the transaction that the wallet returns before anyone sees it: one output is that script
+ * without value, every other output pays this wallet, and there is no MWEB part (PaysOnlyFor). Otherwise it is
+ * dropped.
+ *
+ * Which coins pay. Never MWEB coins: a message paid for with one would become a peg-out. The smallest confirmed coin
+ * that covers the fee pays alone, so that a message links no two addresses of the wallet, and one that never confirms
+ * holds up as little as possible; where no single confirmed coin does, the wallet chooses among its other coins. The
+ * fee rate is the wallet's own.
+ *
+ * GUI thread only, as the Send page. It holds the wallet frame weakly, so the window may go at any time.
+ */
+class FextWalletPublisher : public FextPublisher
+{
+    Q_DECLARE_TR_FUNCTIONS(FextWalletPublisher)
+
+public:
+    explicit FextWalletPublisher(WalletFrame& frame);
+    ~FextWalletPublisher();
+
+    fext::PublishFacts facts() const override;
+    fext::PublishResult prepare(const std::vector<unsigned char>& message, fext::PreparedMessage& prepared, fext::DisplayText& reason) override;
+    fext::PublishResult publish(const fext::PreparedMessage& prepared, fext::DisplayText& reason) override;
+
+private:
+    WalletModel* currentWallet() const;
+
+    const QPointer<WalletFrame> m_frame;
+    //! The wallet that signed the message prepared last: it may be closed before the user confirms.
+    QPointer<WalletModel> m_signer;
+};
+
+#endif // BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H
