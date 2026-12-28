@@ -555,7 +555,8 @@ blocks are valid.
   files are in one directory, they could also be keys of another one of these wallets. The wallet no longer stores such
   keys. It calculates the key of an MWEB coin when it spends the coin. When this version loads an encrypted wallet for
   the first time, it writes the file again without them. Only a key that the wallet could not calculate again stays, so
-  that you do not lose the coin. For a moment this needs as much free disk space as the file takes. If it is not
+  that you do not lose the coin, and the program says so each time it loads the wallet.
+  For a moment this needs as much free disk space as the file takes. If it is not
   possible, the wallet works as before, the program says so, and the next start tries again. As after `encryptwallet` in
   earlier versions, only the user who runs the program can read the new file. If another user has to, for example to
   make backups, give them access again.

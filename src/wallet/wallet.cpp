@@ -907,10 +907,19 @@ void CWallet::RemoveUnencryptedKeys()
 
 bilingual_str CWallet::GetUnencryptedKeysWarning() const
 {
-    if (!IsCrypted() || IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) return {};
-    return strprintf(_("The wallet file %s can still hold private keys that are not encrypted, because removing them did not work. "
-                       "Often the disk has too little free space. The next time the wallet is loaded, this is tried again. "
-                       "A backup made before that can hold these keys too."), database->Filename());
+    LOCK(cs_wallet);
+    if (!IsCrypted()) return {};
+    if (!IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) {
+        return strprintf(_("The wallet file %s can still hold private keys that are not encrypted, because removing them did not work. "
+                           "Often the disk has too little free space. The next time the wallet is loaded, this is tried again. "
+                           "A backup made before that can hold these keys too."), database->Filename());
+    }
+    if (mweb_wallet->HasSpendKeys()) {
+        return strprintf(_("The wallet file %s holds private keys of MWEB coins that are not encrypted, because the wallet cannot calculate these keys again. "
+                           "Whoever has a copy of the file can spend these coins without the passphrase. "
+                           "Unlock the wallet once and load it again. If this warning stays, send all coins to a new wallet."), database->Filename());
+    }
+    return {};
 }
 
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)

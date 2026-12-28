@@ -46,9 +46,10 @@ enum WalletFlags : uint64_t {
     WALLET_FLAG_KEY_ORIGIN_METADATA = (1ULL << 1),
 
     //! The private keys that are not encrypted were removed from the file of this encrypted wallet (see
-    //! CWallet::RemoveUnencryptedKeys()). A wallet that an earlier version encrypted does not have this flag. If an
-    //! earlier version uses the wallet after that, other data from memory can get into unused parts of the file again;
-    //! this is not noticed. The number is far from those of the flags above, to which Bitcoin Core can add.
+    //! CWallet::RemoveUnencryptedKeys()), except for keys of MWEB coins that the wallet cannot calculate again. A wallet
+    //! that an earlier version encrypted does not have this flag. If an earlier version uses the wallet after that, other
+    //! data from memory can get into unused parts of the file again; this is not noticed. The number is far from those of
+    //! the flags above, to which Bitcoin Core can add.
     WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED = (1ULL << 30),
 
     // will enforce the rule that the wallet can't contain any private keys (only watch-only/pubkeys)

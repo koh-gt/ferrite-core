@@ -96,6 +96,13 @@ struct SpendKeyTestingSetup : public TestChain100Setup {
         }
     }
 
+    //! Whether the wallet says that its file holds keys that had to stay.
+    bool WarnsOfKeysThatStay() const
+    {
+        const std::string warning = m_wallet->GetUnencryptedKeysWarning().original;
+        return warning.find("holds private keys of MWEB coins that are not encrypted") != std::string::npos;
+    }
+
     //! Every record of the wallet file. The wallet must not be loaded.
     Records ReadRecords() const
     {
@@ -334,8 +341,8 @@ BOOST_AUTO_TEST_CASE(FileIsRewrittenUntilNoUnencryptedKeyIsLeft)
 }
 
 // An encrypted wallet that an earlier version stored with the keys loses them when it is loaded, and nothing else. A
-// key that the wallet could not calculate again stays and spends its coin, and a record that cannot be read stays. The
-// wallet tool, which has no chain, does not write to the file.
+// key that the wallet could not calculate again stays and spends its coin, which each load tells the user, and a record
+// that cannot be read stays. The wallet tool, which has no chain, does not write to the file.
 BOOST_AUTO_TEST_CASE(StoredSpendKeysRemovedOnLoad)
 {
     BOOST_REQUIRE(m_wallet->EncryptWallet(PASSPHRASE));
@@ -345,6 +352,7 @@ BOOST_AUTO_TEST_CASE(StoredSpendKeysRemovedOnLoad)
     // The chain has lost this block, so the entry is unconfirmed in memory after the load, but not in the file.
     ReceiveInBlock(in_block, uint256::ONE);
     const SecretKey key1 = *SpendKey(in_transaction), key2 = *SpendKey(in_block), key3 = *SpendKey(no_secret), key4 = *SpendKey(no_key);
+    const StealthAddress address = *StoredCoin(no_key).address;
     m_wallet->Lock();
     Unload();
     const Records records_without_keys = ReadRecords();
@@ -382,11 +390,12 @@ BOOST_AUTO_TEST_CASE(StoredSpendKeysRemovedOnLoad)
         BOOST_CHECK(!StoredCoin(in_transaction).HasSpendKey());
         BOOST_CHECK(FilesHold(key1));
         BOOST_CHECK(!m_wallet->GetUnencryptedKeysWarning().empty());
+        BOOST_CHECK(!WarnsOfKeysThatStay());
         Unload();
         BlockRewrite(false);
 
         BOOST_CHECK(Load());
-        BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());
+        BOOST_CHECK(WarnsOfKeysThatStay());
         BOOST_CHECK(!StoredCoin(in_transaction).HasSpendKey());
         BOOST_CHECK(!StoredCoin(in_block).HasSpendKey());
         for (const Output& output : {no_secret, no_key}) {
@@ -417,12 +426,57 @@ BOOST_AUTO_TEST_CASE(StoredSpendKeysRemovedOnLoad)
         // The next load finds nothing to do, and the wallet can spend all of its coins. It has the transaction that
         // created the third one, so it finds the shared secret there once it is unlocked.
         BOOST_CHECK(!Load());
+        BOOST_CHECK(WarnsOfKeysThatStay());
         BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
         BOOST_CHECK(SpendKey(in_transaction) == key1);
         BOOST_CHECK(SpendKey(in_block) == key2);
         BOOST_CHECK(SpendKey(no_secret) == key3);
         BOOST_CHECK(SpendKey(no_key) == key4);
         m_wallet->Lock();
+        BOOST_CHECK(WarnsOfKeysThatStay());
+        Unload();
+
+        // So the load after that takes the key of the third coin out of the file too.
+        BOOST_CHECK(Load());
+        BOOST_CHECK(!FilesHold(key3));
+        BOOST_CHECK(FilesHold(key4));
+        BOOST_CHECK(WarnsOfKeysThatStay());
+        Unload();
+    }
+
+    // Once no key is left, the user is not told any more.
+    Load();
+    mw::Coin coin = StoredCoin(no_key);
+    coin.address = address;
+    WITH_LOCK(m_wallet->cs_wallet, m_wallet->GetMWWallet()->SaveToWallet({coin}));
+    Unload();
+    BOOST_CHECK(Load());
+    BOOST_CHECK(m_wallet->GetUnencryptedKeysWarning().empty());
+    BOOST_CHECK(!FilesHold(key4));
+    BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
+    BOOST_CHECK(SpendKey(no_key) == key4);
+}
+
+// The key can also be in the entry for a coin that the wallet found in a block without its transaction.
+BOOST_AUTO_TEST_CASE(KeyThatStaysInEntryIsReported)
+{
+    BOOST_REQUIRE(m_wallet->EncryptWallet(PASSPHRASE));
+    BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
+    const Output output = PayWallet(1 * COIN);
+    ReceiveInBlock(output);
+    const SecretKey key = *SpendKey(output);
+    {
+        LOCK(m_wallet->cs_wallet);
+        CWalletTx& entry = m_wallet->mapWallet.at(uint256(output.GetOutputID().vec()));
+        entry.mweb_wtx_info->received_coin->spend_key = key;
+        entry.mweb_wtx_info->received_coin->shared_secret = boost::none;
+        BOOST_REQUIRE(WalletBatch(m_wallet->GetDatabase()).WriteTx(entry));
+    }
+    Unload();
+    for (int i = 0; i < 2; ++i) {
+        BOOST_CHECK(!Load());
+        BOOST_CHECK(WarnsOfKeysThatStay());
+        BOOST_CHECK(FilesHold(key));
         Unload();
     }
     Load();

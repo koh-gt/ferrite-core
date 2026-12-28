@@ -45,6 +45,9 @@ public:
     // Returns false if the file could not be written.
     bool RemoveSpendKeys();
 
+    // Whether the wallet stores a spend key. If it is encrypted, that is one that RemoveSpendKeys() has to leave.
+    bool HasSpendKeys() const;
+
     std::vector<mw::Coin> RewindOutputs(const CTransaction& tx);
     bool RewindOutput(const Output& output, mw::Coin& coin);
 

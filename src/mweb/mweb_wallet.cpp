@@ -81,6 +81,20 @@ bool Wallet::RemoveSpendKeys()
     return true;
 }
 
+bool Wallet::HasSpendKeys() const
+{
+    AssertLockHeld(m_pWallet->cs_wallet);
+
+    for (const auto& entry : m_coins) {
+        if (entry.second.HasSpendKey()) return true;
+    }
+    for (const auto& entry : m_pWallet->mapWallet) {
+        const boost::optional<WalletTxInfo>& info = entry.second.mweb_wtx_info;
+        if (info && info->received_coin && info->received_coin->HasSpendKey()) return true;
+    }
+    return false;
+}
+
 std::vector<mw::Coin> Wallet::RewindOutputs(const CTransaction& tx)
 {
     std::vector<mw::Coin> coins;
@@ -114,11 +128,14 @@ bool Wallet::RewindOutput(const Output& output, mw::Coin& coin)
         return false;
     }
 
+    mw::Coin& stored_coin = m_coins[coin.output_id];
     if (m_pWallet->IsCrypted()) {
-        coin.spend_key = boost::none;
+        // If a key is stored, RemoveSpendKeys() removes it at the next load, which also rewrites the file. If the key only left
+        // its record here, it could stay in a part of the file that is not in use.
+        coin.spend_key = stored_coin.spend_key;
     }
 
-    m_coins[coin.output_id] = coin;
+    stored_coin = coin;
     // Coins are recognized while processing network data, one batch per coin,
     // so closing the batch must not force a database flush: anyone who can
     // relay a standard transaction to this wallet's addresses could otherwise
