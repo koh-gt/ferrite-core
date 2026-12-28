@@ -12,6 +12,7 @@
 #endif
 
 #include <stdlib.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 
