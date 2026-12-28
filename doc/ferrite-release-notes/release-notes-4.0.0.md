@@ -567,11 +567,12 @@ blocks are valid.
   directory with the files of other wallets, it can hold keys of these from before, until you encrypt that wallet too.
 * `sethdseed` with `newkeypool` false (Ferrite fix): in a wallet with MWEB keys that has a seed, the MWEB addresses that
   the wallet handed out next combined keys of the old and the new seed, and it could not spend coins sent to them.
-  Such a call is now refused; with a new key pool, `sethdseed` works as before. An upgrade does not repair a wallet in
-  which an earlier version made such a call: its key pool still holds those keys, and `getaddressinfo` of a new MWEB
-  address then shows another `hdseedid` than `getwalletinfo`. Before it gives out another MWEB address, unlock it, call
-  `sethdseed` once more without arguments, and make a new backup. Coins already sent to such an address cannot be spent
-  with this version; keep the wallet file, which holds their keys.
+  This version can spend such coins, as long as the wallet file has the keys of both seeds: keep the file, because
+  neither seed alone finds the coins again. The call is now refused; with a new key pool, `sethdseed` works as before.
+  An upgrade does not replace the key pool of a wallet in which an earlier version made such a call: its key pool still
+  holds those keys, and `getaddressinfo` of a new MWEB address then shows another `hdseedid` than `getwalletinfo`.
+  Before it gives out another MWEB address, unlock it, call `sethdseed` once more without arguments, and make a new
+  backup.
 * Work and memory that a peer can cause (Litecoin Core): a message cannot make the node set aside memory for more than
   about twice the witness items that a valid block can hold, a long list is read in time proportional to its length, a
   peer cannot choose MWEB hashes that slow down the node's tables, and unbalanced MWEB transactions and most refused
@@ -1032,12 +1033,15 @@ In these notes a transparent coin, input or address is one that is not in the MW
 * The end of `encryptwallet` (Ferrite fix): it writes the wallet file again, and it removed the old file before
   the new one had its name. If the program was stopped in that moment, the wallet did not load any more. The
   new file now takes the place of the old one in one step. If all that is left of a wallet from an earlier
-  version is a file whose name ends in `.rewrite`, stop the program and give that file the name of the wallet
-  file, such as `wallet.dat`. If there is a file of that name again, a new and empty one, first give it another
-  name. If such a file lies beside a wallet that loads and shows all of its coins, delete it: it can hold private
-  keys that are not encrypted. If this version is stopped while it writes the new file, a folder can stay whose
-  name is that of the wallet file with `.rewrite-1` or another number at its end. The wallet does not need it:
-  delete it.
+  version is a file whose name ends in `.rewrite`, stop the program and give a copy of that file the name of the
+  wallet file, such as `wallet.dat`. If there is a file of that name again, a new and empty one, first give it
+  another name. Keep the file itself until the wallet loads and shows all of its coins. If the wallet does not load
+  because it is "corrupt", the folder `database` beside it no longer has the log files of that moment, for example
+  because a new wallet was made in that place. The file still has the keys of the wallet: make another copy, and let
+  `db_load -r lsn`, a program that comes with Berkeley DB 4.8, prepare that copy before you give it the name. If such a
+  file lies beside a wallet that loads and shows all of its coins, delete it: it can hold private keys that are not
+  encrypted. If this version is stopped while it writes the new file, a folder can stay whose name is that of the
+  wallet file with `.rewrite-1` or another number at its end. The wallet does not need it: delete it.
 * Loading wallets (Ferrite fix): loading two wallet files of one directory at the same time, for example with two
   calls of `loadwallet`, could stop the program. So could loading a wallet while the last wallet of the same
   directory was unloaded. After a failed attempt to open a wallet file, for example because the disk was full,

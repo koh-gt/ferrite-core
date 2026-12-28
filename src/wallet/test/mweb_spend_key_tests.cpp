@@ -591,6 +591,39 @@ BOOST_AUTO_TEST_CASE(SpendKeyComesFromAddress)
     BOOST_CHECK(SpendKey(to_custom) == key_for_custom);
 }
 
+// An earlier version could keep the key pool of a wallet that got a new seed. The next MWEB addresses then combined a key
+// of the earlier seed with the scan key of the new one. The wallet has the key of a coin that such an address received,
+// also after it was encrypted, got one more seed and was loaded again.
+BOOST_AUTO_TEST_CASE(SpendKeyOfAddressFromTwoSeeds)
+{
+    LegacyScriptPubKeyMan& spk_man = *m_wallet->GetLegacyScriptPubKeyMan();
+    WITH_LOCK(m_wallet->cs_wallet, spk_man.SetHDSeed(spk_man.GenerateNewSeed()));
+    const Output in_transaction = PayWallet(1 * COIN);
+    const Output in_block = PayWallet(2 * COIN);
+    ReceiveInTransaction(in_transaction);
+    ReceiveInBlock(in_block);
+    const auto metadata = spk_man.GetMetadata(*StoredCoin(in_transaction).address);
+    BOOST_REQUIRE(metadata);
+    BOOST_CHECK(metadata->hd_seed_id != spk_man.GetHDChain().seed_id);
+
+    // SpendKey() checks that a key belongs to the output.
+    const boost::optional<SecretKey> key = SpendKey(in_transaction), key_in_block = SpendKey(in_block);
+    BOOST_CHECK(key && key_in_block);
+
+    BOOST_REQUIRE(m_wallet->EncryptWallet(PASSPHRASE));
+    BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
+    {
+        LOCK(m_wallet->cs_wallet);
+        spk_man.SetHDSeed(spk_man.GenerateNewSeed());
+        BOOST_REQUIRE(spk_man.NewKeyPool());
+    }
+    Unload();
+    Load();
+    BOOST_REQUIRE(m_wallet->Unlock(PASSPHRASE));
+    BOOST_CHECK(SpendKey(in_transaction) == key);
+    BOOST_CHECK(SpendKey(in_block) == key_in_block);
+}
+
 // A payment from an MWEB coin needs the coin's key, so a locked wallet does not build one. It says why where nothing
 // else is missing: a payment with MWEB change needs the change address first, which a locked wallet cannot calculate.
 BOOST_AUTO_TEST_CASE(LockedWalletBuildsNoPaymentFromMWEBCoin)
