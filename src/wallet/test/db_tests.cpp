@@ -393,7 +393,8 @@ BOOST_AUTO_TEST_CASE(failed_transaction_gives_result_after_other_environment_was
 }
 #endif
 
-// The log files that are left belong to the damaged file. They can damage a backup that is put in its place.
+// The log files that are left belong to the damaged file, which can need them. They can damage a backup that is put in its
+// place.
 BOOST_AUTO_TEST_CASE(error_for_damaged_file_names_folder_of_log_files)
 {
     const fs::path dir = GetDataDir() / "damaged";
@@ -402,7 +403,7 @@ BOOST_AUTO_TEST_CASE(error_for_damaged_file_names_folder_of_log_files)
     const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir, /* verify */ false);
     bilingual_str error;
     BOOST_CHECK(!database->Verify(error));
-    BOOST_CHECK(error.original.find((dir / "database").string()) != std::string::npos);
+    BOOST_CHECK(error.original.find(strprintf("move the wallet file and the folder %s", dir / "database")) != std::string::npos);
 }
 
 // The environment of a directory goes with the last database there. Another thread can open one at that moment.
