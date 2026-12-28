@@ -92,6 +92,15 @@ void ReceiveCoinsDialog::selectAddressType(OutputType type)
     if (index != -1) ui->addressType->setCurrentIndex(index);
 }
 
+//! Change the name of an entry, and whether it can be chosen. If it was chosen and cannot be any more, native SegWit is.
+void ReceiveCoinsDialog::updateAddressType(OutputType type, const QString& name, bool enabled)
+{
+    const int index = ui->addressType->findData(static_cast<int>(type));
+    ui->addressType->setItemText(index, name);
+    qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(enabled);
+    if (!enabled && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
+}
+
 //! The entry for P2MR addresses can be chosen from the moment the wallet can make them. Until then it is disabled, and a
 //! notice says when that will be.
 void ReceiveCoinsDialog::updateP2MRState()
@@ -114,11 +123,8 @@ void ReceiveCoinsDialog::updateP2MRState()
             notice = tr("P2MR addresses are not available on this network.");
         }
     }
-    const int index = ui->addressType->findData(static_cast<int>(OutputType::P2MR));
-    ui->addressType->setItemText(index, text);
-    qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(available);
-    // A reorganisation can take the soft fork back while the entry is chosen
-    if (!available && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
+    // This also takes the choice back when a reorganisation takes the soft fork back
+    updateAddressType(OutputType::P2MR, text, available);
 
     ui->p2mrNotice->setText(notice);
     ui->p2mrNotice->setVisible(!notice.isEmpty());
@@ -155,6 +161,12 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         // Begin with the type that -addresstype sets, which is native SegWit unless the user chose another one.
         selectAddressType(model->wallet().getDefaultAddressType());
         updateP2MRState();
+
+        // A wallet without private keys watches only what was imported into it. Where that is not the P2PKH address of a
+        // key as well, the wallet would never show what such an address receives.
+        if (model->wallet().privateKeysDisabled()) {
+            updateAddressType(OutputType::LEGACY, tr("Legacy (P2PKH) - not available without private keys"), /* enabled */ false);
+        }
 
         // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());

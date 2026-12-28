@@ -59,6 +59,7 @@ private:
 
     void addAddressType(OutputType type, const QString& name, const QString& tooltip);
     void selectAddressType(OutputType type);
+    void updateAddressType(OutputType type, const QString& name, bool enabled);
     void updateP2MRState();
     QModelIndex selectedRow();
     void copyColumnToClipboard(int column);

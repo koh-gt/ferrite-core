@@ -1101,7 +1101,9 @@ address". It offers:
 * Native SegWit (`fec1q`), recommended and the default as before;
 * Compatibility (P2SH-SegWit), for payers whose wallet does not support native SegWit: this is what "Generate legacy
   address" made, although its name said otherwise;
-* Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before;
+* Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before. It cannot be chosen in a wallet without
+  private keys: such a wallet shows only what it was told to watch, which often does not include this address of a key.
+  The RPC makes the address in such a wallet too, as before: check with `getaddressinfo` that it is watched;
 * MWEB;
 * P2MR (`fec1z`), which can be chosen once the soft fork `p2mr` is active. Until then a line under the selector says
   from which block that is possible at the earliest.
