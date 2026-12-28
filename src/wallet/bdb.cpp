@@ -163,6 +163,7 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
         TryCreateDirectories(pathLogDir);
     } catch (const fs::filesystem_error& e) {
         LogPrintf("BerkeleyEnvironment::Open: Can't create the directory for the log files: %s\n", fsbridge::get_filesystem_error_message(e));
+        UnlockDirectory(pathIn, ".walletlock");
         err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
         return false;
     }
@@ -202,11 +203,16 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
     }
     if (ret != 0) {
         LogPrintf("BerkeleyEnvironment::Open: Error %d opening database environment: %s\n", ret, DbEnv::strerror(ret));
+        FILE* error_file = nullptr;
+        dbenv->get_errfile(&error_file);
         int ret2 = dbenv->close(0);
         if (ret2 != 0) {
             LogPrintf("BerkeleyEnvironment::Open: Error %d closing failed database environment: %s\n", ret2, DbEnv::strerror(ret2));
         }
         Reset();
+        // As in Close(). Another program can use the directory now.
+        if (error_file) fclose(error_file);
+        UnlockDirectory(pathIn, ".walletlock");
         err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
         if (!CheckDiskSpace(pathIn)) {
             err += Untranslated(" ") + strprintf(_("The disk is almost full: make room and try again. Do not delete the folder %s, it can hold the last changes to the wallet."), pathLogDir);

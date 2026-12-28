@@ -27,8 +27,11 @@
 #include <wallet/walletdb.h>
 
 #ifndef WIN32
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 
@@ -351,6 +354,55 @@ BOOST_AUTO_TEST_CASE(failed_move_is_tried_again)
 }
 
 #ifndef WIN32
+// After a failed attempt to open the files of a directory, another program can use them, and no file stays open.
+BOOST_AUTO_TEST_CASE(directory_is_free_after_failed_attempt_to_open)
+{
+    const fs::path dir = GetDataDir() / "free_again";
+    // This is higher if more of those below are in use.
+    const auto tenth_free_descriptor = [] {
+        std::vector<int> descriptors;
+        while (descriptors.size() < 10) descriptors.push_back(dup(STDIN_FILENO));
+        for (const int descriptor : descriptors) close(descriptor);
+        return descriptors.back();
+    };
+    // A lock only keeps other processes out.
+    const auto other_process_can_lock = [&] {
+        const std::string path = (dir / ".walletlock").string();
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct flock lock{};
+            lock.l_type = F_WRLCK;
+            lock.l_whence = SEEK_SET;
+            const int fd = open(path.c_str(), O_RDWR);
+            _exit(fd != -1 && fcntl(fd, F_SETLK, &lock) == 0 ? 0 : 1);
+        }
+        int status{-1};
+        BOOST_REQUIRE_EQUAL(waitpid(pid, &status, 0), pid);
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+    const auto opens = [&] {
+        DatabaseOptions options;
+        DatabaseStatus status;
+        bilingual_str error;
+        return MakeBerkeleyDatabase(dir, options, status, error) != nullptr;
+    };
+
+    // Once the directory for the log files cannot be made, and once the library cannot use the log file in it.
+    for (const std::string name : {"database", "database/log.0000000001"}) {
+        fs::remove_all(dir);
+        fs::create_directories((dir / name).parent_path());
+        fsbridge::ofstream(dir / name) << std::string(1000, 'x');
+        const int descriptor = tenth_free_descriptor();
+        BOOST_CHECK(!opens());
+        BOOST_CHECK(other_process_can_lock());
+        BOOST_CHECK_EQUAL(tenth_free_descriptor(), descriptor);
+        fs::remove_all(dir / "database");
+        BOOST_CHECK(opens());
+        const std::unique_ptr<BerkeleyDatabase> database = OpenDatabase(dir);
+        BOOST_CHECK(!other_process_can_lock());
+    }
+}
+
 // The wallet file must not get a change whose record is not in the log files, also not while the database is closed.
 BOOST_AUTO_TEST_CASE(file_gets_no_change_that_log_files_do_not_have)
 {

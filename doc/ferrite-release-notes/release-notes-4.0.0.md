@@ -1041,7 +1041,8 @@ In these notes a transparent coin, input or address is one that is not in the MW
 * Loading wallets (Ferrite fix): loading two wallet files of one directory at the same time, for example with two
   calls of `loadwallet`, could stop the program. So could loading a wallet while the last wallet of the same
   directory was unloaded. After a failed attempt to open a wallet file, for example because the disk was full,
-  a call such as `encryptwallet` could wait without end, and the program did not stop any more.
+  a call such as `encryptwallet` could wait without end, and the program did not stop any more. Until its end, no
+  other program could use the wallet's directory either.
 * Wallet files on a disk that is full or fails (Ferrite fix): at its end, the program moves the last changes to a
   wallet from the log files of the database into the wallet file, and removes the log files. It also removed them if
   the first step had failed. The wallet could then be impossible to load ("corrupt") and lack private keys, also keys
