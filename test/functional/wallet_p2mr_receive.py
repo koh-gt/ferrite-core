@@ -117,6 +117,7 @@ class WalletP2MRReceiveTest(BitcoinTestFramework):
         self.test_address()
         self.test_receive_and_spend()
         self.test_change()
+        self.test_avoid_reuse()
         self.test_psbt()
         self.test_encrypted()
         self.test_keys()
@@ -297,6 +298,26 @@ class WalletP2MRReceiveTest(BitcoinTestFramework):
         assert_equal(types.count('witness_v2_p2mr'), 1)
         self.sync_mempools()
         self.mine()
+
+    def test_avoid_reuse(self):
+        self.log.info("With avoid_reuse, a coin is marked once a coin of the same key was spent, whatever the type of the address")
+        node = self.nodes[0]
+        wallet = self.new_wallet("reuse", avoid_reuse=True)
+        for spent_type in ("p2mr", "bech32"):
+            spent = wallet.getnewaddress("", spent_type)
+            pubkey = wallet.getaddressinfo(spent)['pubkey']
+            addresses = [node.deriveaddresses(node.getdescriptorinfo(desc.format(pubkey))['descriptor'])[0] for desc in ("pkh({})", "wpkh({})", "sh(wpkh({}))")]
+            addresses.append(program_to_witness(2, key_tree(bytes.fromhex(pubkey)[1:]).merkle_root))
+            assert spent in addresses
+            self.pay(spent, 2)
+            assert_equal([coin['reused'] for coin in wallet.listunspent(addresses=addresses)], [False])
+            wallet.sendtoaddress(self.funds.getnewaddress(), 2, "", "", True)
+            self.mine()
+            for address in addresses:
+                self.pay(address, 1)
+                assert_equal([coin['reused'] for coin in wallet.listunspent(addresses=[address])], [True])
+        assert_equal(wallet.getbalances()['mine']['trusted'], 0)
+        assert_equal(wallet.getbalances()['mine']['used'], 8)
 
     def test_psbt(self):
         self.log.info("PSBTs with P2MR inputs")

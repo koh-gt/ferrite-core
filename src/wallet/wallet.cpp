@@ -1144,6 +1144,11 @@ bool CWallet::IsSpentKey(const CTxOutput& output) const
             if (GetDestData(pkh_dest, "used", nullptr)) {
                 return true;
             }
+            CPubKey pubkey;
+            if (spk_man->GetPubKey(keyid, pubkey) && pubkey.IsCompressed() &&
+                GetDestData(GetP2MRDestination(GetP2MRRootForKey(pubkey)), "used", nullptr)) {
+                return true;
+            }
         }
     }
 
