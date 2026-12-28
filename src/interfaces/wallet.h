@@ -8,6 +8,7 @@
 #include <amount.h>                    // For CAmount
 #include <interfaces/chain.h>          // For ChainClient
 #include <mw/models/wallet/Coin.h>
+#include <optional.h>                  // For Optional
 #include <pubkey.h>                    // For CKeyID and CScriptID (definitions needed in CTxDestination instantiation)
 #include <script/standard.h>           // For CTxDestination
 #include <support/allocators/secure.h> // For SecureString
@@ -274,8 +275,12 @@ public:
     // Return whether the wallet is blank.
     virtual bool canGetAddresses() = 0;
 
-    // Return whether the wallet can make P2MR addresses at this time.
+    // Return whether the wallet can make P2MR addresses, as of the last block that it knows about. Takes no lock.
     virtual bool canGetP2MRAddresses() = 0;
+
+    // Return the lowest height from which the P2MR rules can apply, as of the last block that the wallet knows about, or
+    // nullopt if they are not scheduled. Takes no lock.
+    virtual Optional<int> getP2MRActivationHeight() = 0;
 
     // Return whether private keys enabled.
     virtual bool privateKeysDisabled() = 0;

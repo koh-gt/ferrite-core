@@ -652,6 +652,8 @@ struct ReceivePageOfWallet {
             assert(has_seed);
             wallet->SetLastBlockProcessed(::ChainActive().Height(), ::ChainActive().Tip()->GetBlockHash());
         }
+        // A wallet that the node loads knows whether the p2mr soft fork is active; this one learns it with a block
+        wallet->blockConnected(CBlock{}, ::ChainActive().Height());
         AddWallet(wallet);
         model = std::make_unique<WalletModel>(interfaces::MakeWallet(wallet), client_model, platform_style);
         RemoveWallet(wallet, nullopt);
@@ -1112,8 +1114,9 @@ void WalletTests::receiveP2MR()
     QVERIFY(!notice->isHidden());
 
     // Scheduled: signalling from block 1440, locked in from block 1584, active three windows of 144 blocks later. The
-    // page finds the height when it is shown.
+    // wallet hears of the height with the next block, and the page shows it when it is shown.
     schedule("p2mr:0:0:1440:99999999:3");
+    next_block();
     receive.page.show();
     QVERIFY(!enabled());
     QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z) - pending activation"));

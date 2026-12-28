@@ -9,7 +9,6 @@
 #include <net.h>        // For CConnman::NumConnections
 #include <net_types.h>  // For banmap_t
 #include <netaddress.h> // For Network
-#include <optional.h>   // For Optional
 #include <support/allocators/secure.h> // For SecureString
 #include <util/translation.h>
 
@@ -142,10 +141,6 @@ public:
 
     //! Is MWEB activated.
     virtual bool isMWEBActive() = 0;
-
-    //! Get the height from which the P2MR rules (BIP 360) apply, the earliest possible one as long as that is not decided;
-    //! nullopt if they are not scheduled on this network.
-    virtual Optional<int> getP2MRActivationHeight() = 0;
 
     //! Get reindex.
     virtual bool getReindex() = 0;

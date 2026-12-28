@@ -222,6 +222,10 @@ public:
     //! Check whether the P2MR rules (BIP 360) apply to the block after the current tip.
     virtual bool isP2MRActiveForNextBlock() = 0;
 
+    //! Get the height from which the P2MR rules (BIP 360) apply, the lowest possible one as long as that is not decided;
+    //! nullopt if they are not scheduled on this network. For display only.
+    virtual Optional<int> getP2MRActivationHeight() = 0;
+
     //! Height of the first block on the active chain to which coinbase maturity 100 applies, considering the
     //! blocks up to and including the one after the tip; COINBASE_MATURITY_NOT_ACTIVE if none.
     virtual int getCoinbaseMaturityActivationHeight() = 0;

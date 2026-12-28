@@ -794,6 +794,9 @@ private:
     //! Whether the P2MR rules (BIP 360) apply to the next block, see UpdateP2MRState()
     std::atomic<bool> m_p2mr_active{false};
 
+    //! As long as they do not: the lowest height from which they can apply, or -1 if they are not scheduled
+    std::atomic<int> m_p2mr_height{-1};
+
     /**
      * Ask the node whether the p2mr soft fork is active. This is done when the wallet is loaded, for each block that is
      * connected or disconnected, and before an address is made. It decides whether P2MR outputs to our keys count as
@@ -1257,6 +1260,10 @@ public:
      * the p2mr soft fork is active: before that, anyone could spend what is paid to such an address.
      */
     bool CanGetP2MRAddresses(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    //! The lowest height from which the P2MR rules can apply, as of the last block that the wallet knows about; nullopt if
+    //! they are not scheduled, or if IsP2MRActive(). For display only.
+    Optional<int> GetP2MRActivationHeight() const;
 
     bool GetNewDestination(const OutputType type, const std::string label, CTxDestination& dest, std::string& error);
     bool GetNewChangeDestination(const OutputType type, CTxDestination& dest, std::string& error);

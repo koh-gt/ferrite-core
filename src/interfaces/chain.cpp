@@ -353,6 +353,11 @@ public:
         LOCK(cs_main);
         return IsP2MREnabled(::ChainActive().Tip(), Params().GetConsensus());
     }
+    Optional<int> getP2MRActivationHeight() override
+    {
+        LOCK(cs_main);
+        return P2MRActivationHeight(::ChainActive().Tip(), Params().GetConsensus());
+    }
     int getCoinbaseMaturityActivationHeight() override
     {
         LOCK(cs_main);

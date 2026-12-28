@@ -8,7 +8,6 @@
 #include <qt/forms/ui_receivecoinsdialog.h>
 
 #include <chainparams.h>
-#include <interfaces/node.h>
 #include <outputtype.h>
 #include <qt/addresstablemodel.h>
 #include <qt/optionsmodel.h>
@@ -112,7 +111,7 @@ void ReceiveCoinsDialog::updateP2MRState()
     QString text = name;
     QString notice;
     if (!available) {
-        const Optional<int> height = model->node().getP2MRActivationHeight();
+        const Optional<int> height = model->wallet().getP2MRActivationHeight();
         text = tr("%1 - not available").arg(name);
         if (model->wallet().privateKeysDisabled()) {
             notice = tr("P2MR addresses are not available in a wallet without private keys.");
