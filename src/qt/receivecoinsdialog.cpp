@@ -20,6 +20,7 @@
 #include <QCursor>
 #include <QMessageBox>
 #include <QScrollBar>
+#include <QStandardItemModel>
 #include <QTextDocument>
 
 ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
@@ -87,6 +88,15 @@ void ReceiveCoinsDialog::selectAddressType(OutputType type)
     if (index != -1) ui->addressType->setCurrentIndex(index);
 }
 
+//! Change the name of an entry, and whether it can be chosen. If it was chosen and cannot be any more, native SegWit is.
+void ReceiveCoinsDialog::updateAddressType(OutputType type, const QString& name, bool enabled)
+{
+    const int index = ui->addressType->findData(static_cast<int>(type));
+    ui->addressType->setItemText(index, name);
+    qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(enabled);
+    if (!enabled && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
+}
+
 void ReceiveCoinsDialog::setModel(WalletModel *_model)
 {
     this->model = _model;
@@ -117,6 +127,12 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
 
         // Begin with the type that -addresstype sets, which is native SegWit unless the user chose another one.
         selectAddressType(model->wallet().getDefaultAddressType());
+
+        // A wallet without private keys watches only what was imported into it. Where that is not the P2PKH address of a
+        // key as well, the wallet would never show what such an address receives.
+        if (model->wallet().privateKeysDisabled()) {
+            updateAddressType(OutputType::LEGACY, tr("Legacy (P2PKH) - not available without private keys"), /* enabled */ false);
+        }
 
         // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());

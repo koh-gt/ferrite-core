@@ -59,6 +59,7 @@ private:
 
     void addAddressType(OutputType type, const QString& name, const QString& tooltip);
     void selectAddressType(OutputType type);
+    void updateAddressType(OutputType type, const QString& name, bool enabled);
     QModelIndex selectedRow();
     void copyColumnToClipboard(int column);
     virtual void resizeEvent(QResizeEvent *event) override;

@@ -1051,6 +1051,25 @@ void WalletTests::receiveAddressTypes()
         QVERIFY(receive.selected() == type);
     }
     QCOMPARE(seen.size(), size_t{4});
+
+    // A wallet without private keys may not watch the P2PKH address of its keys: it does not offer one, also when
+    // -addresstype asks for it.
+    const auto watching = std::make_shared<CWallet>(test.m_node.chain.get(), "", CreateMockWalletDatabase());
+    bool first_run;
+    watching->LoadWallet(first_run);
+    watching->SetWalletFlag(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
+    watching->m_default_address_type = OutputType::LEGACY;
+    AddWallet(watching);
+    WalletModel watching_model(interfaces::MakeWallet(watching), client_model, platform_style.get());
+    RemoveWallet(watching, nullopt);
+    ReceiveCoinsDialog page{platform_style.get()};
+    page.setModel(&watching_model);
+    const QComboBox* const types{page.findChild<QComboBox*>("addressType")};
+    QVERIFY(static_cast<OutputType>(types->currentData().toInt()) == OutputType::BECH32);
+    for (int i = 0; i < types->count(); ++i) {
+        const bool enabled{bool(types->model()->flags(types->model()->index(i, 0)) & Qt::ItemIsEnabled)};
+        QCOMPARE(enabled, static_cast<OutputType>(types->itemData(i).toInt()) != OutputType::LEGACY);
+    }
 }
 
 //! A wallet that the node loaded while its chain had no tip (the first start of a data directory, a start with
