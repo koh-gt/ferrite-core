@@ -11,6 +11,7 @@
 #include <node/context.h>
 #include <node/transaction.h>
 #include <policy/policy.h>
+#include <qt/fext/safeconnect.h>
 #include <qt/walletframe.h>
 #include <qt/walletmodel.h>
 #include <script/standard.h>
@@ -144,9 +145,18 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     const CScript script{MessageScript(message)};
     const std::vector<CRecipient> recipients{{script, 0 /* nAmount */, false /* fSubtractFeeFromAmount */}};
     CCoinControl coins;
+    // As for listCoins(), respect the wallet's avoid_reuse flag even on automatic coin selection.
+    coins.m_avoid_address_reuse = true;
     // Named for peg-ins, which take no MWEB coins: neither does a message. And no MWEB part at all.
     coins.fPegIn = true;
     coins.m_allow_mweb_tx = false;
+
+    // An RPC unload removes the wallet from the node before Qt can destroy its model.
+    // The controller defers destruction while the passphrase or confirmation dialog is open.
+    m_signer = model;
+    m_unload_watch.reset(new QObject);
+    const QPointer<QObject> watch{m_unload_watch.get()};
+    fext::SafeConnect(model.data(), &WalletModel::unload, watch.data(), fext::GuardPlace::PAGE, [this] { m_signer = nullptr; });
 
     int change_position{-1};
     CAmount fee{0};
@@ -155,7 +165,7 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     {
         // Asks for the passphrase when the wallet is locked, and locks it again at the end of this block.
         const WalletModel::UnlockContext unlocked{model->requestUnlock()};
-        if (!unlocked.isValid()) return PublishResult::CANCELLED;
+        if (!unlocked.isValid() || !watch || !m_signer) return PublishResult::CANCELLED;
         interfaces::Wallet& wallet{model->wallet()};
         const CAmount likely_fee{wallet.getMinimumFee(message.size() + REST_OF_TRANSACTION, 0 /* mweb_weight */, coins, nullptr, nullptr)};
         const COutPoint one{SmallestCoin(wallet, likely_fee)};
@@ -188,7 +198,6 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     prepared.vsize = GetVirtualTransactionSize(*tx);
     prepared.change = tx->GetValueOut();
     prepared.wallet_broadcast = gArgs.GetBoolArg("-walletbroadcast", DEFAULT_WALLETBROADCAST);
-    m_signer = model;
     return PublishResult::DONE;
 }
 
@@ -198,6 +207,21 @@ PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared
     if (!prepared.tx || !node || !node->connman || !node->mempool) {
         reason = fext::DataText(tr("the wallet was closed"));
         return PublishResult::FAILED;
+    }
+    // The confirmation can stay open while the wallet learns about locks or a change of chain tip.
+    // Never change an approved transaction. Leave the draft for a fresh confirmation instead.
+    interfaces::Wallet& wallet{m_signer->wallet()};
+    for (const auto& input : prepared.tx->vin) {
+        if (wallet.isLockedCoin(input.prevout)) {
+            reason = fext::DataText(tr("a coin was locked while you were reviewing the message"));
+            return PublishResult::FAILED;
+        }
+    }
+    for (size_t i = 0; i < prepared.tx->vout.size(); ++i) {
+        if (prepared.tx->vout[i].nValue > 0 && wallet.txoutIsMine(prepared.tx->GetOutput(i)) != ISMINE_SPENDABLE) {
+            reason = fext::DataText(tr("the change address is no longer available"));
+            return PublishResult::FAILED;
+        }
     }
     // The node tests the transaction before it takes it, so a refusal leaves nothing behind. It tells the wallet of
     // the transaction before this returns, so that the next message does not spend the same coins.
