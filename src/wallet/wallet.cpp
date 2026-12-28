@@ -480,6 +480,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
 
     {
         LOCK(cs_wallet);
+        WalletBatch batch(*database); // This throws if the database cannot be opened, so do it before any change.
         Lock();
 
         CCrypter crypter;
@@ -492,6 +493,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 return false;
             if (Unlock(_vMasterKey))
             {
+                const CMasterKey old_master_key = pMasterKey.second;
                 int64_t nStartTime = GetTimeMillis();
                 crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
                 pMasterKey.second.nDeriveIterations = static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * (100 / ((double)(GetTimeMillis() - nStartTime))));
@@ -503,13 +505,18 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 if (pMasterKey.second.nDeriveIterations < 25000)
                     pMasterKey.second.nDeriveIterations = 25000;
 
-                WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
-
                 if (!crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod))
                     return false;
                 if (!crypter.Encrypt(_vMasterKey, pMasterKey.second.vchCryptedKey))
                     return false;
-                WalletBatch(*database).WriteMasterKey(pMasterKey.first, pMasterKey.second);
+                // The next start only knows the passphrase that the wallet file has. So keep the old one if the new one is not
+                // saved.
+                const bool saved = batch.WriteMasterKey(pMasterKey.first, pMasterKey.second);
+                if (saved) {
+                    WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
+                } else {
+                    pMasterKey.second = old_master_key;
+                }
                 if (fWasLocked) {
                     Lock();
                 } else {
@@ -519,6 +526,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                     auto mweb_spk_man = GetScriptPubKeyMan(OutputType::MWEB, false);
                     if (mweb_spk_man) mweb_spk_man->LoadMWEBKeychain();
                 }
+                if (!saved) throw std::runtime_error("The passphrase was not changed, because the new one could not be saved. The disk may be full.");
                 return true;
             }
         }
@@ -941,14 +949,15 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
-        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(*database);
-        if (!encrypted_batch->TxnBegin()) {
+        // Without the master key in the wallet file, nobody could decrypt the keys. Nothing is encrypted yet, so the wallet
+        // stays as it is.
+        if (!encrypted_batch->TxnBegin() || !encrypted_batch->WriteMasterKey(nMasterKeyMaxID + 1, kMasterKey)) {
             delete encrypted_batch;
             encrypted_batch = nullptr;
             return false;
         }
-        encrypted_batch->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
 
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();

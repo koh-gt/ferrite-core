@@ -1085,6 +1085,8 @@ public:
     // Used to prevent concurrent calls to walletpassphrase RPC.
     Mutex m_unlock_mutex;
     bool Unlock(const SecureString& strWalletPassphrase, bool accept_no_keys = false);
+    //! Returns false if the old passphrase is wrong. Throws std::runtime_error if the new one cannot be saved: the old one
+    //! stays valid then.
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
     bool EncryptWallet(const SecureString& strWalletPassphrase);
 

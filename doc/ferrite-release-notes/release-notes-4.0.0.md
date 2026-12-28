@@ -1050,6 +1050,11 @@ In these notes a transparent coin, input or address is one that is not in the MW
   that library with the corrections from its later versions. A wallet that an earlier version left in one of these states
   still does not load: restore a backup as "How to upgrade" describes, and keep the damaged file. The error for such a
   file now says what to do with the log files before that.
+* Passphrases on a disk that is full (Ferrite fix): `walletpassphrasechange` and the window reported success also if the
+  new passphrase could not be saved, and after the next start only the old one worked. Now this is an error, and the old
+  passphrase stays valid. If `encryptwallet` could not save its changes after another wallet had been unloaded, the
+  program went on with a wallet that was encrypted in memory only, and could not load its file at the next start. Now
+  the program ends, as it does if no other wallet was unloaded, and the next start loads the wallet as it was before.
 
 A wallet that used `send` in these ways with an earlier version can hold a transaction that was never
 broadcast. One without inputs changes no balance. One with an output to an MWEB address keeps its inputs
@@ -1317,6 +1322,9 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   without the passphrase, also to coins that it receives later. The text now says so. If the keys from before could not
   be removed from the wallet file (see "Encrypted wallets" under Security Updates), the text also has a warning, which
   `loadwallet` then gives too, until they are removed.
+* `walletpassphrasechange` (Ferrite fix) now fails with error -1 "The passphrase was not changed, because the new one
+  could not be saved. The disk may be full." if the wallet file did not get the new passphrase. The old one stays valid.
+  Before, the call reported success.
 * `decodescript` no longer returns `p2sh` for a witness program of version 1 or higher (Taproot, P2MR, MWEB and unknown
   versions). The rules of these versions hold only for native outputs: coins sent to a P2SH address of such a script
   are not protected by them. Do not use an address that an earlier version returned there. Coins that were sent to

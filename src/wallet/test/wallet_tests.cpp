@@ -886,6 +886,69 @@ BOOST_AUTO_TEST_CASE(ComputeTimeSmart)
     SetMockTime(0);
 }
 
+//! A database that, as on a full disk, does not take a master key while m_full is set.
+class FullDatabase : public DummyDatabase
+{
+    class Batch : public DummyBatch
+    {
+        const bool& m_full;
+        bool WriteKey(CDataStream&& key, CDataStream&& value, bool overwrite) override
+        {
+            std::string type;
+            key >> type;
+            return !m_full || type != DBKeys::MASTER_KEY;
+        }
+
+    public:
+        explicit Batch(const bool& full) : m_full(full) {}
+    };
+    const bool& m_full;
+
+public:
+    explicit FullDatabase(const bool& full) : m_full(full) {}
+    std::unique_ptr<DatabaseBatch> MakeBatch(bool flush_on_close) override { return MakeUnique<Batch>(m_full); }
+};
+
+// A wallet that is loaded again only knows the passphrase and the master key that its file has. So if they cannot be saved,
+// the wallet is not encrypted, and its passphrase does not change.
+BOOST_AUTO_TEST_CASE(passphrase_that_is_not_saved_is_not_used)
+{
+    bool full{true};
+    CWallet wallet(m_chain.get(), "", MakeUnique<FullDatabase>(full));
+    CKey key;
+    key.MakeNewKey(true);
+    AddKey(wallet, key);
+    const auto has_key = [&] {
+        CKey found;
+        return wallet.GetLegacyScriptPubKeyMan()->GetKey(key.GetPubKey().GetID(), found) && found == key;
+    };
+
+    BOOST_CHECK(!wallet.EncryptWallet("first"));
+    BOOST_CHECK(!wallet.IsCrypted());
+    BOOST_CHECK(has_key());
+    full = false;
+    BOOST_CHECK(wallet.EncryptWallet("first"));
+    BOOST_CHECK(wallet.IsCrypted());
+
+    for (const bool locked : {true, false}) {
+        BOOST_CHECK(locked ? wallet.IsLocked() : wallet.Unlock("first"));
+        full = true;
+        BOOST_CHECK(!wallet.ChangeWalletPassphrase("wrong", "second"));
+        BOOST_CHECK(locked || wallet.Unlock("first"));
+        BOOST_CHECK_THROW(wallet.ChangeWalletPassphrase("first", "second"), std::runtime_error);
+        BOOST_CHECK_EQUAL(wallet.IsLocked(), locked);
+        BOOST_CHECK_EQUAL(has_key(), !locked);
+        BOOST_CHECK(!wallet.Unlock("second"));
+        BOOST_CHECK(wallet.Unlock("first"));
+        BOOST_CHECK(has_key());
+        wallet.Lock();
+    }
+    full = false;
+    BOOST_CHECK(wallet.ChangeWalletPassphrase("first", "second"));
+    BOOST_CHECK(!wallet.Unlock("first"));
+    BOOST_CHECK(wallet.Unlock("second"));
+}
+
 BOOST_AUTO_TEST_CASE(LoadReceiveRequests)
 {
     CTxDestination dest = PKHash();

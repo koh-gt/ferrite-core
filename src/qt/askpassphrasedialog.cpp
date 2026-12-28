@@ -195,16 +195,17 @@ void AskPassphraseDialog::accept()
     case ChangePass:
         if(newpass1 == newpass2)
         {
-            if(model->changePassphrase(oldpass, newpass1))
-            {
-                QMessageBox::information(this, tr("Wallet encrypted"),
-                                     tr("Wallet passphrase was successfully changed."));
-                QDialog::accept(); // Success
-            }
-            else
-            {
-                QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                     tr("The passphrase entered for the wallet decryption was incorrect."));
+            try {
+                if (model->changePassphrase(oldpass, newpass1)) {
+                    QMessageBox::information(this, tr("Wallet encrypted"),
+                                         tr("Wallet passphrase was successfully changed."));
+                    QDialog::accept(); // Success
+                } else {
+                    QMessageBox::critical(this, tr("Wallet encryption failed"),
+                                         tr("The passphrase entered for the wallet decryption was incorrect."));
+                }
+            } catch (const std::runtime_error& e) {
+                QMessageBox::critical(this, tr("Wallet encryption failed"), e.what());
             }
         }
         else
