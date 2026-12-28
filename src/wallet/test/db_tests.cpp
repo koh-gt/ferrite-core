@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -409,20 +410,26 @@ BOOST_AUTO_TEST_CASE(error_for_damaged_file_names_folder_of_log_files)
 // The environment of a directory goes with the last database there. Another thread can open one at that moment.
 BOOST_AUTO_TEST_CASE(database_is_opened_while_last_one_is_closed)
 {
+    // While one thread has the database open, the attempts of the other one fail. On a busy computer that can be thousands in
+    // a row, so count those that succeed.
+    constexpr int COUNT{5000};
     const auto open_and_close = [] {
         DatabaseOptions options;
         options.verify = false;
         DatabaseStatus status;
         bilingual_str error;
-        size_t opened{0};
-        for (int i = 0; i < 10000; ++i) opened += MakeBerkeleyDatabase(GetDataDir() / "last_one", options, status, error) != nullptr;
+        int opened{0};
+        const auto start = std::chrono::steady_clock::now();
+        while (opened < COUNT && std::chrono::steady_clock::now() - start < std::chrono::minutes{2}) {
+            opened += MakeBerkeleyDatabase(GetDataDir() / "last_one", options, status, error) != nullptr;
+        }
         return opened;
     };
-    size_t opened_by_other{0};
+    int opened_by_other{0};
     std::thread other([&] { opened_by_other = open_and_close(); });
-    BOOST_CHECK(open_and_close() > 0U);
+    BOOST_CHECK_EQUAL(open_and_close(), COUNT);
     other.join();
-    BOOST_CHECK(opened_by_other > 0U);
+    BOOST_CHECK_EQUAL(opened_by_other, COUNT);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
