@@ -209,8 +209,8 @@ points before block 1,250,000:
 * Until `p2mr` has been active for 10 blocks, the wallet refuses to pay to a `fec1z` address (witness version 2), to use
   one as the change address, or to peg out to one from MWEB, with the message "Witness version 2 outputs can be spent by
   anyone until the p2mr soft fork is active. The wallet pays to them once it has been active for 10 blocks". The send
-  dialog of ferrite-qt shows it. From then on the wallet pays to such addresses. It then also pays a `fec1z` address
-  whose program is not 32 bytes long, which is not a P2MR output: check an address that you did not make yourself.
+  dialog of ferrite-qt shows it. After the wait, the wallet accepts only `fec1z` addresses with a 32-byte P2MR
+  program for payments, change and MWEB peg-outs. Other program lengths remain unprotected.
 * The wallet gives out P2MR addresses of its own from the same block on, without a restart. Until then the Receive tab
   shows "P2MR (fec1z) - pending activation", which cannot be chosen, and from which block it can be available at the
   earliest (see "P2MR addresses of the wallet").
@@ -490,7 +490,9 @@ No RPC is added or removed, and no RPC gains or loses an argument.
   has been active for 10 blocks": `sendtoaddress` and `sendmany` with error -6;
   `send`, `fundrawtransaction` and `walletcreatefundedpsbt` with error -4, also when such an address is given as
   `change_address` (or `changeAddress` for the last two) and no change output is needed; `bumpfee` and `psbtbumpfee`
-  with error -4, after "Unable to create transaction. ". `createrawtransaction`, `createpsbt`,
+  with error -4, after "Unable to create transaction. ". After the wait, the same calls still refuse other
+  witness version 2 program lengths with the same error codes and the message "The wallet only supports witness
+  version 2 addresses with a 32-byte P2MR program". `createrawtransaction`, `createpsbt`,
   `sendrawtransaction`, the signing RPCs, `generatetoaddress` and `ferrite-tx` are not affected.
 * Address type `p2mr` (new): `getnewaddress`, `getrawchangeaddress`, the `change_type` of `fundrawtransaction`,
   `walletcreatefundedpsbt` and `send`, and the settings `-addresstype` and `-changetype` take it. Until `p2mr` has been

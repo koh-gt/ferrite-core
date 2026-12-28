@@ -12,7 +12,8 @@ version 2: sendtoaddress and sendmany fail with -6; send, fundrawtransaction and
 walletcreatefundedpsbt with -4, also for such a change address chosen by the caller when no
 change output would be needed; bumpfee and psbtbumpfee with -4, and a peg-out from MWEB coins to
 such an address fails like any other payment. createrawtransaction, sendrawtransaction and
-generatetoaddress pay such addresses. From then on the wallet pays them.
+generatetoaddress pay such addresses. From then on the wallet pays only 32-byte
+version 2 programs, including for change and MWEB peg-outs.
 
 The signing RPCs keep the witness of a P2MR input, as they do for a native Taproot input, and check
 it when every spent output is known with its amount; combinerawtransaction keeps the first witness
@@ -37,6 +38,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.wallet_util import bytes_to_wif
 
 REFUSED = "Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"
+UNSUPPORTED_V2 = "The wallet only supports witness version 2 addresses with a 32-byte P2MR program"
 START_HEIGHT = 288
 ACTIVATION_HEIGHT = START_HEIGHT + 2 * 144
 WALLET_DEPTH = 10  # the wallet pays P2MR addresses once the rules have applied to this many blocks
@@ -141,6 +143,23 @@ class WalletP2MRTest(BitcoinTestFramework):
             assert_equal((info['ismine'], info['solvable']), (False, False))
             assert_equal(self.nodes[0].validateaddress(address)['witness_version'], 2)
 
+    def check_refused(self, address, normal, reason):
+        node = self.nodes[0]
+        wallet = self.wallet
+        assert_raises_rpc_error(-6, reason, wallet.sendtoaddress, address, 1)
+        assert_raises_rpc_error(-6, reason, wallet.sendmany, "", {address: 1})
+        assert_raises_rpc_error(-6, reason, wallet.sendmany, "", {normal: 1, address: 1})
+        assert_raises_rpc_error(-4, reason, wallet.send, {address: 1})
+        assert_raises_rpc_error(-4, reason, wallet.fundrawtransaction, node.createrawtransaction([], {address: 1}))
+        assert_raises_rpc_error(-4, reason, wallet.walletcreatefundedpsbt, [], {address: 1})
+
+        raw = node.createrawtransaction([], {normal: 1})
+        for option in ["changeAddress", "change_address"]:
+            assert_raises_rpc_error(-4, reason, wallet.fundrawtransaction, raw, {option: address})
+            assert_raises_rpc_error(-4, reason, wallet.walletcreatefundedpsbt, [], {normal: 1}, 0, {option: address})
+        assert_raises_rpc_error(-4, reason, wallet.send, outputs={normal: 1}, options={"change_address": address})
+        assert_raises_rpc_error(-6, reason, self.mweb_only.sendtoaddress, address, 1)
+
     def test_before_activation(self):
         node = self.nodes[0]
         wallet = self.wallet
@@ -149,19 +168,9 @@ class WalletP2MRTest(BitcoinTestFramework):
 
         self.log.info("Before activation the wallet refuses to pay witness version 2 addresses")
         for address in [self.p2mr_address, self.v2_20_address]:
-            assert_raises_rpc_error(-6, REFUSED, wallet.sendtoaddress, address, 1)
-            assert_raises_rpc_error(-6, REFUSED, wallet.sendmany, "", {address: 1})
-            assert_raises_rpc_error(-6, REFUSED, wallet.sendmany, "", {normal: 1, address: 1})
-            assert_raises_rpc_error(-4, REFUSED, wallet.send, {address: 1})
-            assert_raises_rpc_error(-4, REFUSED, wallet.fundrawtransaction, node.createrawtransaction([], {address: 1}))
-            assert_raises_rpc_error(-4, REFUSED, wallet.walletcreatefundedpsbt, [], {address: 1})
+            self.check_refused(address, normal, REFUSED)
 
-        self.log.info("... and change addresses of witness version 2, also when no change output is needed")
-        raw = node.createrawtransaction([], {normal: 1})
-        for option in ["changeAddress", "change_address"]:
-            assert_raises_rpc_error(-4, REFUSED, wallet.fundrawtransaction, raw, {option: self.p2mr_address})
-            assert_raises_rpc_error(-4, REFUSED, wallet.walletcreatefundedpsbt, [], {normal: 1}, 0, {option: self.p2mr_address})
-        assert_raises_rpc_error(-4, REFUSED, wallet.send, outputs={normal: 1}, options={"change_address": self.p2mr_address})
+        self.log.info("The guard also applies when no change output is needed")
         assert_raises_rpc_error(-8, "Use change_address", wallet.send, outputs={normal: 1}, options={"changeAddress": self.p2mr_address})
         coin = self.coinbase_coins()[0]
         inputs = [{'txid': coin['txid'], 'vout': coin['vout']}]
@@ -173,8 +182,7 @@ class WalletP2MRTest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, REFUSED, wallet.send, outputs={normal: coin['amount']},
                                 options={"inputs": inputs, "add_inputs": False, "subtract_fee_from_outputs": [0], "change_address": self.p2mr_address})
 
-        self.log.info("A peg-out from MWEB coins to such an address is refused like any other payment")
-        assert_raises_rpc_error(-6, REFUSED, self.mweb_only.sendtoaddress, self.p2mr_address, 1)
+        self.log.info("A peg-out from MWEB coins to a normal address still succeeds")
         pegout = self.mweb_only.sendtoaddress(normal, 1)
         node.generate(1)
         assert_equal(self.mweb_only.gettransaction(pegout)['confirmations'], 1)
@@ -198,15 +206,25 @@ class WalletP2MRTest(BitcoinTestFramework):
         wallet = self.wallet
         normal = wallet.getnewaddress()
 
-        self.log.info("Once the rules have applied to {} blocks, the wallet pays witness version 2 addresses".format(WALLET_DEPTH))
+        self.log.info("After settlement the wallet still refuses unsupported witness version 2 program lengths")
+        for size in (2, 20, 31, 33, 40):
+            address = program_to_witness(2, bytes([0x5a]) * size)
+            assert node.validateaddress(address)['isvalid']
+            self.check_refused(address, normal, UNSUPPORTED_V2)
+        txid = self.pay_raw({self.v2_20_address: 1}, replaceable=True)
+        for bump in (wallet.bumpfee, wallet.psbtbumpfee):
+            assert_raises_rpc_error(-4, "Unable to create transaction. " + UNSUPPORTED_V2, bump, txid)
+        node.generate(1)
+
+        self.log.info("After {} active blocks the wallet pays 32-byte P2MR programs".format(WALLET_DEPTH))
+        address = self.p2mr_address
         txids = []
-        for address in [self.p2mr_address, self.v2_20_address]:
-            txids.append(wallet.sendtoaddress(address, 1))
-            txids.append(wallet.sendmany("", {normal: 1, address: 1}))
-            txids.append(wallet.send({address: 1})['txid'])
-            funded = wallet.fundrawtransaction(node.createrawtransaction([], {address: 1}))
-            assert_equal(wallet.signrawtransactionwithwallet(funded['hex'])['complete'], True)
-            assert wallet.walletcreatefundedpsbt([], {address: 1})['psbt']
+        txids.append(wallet.sendtoaddress(address, 1))
+        txids.append(wallet.sendmany("", {normal: 1, address: 1}))
+        txids.append(wallet.send({address: 1})['txid'])
+        funded = wallet.fundrawtransaction(node.createrawtransaction([], {address: 1}))
+        assert_equal(wallet.signrawtransactionwithwallet(funded['hex'])['complete'], True)
+        assert wallet.walletcreatefundedpsbt([], {address: 1})['psbt']
         tx = node.decoderawtransaction(node.getrawtransaction(txids[0]))
         assert 'witness_v2_p2mr' in [out['scriptPubKey']['type'] for out in tx['vout']]
         for option in ["changeAddress", "change_address"]:
