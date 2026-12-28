@@ -43,6 +43,7 @@
 #include <qt/receiverequestdialog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <set>
@@ -1137,6 +1138,21 @@ void WalletTests::receiveP2MR()
     QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z)"));
     QVERIFY(notice->text().isEmpty());
     QVERIFY(notice->isHidden());
+    // The page finds the state without the main locks of the node and the wallet, which others can hold for long
+    {
+        std::promise<void> locked, updated;
+        std::future<bool> in_time = std::async(std::launch::async, [&] {
+            LOCK2(cs_main, receive.wallet->cs_wallet);
+            locked.set_value();
+            return updated.get_future().wait_for(std::chrono::seconds{10}) == std::future_status::ready;
+        });
+        locked.get_future().wait();
+        receive.page.hide();
+        receive.page.show();
+        updated.set_value();
+        QVERIFY2(in_time.get(), "the page waited for a lock");
+        QVERIFY(enabled());
+    }
     receive.types->setCurrentIndex(entry);
     const std::pair<std::string, QString> request{receive.createAddress()};
     QVERIFY2(request.first.substr(0, 6) == "rfec1z", request.first.c_str());
