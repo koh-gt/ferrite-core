@@ -268,6 +268,9 @@ bool CKey::SignSchnorr(const uint256& hash, Span<unsigned char> sig, const uint2
     secp256k1_keypair keypair;
     bool ret = secp256k1_keypair_create(secp256k1_context_sign, &keypair, begin()) &&
                secp256k1_schnorrsig_sign_bip340(secp256k1_context_sign, sig.data(), hash.begin(), &keypair, aux.begin());
+    // As BIP 340 recommends: a signature that went wrong, for example through a fault of the memory or the processor, can
+    // give the key away, so it does not leave this function.
+    ret = ret && XOnlyPubKey(GetPubKey()).VerifySchnorr(hash, sig);
     if (!ret) memory_cleanse(sig.data(), sig.size());
     memory_cleanse(&keypair, sizeof(keypair));
     return ret;

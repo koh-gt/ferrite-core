@@ -1990,4 +1990,90 @@ BOOST_AUTO_TEST_CASE(sign_psbt)
     }
 }
 
+// BIP 360 has a signed spend of the kind of output that the wallet makes: input 3 of the first transaction of its vectors
+// spends a tree whose only leaf is <key> OP_CHECKSIG, with SIGHASH_DEFAULT and 32 zero bytes of auxiliary data. The wallet's
+// signer makes the same choices, so it gives the witness of the vector byte for byte.
+BOOST_AUTO_TEST_CASE(sign_bip360_vector)
+{
+    const UniValue json = ReadJsonObject(json_tests::p2mr_spending, sizeof(json_tests::p2mr_spending));
+    const UniValue& group = json["scriptPathSpending"][size_t{0}];
+    CMutableTransaction tx;
+    BOOST_REQUIRE(DecodeHexTx(tx, group["given"]["rawUnsignedTx"].get_str(), /* try_no_witness */ true, /* try_witness */ false));
+    const std::vector<CTxOut> spent = ReadSpentOutputs(group["given"]["utxosSpent"]);
+    BOOST_REQUIRE_EQUAL(spent.size(), tx.vin.size());
+
+    const UniValue* entry = nullptr;
+    for (size_t n = 0; n < group["inputSpending"].size(); ++n) {
+        if (group["inputSpending"][n]["given"]["txinIndex"].get_int() == 3) entry = &group["inputSpending"][n];
+    }
+    BOOST_REQUIRE(entry != nullptr);
+    BOOST_REQUIRE_EQUAL((*entry)["intermediary"]["controlBlock"].get_str(), "c1");
+    BOOST_REQUIRE_EQUAL((*entry)["given"]["hashType"].get_int(), 0);
+
+    const valtype privkey = ParseHex((*entry)["given"]["privkey"].get_str());
+    CKey key;
+    key.Set(privkey.begin(), privkey.end(), /* fCompressedIn */ true);
+    BOOST_REQUIRE(key.IsValid());
+    FillableSigningProvider keystore;
+    BOOST_REQUIRE(keystore.AddKey(key));
+    BOOST_CHECK(GetScriptForDestination(GetP2MRDestination(GetP2MRRootForKey(key.GetPubKey()))) == spent[3].scriptPubKey);
+
+    std::map<COutPoint, Coin> coins;
+    for (size_t i = 0; i < spent.size(); ++i) coins.emplace(tx.vin[i].prevout, Coin(spent[i], 1, false, false));
+    std::map<int, std::string> errors;
+    SignTransaction(tx, &keystore, coins, SIGHASH_ALL, errors); // the other inputs have other trees and stay unsigned
+    BOOST_CHECK_MESSAGE(errors.count(3) == 0, "input 3: " + ErrorsString(errors));
+
+    const UniValue& expected = (*entry)["expected"]["witness"];
+    BOOST_REQUIRE_EQUAL(tx.vin[3].scriptWitness.stack.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        BOOST_CHECK_EQUAL(HexStr(tx.vin[3].scriptWitness.stack[i]), expected[i].get_str());
+    }
+}
+
+// The same for every signature type, over messages that TapscriptSigMsg() above builds without the node's code: for each key
+// of the vectors, the transaction of the vector spends an output that the wallet makes for this key.
+BOOST_AUTO_TEST_CASE(sign_messages_built_here)
+{
+    const UniValue json = ReadJsonObject(json_tests::p2mr_spending, sizeof(json_tests::p2mr_spending));
+    const UniValue& groups = json["scriptPathSpending"];
+    size_t checked = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        CMutableTransaction unsigned_tx;
+        BOOST_REQUIRE(DecodeHexTx(unsigned_tx, groups[g]["given"]["rawUnsignedTx"].get_str(), /* try_no_witness */ true, /* try_witness */ false));
+        const UniValue& entries = groups[g]["inputSpending"];
+        for (size_t n = 0; n < entries.size(); ++n) {
+            const UniValue& given = entries[n]["given"];
+            if (given["privkey"].isNull()) continue;
+            const uint32_t in_pos = given["txinIndex"].get_int();
+            const valtype privkey = ParseHex(given["privkey"].get_str());
+            CKey key;
+            key.Set(privkey.begin(), privkey.end(), /* fCompressedIn */ true);
+            FillableSigningProvider keystore;
+            BOOST_REQUIRE(keystore.AddKey(key));
+            const uint256 root = GetP2MRRootForKey(key.GetPubKey());
+            std::vector<CTxOut> spent = ReadSpentOutputs(groups[g]["given"]["utxosSpent"]);
+            spent[in_pos].scriptPubKey = GetScriptForDestination(GetP2MRDestination(root));
+            for (const int type : std::vector<int>{SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE, SIGHASH_ALL | SIGHASH_ANYONECANPAY, SIGHASH_NONE | SIGHASH_ANYONECANPAY, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY}) {
+                if ((type & 3) == SIGHASH_SINGLE && in_pos >= unsigned_tx.vout.size()) continue;
+                CMutableTransaction tx = unsigned_tx;
+                std::map<COutPoint, Coin> coins;
+                for (size_t i = 0; i < spent.size(); ++i) coins.emplace(tx.vin[i].prevout, Coin(spent[i], 1, false, false));
+                std::map<int, std::string> errors;
+                SignTransaction(tx, &keystore, coins, type, errors);
+                const std::string name = strprintf("group %u input %u type %#x", g, in_pos, type);
+                BOOST_REQUIRE_MESSAGE(tx.vin[in_pos].scriptWitness.stack.size() == 3, name + ": " + ErrorsString(errors));
+                const uint8_t hash_type = type == SIGHASH_ALL ? SIGHASH_DEFAULT : type;
+                unsigned char sig[64];
+                BOOST_REQUIRE(key.SignSchnorr(TaggedSha256("TapSighash", TapscriptSigMsg(unsigned_tx, spent, in_pos, hash_type, nullptr, root)), sig, uint256()));
+                valtype expected(sig, sig + 64);
+                if (hash_type != SIGHASH_DEFAULT) expected.push_back(hash_type);
+                BOOST_CHECK_MESSAGE(tx.vin[in_pos].scriptWitness.stack[0] == expected, name);
+                ++checked;
+            }
+        }
+    }
+    BOOST_CHECK(checked >= 40);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -132,7 +132,8 @@ public:
     /**
      * Create a BIP 340 Schnorr signature of hash for the x-only public key of this key.
      * sig must have a size of 64 bytes. aux is the auxiliary data that BIP 340 mixes into the nonce; it need not be
-     * random for the signature to be secure.
+     * random for the signature to be secure. The signature is checked before it is returned, which needs an
+     * ECCVerifyHandle.
      */
     bool SignSchnorr(const uint256& hash, Span<unsigned char> sig, const uint256& aux) const;
 
