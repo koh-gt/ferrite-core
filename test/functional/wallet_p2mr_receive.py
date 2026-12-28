@@ -5,9 +5,10 @@
 """Test the wallet's own P2MR addresses (BIP 360): when it gives them out, and what it does with their coins.
 
 The p2mr deployment signals from block 288 (-vbparams) and is locked in from block 432; the rules apply from block 576.
-Until the block before that one is the tip, anyone could spend a P2MR output. So the wallet gives out no P2MR address,
-neither for receiving nor for change, and an output that pays the P2MR address of one of its keys does not count as its
-own. From that block on both work, without a restart, and a reorganisation takes both back.
+In the blocks before that one anyone can spend a P2MR output. So the wallet gives out no P2MR address, neither for
+receiving nor for change, and an output that pays the P2MR address of one of its keys does not count as its own. Both
+work once the rules have applied to 10 blocks, so that no short reorganisation brings back a block without the rules. That
+needs no restart, and a longer reorganisation takes both back.
 
 The address of a key has a script tree with one leaf, <32-byte x-only key> OP_CHECKSIG. This test builds the tree
 itself. The keys come from the seed and the key pool like those of the other addresses, so a wallet that is restored
@@ -33,7 +34,8 @@ from test_framework.wallet_util import bytes_to_wif, get_generate_key
 
 START_HEIGHT = 288
 ACTIVATION_HEIGHT = START_HEIGHT + 2 * 144
-NOT_YET = "P2MR addresses are not available until the p2mr soft fork is active, because anyone can spend coins sent to one before then"
+WALLET_HEIGHT = ACTIVATION_HEIGHT + 9  # the lowest height of the tip at which the wallet gives out P2MR addresses
+NOT_YET = "P2MR addresses are not available until the p2mr soft fork has been active for 10 blocks, because anyone can spend coins sent to one before it is active"
 NO_KEYS = "P2MR addresses are not available in a wallet without private keys"
 PASSPHRASE = "passphrase"
 FEE_RATE = Decimal("0.001")
@@ -101,14 +103,15 @@ class WalletP2MRReceiveTest(BitcoinTestFramework):
         assert_equal(node.getblockchaininfo()['softforks']['p2mr']['bip8']['status'], 'locked_in')
         self.test_before_activation()
 
-        self.log.info("The rules apply from block {}: addresses are available as soon as it is the next one".format(ACTIVATION_HEIGHT))
-        self.mine(ACTIVATION_HEIGHT - 2 - node.getblockcount())
-        assert_equal(self.p2mr_active(), False)
-        assert_raises_rpc_error(-4, NOT_YET, self.funds.getnewaddress, "", "p2mr")
-        assert_raises_rpc_error(-4, NOT_YET, self.other.getnewaddress)
-        self.check_early_output(active=False)
+        self.log.info("The rules apply from block {}: addresses are available when block {} is the tip".format(ACTIVATION_HEIGHT, WALLET_HEIGHT))
+        for height in (ACTIVATION_HEIGHT - 2, ACTIVATION_HEIGHT - 1, WALLET_HEIGHT - 1):
+            self.mine(height - node.getblockcount())
+            assert_equal(self.p2mr_active(), height >= ACTIVATION_HEIGHT - 1)
+            assert_raises_rpc_error(-4, NOT_YET, self.funds.getnewaddress, "", "p2mr")
+            assert_raises_rpc_error(-4, NOT_YET, self.other.getnewaddress)
+            assert_raises_rpc_error(-4, NOT_YET, self.funds.send, outputs={self.funds.getnewaddress(): 1}, options={"change_type": "p2mr"})
+            self.check_early_output(active=False)
         self.mine()
-        assert_equal(self.p2mr_active(), True)
         self.check_early_output(active=True)
 
         self.test_address()

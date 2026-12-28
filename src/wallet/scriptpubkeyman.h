@@ -49,7 +49,7 @@ public:
     virtual const CKeyingMaterial& GetEncryptionKey() const = 0;
     virtual bool HasEncryptionKeys() const = 0;
     virtual bool IsLocked() const = 0;
-    //! Whether the P2MR rules (BIP 360) apply to the next block, as of the last block the wallet knows about.
+    //! Whether the wallet can rely on the P2MR rules (BIP 360), as of the last block that it knows about.
     virtual bool IsP2MRActive() const = 0;
 };
 

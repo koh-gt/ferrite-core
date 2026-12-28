@@ -7,12 +7,12 @@
 The node signals the p2mr deployment from block 288 (-vbparams), so the P2MR rules apply from block
 576, after MWEB, which is active from block 432.
 
-Until the rules apply to the next block, the wallet refuses to create an output of witness
+Until the rules have applied to 10 blocks, the wallet refuses to create an output of witness
 version 2: sendtoaddress and sendmany fail with -6; send, fundrawtransaction and
 walletcreatefundedpsbt with -4, also for such a change address chosen by the caller when no
 change output would be needed; bumpfee and psbtbumpfee with -4, and a peg-out from MWEB coins to
 such an address fails like any other payment. createrawtransaction, sendrawtransaction and
-generatetoaddress pay such addresses. Once the rules apply, the wallet pays them again.
+generatetoaddress pay such addresses. From then on the wallet pays them.
 
 The signing RPCs keep the witness of a P2MR input, as they do for a native Taproot input, and check
 it when every spent output is known with its amount; combinerawtransaction keeps the first witness
@@ -39,6 +39,7 @@ from test_framework.wallet_util import bytes_to_wif
 REFUSED = "Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"
 START_HEIGHT = 288
 ACTIVATION_HEIGHT = START_HEIGHT + 2 * 144
+WALLET_DEPTH = 10  # the wallet pays P2MR addresses once the rules have applied to this many blocks
 NOT_CHECKED = "unknown error"
 
 # The keys of this test. They are used by this test only.
@@ -125,6 +126,11 @@ class WalletP2MRTest(BitcoinTestFramework):
 
         node.generate(ACTIVATION_HEIGHT - 1 - node.getblockcount())
         assert_equal(self.p2mr_state()['active'], True)
+        for blocks in (0, WALLET_DEPTH - 1):
+            node.generate(blocks)
+            assert_raises_rpc_error(-6, REFUSED + ". The wallet pays to them once it has been active for 10 blocks", self.wallet.sendtoaddress, self.p2mr_address, 1)
+        node.generate(1)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + WALLET_DEPTH - 1)
         self.test_after_activation()
 
     def test_addresses(self):
@@ -192,7 +198,7 @@ class WalletP2MRTest(BitcoinTestFramework):
         wallet = self.wallet
         normal = wallet.getnewaddress()
 
-        self.log.info("Once the rules apply to the next block, the wallet pays witness version 2 addresses")
+        self.log.info("Once the rules have applied to {} blocks, the wallet pays witness version 2 addresses".format(WALLET_DEPTH))
         txids = []
         for address in [self.p2mr_address, self.v2_20_address]:
             txids.append(wallet.sendtoaddress(address, 1))

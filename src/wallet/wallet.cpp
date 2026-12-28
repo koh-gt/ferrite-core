@@ -2104,10 +2104,10 @@ void CWallet::updatedBlockTip()
 void CWallet::UpdateP2MRState()
 {
     AssertLockHeld(cs_wallet);
-    const bool active = HaveChain() && chain().isP2MRActiveForNextBlock();
+    const bool active = HaveChain() && chain().isP2MRSettled();
     m_p2mr_height = active || !HaveChain() ? -1 : chain().getP2MRActivationHeight().get_value_or(-1);
     if (m_p2mr_active.exchange(active) == active) return;
-    WalletLogPrintf("P2MR addresses are %s\n", active ? "available: the p2mr soft fork is active" : "not available: the p2mr soft fork is not active");
+    WalletLogPrintf("P2MR addresses are %s\n", active ? "available" : "not available any more after a reorganisation");
     MarkDirty();
     NotifyCanGetAddressesChanged();
 }
@@ -4031,7 +4031,7 @@ bool CWallet::CanGetP2MRAddresses(std::string& error)
     AssertLockHeld(cs_wallet);
     UpdateP2MRState();
     if (!IsP2MRActive()) {
-        error = _("P2MR addresses are not available until the p2mr soft fork is active, because anyone can spend coins sent to one before then").translated;
+        error = strprintf(_("P2MR addresses are not available until the p2mr soft fork has been active for %d blocks, because anyone can spend coins sent to one before it is active"), interfaces::P2MR_WALLET_DEPTH).translated;
         return false;
     }
     if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {

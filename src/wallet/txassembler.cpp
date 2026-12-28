@@ -307,7 +307,7 @@ void TxAssembler::VerifyNoPeginScripts(const std::vector<CRecipient>& recipients
 }
 
 // Witness version 2 outputs can be spent by anyone until the P2MR rules (BIP 360) apply, so the wallet does not create
-// them before then, neither for a recipient nor for a change address chosen by the caller.
+// them before it can rely on these rules, neither for a recipient nor for a change address chosen by the caller.
 void TxAssembler::VerifyWitnessV2Destinations(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control)
 {
     bool witness_v2 = false;
@@ -320,8 +320,8 @@ void TxAssembler::VerifyWitnessV2Destinations(const std::vector<CRecipient>& rec
         if (change->version == 2) witness_v2 = true;
     }
     // Only a transaction that would create such an output asks the node for the deployment state.
-    if (witness_v2 && !m_wallet.chain().isP2MRActiveForNextBlock()) {
-        throw CreateTxError(_("Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"));
+    if (witness_v2 && !m_wallet.chain().isP2MRSettled()) {
+        throw CreateTxError(strprintf(_("Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active. The wallet pays to them once it has been active for %d blocks"), interfaces::P2MR_WALLET_DEPTH));
     }
     // A change type "p2mr" given in the call is refused as long as the wallet cannot make P2MR addresses. As the setting
     // -changetype it waits, see GetChangeType().

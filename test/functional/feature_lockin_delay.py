@@ -48,6 +48,7 @@ FEE = 10000
 # A spend of a P2MR output whose witness has no control block: valid before the rules apply, invalid afterwards.
 INVALID_SPEND_ERROR = "non-mandatory-script-verify-flag (P2MR witness must contain a script and a control block)"
 WALLET_REFUSES = "Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"
+WALLET_DEPTH = 10  # the wallet pays P2MR addresses once the rules have applied to this many blocks
 
 
 class LockInDelayTest(BitcoinTestFramework):
@@ -101,16 +102,18 @@ class LockInDelayTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
-    def check_next_block_rules(self, active):
-        """The mempool and the wallet apply the rules of the next block."""
+    def check_next_block_rules(self, active, wallet_pays=False):
+        """The mempool applies the rules of the next block. The wallet pays P2MR addresses some blocks later."""
         node = self.nodes[0]
         result = node.testmempoolaccept([ToHex(self.valid_spend(self.probe))])[0]
         raw = node.createrawtransaction([], {self.p2mr_address: 1})
         if active:
             assert_equal(result['allowed'], True)
-            node.fundrawtransaction(raw)
         else:
             assert_equal(result['reject-reason'], 'bad-txns-nonstandard-inputs')
+        if wallet_pays:
+            node.fundrawtransaction(raw)
+        else:
             assert_raises_rpc_error(-4, WALLET_REFUSES, node.fundrawtransaction, raw)
 
     def block(self, txs):
@@ -200,7 +203,7 @@ class LockInDelayTest(BitcoinTestFramework):
         assert_equal(node.getbestblockhash(), block.hash)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
         assert node.getblockheader(block.hash)['version'] & (1 << DEPLOYMENT_BIT)
-        self.log.info("At the tip one below the activation height the mempool and the wallet apply the rules")
+        self.log.info("At the tip one below the activation height the mempool applies the rules")
         self.check_next_block_rules(active=True)
 
         self.log.info("The rules apply from the activation height on")
@@ -218,10 +221,17 @@ class LockInDelayTest(BitcoinTestFramework):
         assert_equal(node.getblockheader(node.getbestblockhash())['version'] & (1 << DEPLOYMENT_BIT), 0)
         assert_equal(self.deployment()['bip8']['since'], ACTIVATION_HEIGHT)
 
+        self.log.info("The wallet pays P2MR addresses once the rules have applied to {} blocks".format(WALLET_DEPTH))
+        node.generate(WALLET_DEPTH - 2)
+        self.check_next_block_rules(active=True)
+        node.generate(1)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + WALLET_DEPTH - 1)
+        self.check_next_block_rules(active=True, wallet_pays=True)
+
         self.stop_node(0)
         self.log.info("A number of locked-in windows whose product with the window length does not fit in 32 bits")
         self.start_node(0, extra_args=self.common_args + ["-vbparams=p2mr:0:0:{}:{}:{}".format(START_HEIGHT, TIMEOUT_HEIGHT, LARGE_LOCKED_IN_WINDOWS)])
-        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + WALLET_DEPTH - 1)
         assert_equal(self.deployment(), {
             'type': 'bip8',
             'bip8': self.bip8('locked_in', LOCKED_IN_HEIGHT, activation_height=LOCKED_IN_HEIGHT + LARGE_LOCKED_IN_WINDOWS * WINDOW),

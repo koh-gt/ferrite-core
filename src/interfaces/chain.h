@@ -35,6 +35,11 @@ namespace interfaces {
 class Handler;
 class Wallet;
 
+//! The wallet gives out, pays and counts P2MR outputs (BIP 360) once the P2MR rules have applied to this many blocks up to
+//! the tip. If it began with the first of these blocks, a short reorganisation could replace the last block without the
+//! rules, and in such a block anyone can take what is paid to a P2MR address.
+static constexpr int P2MR_WALLET_DEPTH = 10;
+
 //! Helper for findBlock to selectively return pieces of block data.
 class FoundBlock
 {
@@ -219,8 +224,8 @@ public:
     //! Check if in IBD.
     virtual bool isInitialBlockDownload() = 0;
 
-    //! Check whether the P2MR rules (BIP 360) apply to the block after the current tip.
-    virtual bool isP2MRActiveForNextBlock() = 0;
+    //! Check whether the P2MR rules (BIP 360) have applied to the last P2MR_WALLET_DEPTH blocks up to the current tip.
+    virtual bool isP2MRSettled() = 0;
 
     //! Get the height from which the P2MR rules (BIP 360) apply, the lowest possible one as long as that is not decided;
     //! nullopt if they are not scheduled on this network. For display only.

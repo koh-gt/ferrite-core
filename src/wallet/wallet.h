@@ -791,16 +791,17 @@ private:
     // Local time that the tip block was received. Used to schedule wallet rebroadcasts.
     std::atomic<int64_t> m_best_block_time {0};
 
-    //! Whether the P2MR rules (BIP 360) apply to the next block, see UpdateP2MRState()
+    //! Whether the wallet relies on the P2MR rules (BIP 360), see UpdateP2MRState()
     std::atomic<bool> m_p2mr_active{false};
 
-    //! As long as they do not: the lowest height from which they can apply, or -1 if they are not scheduled
+    //! As long as it does not: the lowest height from which the rules can apply, or -1 if they are not scheduled
     std::atomic<int> m_p2mr_height{-1};
 
     /**
-     * Ask the node whether the p2mr soft fork is active. This is done when the wallet is loaded, for each block that is
-     * connected or disconnected, and before an address is made. It decides whether P2MR outputs to our keys count as
-     * ours, so when the state changes, also back in a reorganisation, the cached amounts of the transactions are dropped.
+     * Ask the node whether the p2mr soft fork is active, with interfaces::P2MR_WALLET_DEPTH blocks to spare. This is done
+     * when the wallet is loaded, for each block that is connected or disconnected, and before an address is made. It
+     * decides whether P2MR outputs to our keys count as ours, so when the state changes, also back in a reorganisation, the
+     * cached amounts of the transactions are dropped.
      */
     void UpdateP2MRState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
@@ -1256,8 +1257,8 @@ public:
     void MarkDestinationsDirty(const std::set<CTxDestination>& destinations) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**
-     * Whether the wallet can make P2MR addresses (BIP 360) at this time; if not, error says why. It can from the moment
-     * the p2mr soft fork is active: before that, anyone could spend what is paid to such an address.
+     * Whether the wallet can make P2MR addresses (BIP 360) at this time; if not, error says why. It can once the p2mr soft
+     * fork is active and settled: before that, anyone could spend what is paid to such an address.
      */
     bool CanGetP2MRAddresses(std::string& error) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
