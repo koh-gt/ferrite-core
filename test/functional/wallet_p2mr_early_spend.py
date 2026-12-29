@@ -194,6 +194,7 @@ class WalletP2MREarlySpendTest(BitcoinTestFramework):
 
         self.log.info("A payment to a P2MR address that no block holds yet counts after a restart, and once a block holds it")
         self.funds.sendtoaddress(self.wallet.getnewaddress("", "p2mr"), 9)
+        node.syncwithvalidationinterfacequeue()  # Wait for the receiving wallet to process the payment.
         assert_equal(self.unspent(), [9])
         self.restart(self.with_p2mr)  # the wallet is loaded before the memory pool
         self.wait_until(lambda: node.getmempoolinfo()['loaded'])
