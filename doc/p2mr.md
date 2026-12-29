@@ -200,6 +200,10 @@ last block without the rules:
 - wallets of earlier versions, and other software, accept `fec1z` addresses and pay to them;
 - `createrawtransaction`, `sendrawtransaction` and `generatetoaddress` do not check: they pay such addresses.
 
+After 10 active blocks the wallet accepts witness version 2 destinations only with a 32-byte program.
+This applies to payments, change, MWEB peg-outs and fee bumps. A valid `fec1z` prefix alone does not
+establish that the destination has P2MR protection.
+
 <!-- Release candidate: change if testnet gets start heights. -->
 On testnet the soft fork is not scheduled, so the rules never apply there and anyone can spend a P2MR output.
 Testnet nodes do not require standard transactions and relay valid P2MR spends anyway (see
