@@ -170,8 +170,12 @@ struct PrecomputedTransactionData
 
     PrecomputedTransactionData() = default;
 
+    /**
+     * Precompute what the inputs of tx need, going by their witnesses. An input that is still to be signed has no
+     * witness: with force everything is computed (the BIP 341 part only when the spent outputs are given).
+     */
     template <class T>
-    void Init(const T& tx, std::vector<CTxOut>&& spent_outputs);
+    void Init(const T& tx, std::vector<CTxOut>&& spent_outputs, bool force = false);
 
     template <class T>
     explicit PrecomputedTransactionData(const T& tx);
@@ -264,6 +268,11 @@ enum class MissingDataBehavior
     ASSERT_FAIL,  //!< Abort execution through assertion failure (for consensus code)
     FAIL,         //!< Just act as if the signature was invalid
 };
+
+/** Compute the BIP 341 signature message hash of an input, for a key path (BIP 341) or a tapscript (BIP 342). Returns
+ *  false for an invalid hash type, and when cache lacks data and mdb is MissingDataBehavior::FAIL. */
+template<typename T>
+bool SignatureHashSchnorr(uint256& hash_out, const ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
 
 template <class T>
 class GenericTransactionSignatureChecker : public BaseSignatureChecker

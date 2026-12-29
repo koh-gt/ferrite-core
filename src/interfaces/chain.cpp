@@ -348,10 +348,17 @@ public:
     }
     bool isReadyToBroadcast() override { return !::fImporting && !::fReindex && !isInitialBlockDownload(); }
     bool isInitialBlockDownload() override { return ::ChainstateActive().IsInitialBlockDownload(); }
-    bool isP2MRActiveForNextBlock() override
+    bool isP2MRSettled() override
     {
         LOCK(cs_main);
-        return IsP2MREnabled(::ChainActive().Tip(), Params().GetConsensus());
+        // Once the rules apply they do so for good on this chain, so it is enough to look at the lowest of these blocks.
+        const CBlockIndex* tip = ::ChainActive().Tip();
+        return IsP2MREnabled(tip ? tip->GetAncestor(tip->nHeight - P2MR_WALLET_DEPTH) : nullptr, Params().GetConsensus());
+    }
+    Optional<int> getP2MRActivationHeight() override
+    {
+        LOCK(cs_main);
+        return P2MRActivationHeight(::ChainActive().Tip(), Params().GetConsensus());
     }
     int getCoinbaseMaturityActivationHeight() override
     {

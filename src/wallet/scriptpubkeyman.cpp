@@ -125,7 +125,6 @@ IsMineResult IsMineInner(const LegacyScriptPubKeyMan& keystore, const CScript& s
     case TxoutType::NULL_DATA:
     case TxoutType::WITNESS_UNKNOWN:
     case TxoutType::WITNESS_V1_TAPROOT:
-    case TxoutType::WITNESS_V2_P2MR:
     case TxoutType::WITNESS_MWEB_PEGIN:
     case TxoutType::WITNESS_MWEB_HOGADDR:
         break;
@@ -135,6 +134,13 @@ IsMineResult IsMineInner(const LegacyScriptPubKeyMan& keystore, const CScript& s
             return IsMineResult::INVALID;
         }
         if (HaveNonMWEBKey(keyID, keystore)) {
+            ret = std::max(ret, IsMineResult::SPENDABLE);
+        }
+        break;
+    case TxoutType::WITNESS_V2_P2MR:
+        // Only a native output is a P2MR output. It is ours if its root is that of the one-leaf script tree of one of
+        // our keys (see GetP2MRRootForKey()).
+        if (sigversion == IsMineSigVersion::TOP && keystore.GetP2MRKey(uint256(vSolutions[1]), keyID) && HaveNonMWEBKey(keyID, keystore)) {
             ret = std::max(ret, IsMineResult::SPENDABLE);
         }
         break;
@@ -254,6 +260,10 @@ isminetype LegacyScriptPubKeyMan::IsMine(const DestinationAddr& script) const
     case IsMineResult::WATCH_ONLY:
         return ISMINE_WATCH_ONLY;
     case IsMineResult::SPENDABLE:
+        // Until the p2mr soft fork is active anyone can spend a P2MR output, so it does not count as ours before then.
+        if (!m_storage.IsP2MRActive() && IsP2MRScript(script.GetScript())) {
+            return HaveWatchOnly(script.GetScript()) ? ISMINE_WATCH_ONLY : ISMINE_NO;
+        }
         return ISMINE_SPENDABLE;
     }
     assert(false);
@@ -663,6 +673,7 @@ TransactionError LegacyScriptPubKeyMan::FillPSBT(PartiallySignedTransaction& psb
     if (n_signed) {
         *n_signed = 0;
     }
+    const PrecomputedTransactionData txdata = PrecomputePSBTData(psbtx);
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         const CTxIn& txin = psbtx.tx->vin[i];
         PSBTInput& input = psbtx.inputs.at(i);
@@ -687,7 +698,7 @@ TransactionError LegacyScriptPubKeyMan::FillPSBT(PartiallySignedTransaction& psb
         }
         SignatureData sigdata;
         input.FillSignatureData(sigdata);
-        SignPSBTInput(HidingSigningProvider(this, !sign, !bip32derivs), psbtx, i, sighash_type);
+        SignPSBTInput(HidingSigningProvider(this, !sign, !bip32derivs), psbtx, i, sighash_type, nullptr, false, &txdata);
 
         bool signed_one = PSBTInputSigned(input);
         if (n_signed && (signed_one || !sign)) {
@@ -1598,6 +1609,14 @@ std::vector<CKeyID> GetAffectedKeys(const DestinationAddr& spk, const SigningPro
         return std::vector<CKeyID>{spk.GetMWEBAddress().GetSpendPubKey().GetID()};
     }
 
+    // No descriptor describes a P2MR output, so its key is looked up here
+    CTxDestination dest;
+    uint256 p2mr_root;
+    if (ExtractDestination(spk.GetScript(), dest) && GetP2MRRoot(dest, p2mr_root)) {
+        CKeyID keyid;
+        return provider.GetP2MRKey(p2mr_root, keyid) ? std::vector<CKeyID>{keyid} : std::vector<CKeyID>{};
+    }
+
     std::vector<DestinationAddr> dummy;
     FlatSigningProvider out;
     InferDescriptor(spk, provider)->Expand(0, DUMMY_SIGNING_PROVIDER, dummy, out);
@@ -2149,6 +2168,9 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(const CExtKey& master_
     case OutputType::MWEB: {
         desc_prefix = "mweb(" + xpub + "/100'";
         break;
+    }
+    case OutputType::P2MR: {
+        assert(false); // there is no descriptor for P2MR outputs, see CWallet::SetupDescriptorScriptPubKeyMans()
     }
     } // no default case, so the compiler can warn about missing cases
     assert(!desc_prefix.empty());

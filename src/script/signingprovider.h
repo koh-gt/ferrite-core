@@ -25,6 +25,8 @@ public:
     virtual bool GetKey(const CKeyID &address, CKey& key) const { return false; }
     virtual bool HaveKey(const CKeyID &address) const { return false; }
     virtual bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const { return false; }
+    /** Look up the key of a P2MR output (BIP 360) that has the script tree of GetP2MRRootForKey(). */
+    virtual bool GetP2MRKey(const uint256& root, CKeyID& keyid) const { return false; }
 };
 
 extern const SigningProvider& DUMMY_SIGNING_PROVIDER;
@@ -42,6 +44,7 @@ public:
     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override;
+    bool GetP2MRKey(const uint256& root, CKeyID& keyid) const override;
 };
 
 struct FlatSigningProvider final : public SigningProvider
@@ -115,6 +118,13 @@ protected:
      */
     ScriptMap mapScripts GUARDED_BY(cs_KeyStore);
 
+    /**
+     * The P2MR outputs (BIP 360) of the known keys: from the Merkle root of the one-leaf script tree of a key
+     * (GetP2MRRootForKey()) to the id of that key. The map is in memory only, because it follows from the keys: a wallet
+     * file needs no record for it, and a wallet that is restored from its seed finds these outputs again.
+     */
+    std::map<uint256, CKeyID> m_p2mr_keys GUARDED_BY(cs_KeyStore);
+
     void ImplicitlyLearnRelatedKeyScripts(const CPubKey& pubkey) EXCLUSIVE_LOCKS_REQUIRED(cs_KeyStore);
 
 public:
@@ -130,6 +140,7 @@ public:
     virtual bool HaveCScript(const CScriptID &hash) const override;
     virtual std::set<CScriptID> GetCScripts() const;
     virtual bool GetCScript(const CScriptID &hash, CScript& redeemScriptOut) const override;
+    virtual bool GetP2MRKey(const uint256& root, CKeyID& keyid) const override;
 };
 
 /** Return the CKeyID of the key involved in a script (if there is a unique one). */

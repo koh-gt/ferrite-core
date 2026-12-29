@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <psbt.h>
+#include <script/standard.h>
 #include <util/strencodings.h>
 
 
@@ -224,7 +225,22 @@ void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransactio
     psbt_out.FromSignatureData(sigdata);
 }
 
-bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, int sighash, SignatureData* out_sigdata, bool use_dummy)
+PrecomputedTransactionData PrecomputePSBTData(const PartiallySignedTransaction& psbt)
+{
+    const CMutableTransaction& tx = *psbt.tx;
+    std::vector<CTxOut> spent_outputs;
+    for (size_t i = 0; i < tx.vin.size(); ++i) {
+        CTxOut utxo;
+        if (!psbt.GetInputUTXO(utxo, i)) break;
+        spent_outputs.push_back(std::move(utxo));
+    }
+    PrecomputedTransactionData txdata;
+    if (spent_outputs.size() != tx.vin.size()) spent_outputs.clear();
+    txdata.Init(tx, std::move(spent_outputs), /* force */ true);
+    return txdata;
+}
+
+bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, int sighash, SignatureData* out_sigdata, bool use_dummy, const PrecomputedTransactionData* txdata)
 {
     PSBTInput& input = psbt.inputs.at(index);
     const CMutableTransaction& tx = *psbt.tx;
@@ -267,8 +283,17 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
     if (use_dummy) {
         sig_complete = ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, utxo.scriptPubKey, sigdata);
     } else {
-        MutableTransactionSignatureCreator creator(&tx, index, utxo.nValue, sighash);
-        sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
+        // BIP 174 requires the exact type when the PSBT specifies one. DEFAULT commits
+        // to the same fields as ALL but has a different digest and witness encoding.
+        // With another type than the PSBT's, the input gets no signature, but still the data that its signer needs.
+        bool no_signature = false;
+        if (IsP2MRScript(utxo.scriptPubKey)) {
+            no_signature = input.sighash_type != 0 && input.sighash_type != sighash;
+            if (input.sighash_type == 0 && sighash == SIGHASH_ALL) sighash = SIGHASH_DEFAULT;
+        }
+        const HidingSigningProvider public_provider(&provider, /* hide_secret */ true, /* hide_origin */ false);
+        MutableTransactionSignatureCreator creator(&tx, index, utxo.nValue, sighash, txdata);
+        sig_complete = ProduceSignature(no_signature ? public_provider : provider, creator, utxo.scriptPubKey, sigdata);
     }
     // Verify that a witness signature was produced in case one was required.
     if (require_witness_sig && !sigdata.witness) return false;

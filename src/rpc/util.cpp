@@ -182,6 +182,9 @@ CTxDestination AddAndGetMultisigDestination(const int required, const std::vecto
     if (type == OutputType::MWEB) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "MWEB address type not supported for multi-sig");
     }
+    if (type == OutputType::P2MR) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "P2MR address type not supported for multi-sig");
+    }
 
     // Gather public keys
     if (required < 1) {

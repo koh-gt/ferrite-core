@@ -16,6 +16,7 @@
 #include <QVariant>
 
 class PlatformStyle;
+class SendCoinsRecipient;
 class WalletModel;
 enum class OutputType;
 
@@ -55,14 +56,19 @@ private:
     GUIUtil::TableViewLastColumnResizingFixer *columnResizingFixer;
     WalletModel *model;
     QMenu *contextMenu;
+    QAction *copyURIAction;
     const PlatformStyle *platformStyle;
 
     void addAddressType(OutputType type, const QString& name, const QString& tooltip);
     void selectAddressType(OutputType type);
     void updateAddressType(OutputType type, const QString& name, bool enabled);
+    void updateP2MRState();
+    void showRequest(const SendCoinsRecipient& info);
+    void updateRequestActions();
     QModelIndex selectedRow();
     void copyColumnToClipboard(int column);
     virtual void resizeEvent(QResizeEvent *event) override;
+    virtual void showEvent(QShowEvent *event) override;
 
 private Q_SLOTS:
     void on_receiveButton_clicked();

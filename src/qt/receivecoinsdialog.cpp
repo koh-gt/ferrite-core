@@ -8,6 +8,7 @@
 #include <qt/forms/ui_receivecoinsdialog.h>
 
 #include <chainparams.h>
+#include <interfaces/chain.h>
 #include <outputtype.h>
 #include <qt/addresstablemodel.h>
 #include <qt/optionsmodel.h>
@@ -16,8 +17,11 @@
 #include <qt/recentrequeststablemodel.h>
 #include <qt/walletmodel.h>
 
+#include <algorithm>
+
 #include <QAction>
 #include <QCursor>
+#include <QLocale>
 #include <QMessageBox>
 #include <QScrollBar>
 #include <QStandardItemModel>
@@ -45,7 +49,7 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
     }
 
     // context menu actions
-    QAction *copyURIAction = new QAction(tr("Copy URI"), this);
+    copyURIAction = new QAction(tr("Copy URI"), this);
     QAction *copyLabelAction = new QAction(tr("Copy label"), this);
     QAction *copyMessageAction = new QAction(tr("Copy message"), this);
     QAction *copyAmountAction = new QAction(tr("Copy amount"), this);
@@ -74,6 +78,8 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
         tr("The oldest type of address. Spending what it receives costs the highest fees. Use it only where nothing else is accepted."));
     addAddressType(OutputType::MWEB, tr("MWEB - privacy"),
         tr("Receives coins inside the MimbleWimble Extension Block, which does not show their amounts. The payer's wallet must support MWEB."));
+    addAddressType(OutputType::P2MR, "",
+        tr("Pay-to-Merkle-Root (BIP 360): the public key stays hidden until the coins are spent. Spending them takes a Schnorr signature, which is not a post-quantum signature."));
 }
 
 void ReceiveCoinsDialog::addAddressType(OutputType type, const QString& name, const QString& tooltip)
@@ -95,6 +101,39 @@ void ReceiveCoinsDialog::updateAddressType(OutputType type, const QString& name,
     ui->addressType->setItemText(index, name);
     qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(enabled);
     if (!enabled && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
+}
+
+//! The entry for P2MR addresses can be chosen from the moment the wallet can make them. Until then it is disabled, and a
+//! notice says when that will be.
+void ReceiveCoinsDialog::updateP2MRState()
+{
+    if (!model) return;
+    const bool available = model->wallet().isP2MRSettled() && !model->wallet().privateKeysDisabled();
+    const QString name = tr("P2MR (%1)").arg(QString::fromStdString(Params().Bech32HRP()) + "1z");
+
+    QString text = name;
+    QString notice;
+    if (!available) {
+        const Optional<int> height = model->wallet().getP2MRActivationHeight();
+        text = tr("%1 - not available").arg(name);
+        if (model->wallet().privateKeysDisabled()) {
+            notice = tr("P2MR addresses are not available in a wallet without private keys.");
+        } else if (height) {
+            text = tr("%1 - pending activation").arg(name);
+            // The activation block itself is the first of the required blocks.
+            const qlonglong first_tip = qlonglong(*height) + interfaces::P2MR_WALLET_DEPTH - 1;
+            notice = tr("P2MR addresses become available after %1 blocks with the new rules, no earlier than block %2.")
+                         .arg(interfaces::P2MR_WALLET_DEPTH).arg(QLocale().toString(first_tip));
+        } else {
+            notice = tr("P2MR addresses are not available on this network.");
+        }
+    }
+    // This also takes the choice back when a reorganisation takes the soft fork back
+    updateAddressType(OutputType::P2MR, text, available);
+
+    ui->p2mrNotice->setText(notice);
+    ui->p2mrNotice->setVisible(!notice.isEmpty());
+    updateRequestActions();
 }
 
 void ReceiveCoinsDialog::setModel(WalletModel *_model)
@@ -127,6 +166,7 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
 
         // Begin with the type that -addresstype sets, which is native SegWit unless the user chose another one.
         selectAddressType(model->wallet().getDefaultAddressType());
+        updateP2MRState();
 
         // A wallet without private keys watches only what was imported into it. Where that is not the P2PKH address of a
         // key as well, the wallet would never show what such an address receives.
@@ -138,8 +178,9 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
 
         // Enable/disable the receive button if the wallet is now able/unable to give out new addresses.
-        connect(model, &WalletModel::canGetAddressesChanged, [this] {
+        connect(model, &WalletModel::canGetAddressesChanged, this, [this] {
             ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
+            updateP2MRState();
         });
     }
 }
@@ -192,11 +233,7 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         // Success
         SendCoinsRecipient info(address, label,
             ui->reqAmount->value(), ui->reqMessage->text());
-        ReceiveRequestDialog *dialog = new ReceiveRequestDialog(this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setModel(model);
-        dialog->setInfo(info);
-        dialog->show();
+        showRequest(info);
 
         /* Store request for later reference */
         model->getRecentRequestsTableModel()->addNewRequest(info);
@@ -229,20 +266,34 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
 
 void ReceiveCoinsDialog::on_recentRequestsView_doubleClicked(const QModelIndex &index)
 {
-    const RecentRequestsTableModel *submodel = model->getRecentRequestsTableModel();
+    if (index.isValid()) showRequest(model->getRecentRequestsTableModel()->entry(index.row()).recipient);
+}
+
+void ReceiveCoinsDialog::showRequest(const SendCoinsRecipient& info)
+{
+    if (!ReceiveRequestDialog::canPresent(*model, info)) return;
     ReceiveRequestDialog *dialog = new ReceiveRequestDialog(this);
     dialog->setModel(model);
-    dialog->setInfo(submodel->entry(index.row()).recipient);
+    dialog->setInfo(info);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->show();
 }
 
 void ReceiveCoinsDialog::recentRequestsView_selectionChanged(const QItemSelection &selected, const QItemSelection &deselected)
 {
-    // Enable Show/Remove buttons only if anything is selected.
-    bool enable = !ui->recentRequestsView->selectionModel()->selectedRows().isEmpty();
-    ui->showRequestButton->setEnabled(enable);
-    ui->removeRequestButton->setEnabled(enable);
+    updateRequestActions();
+}
+
+void ReceiveCoinsDialog::updateRequestActions()
+{
+    if (!model || !ui->recentRequestsView->selectionModel()) return;
+    const QModelIndexList rows = ui->recentRequestsView->selectionModel()->selectedRows();
+    const auto allowed = [this](const QModelIndex& row) {
+        return ReceiveRequestDialog::canPresent(*model, model->getRecentRequestsTableModel()->entry(row.row()).recipient);
+    };
+    ui->showRequestButton->setEnabled(std::any_of(rows.begin(), rows.end(), allowed));
+    copyURIAction->setEnabled(!rows.isEmpty() && allowed(rows.first()));
+    ui->removeRequestButton->setEnabled(!rows.isEmpty());
 }
 
 void ReceiveCoinsDialog::on_showRequestButton_clicked()
@@ -274,6 +325,13 @@ void ReceiveCoinsDialog::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     columnResizingFixer->stretchColumnWidth(RecentRequestsTableModel::Message);
+}
+
+void ReceiveCoinsDialog::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    // The height in the notice rises as long as the network does not activate the soft fork
+    updateP2MRState();
 }
 
 QModelIndex ReceiveCoinsDialog::selectedRow()
@@ -316,7 +374,9 @@ void ReceiveCoinsDialog::copyURI()
     }
 
     const RecentRequestsTableModel * const submodel = model->getRecentRequestsTableModel();
-    const QString uri = GUIUtil::formatBitcoinURI(submodel->entry(sel.row()).recipient);
+    const auto& recipient = submodel->entry(sel.row()).recipient;
+    if (!ReceiveRequestDialog::canPresent(*model, recipient)) return;
+    const QString uri = GUIUtil::formatBitcoinURI(recipient);
     GUIUtil::setClipboard(uri);
 }
 

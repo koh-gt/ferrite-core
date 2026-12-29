@@ -3966,6 +3966,40 @@ bool IsP2MREnabled(const CBlockIndex* pindexPrev, const Consensus::Params& param
     return (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_P2MR, versionbitscache) == ThresholdState::ACTIVE);
 }
 
+Optional<int> P2MRActivationHeight(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    const Consensus::DeploymentPos pos = Consensus::DEPLOYMENT_P2MR;
+    const Consensus::BIP9Deployment& deployment = params.vDeployments[pos];
+    const int period = params.nMinerConfirmationWindow;
+    const int next_height = pindexPrev ? pindexPrev->nHeight + 1 : 0;
+    const int next_window = (next_height / period + 1) * period;
+
+    // The height at which the deployment is locked in, or can be at the earliest
+    int64_t locked_in_height{0};
+    switch (VersionBitsState(pindexPrev, params, pos, versionbitscache)) {
+    case ThresholdState::ACTIVE:
+        return VersionBitsStateSinceHeight(pindexPrev, params, pos, versionbitscache);
+    case ThresholdState::LOCKED_IN:
+        locked_in_height = VersionBitsStateSinceHeight(pindexPrev, params, pos, versionbitscache);
+        break;
+    case ThresholdState::STARTED:
+        // The blocks of the current window can lock it in
+        locked_in_height = next_window;
+        break;
+    case ThresholdState::DEFINED: {
+        // Signalling begins with a window, at the start height or later, and takes a whole window. The start height is 0
+        // for a deployment that starts at a time, which can be as early as the next window.
+        const int64_t start_height = (deployment.nStartHeight + period - 1) / period * period;
+        locked_in_height = std::max<int64_t>(next_window, start_height) + period;
+        break;
+    }
+    case ThresholdState::FAILED:
+        return nullopt;
+    }
+    return static_cast<int>(locked_in_height + int64_t{deployment.nLockedInPeriods} * period);
+}
+
 bool IsTimewarpEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params)
 {
     LOCK(cs_main);

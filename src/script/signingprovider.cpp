@@ -44,6 +44,11 @@ bool HidingSigningProvider::GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& inf
     return m_provider->GetKeyOrigin(keyid, info);
 }
 
+bool HidingSigningProvider::GetP2MRKey(const uint256& root, CKeyID& keyid) const
+{
+    return m_provider->GetP2MRKey(root, keyid);
+}
+
 bool FlatSigningProvider::GetCScript(const CScriptID& scriptid, CScript& script) const { return LookupHelper(scripts, scriptid, script); }
 bool FlatSigningProvider::GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const { return LookupHelper(pubkeys, keyid, pubkey); }
 bool FlatSigningProvider::GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const
@@ -89,6 +94,9 @@ void FillableSigningProvider::ImplicitlyLearnRelatedKeyScripts(const CPubKey& pu
         // This does not use AddCScript, as it may be overridden.
         CScriptID id(script);
         mapScripts[id] = std::move(script);
+        // The P2MR output of a key is found by the root of its script tree, which commits to nothing but the key.
+        // Whether the wallet takes such an output for its own is decided in LegacyScriptPubKeyMan::IsMine().
+        m_p2mr_keys.emplace(GetP2MRRootForKey(pubkey), key_id);
     }
 }
 
@@ -175,10 +183,16 @@ bool FillableSigningProvider::GetCScript(const CScriptID &hash, CScript& redeemS
     return false;
 }
 
+bool FillableSigningProvider::GetP2MRKey(const uint256& root, CKeyID& keyid) const
+{
+    LOCK(cs_KeyStore);
+    return LookupHelper(m_p2mr_keys, root, keyid);
+}
+
 CKeyID GetKeyForDestination(const SigningProvider& store, const CTxDestination& dest)
 {
     // Only supports destinations which map to single public keys, i.e. P2PKH,
-    // P2WPKH, and P2SH-P2WPKH.
+    // P2WPKH, P2SH-P2WPKH, and P2MR with the one-leaf script tree of a key.
     if (auto id = boost::get<PKHash>(&dest)) {
         return ToKeyID(*id);
     }
@@ -197,6 +211,11 @@ CKeyID GetKeyForDestination(const SigningProvider& store, const CTxDestination& 
     }
     if (auto stealth_address = boost::get<StealthAddress>(&dest)) {
         return stealth_address->B().GetID();
+    }
+    uint256 p2mr_root;
+    CKeyID p2mr_key;
+    if (GetP2MRRoot(dest, p2mr_root) && store.GetP2MRKey(p2mr_root, p2mr_key)) {
+        return p2mr_key;
     }
     return CKeyID();
 }

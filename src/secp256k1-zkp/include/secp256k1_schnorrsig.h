@@ -115,6 +115,30 @@ SECP256K1_API int secp256k1_schnorrsig_sign(
 	void* ndata
 ) SECP256K1_ARG_NONNULL(1) SECP256K1_ARG_NONNULL(2) SECP256K1_ARG_NONNULL(4) SECP256K1_ARG_NONNULL(5);
 
+/** Create a Schnorr signature as specified by BIP 340.
+ *
+ *  This is not secp256k1_schnorrsig_sign above, which makes signatures of an older scheme that
+ *  secp256k1_schnorrsig_verify does not accept.
+ *
+ *  Does _not_ strictly follow BIP 340 because it does not verify the resulting signature. Instead, you can
+ *  manually use secp256k1_schnorrsig_verify and abort if it fails.
+ *
+ *  Returns 1 on success, 0 on failure.
+ *  Args:    ctx: pointer to a context object, initialized for signing (cannot be NULL)
+ *  Out:   sig64: pointer to a 64-byte array to store the serialized signature (cannot be NULL)
+ *  In:    msg32: the 32-byte message being signed (cannot be NULL)
+ *       keypair: pointer to an initialized keypair (cannot be NULL)
+ *    aux_rand32: the 32 bytes of auxiliary data that BIP 340 mixes into the nonce, or NULL to derive
+ *                the nonce from the secret key, the public key and the message alone
+ */
+SECP256K1_API int secp256k1_schnorrsig_sign_bip340(
+    const secp256k1_context* ctx,
+    unsigned char *sig64,
+    const unsigned char *msg32,
+    const secp256k1_keypair *keypair,
+    const unsigned char *aux_rand32
+) SECP256K1_ARG_NONNULL(1) SECP256K1_ARG_NONNULL(2) SECP256K1_ARG_NONNULL(3) SECP256K1_ARG_NONNULL(4);
+
 /** Verify a Schnorr signature.
  *
  *  Returns: 1: correct signature

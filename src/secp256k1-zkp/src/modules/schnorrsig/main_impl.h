@@ -11,6 +11,18 @@
 #include "include/secp256k1_schnorrsig.h"
 #include "hash.h"
 
+/* Overwrites memory that held a secret. Unlike a plain memset before a return, the compiler does not leave it out. */
+static void secp256k1_schnorrsig_cleanse(void *ptr, size_t len) {
+#if defined(__GNUC__)
+    memset(ptr, 0, len);
+    /* The compiler has to assume that this reads the memory. */
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#else
+    void *(*volatile const volatile_memset)(void *, int, size_t) = memset;
+    volatile_memset(ptr, 0, len);
+#endif
+}
+
 /* Initializes SHA256 with fixed midstate. This midstate was computed by applying
  * SHA256 to SHA256("BIP0340/nonce")||SHA256("BIP0340/nonce"). */
 static void secp256k1_nonce_function_bip340_sha256_tagged(secp256k1_sha256* sha)
@@ -85,6 +97,7 @@ static int nonce_function_bip340(unsigned char* nonce32, const unsigned char* ms
     /* Hash (masked-)key||pk||msg using the tagged hash as per the spec */
     if (data != NULL) {
         secp256k1_sha256_write(&sha, masked_key, 32);
+        secp256k1_schnorrsig_cleanse(masked_key, sizeof(masked_key));
     } else {
         secp256k1_sha256_write(&sha, key32, 32);
     }
@@ -217,6 +230,66 @@ int secp256k1_schnorrsig_sign(const secp256k1_context* ctx, secp256k1_schnorrsig
     secp256k1_scalar_clear(&x);
 
     return 1;
+}
+
+int secp256k1_schnorrsig_sign_bip340(const secp256k1_context* ctx, unsigned char *sig64, const unsigned char *msg32, const secp256k1_keypair *keypair, const unsigned char *aux_rand32) {
+    secp256k1_scalar sk;
+    secp256k1_scalar e;
+    secp256k1_scalar k;
+    secp256k1_gej rj;
+    secp256k1_ge pk;
+    secp256k1_ge r;
+    unsigned char buf[32] = { 0 };
+    unsigned char pk_buf[32];
+    unsigned char seckey[32];
+    int ret = 1;
+
+    VERIFY_CHECK(ctx != NULL);
+    ARG_CHECK(secp256k1_ecmult_gen_context_is_built(&ctx->ecmult_gen_ctx));
+    ARG_CHECK(sig64 != NULL);
+    ARG_CHECK(msg32 != NULL);
+    ARG_CHECK(keypair != NULL);
+
+    ret &= secp256k1_keypair_load(ctx, &sk, &pk, keypair);
+    /* Because we are signing for a x-only pubkey, the secret key is negated
+     * before signing if the point corresponding to the secret key does not
+     * have an even Y. */
+    if (secp256k1_fe_is_odd(&pk.y)) {
+        secp256k1_scalar_negate(&sk, &sk);
+    }
+
+    secp256k1_scalar_get_b32(seckey, &sk);
+    secp256k1_fe_get_b32(pk_buf, &pk.x);
+    ret &= !!nonce_function_bip340(buf, msg32, seckey, pk_buf, bip340_algo16, (void*)aux_rand32);
+    secp256k1_scalar_set_b32(&k, buf, NULL);
+    ret &= !secp256k1_scalar_is_zero(&k);
+    secp256k1_scalar_cmov(&k, &secp256k1_scalar_one, !ret);
+
+    secp256k1_ecmult_gen(&ctx->ecmult_gen_ctx, &rj, &k);
+    secp256k1_ge_set_gej(&r, &rj);
+
+    /* We declassify r to allow using it as a branch point. This is fine
+     * because r is not a secret. */
+    secp256k1_declassify(ctx, &r, sizeof(r));
+    secp256k1_fe_normalize_var(&r.y);
+    if (secp256k1_fe_is_odd(&r.y)) {
+        secp256k1_scalar_negate(&k, &k);
+    }
+    secp256k1_fe_normalize_var(&r.x);
+    secp256k1_fe_get_b32(&sig64[0], &r.x);
+
+    secp256k1_schnorrsig_challenge(&e, &sig64[0], msg32, pk_buf);
+    secp256k1_scalar_mul(&e, &e, &sk);
+    secp256k1_scalar_add(&e, &e, &k);
+    secp256k1_scalar_get_b32(&sig64[32], &e);
+
+    memczero(sig64, 64, !ret);
+    secp256k1_schnorrsig_cleanse(&k, sizeof(k));
+    secp256k1_schnorrsig_cleanse(&sk, sizeof(sk));
+    secp256k1_schnorrsig_cleanse(buf, sizeof(buf));
+    secp256k1_schnorrsig_cleanse(seckey, sizeof(seckey));
+
+    return ret;
 }
 
 /* Helper function for verification and batch verification.

@@ -17,9 +17,9 @@ is disconnected. The refused transactions were checked in a block proposal below
 height first, and they are refused again in later blocks. Blocks whose P2MR spends follow the
 rules stay valid.
 
-The mempool and the wallet look at the next block: a valid P2MR spend is refused as a
-non-standard input, and the wallet refuses to pay a P2MR address, until the tip is the last
-block below the activation height. After a reorganisation to a chain on which the rules do not
+The mempool looks at the next block: a valid P2MR spend is refused as a non-standard input until
+the tip is the last block below the activation height. The wallet refuses to pay a P2MR address
+until the rules have applied to 10 blocks. After a reorganisation to a chain on which the rules do not
 apply to the next block, the mempool keeps a P2MR spend and a payment to a P2MR address that it
 already had, drops a P2MR spend from the disconnected blocks, and gives valid blocks.
 
@@ -69,6 +69,7 @@ FEE = 10000
 LEAF_KEY = sha256(b"feature_p2mr_activation.py leaf key")
 
 WALLET_REFUSES = "Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"
+WALLET_DEPTH = 10
 
 
 class P2MRActivationTest(BitcoinTestFramework):
@@ -287,8 +288,8 @@ class P2MRActivationTest(BitcoinTestFramework):
         self.sync_blocks()
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 2)
         assert early_spend.hash in other_pool.getblock(block_hash)['tx']
-        # The mempool and the wallet look at the next block, which is still below the activation height. Spends of
-        # P2MR outputs are not standard inputs yet, also a valid spend of a tree whose only leaf is its root.
+        # The mempool looks at the next block, which is still below the activation height. Spends of P2MR outputs are
+        # not standard inputs yet, also a valid spend of a tree whose only leaf is its root.
         valid_spend = self.spend(self.tree_utxos.pop(), lambda tx, spent: [true_leaf.script, true_leaf.control_block])
         valid_root_spend = self.spend(self.single_leaf_utxos.pop(), lambda tx, spent: self.key_leaf_witness(tx, spent, self.single_leaf_tree))
         for n in self.nodes:
@@ -338,7 +339,7 @@ class P2MRActivationTest(BitcoinTestFramework):
         for n in self.nodes:
             for error, tx in root_late_spends + [("Taproot version reserved for soft-fork upgrades", other_version_spend)]:
                 assert_equal(n.testmempoolaccept([ToHex(tx)])[0]['reject-reason'], "non-mandatory-script-verify-flag ({})".format(error))
-        node.fundrawtransaction(node.createrawtransaction([], {p2mr_address: 1}))
+        assert_raises_rpc_error(-4, WALLET_REFUSES, node.fundrawtransaction, node.createrawtransaction([], {p2mr_address: 1}))
 
         self.log.info("A block at the activation height that spends a P2MR output against the rules is refused")
         tip = node.getbestblockhash()
@@ -396,6 +397,13 @@ class P2MRActivationTest(BitcoinTestFramework):
             assert_equal(node.getbestblockhash(), tip)
         assert_equal(other_pool.getbestblockhash(), tip)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + 3)
+
+        self.log.info("The wallet pays P2MR addresses once the rules have applied to {} blocks".format(WALLET_DEPTH))
+        node.generate(ACTIVATION_HEIGHT + WALLET_DEPTH - 2 - node.getblockcount())
+        assert_raises_rpc_error(-4, WALLET_REFUSES, node.fundrawtransaction, node.createrawtransaction([], {p2mr_address: 1}))
+        node.generate(1)
+        node.fundrawtransaction(node.createrawtransaction([], {p2mr_address: 1}))
+        self.sync_blocks()
 
         self.log.info("After a reorganisation to a chain without the rules the mempool keeps its P2MR spends and drops those of the disconnected blocks")
         mined_spend = self.spend(self.tree_utxos.pop(), lambda tx, spent: [true_leaf.script, true_leaf.control_block])

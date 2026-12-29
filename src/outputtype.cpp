@@ -19,8 +19,9 @@ static const std::string OUTPUT_TYPE_STRING_LEGACY = "legacy";
 static const std::string OUTPUT_TYPE_STRING_P2SH_SEGWIT = "p2sh-segwit";
 static const std::string OUTPUT_TYPE_STRING_BECH32 = "bech32";
 static const std::string OUTPUT_TYPE_STRING_MWEB = "mweb";
+static const std::string OUTPUT_TYPE_STRING_P2MR = "p2mr";
 
-const std::array<OutputType, 4> OUTPUT_TYPES = {OutputType::LEGACY, OutputType::P2SH_SEGWIT, OutputType::BECH32, OutputType::MWEB};
+const std::array<OutputType, 5> OUTPUT_TYPES = {OutputType::LEGACY, OutputType::P2SH_SEGWIT, OutputType::BECH32, OutputType::MWEB, OutputType::P2MR};
 
 bool ParseOutputType(const std::string& type, OutputType& output_type)
 {
@@ -36,6 +37,9 @@ bool ParseOutputType(const std::string& type, OutputType& output_type)
     } else if (type == OUTPUT_TYPE_STRING_MWEB) {
         output_type = OutputType::MWEB;
         return true;
+    } else if (type == OUTPUT_TYPE_STRING_P2MR) {
+        output_type = OutputType::P2MR;
+        return true;
     }
     return false;
 }
@@ -47,6 +51,7 @@ const std::string& FormatOutputType(OutputType type)
     case OutputType::P2SH_SEGWIT: return OUTPUT_TYPE_STRING_P2SH_SEGWIT;
     case OutputType::BECH32: return OUTPUT_TYPE_STRING_BECH32;
     case OutputType::MWEB: return OUTPUT_TYPE_STRING_MWEB;
+    case OutputType::P2MR: return OUTPUT_TYPE_STRING_P2MR;
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -71,6 +76,10 @@ CTxDestination GetDestinationForKey(const CPubKey& key, OutputType type, const S
     case OutputType::MWEB: {
         PublicKey spend_pubkey(key.data());
         return StealthAddress(spend_pubkey.Mul(scan_secret), spend_pubkey);
+    }
+    case OutputType::P2MR: {
+        if (!key.IsCompressed()) return PKHash(key);
+        return GetP2MRDestination(GetP2MRRootForKey(key));
     }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
@@ -118,6 +127,7 @@ CTxDestination AddAndGetDestinationForScript(FillableSigningProvider& keystore, 
         }
     }
     case OutputType::MWEB:
+    case OutputType::P2MR:
         assert(false);
     } // no default case, so the compiler can warn about missing cases
     assert(false);

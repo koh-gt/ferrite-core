@@ -7,6 +7,7 @@
 #include <consensus/validation.h>
 #include <mweb/mweb_policy.h>
 #include <policy/policy.h>
+#include <script/interpreter.h>
 #include <util/check.h>
 #include <util/fees.h>
 #include <util/rbf.h>
@@ -310,21 +311,37 @@ void TxAssembler::VerifyNoPeginScripts(const std::vector<CRecipient>& recipients
 }
 
 // Witness version 2 outputs can be spent by anyone until the P2MR rules (BIP 360) apply, so the wallet does not create
-// them before then, neither for a recipient nor for a change address chosen by the caller.
+// them before it can rely on these rules, neither for a recipient nor for a change address chosen by the caller.
 void TxAssembler::VerifyWitnessV2Destinations(const std::vector<CRecipient>& recipients, const CCoinControl& coin_control)
 {
     bool witness_v2 = false;
+    bool unsupported_v2 = false;
+    const auto note_v2 = [&](size_t length) {
+        witness_v2 = true;
+        if (length != WITNESS_V2_P2MR_SIZE) unsupported_v2 = true;
+    };
     for (const auto& recipient : recipients) {
         int version;
         std::vector<unsigned char> program;
-        if (!recipient.IsMWEB() && recipient.GetScript().IsWitnessProgram(version, program) && version == 2) witness_v2 = true;
+        if (!recipient.IsMWEB() && recipient.GetScript().IsWitnessProgram(version, program) && version == 2) note_v2(program.size());
     }
     if (const WitnessUnknown* change = boost::get<WitnessUnknown>(&coin_control.destChange)) {
-        if (change->version == 2) witness_v2 = true;
+        if (change->version == 2) note_v2(change->length);
     }
     // Only a transaction that would create such an output asks the node for the deployment state.
-    if (witness_v2 && !m_wallet.chain().isP2MRActiveForNextBlock()) {
-        throw CreateTxError(_("Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active"));
+    if (witness_v2 && !m_wallet.chain().isP2MRSettled()) {
+        throw CreateTxError(strprintf(_("Witness version 2 outputs can be spent by anyone until the p2mr soft fork is active. The wallet pays to them once it has been active for %d blocks"), interfaces::P2MR_WALLET_DEPTH));
+    }
+    // Activation only covers a 32-byte P2MR commitment. Keep the pre-activation error above.
+    if (unsupported_v2) {
+        throw CreateTxError(_("The wallet only supports witness version 2 addresses with a 32-byte P2MR program"));
+    }
+    // A change type "p2mr" given in the call is refused as long as the wallet cannot make P2MR addresses. As the setting
+    // -changetype it waits, see GetChangeType().
+    if (coin_control.m_change_type && *coin_control.m_change_type == OutputType::P2MR) {
+        LOCK(m_wallet.cs_wallet);
+        std::string error;
+        if (!m_wallet.CanGetP2MRAddresses(error)) throw CreateTxError(Untranslated(error));
     }
 }
 
@@ -784,12 +801,18 @@ void TxAssembler::UpdateChangeAddress(InProcessTx& new_tx) const
 // "mweb" (-changetype=mweb) counts as not given, and where the rule below ends at the wallet's default address type
 // and that is MWEB, the change is bech32. This does not decide whether the change goes into the MWEB: the change of a
 // transaction with an MWEB part goes to the wallet's MWEB change address inside the MWEB part, whatever this returns.
+//
+// P2MR change is only made when the change type asks for it; -addresstype=p2mr alone gives bech32 change. With
+// -changetype=p2mr the change is bech32 as long as the wallet cannot make P2MR addresses, that is, until the p2mr soft
+// fork is active.
 OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
 {
     Optional<OutputType> change_type = new_tx.coin_control.m_change_type ? *new_tx.coin_control.m_change_type : m_wallet.m_default_change_type;
 
     // If -changetype is specified, always use that change type.
     if (change_type && *change_type != OutputType::MWEB) {
+        std::string error;
+        if (*change_type == OutputType::P2MR && !m_wallet.CanGetP2MRAddresses(error)) return OutputType::BECH32;
         return *change_type;
     }
 
@@ -810,8 +833,8 @@ OutputType TxAssembler::GetChangeType(const InProcessTx& new_tx) const
         }
     }
 
-    // else use m_default_address_type for change (bech32 in place of MWEB, see above)
-    if (m_wallet.m_default_address_type == OutputType::MWEB) {
+    // else use m_default_address_type for change (bech32 in place of MWEB and P2MR, see above)
+    if (m_wallet.m_default_address_type == OutputType::MWEB || m_wallet.m_default_address_type == OutputType::P2MR) {
         return OutputType::BECH32;
     }
     return m_wallet.m_default_address_type;

@@ -19,10 +19,11 @@ enum class OutputType {
     LEGACY,
     P2SH_SEGWIT,
     BECH32,
-    MWEB
+    MWEB,
+    P2MR
 };
 
-extern const std::array<OutputType, 4> OUTPUT_TYPES;
+extern const std::array<OutputType, 5> OUTPUT_TYPES;
 
 NODISCARD bool ParseOutputType(const std::string& str, OutputType& output_type);
 const std::string& FormatOutputType(OutputType type);
@@ -33,7 +34,10 @@ const std::string& FormatOutputType(OutputType type);
  */
 CTxDestination GetDestinationForKey(const CPubKey& key, OutputType type, const SecretKey& scan_secret);
 
-/** Get all destinations (potentially) supported by the wallet for the given key. */
+/**
+ * Get all destinations (potentially) supported by the wallet for the given key, except the P2MR destination: the wallet
+ * only takes it for its own once the p2mr soft fork is active, so a caller that needs it asks for it on its own.
+ */
 std::vector<CTxDestination> GetAllDestinationsForKey(const CPubKey& key, const SecretKey& scan_secret);
 
 /**

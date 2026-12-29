@@ -49,6 +49,8 @@ public:
     virtual const CKeyingMaterial& GetEncryptionKey() const = 0;
     virtual bool HasEncryptionKeys() const = 0;
     virtual bool IsLocked() const = 0;
+    //! Whether the wallet can rely on the P2MR rules (BIP 360), as of the last block that it knows about.
+    virtual bool IsP2MRActive() const = 0;
 };
 
 //! Default for -keypool
@@ -566,6 +568,7 @@ public:
     bool GetKey(const CKeyID &address, CKey& key) const override { return false; }
     bool HaveKey(const CKeyID &address) const override { return false; }
     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override { return m_spk_man.GetKeyOrigin(keyid, info); }
+    bool GetP2MRKey(const uint256& root, CKeyID& keyid) const override { return m_spk_man.GetP2MRKey(root, keyid); }
 };
 
 class DescriptorScriptPubKeyMan : public ScriptPubKeyMan

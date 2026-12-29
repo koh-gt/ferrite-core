@@ -642,6 +642,11 @@ void CWallet::SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator> ran
  */
 bool CWallet::IsSpent(const OutputIndex& idx) const
 {
+    if (!m_p2mr_spent.empty()) {
+        const COutPoint* outpoint = boost::get<COutPoint>(&idx);
+        if (outpoint && m_p2mr_spent.count(*outpoint)) return true;
+    }
+
     std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range;
     range = mapTxSpends.equal_range(idx);
 
@@ -1194,6 +1199,11 @@ bool CWallet::IsSpentKey(const CTxOutput& output) const
             }
             PKHash pkh_dest(keyid);
             if (GetDestData(pkh_dest, "used", nullptr)) {
+                return true;
+            }
+            CPubKey pubkey;
+            if (spk_man->GetPubKey(keyid, pubkey) && pubkey.IsCompressed() &&
+                GetDestData(GetP2MRDestination(GetP2MRRootForKey(pubkey)), "used", nullptr)) {
                 return true;
             }
         }
@@ -2038,6 +2048,7 @@ void CWallet::blockConnected(const CBlock& block, int height)
     const uint256& block_hash = block.GetHash();
     LOCK(cs_wallet);
 
+    UpdateP2MRState();
     m_last_block_processed_height = height;
     m_last_block_processed = block_hash;
     for (size_t index = 0; index < block.vtx.size(); index++) {
@@ -2058,6 +2069,7 @@ void CWallet::blockDisconnected(const CBlock& block, int height)
     // be unconfirmed, whether or not the transaction is added back to the mempool.
     // User may have to call abandontransaction again. It may be addressed in the
     // future with a stickier abandoned state or even removing abandontransaction call.
+    UpdateP2MRState();
     m_last_block_processed_height = height - 1;
     m_last_block_processed = block.hashPrevBlock;
     const uint256 block_hash = block.GetHash();
@@ -2116,6 +2128,9 @@ void CWallet::blockDisconnected(const CBlock& block, int height)
             );
         }
     }
+
+    // One of these outputs may exist again without this block
+    if (!m_p2mr_spent.empty()) FindSpentP2MROutputs();
 }
 
 bool CWallet::ErasePartialMWEBSpend(const uint256& wallet_tx_hash, WalletBatch& batch)
@@ -2154,6 +2169,55 @@ bool CWallet::ErasePartialMWEBSpend(const uint256& wallet_tx_hash, WalletBatch& 
 void CWallet::updatedBlockTip()
 {
     m_best_block_time = GetTime();
+}
+
+void CWallet::UpdateP2MRState()
+{
+    AssertLockHeld(cs_wallet);
+    const bool active = HaveChain() && chain().isP2MRSettled();
+    const int height = active || !HaveChain() ? -1 : chain().getP2MRActivationHeight().get_value_or(-1);
+    const bool height_changed = m_p2mr_height.exchange(height) != height;
+    if (m_p2mr_active.exchange(active) == active) {
+        if (height_changed) NotifyCanGetAddressesChanged();
+        return;
+    }
+    WalletLogPrintf("P2MR addresses are %s\n", active ? "available" : "not available any more after a reorganisation");
+    MarkDirty();
+    FindSpentP2MROutputs();
+    NotifyCanGetAddressesChanged();
+}
+
+void CWallet::FindSpentP2MROutputs()
+{
+    AssertLockHeld(cs_wallet);
+    std::set<COutPoint> before;
+    before.swap(m_p2mr_spent); // IsSpent() below goes by the transactions of the wallet alone
+    if (IsP2MRActive()) {
+        std::map<COutPoint, Coin> coins;
+        for (const auto& entry : mapWallet) {
+            const std::vector<CTxOut>& vout = entry.second.tx->vout;
+            for (uint32_t n = 0; n < vout.size(); ++n) {
+                if (!IsP2MRScript(vout[n].scriptPubKey) || IsMine(DestinationAddr{vout[n].scriptPubKey}) == ISMINE_NO) continue;
+                const COutPoint outpoint{entry.first, n};
+                if (entry.second.GetDepthInMainChain() > 0 && !IsSpent(outpoint)) coins[outpoint];
+            }
+        }
+        if (!coins.empty()) chain().findCoins(coins);
+        for (const auto& coin : coins) {
+            if (coin.second.IsSpent()) m_p2mr_spent.insert(coin.first);
+        }
+    }
+    if (m_p2mr_spent == before) return;
+    if (!m_p2mr_spent.empty()) {
+        WalletLogPrintf("%u P2MR outputs were spent by transactions that the wallet does not have (rescanblockchain finds them)\n", m_p2mr_spent.size());
+    }
+    MarkDirty();
+}
+
+Optional<int> CWallet::GetP2MRActivationHeight() const
+{
+    const int height = m_p2mr_height;
+    return height < 0 ? Optional<int>() : Optional<int>(height);
 }
 
 
@@ -2862,6 +2926,8 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
             }
         }
     }
+    // The scan can end before the block in which somebody else spent an output that it found
+    WITH_LOCK(cs_wallet, FindSpentP2MROutputs());
     ShowProgress(strprintf("%s " + _("Rescanning...").translated, GetDisplayName()), 100); // hide progress dialog in GUI
     if (block_height && fAbortRescan) {
         WalletLogPrintf("Rescan aborted at block %d. Progress=%f\n", block_height, progress_current);
@@ -4067,10 +4133,26 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+bool CWallet::CanGetP2MRAddresses(std::string& error)
+{
+    AssertLockHeld(cs_wallet);
+    UpdateP2MRState();
+    if (!IsP2MRActive()) {
+        error = strprintf(_("P2MR addresses are not available until the p2mr soft fork has been active for %d blocks, because anyone can spend coins sent to one before it is active"), interfaces::P2MR_WALLET_DEPTH).translated;
+        return false;
+    }
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        error = _("P2MR addresses are not available in a wallet without private keys").translated;
+        return false;
+    }
+    return true;
+}
+
 bool CWallet::GetNewDestination(const OutputType type, const std::string label, CTxDestination& dest, std::string& error)
 {
     LOCK(cs_wallet);
     error.clear();
+    if (type == OutputType::P2MR && !CanGetP2MRAddresses(error)) return false;
 
     // Reserve imported keys first so an incompatible address type does not consume a key.
     if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && GetLegacyScriptPubKeyMan() && type != OutputType::MWEB) {
@@ -4106,6 +4188,7 @@ bool CWallet::GetNewChangeDestination(const OutputType type, CTxDestination& des
 {
     LOCK(cs_wallet);
     error.clear();
+    if (type == OutputType::P2MR && !CanGetP2MRAddresses(error)) return false;
 
     ReserveDestination reservedest(this, type);
     if (!reservedest.GetReservedDestination(dest, true)) {
@@ -4623,6 +4706,9 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
         if (out_type == OutputType::MWEB) {
             walletInstance->WalletLogPrintf("-changetype=mweb is not a type of transparent change; payments choose the change type as without -changetype (bech32 where that would be mweb)\n");
         }
+        if (out_type == OutputType::P2MR) {
+            walletInstance->WalletLogPrintf("-changetype=p2mr takes effect when P2MR addresses are available; until then change is bech32\n");
+        }
         walletInstance->m_default_change_type = out_type;
     }
 
@@ -4763,6 +4849,8 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
         walletInstance->m_last_block_processed.SetNull();
         walletInstance->m_last_block_processed_height = -1;
     }
+    // Before the rescan below, which looks for outputs that are ours
+    walletInstance->UpdateP2MRState();
 
     if (tip_height && *tip_height != rescan_height)
     {
@@ -5210,6 +5298,7 @@ void CWallet::SetupDescriptorScriptPubKeyMans()
 
     for (bool internal : {false, true}) {
         for (OutputType t : OUTPUT_TYPES) {
+            if (t == OutputType::P2MR) continue; // no descriptor describes a P2MR output
             auto spk_manager = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(*this, internal));
             if (IsCrypted()) {
                 if (IsLocked()) {
