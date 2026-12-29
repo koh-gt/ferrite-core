@@ -49,9 +49,10 @@ void SetupEnvironment();
 bool SetupNetworking();
 
 template<typename... Args>
-bool error(const char* fmt, const Args&... args)
+bool error(const LogFormat& format, const Args&... args)
 {
-    LogPrintf("ERROR: %s\n", tfm::format(fmt, args...));
+    // Pass on the place of the call, so that each call to error has its own share of the log file.
+    LogPrintf(LogFormat{"ERROR: %s\n", format.location}, tfm::format(format.fmt, args...));
     return false;
 }
 

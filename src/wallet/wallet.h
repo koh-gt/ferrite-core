@@ -1449,8 +1449,8 @@ public:
 
     /** Prepends the wallet name in logging output to ease debugging in multi-wallet use cases */
     template<typename... Params>
-    void WalletLogPrintf(std::string fmt, Params... parameters) const {
-        LogPrintf(("%s " + fmt).c_str(), GetDisplayName(), parameters...);
+    void WalletLogPrintf(const LogFormat& format, Params... parameters) const {
+        LogPrintf(LogFormat{("%s " + std::string{format.fmt}).c_str(), format.location}, GetDisplayName(), parameters...);
     };
 
     /** Upgrade the wallet */
