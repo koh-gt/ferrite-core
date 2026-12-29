@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <psbt.h>
+#include <script/standard.h>
 #include <util/strencodings.h>
 
 
@@ -282,6 +283,12 @@ bool SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& 
     if (use_dummy) {
         sig_complete = ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, utxo.scriptPubKey, sigdata);
     } else {
+        // BIP 174 requires the exact type when the PSBT specifies one. DEFAULT commits
+        // to the same fields as ALL but has a different digest and witness encoding.
+        if (IsP2MRScript(utxo.scriptPubKey)) {
+            if (input.sighash_type != 0 && input.sighash_type != sighash) return false;
+            if (input.sighash_type == 0 && sighash == SIGHASH_ALL) sighash = SIGHASH_DEFAULT;
+        }
         MutableTransactionSignatureCreator creator(&tx, index, utxo.nValue, sighash, txdata);
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
     }

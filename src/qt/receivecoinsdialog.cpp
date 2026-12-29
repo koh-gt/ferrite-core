@@ -8,6 +8,7 @@
 #include <qt/forms/ui_receivecoinsdialog.h>
 
 #include <chainparams.h>
+#include <interfaces/chain.h>
 #include <outputtype.h>
 #include <qt/addresstablemodel.h>
 #include <qt/optionsmodel.h>
@@ -15,6 +16,8 @@
 #include <qt/receiverequestdialog.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/walletmodel.h>
+
+#include <algorithm>
 
 #include <QAction>
 #include <QCursor>
@@ -46,7 +49,7 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
     }
 
     // context menu actions
-    QAction *copyURIAction = new QAction(tr("Copy URI"), this);
+    copyURIAction = new QAction(tr("Copy URI"), this);
     QAction *copyLabelAction = new QAction(tr("Copy label"), this);
     QAction *copyMessageAction = new QAction(tr("Copy message"), this);
     QAction *copyAmountAction = new QAction(tr("Copy amount"), this);
@@ -105,7 +108,7 @@ void ReceiveCoinsDialog::updateAddressType(OutputType type, const QString& name,
 void ReceiveCoinsDialog::updateP2MRState()
 {
     if (!model) return;
-    const bool available = model->wallet().canGetP2MRAddresses();
+    const bool available = model->wallet().isP2MRSettled() && !model->wallet().privateKeysDisabled();
     const QString name = tr("P2MR (%1)").arg(QString::fromStdString(Params().Bech32HRP()) + "1z");
 
     QString text = name;
@@ -117,7 +120,10 @@ void ReceiveCoinsDialog::updateP2MRState()
             notice = tr("P2MR addresses are not available in a wallet without private keys.");
         } else if (height) {
             text = tr("%1 - pending activation").arg(name);
-            notice = tr("P2MR addresses will become available following network activation, expected no earlier than block %1.").arg(QLocale().toString(*height));
+            // The activation block itself is the first of the required blocks.
+            const qlonglong first_tip = qlonglong(*height) + interfaces::P2MR_WALLET_DEPTH - 1;
+            notice = tr("P2MR addresses become available after %1 blocks with the new rules, no earlier than block %2.")
+                         .arg(interfaces::P2MR_WALLET_DEPTH).arg(QLocale().toString(first_tip));
         } else {
             notice = tr("P2MR addresses are not available on this network.");
         }
@@ -127,6 +133,7 @@ void ReceiveCoinsDialog::updateP2MRState()
 
     ui->p2mrNotice->setText(notice);
     ui->p2mrNotice->setVisible(!notice.isEmpty());
+    updateRequestActions();
 }
 
 void ReceiveCoinsDialog::setModel(WalletModel *_model)
@@ -171,7 +178,7 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
 
         // Enable/disable the receive button if the wallet is now able/unable to give out new addresses.
-        connect(model, &WalletModel::canGetAddressesChanged, [this] {
+        connect(model, &WalletModel::canGetAddressesChanged, this, [this] {
             ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
             updateP2MRState();
         });
@@ -226,11 +233,7 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         // Success
         SendCoinsRecipient info(address, label,
             ui->reqAmount->value(), ui->reqMessage->text());
-        ReceiveRequestDialog *dialog = new ReceiveRequestDialog(this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setModel(model);
-        dialog->setInfo(info);
-        dialog->show();
+        showRequest(info);
 
         /* Store request for later reference */
         model->getRecentRequestsTableModel()->addNewRequest(info);
@@ -261,20 +264,34 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
 
 void ReceiveCoinsDialog::on_recentRequestsView_doubleClicked(const QModelIndex &index)
 {
-    const RecentRequestsTableModel *submodel = model->getRecentRequestsTableModel();
+    if (index.isValid()) showRequest(model->getRecentRequestsTableModel()->entry(index.row()).recipient);
+}
+
+void ReceiveCoinsDialog::showRequest(const SendCoinsRecipient& info)
+{
+    if (!ReceiveRequestDialog::canPresent(*model, info)) return;
     ReceiveRequestDialog *dialog = new ReceiveRequestDialog(this);
     dialog->setModel(model);
-    dialog->setInfo(submodel->entry(index.row()).recipient);
+    dialog->setInfo(info);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->show();
 }
 
 void ReceiveCoinsDialog::recentRequestsView_selectionChanged(const QItemSelection &selected, const QItemSelection &deselected)
 {
-    // Enable Show/Remove buttons only if anything is selected.
-    bool enable = !ui->recentRequestsView->selectionModel()->selectedRows().isEmpty();
-    ui->showRequestButton->setEnabled(enable);
-    ui->removeRequestButton->setEnabled(enable);
+    updateRequestActions();
+}
+
+void ReceiveCoinsDialog::updateRequestActions()
+{
+    if (!model || !ui->recentRequestsView->selectionModel()) return;
+    const QModelIndexList rows = ui->recentRequestsView->selectionModel()->selectedRows();
+    const auto allowed = [this](const QModelIndex& row) {
+        return ReceiveRequestDialog::canPresent(*model, model->getRecentRequestsTableModel()->entry(row.row()).recipient);
+    };
+    ui->showRequestButton->setEnabled(std::any_of(rows.begin(), rows.end(), allowed));
+    copyURIAction->setEnabled(!rows.isEmpty() && allowed(rows.first()));
+    ui->removeRequestButton->setEnabled(!rows.isEmpty());
 }
 
 void ReceiveCoinsDialog::on_showRequestButton_clicked()
@@ -355,7 +372,9 @@ void ReceiveCoinsDialog::copyURI()
     }
 
     const RecentRequestsTableModel * const submodel = model->getRecentRequestsTableModel();
-    const QString uri = GUIUtil::formatBitcoinURI(submodel->entry(sel.row()).recipient);
+    const auto& recipient = submodel->entry(sel.row()).recipient;
+    if (!ReceiveRequestDialog::canPresent(*model, recipient)) return;
+    const QString uri = GUIUtil::formatBitcoinURI(recipient);
     GUIUtil::setClipboard(uri);
 }
 

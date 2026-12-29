@@ -25,6 +25,7 @@ public:
 
     void setModel(WalletModel *model);
     void setInfo(const SendCoinsRecipient &info);
+    static bool canPresent(const WalletModel& model, const SendCoinsRecipient& info);
 
 private Q_SLOTS:
     void on_btnCopyURI_clicked();

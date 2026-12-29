@@ -59,7 +59,9 @@
 #include <QDir>
 #include <QLocale>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProgressDialog>
+#include <QTableView>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -1120,10 +1122,13 @@ void WalletTests::receiveP2MR()
     receive.page.show();
     QVERIFY(!enabled());
     QCOMPARE(receive.types->itemText(entry), QString("P2MR (rfec1z) - pending activation"));
-    QCOMPARE(notice->text(), QString("P2MR addresses will become available following network activation, expected no earlier than block %1.").arg(QLocale().toString(2016)));
+    QCOMPARE(notice->text(), QString("P2MR addresses become available after 10 blocks with the new rules, no earlier than block %1.").arg(QLocale().toString(2025)));
     QVERIFY(notice->isVisible());
+    // Delayed activation changes the earliest wallet height, even when the tab stays open.
+    schedule("p2mr:0:0:1584:99999999:3");
     next_block();
     QVERIFY(!enabled());
+    QCOMPARE(notice->text(), QString("P2MR addresses become available after 10 blocks with the new rules, no earlier than block %1.").arg(QLocale().toString(2169)));
 
     // Active: the next block that reaches the wallet enables the entry and takes the notice away
     schedule("p2mr:-1:0");
@@ -1146,6 +1151,16 @@ void WalletTests::receiveP2MR()
         QVERIFY(later.page.findChild<QLabel*>("p2mrNotice")->isHidden());
     }
 
+    // Reopen a saved request and leave it visible across the change of state.
+    auto* const table = receive.page.findChild<QTableView*>("recentRequestsView");
+    auto* const show = receive.page.findChild<QPushButton*>("showRequestButton");
+    QCOMPARE(table->model()->rowCount(), 1);
+    table->selectRow(0);
+    QVERIFY(show->isEnabled());
+    show->click();
+    QPointer<ReceiveRequestDialog> open = receive.page.findChild<ReceiveRequestDialog*>();
+    QVERIFY(open && open->isVisible());
+
     // Not active any more, as after a reorganisation
     schedule("p2mr:0:0:1440:99999999:3");
     next_block();
@@ -1154,8 +1169,35 @@ void WalletTests::receiveP2MR()
     QVERIFY(receive.selected() == OutputType::BECH32);
     QCOMPARE(WITH_LOCK(receive.wallet->cs_wallet, return receive.wallet->IsMine(DecodeDestination(request.first))), ISMINE_NO);
 
-    // A wallet without private keys
+    // Keep the history, but hide old QR codes and block both Show and the context-menu shortcut.
+    QVERIFY(!open || !open->isVisible());
+    QVERIFY(!show->isEnabled());
+    QVERIFY(receive.page.findChild<QPushButton*>("removeRequestButton")->isEnabled());
+    const QModelIndex saved = table->model()->index(0, 0);
+    QVERIFY(QMetaObject::invokeMethod(&receive.page, "on_recentRequestsView_doubleClicked", Q_ARG(QModelIndex, saved)));
+    for (auto* dialog : receive.page.findChildren<ReceiveRequestDialog*>()) QVERIFY(!dialog->isVisible());
+    QApplication::clipboard()->setText("unchanged");
+    QVERIFY(QMetaObject::invokeMethod(&receive.page, "copyURI"));
+    QCOMPARE(QApplication::clipboard()->text(), QString("unchanged"));
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    // Other requests still work, and the original one can be shared again when the deployment settles.
+    const auto other = receive.createAddress();
+    QVERIFY(other.first.substr(0, 6) == "rfec1q");
+    QCOMPARE(table->model()->rowCount(), 2);
+    table->selectRow(0);
+    QVERIFY(show->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(&receive.page, "copyURI"));
+    QVERIFY(QApplication::clipboard()->text().contains(QString::fromStdString(other.first), Qt::CaseInsensitive));
+    table->selectRow(1);
+    QVERIFY(!show->isEnabled());
     schedule("p2mr:-1:0");
+    next_block();
+    QVERIFY(show->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(&receive.page, "copyURI"));
+    QVERIFY(QApplication::clipboard()->text().contains(QString::fromStdString(request.first), Qt::CaseInsensitive));
+
+    // A wallet without private keys
     const auto watching = std::make_shared<CWallet>(test.m_node.chain.get(), "", CreateMockWalletDatabase());
     bool first_run;
     watching->LoadWallet(first_run);

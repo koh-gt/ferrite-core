@@ -343,6 +343,9 @@ Once `p2mr` has been active for 10 blocks, the wallet gives out P2MR addresses, 
   a short reorganisation could otherwise bring back a block without the rules. The wallet follows the chain in this,
   also while the node synchronises and when a longer reorganisation goes back to before that point: then it gives out no
   P2MR address, and its balance does not count P2MR outputs, until the chain has passed it again.
+  The earliest mainnet tip for wallet use is 1,320,209 if the rules first apply at block 1,320,200.
+  The Receive tab keeps earlier requests in its history and stops displaying or copying P2MR payment details
+  until the wallet can use them again.
 * **Payments from before.** Whoever knows a public key of the wallet can pay the P2MR address of that key before
   activation, and anyone can take such a payment back. The wallet counts only what still exists when it begins to count
   P2MR outputs. `rescanblockchain` then completes the list of transactions, and finds payments to such addresses alone.
@@ -357,7 +360,9 @@ Once `p2mr` has been active for 10 blocks, the wallet gives out P2MR addresses, 
   does not show or spend coins on P2MR addresses, and does not record payments to them: after such a version has run the
   wallet, call `rescanblockchain` once in v4.0.0.
 * **Signing.** `signrawtransactionwithwallet`, `signrawtransactionwithkey` and `walletprocesspsbt` sign for these
-  addresses when all the outputs that the transaction spends are known.
+  addresses when all the outputs that the transaction spends are known. For a P2MR input that explicitly
+  requests `SIGHASH_ALL` in the PSBT, `walletprocesspsbt` includes the type byte in the 65-byte signature.
+  With no type specified in the PSBT, the usual `ALL` option still produces a 64-byte default signature.
 * **Not included**: multi-signature P2MR addresses, trees with more than one leaf, and P2MR addresses from wallets
   without private keys.
 

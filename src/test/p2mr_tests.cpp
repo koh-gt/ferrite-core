@@ -1974,7 +1974,18 @@ BOOST_AUTO_TEST_CASE(sign_psbt)
         BOOST_CHECK(missing.missing_sigs == std::vector<CKeyID>{key.GetPubKey().GetID()});
         BOOST_CHECK(!PSBTInputSigned(psbt.inputs[0]));
 
-        BOOST_CHECK(SignPSBTInput(keystore, psbt, 0, SIGHASH_ALL, nullptr, false, &txdata));
+        // Unspecified ALL uses the compact default, but the PSBT can mandate an explicit ALL.
+        auto requested = psbt;
+        requested.inputs[0].sighash_type = SIGHASH_ALL;
+        BOOST_CHECK(!SignPSBTInput(keystore, requested, 0, SIGHASH_NONE, nullptr, false, &txdata));
+        BOOST_REQUIRE(SignPSBTInput(keystore, requested, 0, SIGHASH_ALL, nullptr, false, &txdata));
+        const auto& explicit_stack = requested.inputs[0].final_script_witness.stack;
+        BOOST_REQUIRE(!explicit_stack.empty());
+        BOOST_REQUIRE_EQUAL(explicit_stack[0].size(), 65U);
+        BOOST_CHECK_EQUAL(explicit_stack[0].back(), SIGHASH_ALL);
+        BOOST_REQUIRE(SignPSBTInput(keystore, psbt, 0, SIGHASH_ALL, nullptr, false, &txdata));
+        BOOST_REQUIRE(!psbt.inputs[0].final_script_witness.stack.empty());
+        BOOST_CHECK_EQUAL(psbt.inputs[0].final_script_witness.stack[0].size(), 64U);
         BOOST_CHECK(SignPSBTInput(keystore, psbt, 1, SIGHASH_ALL, nullptr, false, &txdata));
         CMutableTransaction tx;
         BOOST_REQUIRE(FinalizeAndExtractPSBT(psbt, tx));

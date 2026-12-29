@@ -47,9 +47,7 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
     // The signature commits to all spent outputs with their amounts, so it is not made when one of them is not known.
     if (!m_txdata || !m_txdata->m_bip341_taproot_ready || !m_txdata->m_spent_outputs_ready) return false;
 
-    // SIGHASH_ALL is what a caller gets who asks for no other type. SIGHASH_DEFAULT commits to the same data, and its
-    // signature is a byte shorter because it does not name the type.
-    const int hash_type = nHashType == SIGHASH_ALL ? SIGHASH_DEFAULT : nHashType;
+    const int hash_type = nHashType;
 
     ScriptExecutionData execdata;
     execdata.m_annex_init = true;
@@ -603,7 +601,9 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         SignatureData sigdata = DataFromTransaction(mtx, i, coin->second.out);
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mtx.vout.size())) {
-            ProduceSignature(*keystore, MutableTransactionSignatureCreator(&mtx, i, amount, nHashType, have_all_spent_outputs ? &txdata : nullptr), prevPubKey, sigdata);
+            // Keep the shorter default for ordinary wallet payments.
+            const int type = nHashType == SIGHASH_ALL && IsP2MRScript(prevPubKey) ? SIGHASH_DEFAULT : nHashType;
+            ProduceSignature(*keystore, MutableTransactionSignatureCreator(&mtx, i, amount, type, have_all_spent_outputs ? &txdata : nullptr), prevPubKey, sigdata);
         }
 
         UpdateInput(txin, sigdata);

@@ -533,10 +533,7 @@ public:
     unsigned int getConfirmTarget() override { return m_wallet->m_confirm_target; }
     bool hdEnabled() override { return m_wallet->IsHDEnabled(); }
     bool canGetAddresses() override { return m_wallet->CanGetAddresses(); }
-    bool canGetP2MRAddresses() override
-    {
-        return m_wallet->IsP2MRActive() && !m_wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS);
-    }
+    bool isP2MRSettled() override { return m_wallet->IsP2MRActive(); }
     Optional<int> getP2MRActivationHeight() override { return m_wallet->GetP2MRActivationHeight(); }
     bool privateKeysDisabled() override { return m_wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS); }
     OutputType getDefaultAddressType() override { return m_wallet->m_default_address_type; }

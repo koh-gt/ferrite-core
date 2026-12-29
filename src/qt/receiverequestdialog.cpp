@@ -5,6 +5,7 @@
 #include <qt/receiverequestdialog.h>
 #include <qt/forms/ui_receiverequestdialog.h>
 
+#include <key_io.h>
 #include <qt/bitcoinunits.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
@@ -36,11 +37,26 @@ void ReceiveRequestDialog::setModel(WalletModel *_model)
 {
     this->model = _model;
 
-    if (_model)
+    if (_model) {
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &ReceiveRequestDialog::updateDisplayUnit);
+        connect(_model, &WalletModel::canGetAddressesChanged, this, [this] {
+            if (!canPresent(*model, info)) {
+                ui->qr_code->clear();
+                reject();
+            }
+        });
+    }
 
     // update the display unit if necessary
     update();
+}
+
+// A stored request can outlive a reorganisation. Present it only when the wallet would accept the payment.
+bool ReceiveRequestDialog::canPresent(const WalletModel& model, const SendCoinsRecipient& info)
+{
+    if (model.wallet().isP2MRSettled()) return true;
+    uint256 root;
+    return !GetP2MRRoot(DecodeDestination(info.address.toStdString()), root);
 }
 
 void ReceiveRequestDialog::setInfo(const SendCoinsRecipient &_info)
@@ -99,10 +115,10 @@ void ReceiveRequestDialog::updateDisplayUnit()
 
 void ReceiveRequestDialog::on_btnCopyURI_clicked()
 {
-    GUIUtil::setClipboard(GUIUtil::formatBitcoinURI(info));
+    if (model && canPresent(*model, info)) GUIUtil::setClipboard(GUIUtil::formatBitcoinURI(info));
 }
 
 void ReceiveRequestDialog::on_btnCopyAddress_clicked()
 {
-    GUIUtil::setClipboard(info.address);
+    if (model && canPresent(*model, info)) GUIUtil::setClipboard(info.address);
 }

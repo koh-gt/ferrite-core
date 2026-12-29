@@ -2113,8 +2113,12 @@ void CWallet::UpdateP2MRState()
 {
     AssertLockHeld(cs_wallet);
     const bool active = HaveChain() && chain().isP2MRSettled();
-    m_p2mr_height = active || !HaveChain() ? -1 : chain().getP2MRActivationHeight().get_value_or(-1);
-    if (m_p2mr_active.exchange(active) == active) return;
+    const int height = active || !HaveChain() ? -1 : chain().getP2MRActivationHeight().get_value_or(-1);
+    const bool height_changed = m_p2mr_height.exchange(height) != height;
+    if (m_p2mr_active.exchange(active) == active) {
+        if (height_changed) NotifyCanGetAddressesChanged();
+        return;
+    }
     WalletLogPrintf("P2MR addresses are %s\n", active ? "available" : "not available any more after a reorganisation");
     MarkDirty();
     FindSpentP2MROutputs();
