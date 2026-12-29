@@ -57,9 +57,15 @@ bool error(const char* fmt, const Args&... args)
 
 void PrintExceptionContinue(const std::exception *pex, const char* pszThread);
 bool FileCommit(FILE *file);
-bool TruncateFile(FILE *file, unsigned int length);
+bool TruncateFile(FILE *file, uint64_t length);
+/**
+ * Move to a position in a file, or read the current one, in 64 bits. The plain fseek and ftell use a long, which has 32
+ * bits on Windows and on 32-bit systems and so ends at 2 GiB.
+ */
+int FileSeek64(FILE *file, int64_t offset, int origin);
+int64_t FileTell64(FILE *file);
 int RaiseFileDescriptorLimit(int nMinFD);
-void AllocateFileRange(FILE *file, unsigned int offset, unsigned int length);
+void AllocateFileRange(FILE *file, uint64_t offset, unsigned int length);
 bool RenameOver(fs::path src, fs::path dest);
 bool LockDirectory(const fs::path& directory, const std::string lockfile_name, bool probe_only=false);
 void UnlockDirectory(const fs::path& directory, const std::string& lockfile_name);
