@@ -7,9 +7,11 @@
 
 #include <qt/fext/fextpublisher.h>
 
+#include <memory>
 #include <vector>
 
 #include <QCoreApplication>
+#include <QObject>
 #include <QPointer>
 
 class WalletFrame;
@@ -49,6 +51,7 @@ private:
     const QPointer<WalletFrame> m_frame;
     //! The wallet that signed the message prepared last: it may be closed before the user confirms.
     QPointer<WalletModel> m_signer;
+    std::unique_ptr<QObject> m_unload_watch;
 };
 
 #endif // BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H

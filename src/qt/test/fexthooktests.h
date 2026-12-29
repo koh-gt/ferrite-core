@@ -66,12 +66,15 @@ private Q_SLOTS:
     void destroyWithoutAboutToQuit();
     void guiNeverWaitsForCsMain();
     void recordConstructedForGuiHost();
+    void walletUnloadingWhileConfirming();
     void watchOnlyBalances();
     void unreadOnTheButton();
+    void coinLockedWhileConfirming();
     void messageSentAndShown();
     void lockedWalletIsUnlockedForOne();
     void longestMessage();
     void coinsThatPay();
+    void respectAvoidReuse();
     void nothingLeftByARefusal();
     void walletsThatCannotPay();
     void resetClearsFextKeys();

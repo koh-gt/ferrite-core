@@ -927,6 +927,26 @@ void FextHookTests::messageSentAndShown()
     fexttest::Shot(f.window, "window-confirmed");
 }
 
+//! A coin can be locked from the RPC console while the confirmation is still on screen.
+void FextHookTests::coinLockedWhileConfirming()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"lock"});
+    QVERIFY(f.start());
+    MessageConfirmer confirmer;
+    confirmer.at_confirmation = [&] {
+        LOCK(f.wallet().cs_wallet);
+        for (const auto& group : f.wallet().ListCoins()) {
+            for (const auto& coin : group.second) f.wallet().LockCoin(coin.GetIndex());
+        }
+    };
+    f.send("remember this text");
+    QCOMPARE(confirmer.confirmed, 1);
+    QVERIFY(f.pool().empty());
+    QCOMPARE(f.page->composer()->edit()->toPlainText(), QString("remember this text"));
+    QVERIFY(f.page->composer()->note().contains("locked"));
+}
+
 //! A locked wallet asks for its passphrase and is locked again before the confirmation shows; without the passphrase
 //! nothing is made or sent.
 void FextHookTests::lockedWalletIsUnlockedForOne()
@@ -1014,6 +1034,30 @@ void FextHookTests::coinsThatPay()
     QVERIFY(tx->vin[0].prevout == COutPoint(txid, 1));
 }
 
+//! Automatic selection cannot pay for a public message with a coin the wallet excludes for address reuse.
+void FextHookTests::respectAvoidReuse()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"reuse"});
+    QVERIFY(f.start());
+    CWallet& wallet{f.wallet()};
+    wallet.SetWalletFlag(WALLET_FLAG_AVOID_REUSE);
+    {
+        LOCK(wallet.cs_wallet);
+        QVERIFY(!wallet.ListCoins().empty());
+        // All the fixture's mature coins pay this one key. Mark it as previously spent.
+        WalletBatch batch{wallet.GetDatabase()};
+        std::set<CTxDestination> changed;
+        wallet.SetSpentKeyState(batch, f.wallets.test.m_coinbase_txns[0]->GetHash(), 0, true, changed);
+        QVERIFY(wallet.ListCoins().empty());
+    }
+    MessageConfirmer confirmer;
+    f.send("keep the wallet's setting");
+    QCOMPARE(confirmer.confirmed, 0);
+    QVERIFY(f.pool().empty());
+    QCOMPARE(f.page->composer()->edit()->toPlainText(), QString("keep the wallet's setting"));
+}
+
 //! What the node refuses leaves nothing: no transaction in the wallet or the mempool, the coins free, the text in the
 //! box and the node's reason under it.
 void FextHookTests::nothingLeftByARefusal()
@@ -1040,6 +1084,25 @@ void FextHookTests::nothingLeftByARefusal()
     SyncWithValidationInterfaceQueue();
     QCOMPARE(WITH_LOCK(f.wallet().cs_wallet, return f.wallet().mapWallet.size()), known);
     QCOMPARE(f.wallet().GetBalance().m_mine_trusted, balance);
+}
+
+//! An RPC unload can leave the wallet model alive until the confirmation dialog closes.
+void FextHookTests::walletUnloadingWhileConfirming()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"unload"});
+    QVERIFY(f.start());
+    MessageConfirmer confirmer;
+    confirmer.at_confirmation = [&] {
+        // As in RemoveWallet and UnloadWallet, before the GUI releases the last handle.
+        f.wallet().m_chain_notifications_handler.reset();
+        f.wallet().NotifyUnload();
+    };
+    f.send("keep this draft");
+    QCOMPARE(confirmer.confirmed, 1);
+    QVERIFY(f.pool().empty());
+    QCOMPARE(f.page->composer()->edit()->toPlainText(), QString("keep this draft"));
+    QVERIFY(f.page->composer()->note().contains("wallet was closed"));
 }
 
 //! Without a wallet, with one that holds no private keys, with no money, or on a node that relays no data, the tab says

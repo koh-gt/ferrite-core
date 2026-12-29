@@ -3084,12 +3084,12 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+140"/>
+        <location filename="../fextwalletpublisher.cpp" line="+141"/>
         <source>the node is still catching up with the chain</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+33"/>
+        <location line="+42"/>
         <source>MWEB coins do not pay for a message, and the wallet&apos;s other coins do not cover the fee</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3099,8 +3099,18 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+22"/>
+        <location line="+21"/>
         <source>the wallet was closed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>a coin was locked while you were reviewing the message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>the change address is no longer available</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
