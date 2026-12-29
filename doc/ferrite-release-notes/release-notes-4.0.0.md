@@ -1195,8 +1195,8 @@ address". It offers:
 * Compatibility (P2SH-SegWit), for payers whose wallet does not support native SegWit: this is what "Generate legacy
   address" made, although its name said otherwise;
 * Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before. It cannot be chosen in a wallet without
-  private keys. For the RPC, a watch-only wallet must track the next key's P2PKH script.
-  The RPC makes the address in such a wallet too, as before: check with `getaddressinfo` that it is watched;
+  private keys. The RPC makes such an address there only if the wallet watches this form of its next key, see "Other RPC
+  changes";
 * MWEB;
 * P2MR (`fec1z`), which can be chosen once the soft fork `p2mr` has been active for 10 blocks. Until then a line under
   the selector says from which block that is possible at the earliest.
@@ -1549,7 +1549,13 @@ Uploaded on <date>.
   (#81 to #97) in https://github.com/koh-gt/ferrite-core/pull/98
 * the block time rule on mainnet in https://github.com/koh-gt/ferrite-core/pull/99
 * the last corrections (#100 and #101) in https://github.com/koh-gt/ferrite-core/pull/101
-* the address types of the Receive tab and the P2MR addresses of the wallet (#103 and #104) in
+* constant-time corrections of the signing library in https://github.com/koh-gt/ferrite-core/pull/106
+* corrections of the wallet files (#102 and #107) in https://github.com/koh-gt/ferrite-core/pull/102
+* the address types of the Receive tab and the P2MR addresses of the wallet (#103, #104, #109 and #111) in
   https://github.com/koh-gt/ferrite-core/pull/104
+* checks of the addresses that a watch-only wallet gives out (#108 and #112) in
+  https://github.com/koh-gt/ferrite-core/pull/112
+* sending messages from the FEXT tab (#105 and #110) in https://github.com/koh-gt/ferrite-core/pull/105
+* faster drawing of messages in the FEXT tab in https://github.com/koh-gt/ferrite-core/pull/113
 
 **Full Changelog**: https://github.com/koh-gt/ferrite-core/compare/v3.3.0...v4.0.0
