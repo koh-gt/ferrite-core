@@ -114,6 +114,7 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE
     |   WALLET_FLAG_BLANK_WALLET
     |   WALLET_FLAG_KEY_ORIGIN_METADATA
+    |   WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED
     |   WALLET_FLAG_DISABLE_PRIVATE_KEYS
     |   WALLET_FLAG_DESCRIPTORS;
 
@@ -885,6 +886,14 @@ private:
 
     bool SetAddressBookWithDB(WalletBatch& batch, const CTxDestination& address, const std::string& strName, const std::string& strPurpose);
 
+    /**
+     * Rewrite the file of an encrypted wallet if it can hold private keys that are not encrypted: keys from before the
+     * wallet was encrypted, or what earlier versions left there. If that works, the wallet gets the flag
+     * WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED. The key of an MWEB coin that the wallet cannot calculate again stays, and
+     * GetUnencryptedKeysWarning() says so.
+     */
+    void RemoveUnencryptedKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     //! Unsets a wallet flag and saves it to disk
     void UnsetWalletFlagWithDB(WalletBatch& batch, uint64_t flag);
 
@@ -1077,8 +1086,13 @@ public:
     // Used to prevent concurrent calls to walletpassphrase RPC.
     Mutex m_unlock_mutex;
     bool Unlock(const SecureString& strWalletPassphrase, bool accept_no_keys = false);
+    //! Returns false if the old passphrase is wrong. Throws std::runtime_error if the new one cannot be saved: the old one
+    //! stays valid then.
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
     bool EncryptWallet(const SecureString& strWalletPassphrase);
+
+    //! What to tell the user if the file of the encrypted wallet holds or can hold private keys that are not encrypted. Empty if not.
+    bilingual_str GetUnencryptedKeysWarning() const;
 
     void GetKeyBirthTimes(std::map<CKeyID, int64_t> &mapKeyBirth) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     unsigned int ComputeTimeSmart(const CWalletTx& wtx) const;

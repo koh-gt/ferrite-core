@@ -5,7 +5,7 @@
 """Test MWEB coins of a wallet whose HD seed is replaced with sethdseed.
 
 A wallet with MWEB keys can get a new seed only with a new key pool: its old pool holds MWEB keys of the old seed, and
-the addresses made from them would combine both seeds, so that the wallet could not spend coins sent to them. With a new
+the addresses made from them would combine both seeds, so that neither seed alone finds the coins again. With a new
 seed the wallet spends the MWEB coins that it received before, also when it was encrypted and locked when they arrived,
 and receives and spends at its new MWEB addresses. It no longer recognises the MWEB addresses that it gave out before.
 """

@@ -167,6 +167,17 @@ bool WalletBatch::WriteMWEBCoin(const mw::Coin& coin)
     return WriteIC(std::make_pair(DBKeys::COIN, coin.output_id), coin, true);
 }
 
+bool WalletBatch::RemoveSpendKeyFromTx(const uint256& hash)
+{
+    const auto key = std::make_pair(DBKeys::TX, hash);
+    CWalletTx wtx(nullptr /* pwallet */, MakeTransactionRef());
+    if (!m_batch->Read(key, wtx) || !wtx.mweb_wtx_info || !wtx.mweb_wtx_info->received_coin) {
+        return false;
+    }
+    wtx.mweb_wtx_info->received_coin->spend_key = boost::none;
+    return WriteIC(key, wtx);
+}
+
 bool WalletBatch::WriteWatchOnly(const CScript &dest, const CKeyMetadata& keyMeta)
 {
     if (!WriteIC(std::make_pair(DBKeys::WATCHMETA, dest), keyMeta)) {

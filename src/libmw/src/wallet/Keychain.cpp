@@ -77,35 +77,28 @@ bool Keychain::RewindOutput(const Output& output, mw::Coin& coin) const
 
 boost::optional<SecretKey> Keychain::CalculateOutputKey(const mw::Coin& coin) const
 {
-    // If we already calculated the spend key, there's no need to calculate it again.
-    if (coin.HasSpendKey()) {
-        return coin.spend_key;
-    }
-
-    // Watch-only or locked wallets will not have the spend secret.
-    if (!HasSpendSecret() || !coin.HasSharedSecret() || !coin.IsMine()) {
-        return boost::none;
-    }
-
     auto derive_output_key = [](const SecretKey& spend_key, const SecretKey& shared_secret) -> SecretKey {
         return SecretKeys::From(spend_key)
             .Mul(SecretKey::FromHash(Hashed(EHashTag::OUT_KEY, shared_secret)))
             .Total();
     };
 
-    // An address_index of CUSTOM_KEY means the spend key was not generated from the MWEB keychain.
-    // We should lookup the secret key in the wallet DB, instead of calculating by index.
-    if (coin.address_index == CUSTOM_KEY) {
-        if (!coin.HasAddress()) {
-            return boost::none;
-        }
-
-        CKey key;
-        if (!m_spk_man.GetKey(coin.address->B().GetID(), key)) {
-            return boost::none;
-        }
-
+    // The private key of the coin's address, which the wallet stores like any other private key. It comes first
+    // because it fits the coin in every case. The address index does not: the keychain of a new HD seed gives other
+    // keys for the same indices, and an address whose key is not from an MWEB keychain (CUSTOM_KEY) has no index.
+    CKey key;
+    if (coin.HasSharedSecret() && coin.HasAddress() && m_spk_man.GetKey(coin.address->B().GetID(), key)) {
         return derive_output_key(SecretKey(key.begin()), *coin.shared_secret);
+    }
+
+    // The key that the wallet stored with the coin.
+    if (coin.HasSpendKey()) {
+        return coin.spend_key;
+    }
+
+    // Watch-only or locked wallets will not have the spend secret.
+    if (!HasSpendSecret() || !coin.HasSharedSecret() || !coin.IsMine() || coin.address_index == CUSTOM_KEY) {
+        return boost::none;
     }
 
     return derive_output_key(GetSpendKey(coin.address_index), *coin.shared_secret);

@@ -525,6 +525,13 @@ bool WalletModel::saveReceiveRequest(const std::string &sAddress, const int64_t 
 
 bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
 {
+    // First, because the new transaction can take MWEB coins to pay the fee, and that needs their keys.
+    WalletModel::UnlockContext ctx(requestUnlock());
+    if(!ctx.isValid())
+    {
+        return false;
+    }
+
     CCoinControl coin_control;
     coin_control.m_signal_bip125_rbf = true;
     std::vector<bilingual_str> errors;
@@ -562,12 +569,6 @@ bool WalletModel::bumpFee(uint256 hash, uint256& new_hash)
 
     // cancel sign&broadcast if user doesn't want to bump the fee
     if (retval != QMessageBox::Yes) {
-        return false;
-    }
-
-    WalletModel::UnlockContext ctx(requestUnlock());
-    if(!ctx.isValid())
-    {
         return false;
     }
 

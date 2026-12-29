@@ -164,6 +164,9 @@ void Transact::AddMWEBTx(InProcessTx& new_tx)
     for (const auto& coin : new_tx.selected_coins) {
         if (coin.IsMWEB()) {
             input_coins.push_back(coin.GetMWEBCoin());
+            if (!m_wallet.GetMWWallet()->AddSpendKey(input_coins.back())) {
+                throw CreateTxError(_("The wallet cannot calculate the key that spends one of its MWEB coins. If the wallet is locked, unlock it first."));
+            }
         }
     }
 

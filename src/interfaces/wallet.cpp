@@ -17,6 +17,7 @@
 #include <util/check.h>
 #include <util/ref.h>
 #include <util/system.h>
+#include <util/translation.h>
 #include <util/ui_change_type.h>
 #include <wallet/context.h>
 #include <wallet/feebumper.h>
@@ -172,6 +173,7 @@ public:
     {
         return m_wallet->EncryptWallet(wallet_passphrase);
     }
+    bilingual_str getUnencryptedKeysWarning() override { return m_wallet->GetUnencryptedKeysWarning(); }
     bool isCrypted() override { return m_wallet->IsCrypted(); }
     bool lock() override { return m_wallet->Lock(); }
     bool unlock(const SecureString& wallet_passphrase) override { return m_wallet->Unlock(wallet_passphrase); }

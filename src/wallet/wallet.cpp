@@ -480,6 +480,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
 
     {
         LOCK(cs_wallet);
+        WalletBatch batch(*database); // This throws if the database cannot be opened, so do it before any change.
         Lock();
 
         CCrypter crypter;
@@ -492,6 +493,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 return false;
             if (Unlock(_vMasterKey))
             {
+                const CMasterKey old_master_key = pMasterKey.second;
                 int64_t nStartTime = GetTimeMillis();
                 crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod);
                 pMasterKey.second.nDeriveIterations = static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * (100 / ((double)(GetTimeMillis() - nStartTime))));
@@ -503,13 +505,18 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                 if (pMasterKey.second.nDeriveIterations < 25000)
                     pMasterKey.second.nDeriveIterations = 25000;
 
-                WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
-
                 if (!crypter.SetKeyFromPassphrase(strNewWalletPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations, pMasterKey.second.nDerivationMethod))
                     return false;
                 if (!crypter.Encrypt(_vMasterKey, pMasterKey.second.vchCryptedKey))
                     return false;
-                WalletBatch(*database).WriteMasterKey(pMasterKey.first, pMasterKey.second);
+                // The next start only knows the passphrase that the wallet file has. So keep the old one if the new one is not
+                // saved.
+                const bool saved = batch.WriteMasterKey(pMasterKey.first, pMasterKey.second);
+                if (saved) {
+                    WalletLogPrintf("Wallet passphrase changed to an nDeriveIterations of %i\n", pMasterKey.second.nDeriveIterations);
+                } else {
+                    pMasterKey.second = old_master_key;
+                }
                 if (fWasLocked) {
                     Lock();
                 } else {
@@ -519,6 +526,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
                     auto mweb_spk_man = GetScriptPubKeyMan(OutputType::MWEB, false);
                     if (mweb_spk_man) mweb_spk_man->LoadMWEBKeychain();
                 }
+                if (!saved) throw std::runtime_error("The passphrase was not changed, because the new one could not be saved. The disk may be full.");
                 return true;
             }
         }
@@ -841,12 +849,30 @@ size_t CWallet::EraseMWEBReceiptsOf(WalletBatch& batch, const CWalletTx& wtx)
         if (!receipt.IsPartialMWEB() || !receipt.mweb_wtx_info->received_coin) {
             continue;
         }
+        // The receipt of an old coin can still hold a spend key. Keep the receipt if it is the only
+        // place that can supply that key. Otherwise schedule a rewrite before erasing the record, since
+        // the bytes can remain in unused space in the database.
+        const bool has_key = IsCrypted() && receipt.mweb_wtx_info->received_coin->HasSpendKey();
+        if (has_key) {
+            mw::Coin coin;
+            const LegacyScriptPubKeyMan* spk_man = GetLegacyScriptPubKeyMan();
+            if (!mweb_wallet->GetCoin(output_id, coin)) continue;
+            const bool can_calculate = coin.HasSharedSecret() && coin.HasAddress() && spk_man && spk_man->HaveKey(coin.address->B().GetID());
+            if (!coin.HasSpendKey() && !can_calculate) continue;
+            try {
+                UnsetWalletFlagWithDB(batch, WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED);
+            } catch (const std::runtime_error& e) {
+                WalletLogPrintf("%s: %s\n", __func__, e.what());
+                continue;
+            }
+        }
         const uint256 hash = it->first;
         WalletLogPrintf("MWEB output %s: transaction %s replaces wallet entry %s\n", output_id.ToHex(), wtx.GetHash().ToString(), hash.ToString());
         // An entry that stays in the file is erased again by a later load of the wallet at which the transaction is
         // confirmed.
         if (!batch.EraseTx(hash)) {
             WalletLogPrintf("Could not erase wallet entry %s from the wallet file\n", hash.ToString());
+            if (has_key) continue; // The warning must still describe the record on disk.
         }
         // The entry has no inputs, so mapTxSpends does not name it.
         wtxOrdered.erase(receipt.m_it_wtxOrdered);
@@ -874,6 +900,44 @@ void CWallet::EraseMWEBReceiptsOfAllTxs()
     if (erased > 0) {
         WalletLogPrintf("Replaced %u entries of MWEB coins by the transactions that created them\n", erased);
     }
+}
+
+void CWallet::RemoveUnencryptedKeys()
+{
+    AssertLockHeld(cs_wallet);
+
+    bool removed{false};
+    try {
+        // The keys that spend the wallet's MWEB coins are private keys too. If there are any, the wallet loses the flag.
+        removed = mweb_wallet->RemoveSpendKeys();
+        if (IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) return;
+
+        // Need to completely rewrite the wallet file; if we don't, bdb might keep bits of the unencrypted private keys in
+        // slack space in the database file, and also in its log files, which ReloadDbEnv() removes. The flag says that
+        // all of this is done, so it is set last. If a step fails, the next load of the wallet does it again.
+        removed = removed && database->Rewrite() && database->ReloadDbEnv();
+        if (removed) SetWalletFlag(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED);
+    } catch (const std::runtime_error& e) {
+        WalletLogPrintf("%s: %s\n", __func__, e.what());
+    }
+    WalletLogPrintf("%s the file of the encrypted wallet\n", removed ? "Rewrote" : "Could not rewrite");
+}
+
+bilingual_str CWallet::GetUnencryptedKeysWarning() const
+{
+    LOCK(cs_wallet);
+    if (!IsCrypted()) return {};
+    if (!IsWalletFlagSet(WALLET_FLAG_UNENCRYPTED_KEYS_REMOVED)) {
+        return strprintf(_("The wallet file %s can still hold private keys that are not encrypted, because removing them did not work. "
+                           "Often the disk has too little free space. The next time the wallet is loaded, this is tried again. "
+                           "A backup made before that can hold these keys too."), database->Filename());
+    }
+    if (mweb_wallet->HasSpendKeys()) {
+        return strprintf(_("The wallet file %s holds private keys of MWEB coins that are not encrypted, because the wallet cannot calculate these keys again. "
+                           "Whoever has a copy of the file can spend these coins without the passphrase. "
+                           "Unlock the wallet once and load it again. If this warning stays, send all coins to a new wallet."), database->Filename());
+    }
+    return {};
 }
 
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
@@ -912,14 +976,15 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
-        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(*database);
-        if (!encrypted_batch->TxnBegin()) {
+        // Without the master key in the wallet file, nobody could decrypt the keys. Nothing is encrypted yet, so the wallet
+        // stays as it is.
+        if (!encrypted_batch->TxnBegin() || !encrypted_batch->WriteMasterKey(nMasterKeyMaxID + 1, kMasterKey)) {
             delete encrypted_batch;
             encrypted_batch = nullptr;
             return false;
         }
-        encrypted_batch->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+        mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
 
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();
@@ -966,15 +1031,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         //}
         Lock();
 
-        // Need to completely rewrite the wallet file; if we don't, bdb might keep
-        // bits of the unencrypted private key in slack space in the database file.
-        database->Rewrite();
-
-        // BDB seems to have a bad habit of writing old data into
-        // slack space in .dat files; that is bad if the old data is
-        // unencrypted private keys. So:
-        database->ReloadDbEnv();
-
+        RemoveUnencryptedKeys();
     }
     NotifyStatusChanged(this);
 
@@ -3386,9 +3443,8 @@ std::map<CTxDestination, std::vector<COutputCoin>> CWallet::ListCoins() const
                 if (ExtractOutputDestination(FindNonChangeParentOutput(*wtx->tx, output_idx), address)) {
                     if (output_idx.type() == typeid(mw::Hash)) {
                         mw::Coin coin;
-                        if (GetCoin(boost::get<mw::Hash>(output_idx), coin) && coin.IsMine() && coin.HasSpendKey()) {
-                            StealthAddress stealth_address;
-                            mweb_wallet->GetStealthAddress(coin, stealth_address);
+                        StealthAddress stealth_address;
+                        if (GetCoin(boost::get<mw::Hash>(output_idx), coin) && coin.IsMine() && mweb_wallet->GetStealthAddress(coin, stealth_address)) {
                             result[address].emplace_back(MWOutput{coin, depth, stealth_address, wtx});
                         }
                     } else {
@@ -3846,6 +3902,10 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
     // confirmed.
     if (HaveChain() && (nLoadWalletRet == DBErrors::LOAD_OK || nLoadWalletRet == DBErrors::NONCRITICAL_ERROR)) {
         EraseMWEBReceiptsOfAllTxs();
+
+        // Earlier versions left private keys that are not encrypted in the file of an encrypted wallet. Where this
+        // rewrites the file, a record that did not load stays as it is.
+        if (IsCrypted()) RemoveUnencryptedKeys();
     }
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
@@ -4484,6 +4544,9 @@ std::shared_ptr<CWallet> CWallet::Create(interfaces::Chain& chain, const std::st
             return nullptr;
         }
     }
+
+    const bilingual_str unencrypted_keys_warning = walletInstance->GetUnencryptedKeysWarning();
+    if (!unencrypted_keys_warning.empty()) warnings.push_back(unencrypted_keys_warning);
 
     if (fFirstRun)
     {

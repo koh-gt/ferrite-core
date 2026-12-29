@@ -96,6 +96,9 @@ brew install berkeley-db4
 brew link berkeley-db@4 --force
 ```
 
+With that package, keep each wallet in a directory of its own (see the
+[Unix build guide](/doc/build-unix.md#berkeley-db)).
+
 ## Build Ferrite Core
 
 1. Clone the Ferrite Core source code:

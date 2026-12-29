@@ -1,0 +1,23 @@
+Take back the split of the root page if it cannot be logged
+
+When the root page of a tree gets too full, Berkeley DB 4.8 changes this page
+first and then writes the record of the change to the log. If the record cannot
+be written, for example because the disk is full, the changed page stays in
+memory, although it now refers to pages that go away with the transaction. When
+there is room again, it gets into the database file, and the data below it
+cannot be read any more. The program can also crash while the transaction is
+undone. For other pages, the library takes the change back in this case.
+Berkeley DB 5 has the same correction for the root page.
+
+--- a/btree/bt_split.c
++++ b/btree/bt_split.c
+@@ -284,6 +284,9 @@
+ 		    dbc->internal->root, &LSN(cp->page), 0,
+ 		    &log_dbt, &rootent[0], &rootent[1], opflags);
+ 
++		/* On failure, restore the page. */
++		if (ret != 0)
++			memcpy(cp->page, log_dbt.data, dbp->pgsize);
+ 		__os_free(dbp->env, log_dbt.data);
+ 
+ 		if (ret != 0)

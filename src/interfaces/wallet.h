@@ -60,6 +60,9 @@ public:
     //! Encrypt wallet.
     virtual bool encryptWallet(const SecureString& wallet_passphrase) = 0;
 
+    //! What to tell the user if the file of the encrypted wallet holds or can hold private keys that are not encrypted. Empty if not.
+    virtual bilingual_str getUnencryptedKeysWarning() = 0;
+
     //! Return whether wallet is encrypted.
     virtual bool isCrypted() = 0;
 

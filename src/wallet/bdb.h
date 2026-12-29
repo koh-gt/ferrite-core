@@ -46,6 +46,7 @@ class BerkeleyEnvironment
 private:
     bool fDbEnvInit;
     bool fMockDb;
+    std::atomic<bool> m_lsn_reset_failed{false}; //!< See PrepareChange().
     // Don't change into fs::path, as that can result in
     // shutdown problems/crashes caused by a static initialized internal pointer.
     std::string strPath;
@@ -66,12 +67,25 @@ public:
     fs::path Directory() const { return strPath; }
 
     bool Open(bilingual_str& error);
-    void Close();
-    void Flush(bool fShutdown);
-    void CheckpointLSN(const std::string& strFile);
+    void Close(bool release_lock = true);
+    /** Move the data of the log files to the wallet files that are not in use. With fShutdown, also close the environment
+     *  if no wallet file is in use, and remove the log files. They stay if this returns false: a wallet file needs them.
+     */
+    bool Flush(bool fShutdown, bool reloading = false);
+    bool CheckpointLSN(const std::string& strFile);
+    /** Call this before a change to a wallet file. Returns false if the change must not be made now.
+     *  CheckpointLSN() ends by changing every page of the wallet file, without a record in the log files. If the disk has no
+     *  room for that, pages stay in memory that differ from those in the file. The record of a later change would only fit
+     *  to the page in memory: after a crash, the change would be lost, or the wallet could not be loaded any more. So these
+     *  pages have to get into the file first.
+     */
+    bool PrepareChange();
 
     void CloseDb(const std::string& strFile);
-    void ReloadDbEnv();
+    /** Close and open the environment again. This removes its log files and clears its cache. Returns false if the
+     *  environment did not open, or if there are still log files from before.
+     */
+    bool ReloadDbEnv();
 
     DbTxn* TxnBegin(int flags = DB_TXN_WRITE_NOSYNC)
     {
@@ -112,7 +126,8 @@ public:
     /** Open the database if it is not already opened. */
     void Open() override;
 
-    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero
+    /** Rewrite the entire database on disk, with the exception of key pszSkip if non-zero.
+     *  If this fails or is interrupted, the database is as it was before.
      */
     bool Rewrite(const char* pszSkip=nullptr) override;
 
@@ -138,7 +153,7 @@ public:
 
     void IncrementUpdateCounter() override;
 
-    void ReloadDbEnv() override;
+    bool ReloadDbEnv() override;
 
     /** Verifies the environment and database file */
     bool Verify(bilingual_str& error);

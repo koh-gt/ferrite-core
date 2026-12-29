@@ -28,10 +28,10 @@ public:
     // used to calculate the spend key when the wallet becomes unlocked.
     bool RewindOutput(const Output& output, mw::Coin& coin) const;
 
-    // Calculates the output secret key for the given coin.
-    // If the address index is known, it calculates from the keychain's master spend key.
-    // If not, it attempts to lookup the spend key in the database.
-    // Returns boost::empty when keychain is locked or watch-only.
+    // Calculates the output secret key for the given coin, which is the key that spends it.
+    // It calculates from the private key of the coin's address, if the wallet has that key and is unlocked.
+    // If not, it returns the key that is stored with the coin, or else calculates by the coin's address index.
+    // Returns boost::none if there is no way to get the key, as when the wallet is locked or watch-only.
     boost::optional<SecretKey> CalculateOutputKey(const mw::Coin& coin) const;
 
     // Calculates the StealthAddress at the given index.

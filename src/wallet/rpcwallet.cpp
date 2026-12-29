@@ -2305,7 +2305,11 @@ static RPCHelpMan encryptwallet()
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, "Error: Failed to encrypt the wallet.");
     }
 
-    return "wallet encrypted; The keypool has been flushed and a new HD seed was generated (if you are using HD). You need to make a new backup.";
+    std::string result = "wallet encrypted; The wallet keeps its keys and its HD seed, so earlier backups still give access to it without the passphrase. "
+                         "Check that walletpassphrase unlocks the wallet, and make a new backup, before you delete the earlier ones.";
+    const bilingual_str warning = pwallet->GetUnencryptedKeysWarning();
+    if (!warning.empty()) result += " Warning: " + warning.original;
+    return result;
 },
     };
 }
@@ -4479,11 +4483,12 @@ static RPCHelpMan sethdseed()
 
     // The key pool of a wallet with MWEB keys holds MWEB keys of the old seed. An MWEB address is made from such a key
     // and the scan key, which comes from the current seed, while the key that spends a coin of the address is derived
-    // from the current seed at the key's index. Kept with a new seed, the pool would hand out addresses whose coins the
-    // wallet counts but cannot spend.
+    // from the current seed at the key's index. Kept with a new seed, the pool would hand out addresses that need keys of
+    // both seeds. The wallet can spend their coins with the private key of the address (see mw::Keychain), but earlier
+    // versions cannot, and a restore from either seed does not find them.
     if (!flush_key_pool && spk_man.IsHDEnabled() && pwallet->CanSupportFeature(FEATURE_MWEB)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Cannot keep the keypool when replacing the HD seed of an MWEB-enabled wallet: "
-                                             "coins sent to its next MWEB addresses could not be spent. Use newkeypool true; the "
+                                             "its next MWEB addresses would need keys of both seeds. Use newkeypool true; the "
                                              "wallet then no longer recognizes the MWEB addresses that it gave out before");
     }
 

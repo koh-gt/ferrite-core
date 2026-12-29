@@ -9,6 +9,7 @@
 #include <util/strencodings.h>
 #include <util/translation.h>
 
+#include <cstdlib>
 #include <stdint.h>
 
 #ifndef WIN32
@@ -16,6 +17,9 @@
 #endif
 
 namespace {
+
+//! Up to this many directories can be left from rewrites of a wallet file that were interrupted, before one fails.
+constexpr int MAX_REWRITE_DIRS{100};
 
 //! Make sure database has a unique fileid within the environment. If it
 //! doesn't, throw an error. BDB caches do not work properly when more than one
@@ -77,7 +81,7 @@ std::shared_ptr<BerkeleyEnvironment> GetWalletEnv(const fs::path& wallet_path, s
 // BerkeleyBatch
 //
 
-void BerkeleyEnvironment::Close()
+void BerkeleyEnvironment::Close(bool release_lock)
 {
     if (!fDbEnvInit)
         return;
@@ -96,22 +100,36 @@ void BerkeleyEnvironment::Close()
     FILE* error_file = nullptr;
     dbenv->get_errfile(&error_file);
 
+    // When it closes, the library writes all changed pages that it still has in memory to the wallet files, also if it could
+    // not write the records of these changes to the log files, for example because the disk is full. No later start could use
+    // such a wallet file. With this flag, the library only closes its files. The next start applies the log files.
+    if (dbenv->log_flush(nullptr) != 0) dbenv->set_flags(DB_PANIC_ENVIRONMENT, 1);
     int ret = dbenv->close(0);
     if (ret != 0)
         LogPrintf("BerkeleyEnvironment::Close: Error %d closing database environment: %s\n", ret, DbEnv::strerror(ret));
+    // For the transactions of every environment, the library uses the flag that the last object of this kind was made with.
+    // Without this flag, one that fails would throw an exception, where the program expects a result.
     if (!fMockDb)
-        DbEnv((u_int32_t)0).remove(strPath.c_str(), 0);
+        DbEnv(DB_CXX_NO_EXCEPTIONS).remove(strPath.c_str(), 0);
 
     if (error_file) fclose(error_file);
 
-    UnlockDirectory(strPath, ".walletlock");
+    if (release_lock) UnlockDirectory(strPath, ".walletlock");
 }
 
 void BerkeleyEnvironment::Reset()
 {
+    // The library writes whole pages to its files, including the parts of a page that hold no record. Those would show
+    // what was in the memory before that the library gets for the page, which can be a private key that is not
+    // encrypted. So the library only gets memory that is zero. It also uses its own memory again, for a page of another
+    // file in the same directory. The option --enable-umrw, with which depends builds the library, clears that.
+    static const int result = db_env_set_func_malloc([](size_t size) { return std::calloc(1, size); });
+    assert(result == 0);
+
     dbenv.reset(new DbEnv(DB_CXX_NO_EXCEPTIONS));
     fDbEnvInit = false;
     fMockDb = false;
+    m_lsn_reset_failed = false;
 }
 
 BerkeleyEnvironment::BerkeleyEnvironment(const fs::path& dir_path) : strPath(dir_path.string())
@@ -141,7 +159,14 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
     }
 
     fs::path pathLogDir = pathIn / "database";
-    TryCreateDirectories(pathLogDir);
+    try {
+        TryCreateDirectories(pathLogDir);
+    } catch (const fs::filesystem_error& e) {
+        LogPrintf("BerkeleyEnvironment::Open: Can't create the directory for the log files: %s\n", fsbridge::get_filesystem_error_message(e));
+        UnlockDirectory(pathIn, ".walletlock");
+        err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
+        return false;
+    }
     fs::path pathErrorFile = pathIn / "db.log";
     LogPrintf("BerkeleyEnvironment::Open: LogDir=%s ErrorFile=%s\n", pathLogDir.string(), pathErrorFile.string());
 
@@ -169,15 +194,29 @@ bool BerkeleyEnvironment::Open(bilingual_str& err)
                              DB_RECOVER |
                              nEnvFlags,
                          S_IRUSR | S_IWUSR);
+    if (ret == 0) {
+        // Opening the environment applies the log files to the wallet file and ends with a checkpoint. If the disk is too
+        // full for that, the library opens the environment all the same. Do not use it then: what goes into the log
+        // files next can make it impossible to apply the records before it, which the wallet file still needs.
+        ret = dbenv->txn_checkpoint(0, 0, DB_FORCE);
+        if (ret != 0) dbenv->set_flags(DB_PANIC_ENVIRONMENT, 1); // See Close().
+    }
     if (ret != 0) {
         LogPrintf("BerkeleyEnvironment::Open: Error %d opening database environment: %s\n", ret, DbEnv::strerror(ret));
+        FILE* error_file = nullptr;
+        dbenv->get_errfile(&error_file);
         int ret2 = dbenv->close(0);
         if (ret2 != 0) {
             LogPrintf("BerkeleyEnvironment::Open: Error %d closing failed database environment: %s\n", ret2, DbEnv::strerror(ret2));
         }
         Reset();
+        // As in Close(). Another program can use the directory now.
+        if (error_file) fclose(error_file);
+        UnlockDirectory(pathIn, ".walletlock");
         err = strprintf(_("Error initializing wallet database environment %s!"), Directory());
-        if (ret == DB_RUNRECOVERY) {
+        if (!CheckDiskSpace(pathIn)) {
+            err += Untranslated(" ") + strprintf(_("The disk is almost full: make room and try again. Do not delete the folder %s, it can hold the last changes to the wallet."), pathLogDir);
+        } else if (ret == DB_RUNRECOVERY) {
             err += Untranslated(" ") + _("This error could occur if this wallet was not shutdown cleanly and was last loaded using a build with a newer version of Berkeley DB. If so, please use the software that last loaded this wallet");
         }
         return false;
@@ -266,31 +305,58 @@ bool BerkeleyDatabase::Verify(bilingual_str& errorStr)
     LogPrintf("Using BerkeleyDB version %s\n", BerkeleyDatabaseVersion());
     LogPrintf("Using wallet %s\n", file_path.string());
 
-    if (!env->Open(errorStr)) {
-        return false;
-    }
-
-    if (fs::exists(file_path))
     {
-        assert(m_refcount == 0);
-
-        Db db(env->dbenv.get(), 0);
-        int result = db.verify(strFile.c_str(), nullptr, nullptr, 0);
-        if (result != 0) {
-            errorStr = strprintf(_("%s corrupt. Try using the wallet tool bitcoin-wallet to salvage or restoring a backup."), file_path);
+        LOCK(cs_db);
+        if (!env->Open(errorStr)) {
             return false;
         }
+
+        // also return true if files does not exists
+        if (!fs::exists(file_path)) {
+            return true;
+        }
+
+        // Another thread can load or unload another wallet file of the same directory meanwhile, and close the
+        // environment. It does not while a database is in use.
+        assert(m_refcount == 0);
+        AddRef();
     }
-    // also return true if files does not exists
+
+    int result;
+    {
+        Db db(env->dbenv.get(), 0);
+        result = db.verify(strFile.c_str(), nullptr, nullptr, 0);
+    }
+    RemoveRef();
+    if (result != 0) {
+        errorStr = strprintf(_("%s corrupt. Try using the wallet tool bitcoin-wallet to salvage or restoring a backup."), file_path);
+        // The next start applies the log files that are left to the file that has the name of the wallet file. If that is
+        // a backup by then, they do not fit: the program stops, and the file can be damaged. The damaged file can need
+        // them, so they stay together.
+        errorStr += Untranslated(" ") + strprintf(_("Before you put a backup in its place, stop the program, move the wallet file and the folder %s to another place, and keep them together. Copy the backup, do not move it."), walletDir / "database");
+        return false;
+    }
     return true;
 }
 
-void BerkeleyEnvironment::CheckpointLSN(const std::string& strFile)
+bool BerkeleyEnvironment::CheckpointLSN(const std::string& strFile)
 {
-    dbenv->txn_checkpoint(0, 0, 0);
-    if (fMockDb)
-        return;
-    dbenv->lsn_reset(strFile.c_str(), 0);
+    int ret = dbenv->txn_checkpoint(0, 0, 0);
+    if (ret == 0 && !fMockDb) {
+        ret = dbenv->lsn_reset(strFile.c_str(), 0);
+        if (ret != 0) m_lsn_reset_failed = true;
+    }
+    if (ret != 0)
+        LogPrintf("BerkeleyEnvironment::CheckpointLSN: Error %d moving the data of the log files to %s: %s\n", ret, strFile, DbEnv::strerror(ret));
+    return ret == 0;
+}
+
+bool BerkeleyEnvironment::PrepareChange()
+{
+    if (!m_lsn_reset_failed) return true;
+    LOCK(cs_db);
+    if (m_lsn_reset_failed && dbenv->txn_checkpoint(0, 0, DB_FORCE) == 0) m_lsn_reset_failed = false;
+    return !m_lsn_reset_failed;
 }
 
 BerkeleyDatabase::~BerkeleyDatabase()
@@ -302,13 +368,18 @@ BerkeleyDatabase::~BerkeleyDatabase()
         size_t erased = env->m_databases.erase(strFile);
         assert(erased == 1);
         env->m_fileids.erase(strFile);
+        // The last database takes the environment with it. Nobody finds that half gone, as this needs the lock too.
+        env.reset();
     }
 }
 
 BerkeleyBatch::BerkeleyBatch(BerkeleyDatabase& database, const bool read_only, bool fFlushOnCloseIn) : pdb(nullptr), activeTxn(nullptr), m_cursor(nullptr), m_database(database)
 {
-    database.AddRef();
-    database.Open();
+    {
+        LOCK(cs_db); // Until this counts as a user of the database, nobody may close it.
+        database.Open();
+        database.AddRef();
+    }
     fReadOnly = read_only;
     fFlushOnClose = fFlushOnCloseIn;
     env = database.env.get();
@@ -422,7 +493,7 @@ void BerkeleyEnvironment::CloseDb(const std::string& strFile)
     }
 }
 
-void BerkeleyEnvironment::ReloadDbEnv()
+bool BerkeleyEnvironment::ReloadDbEnv()
 {
     // Make sure that no Db's are in use
     AssertLockNotHeld(cs_db);
@@ -443,10 +514,22 @@ void BerkeleyEnvironment::ReloadDbEnv()
         CloseDb(filename);
     }
     // Reset the environment
-    Flush(true); // This will flush and close the environment
+    // A second process must not open this directory while we are still removing its log files.
+    // Open() reuses the lock in this process and releases it if it fails to open the files.
+    const bool complete = Flush(/* fShutdown */ true, /* reloading */ true);
+    boost::system::error_code ec;
+    if (complete && !fMockDb) {
+        // On Windows, a log file stays for a moment if another program has it open, such as a virus scanner.
+        const fs::path log_dir = fs::path(strPath) / "database";
+        fs::remove_all(log_dir, ec);
+        for (int i = 0; ec && i < 20; ++i) {
+            UninterruptibleSleep(std::chrono::milliseconds{100});
+            fs::remove_all(log_dir, ec);
+        }
+    }
     Reset();
     bilingual_str open_err;
-    Open(open_err);
+    return Open(open_err) && complete && !ec;
 }
 
 bool BerkeleyDatabase::Rewrite(const char* pszSkip)
@@ -457,28 +540,54 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
             if (m_refcount <= 0) {
                 // Flush log data to the dat file
                 env->CloseDb(strFile);
-                env->CheckpointLSN(strFile);
+                if (!env->CheckpointLSN(strFile)) return false;
                 m_refcount = -1;
 
                 bool fSuccess = true;
                 LogPrintf("BerkeleyBatch::Rewrite: Rewriting %s...\n", strFile);
-                std::string strFileRes = strFile + ".rewrite";
+                // The new file is written next to the old one, outside the database environment, and then takes its
+                // place in one step. So there is a complete wallet file at any time, also if a step fails or the
+                // program is stopped. (Earlier versions removed the old file first. If there is a file that ends in
+                // ".rewrite", it is from them and can be the only complete one, so it stays.)
+                fs::path pathFile = env->Directory() / strFile;
+                if (fs::is_symlink(pathFile)) pathFile = fs::canonical(pathFile);
+                // It gets a directory of its own, which did not exist before. So nothing that is already there is
+                // changed or removed, whatever its name is: it can be a backup of the user.
+                fs::path pathDir;
+                bool fDirCreated = false;
+                boost::system::error_code ec;
+                for (int i = 1; i <= MAX_REWRITE_DIRS && !fDirCreated; ++i) {
+                    pathDir = fs::path(strprintf("%s.rewrite-%d", pathFile.string(), i));
+                    fDirCreated = fs::create_directory(pathDir, ec);
+                }
+                if (!fDirCreated) {
+                    LogPrintf("BerkeleyBatch::Rewrite: Can't create a directory for the new file, such as %s: %s\n", pathDir.string(), ec.message());
+                    return false;
+                }
+                const std::string strFileRes = (pathDir / "new.dat").string();
+                const auto check = [&](int ret) {
+                    if (ret == 0) return;
+                    LogPrintf("BerkeleyBatch::Rewrite: Error %d writing %s: %s\n", ret, strFileRes, DbEnv::strerror(ret));
+                    fSuccess = false;
+                };
                 { // surround usage of db with extra {}
                     BerkeleyBatch db(*this, true);
-                    std::unique_ptr<Db> pdbCopy = MakeUnique<Db>(env->dbenv.get(), 0);
+                    std::unique_ptr<Db> pdbCopy = MakeUnique<Db>(nullptr, DB_CXX_NO_EXCEPTIONS);
+                    // The library's own messages go to the environment's file db.log, as those about other files do.
+                    FILE* error_file;
+                    env->dbenv->get_errfile(&error_file);
+                    pdbCopy->set_errfile(error_file);
 
-                    int ret = pdbCopy->open(nullptr,               // Txn pointer
-                                            strFileRes.c_str(), // Filename
-                                            "main",             // Logical db name
-                                            DB_BTREE,           // Database type
-                                            DB_CREATE,          // Flags
-                                            0);
-                    if (ret > 0) {
-                        LogPrintf("BerkeleyBatch::Rewrite: Can't create database file %s\n", strFileRes);
+                    check(pdbCopy->open(nullptr,            // Txn pointer
+                                        strFileRes.c_str(), // Filename
+                                        "main",             // Logical db name
+                                        DB_BTREE,           // Database type
+                                        DB_CREATE,          // Flags
+                                        0));
+
+                    if (!db.StartCursor()) {
                         fSuccess = false;
-                    }
-
-                    if (db.StartCursor()) {
+                    } else {
                         while (fSuccess) {
                             CDataStream ssKey(SER_DISK, CLIENT_VERSION);
                             CDataStream ssValue(SER_DISK, CLIENT_VERSION);
@@ -500,31 +609,25 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
                             }
                             Dbt datKey(ssKey.data(), ssKey.size());
                             Dbt datValue(ssValue.data(), ssValue.size());
-                            int ret2 = pdbCopy->put(nullptr, &datKey, &datValue, DB_NOOVERWRITE);
-                            if (ret2 > 0)
-                                fSuccess = false;
+                            check(pdbCopy->put(nullptr, &datKey, &datValue, DB_NOOVERWRITE));
                         }
                         db.CloseCursor();
                     }
                     if (fSuccess) {
                         db.Close();
                         env->CloseDb(strFile);
-                        if (pdbCopy->close(0))
-                            fSuccess = false;
-                    } else {
-                        pdbCopy->close(0);
                     }
+                    check(pdbCopy->close(0));
                 }
-                if (fSuccess) {
-                    Db dbA(env->dbenv.get(), 0);
-                    if (dbA.remove(strFile.c_str(), nullptr, 0))
-                        fSuccess = false;
-                    Db dbB(env->dbenv.get(), 0);
-                    if (dbB.rename(strFileRes.c_str(), nullptr, strFile.c_str(), 0))
-                        fSuccess = false;
+                if (fSuccess && !RenameOver(strFileRes, pathFile)) {
+                    LogPrintf("BerkeleyBatch::Rewrite: Can't rename %s to %s\n", strFileRes, pathFile.string());
+                    fSuccess = false;
                 }
-                if (!fSuccess)
+                if (!fSuccess) {
                     LogPrintf("BerkeleyBatch::Rewrite: Failed to rewrite database file %s\n", strFileRes);
+                    fs::remove(strFileRes, ec);
+                }
+                fs::remove(pathDir, ec);
                 return fSuccess;
             }
         }
@@ -533,16 +636,17 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
 }
 
 
-void BerkeleyEnvironment::Flush(bool fShutdown)
+bool BerkeleyEnvironment::Flush(bool fShutdown, bool reloading)
 {
     int64_t nStart = GetTimeMillis();
     // Flush log data to the actual data file on all files that are not in use
     LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: [%s] Flush(%s)%s\n", strPath, fShutdown ? "true" : "false", fDbEnvInit ? "" : " database not started");
     if (!fDbEnvInit)
-        return;
+        return false;
     {
         LOCK(cs_db);
         bool no_dbs_accessed = true;
+        bool complete = true;
         for (auto& db_it : m_databases) {
             std::string strFile = db_it.first;
             int nRefCount = db_it.second.get().m_refcount;
@@ -552,10 +656,7 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
                 // Move log data to the dat file
                 CloseDb(strFile);
                 LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s checkpoint\n", strFile);
-                dbenv->txn_checkpoint(0, 0, 0);
-                LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s detach\n", strFile);
-                if (!fMockDb)
-                    dbenv->lsn_reset(strFile.c_str(), 0);
+                if (!CheckpointLSN(strFile)) complete = false;
                 LogPrint(BCLog::WALLETDB, "BerkeleyEnvironment::Flush: %s closed\n", strFile);
                 nRefCount = -1;
             } else {
@@ -567,12 +668,18 @@ void BerkeleyEnvironment::Flush(bool fShutdown)
             char** listp;
             if (no_dbs_accessed) {
                 dbenv->log_archive(&listp, DB_ARCH_REMOVE);
-                Close();
-                if (!fMockDb) {
-                    fs::remove_all(fs::path(strPath) / "database");
+                Close(/* release_lock */ false);
+                // If a wallet file does not have all of its data, the next start gets the rest from the log files.
+                if (complete && !fMockDb) {
+                    // Another program can have a log file open. That is no reason to stop here, with the environment closed.
+                    boost::system::error_code ec;
+                    fs::remove_all(fs::path(strPath) / "database", ec);
+                    if (ec) LogPrintf("BerkeleyEnvironment::Flush: Can't remove the log files in %s: %s\n", strPath, ec.message());
                 }
+                if (!reloading) UnlockDirectory(strPath, ".walletlock");
             }
         }
+        return no_dbs_accessed && complete;
     }
 }
 
@@ -595,7 +702,12 @@ bool BerkeleyDatabase::PeriodicFlush()
 
     // Flush wallet file so it's self contained
     env->CloseDb(strFile);
-    env->CheckpointLSN(strFile);
+    if (!env->CheckpointLSN(strFile)) {
+        // The changes are still in the log files. Try again in a minute, also if there is no new change until then, and
+        // not at once, because each attempt adds lines to debug.log and db.log.
+        nLastWalletUpdate = GetTime() + 60;
+        return false;
+    }
     m_refcount = -1;
 
     LogPrint(BCLog::WALLETDB, "Flushed %s %dms\n", strFile, GetTimeMillis() - nStart);
@@ -613,7 +725,7 @@ bool BerkeleyDatabase::Backup(const std::string& strDest) const
             {
                 // Flush log data to the dat file
                 env->CloseDb(strFile);
-                env->CheckpointLSN(strFile);
+                if (!env->CheckpointLSN(strFile)) return false;
 
                 // Copy wallet file
                 fs::path pathSrc = env->Directory() / strFile;
@@ -650,9 +762,9 @@ void BerkeleyDatabase::Close()
     env->Flush(true);
 }
 
-void BerkeleyDatabase::ReloadDbEnv()
+bool BerkeleyDatabase::ReloadDbEnv()
 {
-    env->ReloadDbEnv();
+    return env->ReloadDbEnv();
 }
 
 bool BerkeleyBatch::StartCursor()
@@ -753,6 +865,8 @@ bool BerkeleyBatch::WriteKey(CDataStream&& key, CDataStream&& value, bool overwr
         return false;
     if (fReadOnly)
         assert(!"Write called on database in read-only mode");
+    if (!env->PrepareChange())
+        return false;
 
     SafeDbt datKey(key.data(), key.size());
 
@@ -768,6 +882,8 @@ bool BerkeleyBatch::EraseKey(CDataStream&& key)
         return false;
     if (fReadOnly)
         assert(!"Erase called on database in read-only mode");
+    if (!env->PrepareChange())
+        return false;
 
     SafeDbt datKey(key.data(), key.size());
 

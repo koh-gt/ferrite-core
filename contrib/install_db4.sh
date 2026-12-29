@@ -20,7 +20,7 @@ expand_path() {
   cd "${1}" && pwd -P
 }
 
-# The patch and the config.guess and config.sub below come from depends, which builds BDB the same way.
+# The patches and the config.guess and config.sub below come from depends, which builds BDB the same way.
 DEPENDS_DIR="$(expand_path "$(dirname "${0}")")/../depends"
 
 BDB_PREFIX="$(expand_path ${1})/db4"; shift;
@@ -74,6 +74,11 @@ cd "${BDB_PREFIX}/${BDB_VERSION}/"
 # It also renames the __atomic_compare_exchange that recent GCC versions reject as a builtin.
 patch -p1 < "${DEPENDS_DIR}/patches/bdb/clang_cxx_11.patch"
 
+# Without these patches, a write error can leave a log file or a page in memory that damages the database.
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/aborted_commit_checksum.patch"
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/failed_root_split.patch"
+patch -p1 < "${DEPENDS_DIR}/patches/bdb/failed_log_write.patch"
+
 # The packaged config.guess and config.sub are ancient (2009) and can cause build issues.
 # Replace them with modern versions.
 # See https://github.com/bitcoin/bitcoin/issues/16064
@@ -82,7 +87,7 @@ cp -f "${DEPENDS_DIR}/config.guess" "${DEPENDS_DIR}/config.sub" dist/
 cd build_unix/
 
 "${BDB_PREFIX}/${BDB_VERSION}/dist/configure" \
-  --enable-cxx --disable-shared --disable-replication --with-pic --prefix="${BDB_PREFIX}" \
+  --enable-cxx --disable-shared --disable-replication --enable-umrw --with-pic --prefix="${BDB_PREFIX}" \
   "${@}"
 
 make install
