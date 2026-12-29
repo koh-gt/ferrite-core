@@ -1,8 +1,9 @@
 # ferrite-qt-fext and the FEXT tab
 
 ferrite-qt-fext is the Ferrite Core wallet, ferrite-qt, with one more tab: **FEXT**, which shows the messages that
-people write into the chain. A message is the data of an OP_RETURN output: bytes that a transaction carries and that
-no one can spend. This document is for the people who use the program and for those who run it for others.
+people write into the chain, and sends yours. A message is the data of an OP_RETURN output: bytes that a transaction
+carries and that no one can spend. This document is for the people who use the program and for those who run it for
+others.
 
 The node's side of FEXT, the OP_RETURN index and the RPC calls that read it, is described in
 [opreturn-index.md](opreturn-index.md). [fec-20.md](fec-20.md) shows how the indexers of FEC-20 tokens read the same
@@ -16,6 +17,7 @@ Contents:
 - [Pruned nodes and gaps](#pruned-nodes-and-gaps)
 - [Banners](#banners)
 - [Unconfirmed messages](#unconfirmed-messages)
+- [Sending a message](#sending-a-message)
 - [The list: table and chat cards](#the-list-table-and-chat-cards)
 - [The count of new messages](#the-count-of-new-messages)
 - [Search](#search)
@@ -33,8 +35,8 @@ Contents:
 Everything but the tab is ferrite-qt: the wallet, the Overview, Send, Receive and Transactions tabs, the options and
 `ferrite.conf`. The window's title begins with "Ferrite Core FEXT", and the toolbar has a fifth button, FEXT (Alt+5).
 At the top of the tab are the search box, the buttons Table and Chat, which choose how the list looks, and More, a menu
-with the tab's other actions. The first time, an introduction above the list says the most important things of this
-document in short; Got it closes it for good.
+with the tab's other actions; at the bottom is the box to write a message in. The first time, an introduction above
+the list says the most important things of this document in short; Got it closes it for good.
 
 Where it is: on Linux it is the download `ferrite-qt-fext`. On Windows the installer puts `ferrite-qt-fext.exe` beside
 `ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The standard wallet update and the server
@@ -49,7 +51,7 @@ is set), and when ferrite-qt-fext starts again, the index reads the blocks that 
 Ferrite Core on system login" starts whichever of the two programs last switched it on.
 
 With `-disablewallet` the program shows no FEXT tab, and keeps no index unless `-opreturnindex` is set. Otherwise the
-tab needs no wallet: it stays when every wallet is closed.
+tab needs no wallet to show messages: it stays when every wallet is closed.
 
 The tab's own texts are in English in this release; the rest of the window follows the language you chose.
 
@@ -176,6 +178,44 @@ are left out, and while more arrive at once than it can look up, further ones ar
 banner says how many; their messages appear once they are mined. A node started with
 `-blocksonly` receives no unconfirmed transactions. Show unconfirmed messages (or `-opreturnmempool=0`) switches the
 list off.
+
+## Sending a message
+
+Write the message in the box under the list and press **Send…** (Ctrl+Enter). The line under the box counts its
+bytes and says what stands in its way, if anything does. A window then shows the message as readers will see it, its
+fee, the address that readers will see as "Paid by" and what comes back to the wallet. Nothing leaves the program
+before you press **Send** there; Cancel, and closing that window, keep the text. Once sent, the message shows at the
+end of the list, first as "unconfirmed" and with its block's height once a block holds it (unless a filter of yours
+hides it, or the unconfirmed messages are switched off). It is also in the Transactions tab, as "OP_RETURN data" with
+the fee as its amount.
+
+A message is public for good and not encrypted, and it leads back to the coins that paid for it: whoever knows that
+one of these addresses is yours knows that the message is.
+
+- **What pays.** The wallet that the window shows, with a transaction of its own: the message in an OP_RETURN output
+  without value, and the change back to the wallet. The fee rate is the wallet's own, as set with `-paytxfee` or
+  estimated. The smallest confirmed coin that covers the fee pays alone, so that a message links no two of your
+  addresses; where no single one does, the wallet chooses among its coins. Coins that you locked are left alone. MWEB
+  coins never pay for a message. A wallet with a passphrase asks for it each time and is locked again at once. A
+  wallet without private keys cannot send.
+- **What can be sent.** Text in any script and emoji, as plain text; white space at its end is left out. Control
+  characters, characters that turn the direction of text, invisible characters and others that the tab would show
+  with a mark are not sent; **Remove them** takes them out of the box, and Ctrl+Z brings them back.
+- **Up to 80 bytes** every node passes a message on. A letter of the English alphabet takes one byte, a letter with an
+  accent usually two, a Chinese character three and an emoji four or more.
+- **Above 80 bytes** nodes and miners of versions before 4.0.0 do not take a message, so it reaches a block only when
+  a miner that takes it hears of it, and it may never. You are asked to confirm that you know. This node takes up to
+  99,750 bytes, or fewer with a lower `-datacarriersize`.
+- **When it cannot be sent.** The tab sends nothing while no wallet is open, while the node is still catching up with
+  the chain, with `-datacarrier=0`, or for the moment in which the wallet does not know your last message yet. When the
+  node refuses a message, its reason shows under the box, the text stays, and nothing is stored or spent. With
+  `-walletbroadcast=0` the tab still sends: pressing Send is what gives the message to the node's peers.
+
+**A message that never confirms** keeps its coin and its change waiting. To use them again, close the program and delete
+the file `mempool.dat` in the data directory: it holds only transactions that wait for a block, this message among them,
+and the program writes a new one. Start the program once with `-walletbroadcast=0`, choose the transaction in the
+Transactions tab and then **Abandon transaction** in its menu, and start the program again without the option. Nodes
+that already have the message may still bring it into a block, as long as the coin is not spent in another transaction.
 
 ## The list: table and chat cards
 
@@ -383,6 +423,7 @@ choose, in the list's order.
 | Alt+5 | shows the FEXT tab |
 | Ctrl+F | goes to the search box; there Enter searches at once and Esc empties it |
 | Ctrl+Shift+V | switches between the table and the chat cards |
+| Ctrl+Enter, in the box under the list | shows what sending the message costs and asks before it is sent |
 | Enter | opens the details window of the current message; on a row that could not be read, reads it again |
 | Menu key | opens the row menu |
 | Ctrl+C | copies the current cell |
@@ -395,8 +436,8 @@ forward delete key there (fn and Delete on a laptop's keyboard).
 
 Every control has a name for screen readers. The State column is read as a word, and a message's cell as its text, as
 the tab shows it; what a screen reader is told about the program's own controls never holds text from a message. The
-FEXT button is read as "FEXT, 3 new messages". Nothing in the tab goes away on a timer except Undo, and Hidden and
-muted can always show a message again.
+FEXT button is read as "FEXT, 3 new messages". The Tab key goes from the list to the box under it, and leaves the box
+again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted can always show a message again.
 
 ## Known limits
 
@@ -417,7 +458,7 @@ muted can always show a message again.
 
 ## Not in this release
 
-- Publishing a message from the tab: the Send page is the one of ferrite-qt.
+- Choosing the coins or the fee rate of a message in the tab, and sending the change back to the address that paid.
 - Saved filters, to keep a search and use it again.
 
 ## Building without the program

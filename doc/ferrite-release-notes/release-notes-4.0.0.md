@@ -19,7 +19,7 @@ should upgrade: wallets, miners, pools and exchanges included.
   `getblockopreturns`, `gettxopreturns` and `getmempoolopreturns`), experimental in this release. ferrited and
   ferrite-qt keep it only with `-opreturnindex`.
 * **ferrite-qt-fext**, a second wallet program: ferrite-qt with a FEXT tab that shows the messages written into the
-  chain, read from the OP_RETURN index, which it keeps by default.
+  chain, read from the OP_RETURN index, which it keeps by default, and sends messages.
 * **Security and stability fixes** in the network code, the handling of MWEB blocks and addresses, signing, PSBTs and
   the wallet. They take effect as soon as a node runs v4.0.0.
 
@@ -742,10 +742,10 @@ tokens, runs a node that does not prune.
 
 #### ferrite-qt-fext, the wallet with a FEXT tab
 This release adds a second GUI program, ferrite-qt-fext: the wallet of ferrite-qt with one more tab, FEXT, which shows
-the messages written into the chain, the data of its OP_RETURN outputs, read from the node's OP_RETURN index.
-Everything else is ferrite-qt's: the wallet and its tabs, the options, `ferrite.conf` and the data directory. The
-window's title begins with "Ferrite Core FEXT", and the tab's button is the fifth of the toolbar (Alt+5). ferrite-qt
-itself has no FEXT tab and is unchanged by it.
+the messages written into the chain, the data of its OP_RETURN outputs, read from the node's OP_RETURN index, and
+sends the user's own. Everything else is ferrite-qt's: the wallet and its tabs, the options, `ferrite.conf` and the
+data directory. The window's title begins with "Ferrite Core FEXT", and the tab's button is the fifth of the toolbar
+(Alt+5). ferrite-qt itself has no FEXT tab and is unchanged by it.
 
 * **Where it is.** On Linux it is the download "Wallet with the FEXT tab", `ferrite-qt-fext`. On Windows the installer
   puts `ferrite-qt-fext.exe` beside `ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The
@@ -762,6 +762,14 @@ itself has no FEXT tab and is unchanged by it.
   text only: never as a link or as formatted text, with every character that could hide text or turn its direction
   replaced by a visible mark, and never inside the program's own texts. "Paid by" names the coin that paid for a
   message, not a person.
+* **Sending a message.** Under the list is a box to write a message in. The wallet that the window shows pays for it:
+  the program shows the message, the fee and the address that readers will see, and sends nothing until the user
+  confirms. The transaction holds the message in an OP_RETURN output without value and returns the change to the
+  wallet. The smallest confirmed coin that covers the fee pays alone where one does, and MWEB coins never pay. Where
+  coins of several addresses pay, the program says so before it sends: everyone can then see that these addresses
+  belong together. Every node passes on a message of up to 80 bytes; nodes and miners of older versions do not take a
+  longer one, so it may never confirm, which the program says before it sends one. A message is public for good and
+  leads back to the coins that paid for it.
 * **The index.** ferrite-qt-fext keeps the OP_RETURN index by default, except with `-disablewallet`, which also
   removes the tab. The index takes about 700 bytes of disk for each short message. Its options are the index's:
   `-opreturnindex`, `-opreturnmaxsize`, `-opreturnmempool` and `-opreturnreindex`, or `-fextindex`, `-fextmaxsize`,
@@ -785,7 +793,7 @@ itself has no FEXT tab and is unchanged by it.
   millions of messages on a slow disk, a fast scroll can show rows that are not read yet for a while; and when the
   whole list must be read again, after a reorganisation deeper than about 128 blocks with messages and in rarer
   cases, the window does not answer for about a fifth to a quarter of a second per million messages in the list.
-* **Not in this release:** publishing a message from the tab, and saved filters.
+* **Not in this release:** choosing the coins or the fee rate of a message in the tab, and saved filters.
 
 ### Changed defaults and settings
 Two of these changes affect block templates: the node now mines data carrier (OP_RETURN) transactions with a script of

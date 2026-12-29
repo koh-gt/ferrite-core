@@ -5,13 +5,13 @@
 #include <qt/fext/fextsearchbar.h>
 
 #include <key_io.h>
+#include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
 #include <qt/fext/safeconnect.h>
 #include <script/standard.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -38,31 +38,6 @@ using fext::GuardPlace;
 constexpr int TXID_DIGITS{64};
 //! The box is wide enough for an address, and for a transaction id in most of its length.
 constexpr int SEARCH_BOX_MIN_WIDTH{260};
-//! The relative luminance of a colour, as the contrast of text is measured (WCAG 2).
-double Luminance(const QColor& colour)
-{
-    const auto linear = [](double c) { return c <= 0.03928 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); };
-    return 0.2126 * linear(colour.redF()) + 0.7152 * linear(colour.greenF()) + 0.0722 * linear(colour.blueF());
-}
-
-double Contrast(const QColor& a, const QColor& b)
-{
-    const double la{Luminance(a)};
-    const double lb{Luminance(b)};
-    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
-}
-
-/**
- * The red of a problem the line states, on the line's background: of a dark and a light red, the one that stands out
- * more. Each has a contrast of at least 4.5:1 on the backgrounds of the usual light themes (the dark red, 5.9:1 on
- * #efefef) and dark ones (the light red, 6.0:1 on #353535).
- */
-QColor ProblemColour(const QColor& background)
-{
-    const QColor dark{0xb0, 0x20, 0x20};
-    const QColor light{0xff, 0x99, 0x99};
-    return Contrast(dark, background) >= Contrast(light, background) ? dark : light;
-}
 
 bool IsHexDigit(QChar c)
 {
@@ -341,7 +316,7 @@ void FextStatusLine::setProblemColour(bool problem)
 {
     m_problem = problem;
     QPalette palette{this->palette()};
-    if (problem) palette.setColor(QPalette::WindowText, ProblemColour(palette.color(QPalette::Window)));
+    if (problem) palette.setColor(QPalette::WindowText, fext::ProblemColour(palette.color(QPalette::Window)));
     m_label->setPalette(palette);
 }
 

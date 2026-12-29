@@ -9,6 +9,7 @@
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextcarddelegate.h>
+#include <qt/fext/fextcomposer.h>
 #include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagedelegate.h>
 #include <qt/fext/fextmessagemodel.h>
@@ -430,7 +431,55 @@ void FextPage::detach()
 void FextPage::setAmountFormatter(std::function<QString(CAmount)> formatter)
 {
     m_actions->setAmountFormatter(formatter);
-    m_model->setAmountFormatter(std::move(formatter));
+    m_model->setAmountFormatter(formatter);
+    if (m_composer) m_composer->setAmountFormatter(formatter);
+    m_amount_formatter = std::move(formatter);
+}
+
+void FextPage::setPublisher(std::unique_ptr<FextPublisher> publisher)
+{
+    if (!publisher || m_composer || m_shut_down) return;
+    m_composer = new FextComposer(std::move(publisher), this);
+    m_composer->setObjectName(QStringLiteral("composer"));
+    m_composer->setAmountFormatter(m_amount_formatter);
+    ui->pageLayout->addWidget(m_composer);
+    QWidget::setTabOrder(ui->cardView, m_composer->edit());
+    QWidget::setTabOrder(m_composer->edit(), m_composer->removeButton());
+    QWidget::setTabOrder(m_composer->removeButton(), m_composer->sendButton());
+    fext::SafeConnect(m_composer, &FextComposer::sending, this, GuardPlace::PAGE, [this](const uint256& txid) {
+        if (m_record && !m_shut_down) m_record->markOwn(txid);
+    });
+    fext::SafeConnect(m_composer, &FextComposer::sent, this, GuardPlace::PAGE, [this] { showNewest(); });
+    updateComposer();
+}
+
+void FextPage::walletChanged()
+{
+    if (m_composer) m_composer->refresh();
+}
+
+void FextPage::updateComposer()
+{
+    if (!m_composer) return;
+    const bool unconfirmed_kept{m_record && m_record->getMempoolSnapshot()};
+    const State state{m_status.state};
+    const bool record_kept{m_record && state != State::OFF && state != State::STOPPING && state != State::STOPPED && state != State::FAILED};
+    m_composer->setNodeState(m_status.node_known && m_status.initial_download,
+                             unconfirmed_kept ? FextComposer::ShownIn::LIST_NOW : record_kept ? FextComposer::ShownIn::LIST_LATER : FextComposer::ShownIn::NOWHERE_YET);
+}
+
+void FextPage::showNewest()
+{
+    if (m_shut_down) return;
+    // A search would hide the message, and a jump to a message found has nothing more to select.
+    m_search_bar->typeText({});
+    runSearch(false);
+    m_select_found = false;
+    FextTableView* const view{shownView()};
+    view->forgetChoice();
+    view->restorePlace(FextTableView::Place{});
+    // A list read around an older message may end before the newest one.
+    if (!m_model->reachesNewestEnd()) m_model->setFilter(rulesFilter());
 }
 
 void FextPage::setStartOptions(const fext::StartOptions& options)
@@ -703,6 +752,7 @@ void FextPage::shutdown()
     m_guard_timer.stop();
     // No notification and no result reaches the page from here on; calls already queued find it shut down.
     detach();
+    if (m_composer) m_composer->stop();
     saveTableState();
     // An open dialog keeps the last state it was shown, and offers no switch any more.
     showHistoryFacts();
@@ -793,6 +843,7 @@ void FextPage::updateBanners()
     // Why? explains blocks deleted before the index read them; trimmed history has a banner of its own.
     banners->setWhyShown(facts.pruned_below_oldest.lo <= facts.pruned_below_oldest.hi);
     updateIntroText();
+    updateComposer();
 
     // While off or failed the index sends no notification when the node's state changes: the page asks.
     const bool silent{m_record && (m_status.state == State::OFF || m_status.state == State::FAILED)};

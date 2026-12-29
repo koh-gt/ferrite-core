@@ -7,6 +7,7 @@
 #include <qt/guiutil.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include <QFontMetrics>
 #include <QImage>
@@ -21,6 +22,20 @@ namespace {
 constexpr int ROW_SPACE{6};
 //! The size of a card's header font against the message's.
 constexpr qreal CARD_HEADER_SCALE{5.0 / 6.0};
+
+//! The relative luminance of a colour, as the contrast of text is measured (WCAG 2).
+double Luminance(const QColor& colour)
+{
+    const auto linear = [](double c) { return c <= 0.03928 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * linear(colour.redF()) + 0.7152 * linear(colour.greenF()) + 0.0722 * linear(colour.blueF());
+}
+
+double Contrast(const QColor& a, const QColor& b)
+{
+    const double la{Luminance(a)};
+    const double lb{Luminance(b)};
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
 } // namespace
 
 int RowHeight(const QFont& font)
@@ -44,6 +59,13 @@ QColor ProgramTextColor(const QPalette& palette, bool selected)
     const QColor base{palette.color(QPalette::Base)};
     const auto mix = [](int t, int b) { return (3 * t + 2 * b) / 5; };
     return QColor(mix(text.red(), base.red()), mix(text.green(), base.green()), mix(text.blue(), base.blue()));
+}
+
+QColor ProblemColour(const QColor& background)
+{
+    const QColor dark{0xb0, 0x20, 0x20};
+    const QColor light{0xff, 0x99, 0x99};
+    return Contrast(dark, background) >= Contrast(light, background) ? dark : light;
 }
 
 QFont FixedPitchFont()

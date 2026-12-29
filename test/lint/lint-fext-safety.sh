@@ -33,7 +33,9 @@
 #   11  builds and sends no transaction and includes no wallet or wallet GUI header: createTransaction,
 #       BroadcastTransaction, and the headers listed below, also as the header or include of a form. The files of
 #       the library qt/libfext_qt.a (listed below) are the ones that must include the plain GUI's headers that do
-#       not compile under the strict string macros of the other FEXT Qt files; they are checked for the calls only
+#       not compile under the strict string macros of the other FEXT Qt files; they are checked for the calls only.
+#       One of them sends the messages that the user writes in the tab (src/qt/fext/fextwalletpublisher.cpp), and only
+#       it may make the two calls; it takes the bytes of a message and nothing else (src/qt/fext/fextpublisher.h)
 #   12  puts text into no tooltip, status tip, What's This, window title, message box detail, status bar
 #       message or accessible name unless it is a translation, tr(...): setToolTip(, setStatusTip(,
 #       setWhatsThis(, setWindowTitle(, setTabToolTip(, setInformativeText(, setDetailedText(, showMessage(,
@@ -294,7 +296,7 @@ RECORD_FILES=$(git ls-files -- 'src/opreturn/*')
 FEXT_FILES=$(git ls-files -- 'src/fext/*' 'src/qt/fext/*' 'src/qt/forms/fext*.ui')
 FEXT_QT_FILES=$(git ls-files -- 'src/qt/fext/*')
 # The files of qt/libfext_qt.a (src/Makefile.qt.include, BITCOIN_QT_FEXT_H and BITCOIN_QT_FEXT_CPP).
-LIBFEXT_QT_FILES="src/qt/fext/fextextension.cpp src/qt/fext/fextextension.h src/qt/fext/fextunits.cpp src/qt/fext/fextunits.h"
+LIBFEXT_QT_FILES="src/qt/fext/fextextension.cpp src/qt/fext/fextextension.h src/qt/fext/fextunits.cpp src/qt/fext/fextunits.h src/qt/fext/fextwalletpublisher.cpp src/qt/fext/fextwalletpublisher.h"
 FEXT_FORMS=$(git ls-files -- 'src/qt/forms/fext*.ui')
 TEST_FILES=$(git ls-files -- 'src/test/fext_*' 'src/qt/test/fext*')
 RECORD="the OP_RETURN record's node code"
@@ -369,7 +371,7 @@ run_check find_9 9 "call the wallet" "${FEXT}" "${FEXT_FILES}"
 run_check find_10 10 "use regular expressions or thread pools" "${FEXT}" "${FEXT_FILES}"
 # shellcheck disable=SC2086
 run_check find_11 11 "build or send transactions, or include wallet headers" "${FEXT}" "${FEXT_FILES}" ${LIBFEXT_QT_FILES}
-run_check find_11_calls 11 "build or send transactions" "${FEXT}" "$(tr ' ' '\n' <<< "${LIBFEXT_QT_FILES}")"
+run_check find_11_calls 11 "build or send transactions except in src/qt/fext/fextwalletpublisher.cpp" "${FEXT}" "$(tr ' ' '\n' <<< "${LIBFEXT_QT_FILES}")" src/qt/fext/fextwalletpublisher.cpp
 run_check find_12 12 "put text other than translations into tooltips, titles or status lines" "${FEXT}" "${FEXT_FILES}"
 run_check find_12_box 12 "show a QMessageBox except in src/qt/fext/displaytext.cpp" "${FEXT}" "${FEXT_FILES}" src/qt/fext/displaytext.cpp
 run_check find_12_text 12 "put text other than translations into banners, labels or buttons" "${FEXT}" "${FEXT_QT_FILES}" \

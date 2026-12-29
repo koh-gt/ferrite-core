@@ -92,7 +92,7 @@ jobs:
             wallet_bumpfee.py \
             wallet_importprunedfunds.py feature_opreturn_backfill.py feature_opreturn_index.py \
             feature_opreturn_logs.py feature_opreturn_mempool.py feature_opreturn_off.py feature_opreturn_pruned.py \
-            interface_http.py rpc_opreturn.py tool_opreturn_reader.py tool_opreturn_follow.py
+            interface_http.py rpc_opreturn.py tool_opreturn_reader.py tool_opreturn_follow.py wallet_abandon_message.py
 
       - name: Functional tests with the OP_RETURN index on
         # The functional tests of the step above, run again with ferrited keeping the OP_RETURN index, so that each

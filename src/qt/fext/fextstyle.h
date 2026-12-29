@@ -31,6 +31,13 @@ QFont ProgramTextFont(QFont font);
 //! the highlighted text colour on a selected row.
 QColor ProgramTextColor(const QPalette& palette, bool selected);
 
+/**
+ * The red of a problem that a line of the tab states, on the line's background: of a dark and a light red, the one that
+ * stands out more. Each has a contrast of at least 4.5:1 on the backgrounds of the usual light themes (the dark red,
+ * 5.9:1 on #efefef) and dark ones (the light red, 6.0:1 on #353535).
+ */
+QColor ProblemColour(const QColor& background);
+
 //! The font of addresses and transaction ids: of fixed pitch, so that a look-alike character shows as different.
 QFont FixedPitchFont();
 

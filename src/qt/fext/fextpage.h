@@ -14,6 +14,7 @@
 #include <qt/fext/fextmoderation.h>
 #include <qt/fext/fextmoderationdialog.h>
 #include <qt/fext/fextpendingswitch.h>
+#include <qt/fext/fextpublisher.h>
 #include <qt/fext/fextsearchbar.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextsettingsdialog.h>
@@ -31,6 +32,7 @@
 
 class FextBannerArea;
 class FextCardDelegate;
+class FextComposer;
 class FextMessageActions;
 class FextMessageDelegate;
 class FextMessageModel;
@@ -103,8 +105,14 @@ QT_END_NAMESPACE
  * the count that starts once it has caught up starts above the node's tip; any other start, above the newest block
  * the list shows.
  *
+ * Sending (fextcomposer.h). In the program the extension gives the page a publisher (setPublisher), and the page puts
+ * the composer under the list. The page tells it what it knows of the node, names the transaction of a message to the
+ * index before the node gets it (markOwn, so that a full list of unconfirmed messages keeps it), and shows the newest
+ * end of the list once the message is sent. A page without a publisher only shows messages. Nothing else of the page
+ * reaches the publisher, and it reads nothing of the messages shown.
+ *
  * Threads. Everything here runs on the GUI thread. The page calls only the members of the index that never wait:
- * getStatus, getVisibility, getMempoolSnapshot, the switches (setRecordEnabled, setMempoolEnabled, setMaxSize,
+ * getStatus, getVisibility, getMempoolSnapshot, markOwn, the switches (setRecordEnabled, setMempoolEnabled, setMaxSize,
  * requestRebuild), the two handle... members, and its model getRemovals; every read is the loader's. The index's
  * notifications and the loader's results come as queued calls of onRecordChanged, onMempoolChanged and
  * onLoaderResult. While the index is off or has failed, it sends no notification when the node's state changes, so
@@ -125,6 +133,12 @@ public:
     void attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record);
     //! How the Burned column writes an amount (in libfext_qt.a, which may use the wallet's display unit).
     void setAmountFormatter(std::function<QString(CAmount)> formatter);
+    //! Puts the composer under the list, which sends messages through `publisher`. Once per page.
+    void setPublisher(std::unique_ptr<FextPublisher> publisher);
+    //! Another wallet may pay for messages now: one was chosen, opened or closed.
+    void walletChanged();
+    //! The composer, or null for a page that only shows messages.
+    FextComposer* composer() const { return m_composer; }
     //! The options the program was started with, which the page shows (the notes under the switches). The
     //! extension gives them with the index.
     void setStartOptions(const fext::StartOptions& options);
@@ -322,6 +336,10 @@ private:
     //! Counts new messages exactly while the page is not seen and the setting asks for it.
     void updateUnreadCounting();
     void emitUnread();
+    //! Tells the composer whether the node is catching up, and where a message shows.
+    void updateComposer();
+    //! After a message was sent: the list shows its newest end, where the message comes in, without a search.
+    void showNewest();
     void restoreTableState();
     void saveTableState();
     void rebuild();
@@ -383,6 +401,9 @@ private:
 
     FextSearchBar* m_search_bar{nullptr};
     FextStatusLine* m_status_line{nullptr};
+
+    FextComposer* m_composer{nullptr};
+    std::function<QString(CAmount)> m_amount_formatter;
 
     FextModeration* m_moderation{nullptr};
     QPointer<FextModerationDialog> m_moderation_dialog;

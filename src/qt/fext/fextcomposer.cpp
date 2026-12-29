@@ -1,0 +1,464 @@
+// Copyright (c) 2026 The Ferrite Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <qt/fext/fextcomposer.h>
+
+#include <fext/text.h>
+#include <qt/fext/displaytext.h>
+#include <qt/fext/fextstyle.h>
+#include <qt/fext/fexttexts.h>
+#include <qt/fext/fexttextview.h>
+#include <qt/fext/safeconnect.h>
+#include <uint256.h>
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+#include <QByteArray>
+#include <QCheckBox>
+#include <QFontMetrics>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLocale>
+#include <QMimeData>
+#include <QPalette>
+#include <QPointer>
+#include <QPushButton>
+#include <QShortcut>
+#include <QSize>
+#include <QSizePolicy>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTextDocumentFragment>
+#include <QVBoxLayout>
+#include <QVector>
+
+namespace {
+
+using fext::GuardPlace;
+using fext::PublishResult;
+using fext::PublishState;
+
+//! The lines of text the composer's box shows; a longer message scrolls.
+constexpr int EDIT_LINES{2};
+//! The confirmation's width, and the lines of the message it shows at least and at most.
+constexpr int DIALOG_WIDTH{620};
+constexpr int DIALOG_MIN_LINES{2};
+constexpr int DIALOG_MAX_LINES{8};
+//! A paragraph of the confirmation's text view holds at most this many code points (see FextTextView).
+constexpr size_t BLOCK_CODE_POINTS{2048};
+constexpr int COUNTDOWN_MS{1000};
+
+std::vector<uint32_t> CodePoints(const QString& text)
+{
+    const QVector<uint> code_points{text.toUcs4()};
+    return {code_points.begin(), code_points.end()};
+}
+
+//! The height of a text box that shows this many lines.
+int HeightOfLines(const QPlainTextEdit& edit, int lines)
+{
+    return lines * QFontMetrics(edit.font()).lineSpacing() + 2 * int(edit.document()->documentMargin()) + 2 * edit.frameWidth();
+}
+
+QLabel* PlainLabel(QWidget* parent)
+{
+    QLabel* const label{new QLabel(parent)};
+    label->setTextFormat(Qt::PlainText);
+    label->setTextInteractionFlags(Qt::NoTextInteraction);
+    label->setWordWrap(true);
+    return label;
+}
+
+//! The bytes a text is sent as: without the white space at its end, which no reader sees.
+QByteArray SentBytes(const QString& typed)
+{
+    int end{typed.size()};
+    while (end > 0 && typed.at(end - 1).isSpace()) --end;
+    return typed.left(end).toUtf8();
+}
+
+} // namespace
+
+namespace fext {
+
+TypedMessage ReadMessage(const QString& typed, size_t max_bytes)
+{
+    TypedMessage message;
+    const QByteArray utf8{SentBytes(typed)};
+    message.bytes.assign(utf8.begin(), utf8.end());
+    if (message.bytes.size() > max_bytes) {
+        message.blank = message.bytes.empty();
+        return message;
+    }
+    std::vector<uint32_t> decoded;
+    DecodeUtf8(message.bytes, decoded);
+    const Mapped shown{DisplayMap(decoded, DisplayMode::MULTI_LINE)};
+    message.blank = IsBlank(shown);
+    message.refused = shown.Counts().Total();
+    return message;
+}
+
+QString WithoutRefused(const QString& typed)
+{
+    std::vector<uint32_t> text{CodePoints(typed)};
+    std::replace(text.begin(), text.end(), uint32_t{'\t'}, uint32_t{' '});
+    // What is left when marks go can bring two characters together that the rules look at as a pair: again, until the
+    // rules leave the text as it is. Each round takes at least one character out.
+    for (;;) {
+        const Mapped shown{DisplayMap(text, DisplayMode::MULTI_LINE)};
+        const DisplayCounts& counts{shown.Counts()};
+        if (counts.Total() == 0) return MakeDisplayText(shown).text();
+        text = shown.Text();
+        // The marks: U+FFFD, and for an ASCII control its picture (U+2400 to U+241F, and U+2421).
+        text.erase(std::remove_if(text.begin(), text.end(), [&counts](uint32_t c) {
+            return c == REPLACEMENT_CHARACTER || (counts.control > 0 && ((c >= 0x2400 && c <= 0x241F) || c == 0x2421));
+        }), text.end());
+    }
+}
+
+} // namespace fext
+
+FextMessageEdit::FextMessageEdit(QWidget* parent) : QPlainTextEdit(parent)
+{
+    setAcceptDrops(false);
+    setTabChangesFocus(true);
+}
+
+QMimeData* FextMessageEdit::createMimeDataFromSelection() const
+{
+    return fext::PlainMimeData(fext::Guard(GuardPlace::PAGE, QString{}, [&] { return textCursor().selection().toPlainText(); }));
+}
+
+FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const fext::PreparedMessage& prepared, const QString& wallet,
+                               const std::function<QString(CAmount)>& amount, QWidget* parent)
+    : QDialog(parent), m_send(new QPushButton(this)), m_cancel(new QPushButton(this))
+{
+    setWindowTitle(tr("Send this message?"));
+    setAccessibleName(tr("Send this message?"));
+    QVBoxLayout* const layout{new QVBoxLayout(this)};
+
+    // The bytes that the transaction holds, shown as every FEXT tab shows a message of a stranger.
+    FextTextView* const text{new FextTextView(this)};
+    std::vector<uint32_t> decoded;
+    fext::DecodeUtf8(message, decoded);
+    text->showBlocks(fext::MakeDisplayBlocks(fext::DisplayMap(decoded, fext::DisplayMode::MULTI_LINE), std::numeric_limits<size_t>::max(), BLOCK_CODE_POINTS));
+    text->setAccessibleName(tr("The message, as readers will see it"));
+    const int lines{int(std::count(message.begin(), message.end(), uint8_t{'\n'})) + int(message.size() / 60) + 1};
+    text->setFixedHeight(HeightOfLines(*text, std::max(DIALOG_MIN_LINES, std::min(lines, DIALOG_MAX_LINES))));
+    layout->addWidget(text);
+
+    QGridLayout* const facts{new QGridLayout};
+    facts->setColumnStretch(1, 1);
+    const auto add_fact = [&](const QString& name, QLabel* value) {
+        QLabel* const label{PlainLabel(this)};
+        label->setWordWrap(false);
+        fext::SetPlain(*label, fext::DataText(name));
+        const int row{facts->rowCount()};
+        facts->addWidget(label, row, 0);
+        facts->addWidget(value, row, 1);
+    };
+    const QLocale locale;
+    QLabel* const size{PlainLabel(this)};
+    size->setText(tr("%1 bytes").arg(fext::NumberText(int64_t(message.size()))));
+    add_fact(tr("Size"), size);
+    QLabel* const fee{PlainLabel(this)};
+    fee->setObjectName(QStringLiteral("feeLabel"));
+    fee->setText(tr("%1 (%2 atom/vB for %3 vB)").arg(amount(prepared.fee), locale.toString(prepared.vsize > 0 ? double(prepared.fee) / double(prepared.vsize) : 0.0, 'f', 2), fext::NumberText(prepared.vsize)));
+    add_fact(tr("Fee"), fee);
+    QLabel* const change{PlainLabel(this)};
+    if (prepared.change > 0) {
+        change->setText(tr("%1 comes back to this wallet").arg(amount(prepared.change)));
+    } else {
+        change->setText(tr("nothing comes back"));
+    }
+    add_fact(tr("Change"), change);
+    QLabel* const from{PlainLabel(this)};
+    fext::SetPlain(*from, fext::DataText(wallet));
+    add_fact(tr("Wallet"), from);
+    if (prepared.payer_address.isEmpty()) {
+        QLabel* const payer{PlainLabel(this)};
+        payer->setText(tr("a coin without an address"));
+        add_fact(tr("Paid by"), payer);
+    } else {
+        FextIdLabel* const payer{new FextIdLabel(this)};
+        payer->setObjectName(QStringLiteral("payerLabel"));
+        fext::SetPlain(*payer, fext::DataText(prepared.payer_address));
+        payer->setAccessibleDescription(tr("The address that readers see as Paid by"));
+        add_fact(tr("Paid by"), payer);
+    }
+    layout->addLayout(facts);
+    if (prepared.payers > 1) {
+        QLabel* const linked{PlainLabel(this)};
+        linked->setObjectName(QStringLiteral("linkedLabel"));
+        linked->setText(tr("Coins of %1 addresses of this wallet pay for this message, so everyone can see that these addresses belong together.")
+                            .arg(fext::NumberText(int64_t(prepared.payers))));
+        layout->addWidget(linked);
+    }
+
+    QLabel* const notes{PlainLabel(this)};
+    notes->setObjectName(QStringLiteral("notesLabel"));
+    notes->setText(tr("The message is public for good: everyone can read it, and nobody can change it or take it back. It is not encrypted.\n\n"
+                      "Everyone can see the address that paid, and follow the change. Whoever knows that the address is yours knows that you sent the message.\n\n"
+                      "Your node gives the message to its own peers first. Without Tor or a proxy, they can link it to your IP address."));
+    layout->addWidget(notes);
+    if (!prepared.wallet_broadcast) {
+        QLabel* const broadcast{PlainLabel(this)};
+        broadcast->setObjectName(QStringLiteral("broadcastLabel"));
+        broadcast->setText(tr("This program was started with -walletbroadcast=0. Send gives the message to the node's peers all the same."));
+        layout->addWidget(broadcast);
+    }
+    if (message.size() > fext::EVERY_NODE_MAX_BYTES) {
+        QLabel* const large{PlainLabel(this)};
+        large->setObjectName(QStringLiteral("largeLabel"));
+        large->setText(tr("Nodes and miners of older versions do not take a message of more than %1 bytes. Until a miner takes it, the transaction and "
+                          "its change stay unconfirmed, and there is no way to call it back.")
+                           .arg(fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+        layout->addWidget(large);
+        m_may_never_confirm = new QCheckBox(tr("I understand that this message may never confirm."), this);
+        m_may_never_confirm->setAccessibleName(tr("I understand that this message may never confirm."));
+        layout->addWidget(m_may_never_confirm);
+        fext::SafeConnect(m_may_never_confirm, &QCheckBox::toggled, this, GuardPlace::PAGE, [this](bool) { updateSend(); });
+    }
+
+    QHBoxLayout* const buttons{new QHBoxLayout};
+    buttons->addStretch(1);
+    m_send->setAutoDefault(false);
+    m_cancel->setText(tr("Cancel"));
+    m_cancel->setAccessibleName(tr("Cancel"));
+    m_cancel->setDefault(true);
+    buttons->addWidget(m_send);
+    buttons->addWidget(m_cancel);
+    layout->addLayout(buttons);
+    fext::SafeConnect(m_send, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { accept(); });
+    fext::SafeConnect(m_cancel, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { reject(); });
+    m_countdown.setInterval(COUNTDOWN_MS);
+    fext::SafeConnect(&m_countdown, &QTimer::timeout, this, GuardPlace::PAGE, [this] {
+        if (--m_seconds_left <= 0) m_countdown.stop();
+        updateSend();
+    });
+    m_countdown.start();
+    updateSend();
+    m_cancel->setFocus();
+    // The wrapped texts need this height at this width; a window made smaller would cut them off.
+    const QSize size_needed{DIALOG_WIDTH, layout->totalHeightForWidth(DIALOG_WIDTH)};
+    setMinimumSize(size_needed);
+    resize(size_needed);
+}
+
+void FextSendDialog::updateSend()
+{
+    if (m_seconds_left > 0) {
+        m_send->setText(tr("Send (%1)").arg(m_seconds_left));
+    } else {
+        m_send->setText(tr("Send"));
+    }
+    m_send->setAccessibleName(tr("Send this message"));
+    m_send->setEnabled(m_seconds_left <= 0 && (!m_may_never_confirm || m_may_never_confirm->isChecked()));
+}
+
+FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* parent)
+    : QWidget(parent), m_publisher(std::move(publisher)), m_title(PlainLabel(this)), m_edit(new FextMessageEdit(this)),
+      m_note(PlainLabel(this)), m_remove(new QPushButton(this)), m_send(new QPushButton(this))
+{
+    // Its wrapped texts would take a share of a tall page: the list gets it.
+    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    QVBoxLayout* const layout{new QVBoxLayout(this)};
+    layout->setContentsMargins(4, 4, 4, 4);
+    layout->setSpacing(4);
+    layout->addWidget(m_title);
+    m_edit->setAccessibleName(tr("Write a public message"));
+    m_edit->setPlaceholderText(tr("Write a public message…"));
+    m_edit->setFixedHeight(HeightOfLines(*m_edit, EDIT_LINES));
+    layout->addWidget(m_edit);
+    QHBoxLayout* const row{new QHBoxLayout};
+    row->addWidget(m_note, 1);
+    m_remove->setText(tr("Remove them"));
+    m_remove->setAccessibleName(tr("Remove the characters that FEXT does not send"));
+    m_remove->setAutoDefault(false);
+    m_remove->hide();
+    row->addWidget(m_remove, 0, Qt::AlignTop);
+    m_send->setText(tr("Send…"));
+    m_send->setAccessibleName(tr("Send the message"));
+    m_send->setToolTip(tr("Shows the fee and asks before anything is sent (Ctrl+Enter)"));
+    m_send->setAutoDefault(false);
+    row->addWidget(m_send, 0, Qt::AlignTop);
+    layout->addLayout(row);
+
+    fext::SafeConnect(m_edit, &QPlainTextEdit::textChanged, this, GuardPlace::PAGE, [this] { textChanged(); });
+    fext::SafeConnect(m_remove, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) {
+        const QString cleaned{fext::WithoutRefused(m_edit->toPlainText())};
+        // One step of the box's own undo.
+        QTextCursor cursor{m_edit->document()};
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(cleaned);
+        m_edit->setFocus();
+    });
+    fext::SafeConnect(m_send, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { send(); });
+    for (const int key : {Qt::Key_Return, Qt::Key_Enter}) {
+        QShortcut* const shortcut{new QShortcut(QKeySequence(Qt::CTRL + key), m_edit)};
+        shortcut->setContext(Qt::WidgetShortcut);
+        fext::SafeConnect(shortcut, &QShortcut::activated, this, GuardPlace::PAGE, [this] { send(); });
+    }
+    refresh();
+}
+
+FextComposer::~FextComposer() = default;
+
+QString FextComposer::note() const
+{
+    return m_note->text();
+}
+
+void FextComposer::setNodeState(bool syncing, ShownIn shown_in)
+{
+    m_shown_in = shown_in;
+    if (syncing == m_syncing) return;
+    m_syncing = syncing;
+    updateNote();
+}
+
+void FextComposer::refresh()
+{
+    if (m_stopped) return;
+    const QString wallet_before{m_facts.wallet};
+    m_facts = m_publisher->facts();
+    // What became of a message of another wallet says nothing about this one.
+    if (m_facts.wallet != wallet_before) m_outcome_shown = false;
+    if (m_facts.wallet.isEmpty()) {
+        m_title->setText(tr("Send a message"));
+    } else {
+        m_title->setText(tr("Send a message, paid for by the wallet %1").arg(fext::DataText(m_facts.wallet).text()));
+    }
+    // Another wallet, or the limit of the node.
+    m_typed = fext::ReadMessage(m_edit->toPlainText(), m_facts.max_bytes);
+    updateNote();
+}
+
+void FextComposer::stop()
+{
+    m_stopped = true;
+    m_send->setEnabled(false);
+}
+
+void FextComposer::textChanged()
+{
+    m_typed = fext::ReadMessage(m_edit->toPlainText(), m_facts.max_bytes);
+    m_outcome_shown = false;
+    updateNote();
+}
+
+void FextComposer::showNote(const QString& text, bool problem)
+{
+    QPalette palette{this->palette()};
+    if (problem) palette.setColor(QPalette::WindowText, fext::ProblemColour(palette.color(QPalette::Window)));
+    m_note->setPalette(palette);
+    fext::SetPlain(*m_note, fext::DataText(text));
+}
+
+void FextComposer::updateNote()
+{
+    const PublishState state{m_facts.state == PublishState::READY && m_syncing ? PublishState::SYNCING : m_facts.state};
+    const bool too_long{m_typed.bytes.size() > m_facts.max_bytes};
+    m_send->setEnabled(!m_stopped && !m_sending && state == PublishState::READY && !m_typed.blank && !too_long && m_typed.refused == 0);
+    m_remove->setVisible(state == PublishState::READY && m_typed.refused > 0);
+    if (m_outcome_shown) return;
+    switch (state) {
+    case PublishState::NO_WALLET:
+        showNote(tr("Open a wallet to send a message."));
+        return;
+    case PublishState::WATCH_ONLY:
+        showNote(tr("This wallet holds no private keys, so it cannot pay for a message."));
+        return;
+    case PublishState::DATA_OFF:
+        showNote(tr("This node was started with -datacarrier=0 or a -datacarriersize that is too small, so it sends no message."));
+        return;
+    case PublishState::SYNCING:
+        showNote(tr("The node is still catching up with the chain. You can send a message once it has finished."));
+        return;
+    case PublishState::READY:
+        break;
+    }
+    const QString size{fext::NumberText(int64_t(m_typed.bytes.size()))};
+    if (too_long) {
+        showNote(tr("%1 bytes. This node sends at most %2 bytes.").arg(size, fext::NumberText(int64_t(m_facts.max_bytes))), true);
+    } else if (m_typed.refused > 0) {
+        showNote(tr("%1 bytes. FEXT does not send control characters or invisible characters, and this text holds %2.").arg(size, fext::NumberText(int64_t(m_typed.refused))), true);
+    } else if (m_typed.blank) {
+        showNote(tr("Everyone can read a message, and nobody can take it back."));
+    } else if (m_typed.bytes.size() > fext::EVERY_NODE_MAX_BYTES) {
+        showNote(tr("%1 bytes. Above %2 bytes, older nodes do not pass a message on, and it may never confirm.").arg(size, fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+    } else {
+        showNote(tr("%1 of %2 bytes that every node passes on.").arg(size, fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+    }
+}
+
+void FextComposer::send()
+{
+    if (m_sending) return;
+    refresh();
+    if (!m_send->isEnabled()) return;
+    // The passphrase dialog and the confirmation run event loops: the composer may be gone after each.
+    const QPointer<FextComposer> self{this};
+    const std::vector<unsigned char> message{m_typed.bytes};
+    const QString wallet{m_facts.wallet};
+    m_sending = true;
+    m_outcome_shown = false;
+    m_send->setEnabled(false);
+    // Whatever happens below, also an exception, the composer can send again.
+    struct Done {
+        const QPointer<FextComposer>& composer;
+        ~Done()
+        {
+            if (!composer) return;
+            composer->m_sending = false;
+            fext::Guard(GuardPlace::PAGE, [this] { composer->updateNote(); });
+        }
+    } const done{self};
+
+    fext::PreparedMessage prepared;
+    fext::DisplayText reason;
+    PublishResult result{m_publisher->prepare(message, prepared, reason)};
+    if (!self || m_stopped) return;
+    if (result == PublishResult::DONE) {
+        const QPointer<FextSendDialog> dialog{new FextSendDialog(message, prepared, wallet, m_amount, this)};
+        const bool confirmed{dialog->exec() == QDialog::Accepted};
+        delete dialog.data();
+        if (!self || m_stopped) return;
+        if (!confirmed) {
+            result = PublishResult::CANCELLED;
+        } else {
+            Q_EMIT sending(prepared.tx->GetHash());
+            result = m_publisher->publish(prepared, reason);
+        }
+    }
+    m_outcome_shown = true;
+    if (result == PublishResult::CANCELLED) {
+        showNote(tr("Nothing was sent."));
+        return;
+    }
+    if (result == PublishResult::FAILED) {
+        showNote(tr("Nothing was sent: %1").arg(reason.isEmpty() ? tr("the message could not be prepared") : reason.text()), true);
+        return;
+    }
+    // The text goes, and with it what the box could bring back by Undo: it was sent. That changes the text, and so the
+    // line, which says what became of the message from here on.
+    m_edit->clear();
+    m_outcome_shown = true;
+    switch (m_shown_in) {
+    case ShownIn::LIST_NOW:
+        showNote(tr("Sent. The message shows at the end of the list, as unconfirmed until a block holds it."));
+        break;
+    case ShownIn::LIST_LATER:
+        showNote(tr("Sent. The message shows in the list once a block holds it."));
+        break;
+    case ShownIn::NOWHERE_YET:
+        showNote(tr("Sent. The list does not show it while the FEXT record is off."));
+        break;
+    }
+    Q_EMIT sent();
+}

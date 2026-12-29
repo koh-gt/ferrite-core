@@ -15,6 +15,7 @@
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextunits.h>
 #include <qt/fext/fextunread.h>
+#include <qt/fext/fextwalletpublisher.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
@@ -197,6 +198,7 @@ QWidget* FextExtension::wrapCentralWidget(BitcoinGUI& gui, WalletFrame& frame)
         FextPage* const page{new FextPage(stack)};
         page->setObjectName(QStringLiteral("fextPage"));
         page->setAmountFormatter(fext::AmountFormatter(fext::DefaultUnit()));
+        page->setPublisher(std::make_unique<FextWalletPublisher>(frame));
         stack->addWidget(page);
         stack->setCurrentWidget(&frame);
         // Windows that went leave their entries empty; they are dropped here.
@@ -273,10 +275,11 @@ void FextExtension::addToolBarActions(BitcoinGUI& gui, QToolBar& toolbar)
     });
 }
 
-void FextExtension::followDisplayUnits()
+void FextExtension::followWallets()
 {
     for (Tab& tab : m_tabs) {
         if (!tab.page || !tab.frame) continue;
+        tab.page->walletChanged();
         WalletModel* const wallet{tab.frame->currentWalletModel()};
         OptionsModel* const options{wallet ? wallet->getOptionsModel() : nullptr};
         if (options && options != tab.unit_source) {
@@ -295,9 +298,9 @@ void FextExtension::followDisplayUnits()
 QString FextExtension::windowTitle(const QString& plain_title)
 {
     return guarded(Hook::WINDOW_TITLE, plain_title, [this, &plain_title] {
-        // The main window updates its title whenever its current wallet changes: the pages follow that wallet's
-        // display unit.
-        followDisplayUnits();
+        // The main window updates its title whenever its current wallet changes: the pages follow that wallet, which
+        // pays for messages, and its display unit.
+        followWallets();
         // "Ferrite Core - wallet - [testnet]" becomes "Ferrite Core FEXT - wallet - [testnet]".
         const QString name{QStringLiteral(PACKAGE_NAME)};
         if (!plain_title.startsWith(name)) return plain_title;
