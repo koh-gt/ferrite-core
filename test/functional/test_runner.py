@@ -159,6 +159,7 @@ BASE_SCRIPTS = [
     'wallet_createwallet.py',
     'wallet_createwallet.py --usecli',
     'wallet_createwallet.py --descriptors',
+    'wallet_watchonly_keypool.py --legacy-wallet',
     'wallet_watchonly.py --legacy-wallet',
     'wallet_watchonly.py --usecli --legacy-wallet',
     'wallet_reorgsrestore.py',

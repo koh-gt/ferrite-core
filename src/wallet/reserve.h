@@ -2,6 +2,7 @@
 
 #include <outputtype.h>
 #include <script/standard.h>
+#include <util/translation.h>
 
 // Forward Declarations
 class CWallet;
@@ -10,7 +11,7 @@ class ScriptPubKeyMan;
 /** A wrapper to reserve an address from a wallet
  *
  * ReserveDestination is used to reserve an address.
- * It is currently only used inside of CreateTransaction.
+ * The same checks apply when issuing an imported key for receiving or change.
  *
  * Instantiating a ReserveDestination does not reserve an address. To do so,
  * GetReservedDestination() needs to be called on the object. Once an address has been
@@ -36,6 +37,8 @@ protected:
     CTxDestination address;
     //! Whether this is from the internal (change output) keypool
     bool fInternal{false};
+    //! The next imported key exists, but the requested script is not watched.
+    bool m_untracked{false};
 
 public:
     //! Construct a ReserveDestination object. This does NOT reserve an address yet
@@ -53,6 +56,9 @@ public:
 
     //! Reserve an address
     bool GetReservedDestination(CTxDestination& pubkey, bool internal);
+    bool IsUntracked() const { return m_untracked; }
+    //! Explain a failed reservation.
+    bilingual_str GetError() const;
     //! Return reserved address
     void ReturnDestination();
     //! Keep the address. Do not return it's key to the keypool when this object goes out of scope
