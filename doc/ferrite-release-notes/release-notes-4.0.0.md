@@ -1125,6 +1125,21 @@ wallet can fail to show them, or lists a payment with a wrong amount.
   not choose the coins. `abandontransaction` frees the coins of such a payment.
 
 ### GUI
+#### Address type on the Receive tab
+The Receive tab has one selector, "Address type", in place of the two boxes "Generate legacy address" and "Generate MWEB
+address". It offers:
+* Native SegWit (`fec1q`), recommended and the default as before;
+* Compatibility (P2SH-SegWit), for payers whose wallet does not support native SegWit: this is what "Generate legacy
+  address" made, although its name said otherwise;
+* Legacy (P2PKH), which only the RPC `getnewaddress "" legacy` made before. It cannot be chosen in a wallet without
+  private keys. For the RPC, a watch-only wallet must track the next key's P2PKH script.
+  The RPC makes the address in such a wallet too, as before: check with `getaddressinfo` that it is watched;
+* MWEB.
+
+The selector begins with the type that `-addresstype` sets. Before, the tab began with P2SH-SegWit for each setting other
+than `bech32`, also for `legacy` and `mweb`. Addresses already given out stay valid.
+The change is in both ferrite-qt and ferrite-qt-fext.
+
 #### OP_RETURN outputs in the Transactions list
 The Transactions list and its tooltips, the recent transactions on the Overview tab and the notification of a sent
 transaction show an OP_RETURN output as "OP_RETURN data (N bytes)", N being the size of its script, instead of the hex
@@ -1328,6 +1343,14 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   with a segmentation fault).
 
 #### Other RPC changes
+* In a legacy watch-only wallet with keys imported into the key pool, `getnewaddress` and `getrawchangeaddress`
+  return error -12 if the wallet does not track the requested form of the next key. Retry with the imported address
+  type. The original key remains available. The Receive tab makes the same check.
+  When a payment needs generated change, `fundrawtransaction`, `walletcreatefundedpsbt` and `send` return error -4
+  for an unwatched change script. Set `change_type` to the type imported for the next internal key. An explicit
+  change address remains the caller's choice.
+  For an earlier payment missing from a watch-only wallet, check `iswatchonly` in `getaddressinfo`. If necessary,
+  import the matching public script and rescan from before the payment. A rescan alone cannot add a missing script.
 * `sethdseed` with `newkeypool` false now fails with error -4 for a wallet with MWEB keys that has a seed, as
   "Security Updates" explains.
 * `backupwallet` (Ferrite fix) now fails if the last changes to the wallet could not be moved into its file, for

@@ -239,8 +239,11 @@ void TxAssembler::CreateTransaction_Locked(
         new_tx.total_fee = new_tx.fee_needed;
     }
 
-    // Give up if change keypool ran out and change is required
+    // An unavailable or untracked change address only matters if change is required.
     if (new_tx.change_addr.IsEmpty() && new_tx.change_position != -1) {
+        if (new_tx.reserve_dest && new_tx.reserve_dest->IsUntracked()) {
+            throw CreateTxError(new_tx.reserve_dest->GetError());
+        }
         throw CreateTxError(_("Transaction needs a change address, but we can't generate it. Please call keypoolrefill first."));
     }
 

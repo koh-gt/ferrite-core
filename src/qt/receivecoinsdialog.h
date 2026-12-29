@@ -17,6 +17,7 @@
 
 class PlatformStyle;
 class WalletModel;
+enum class OutputType;
 
 namespace Ui {
     class ReceiveCoinsDialog;
@@ -56,6 +57,9 @@ private:
     QMenu *contextMenu;
     const PlatformStyle *platformStyle;
 
+    void addAddressType(OutputType type, const QString& name, const QString& tooltip);
+    void selectAddressType(OutputType type);
+    void updateAddressType(OutputType type, const QString& name, bool enabled);
     QModelIndex selectedRow();
     void copyColumnToClipboard(int column);
     virtual void resizeEvent(QResizeEvent *event) override;
@@ -72,8 +76,6 @@ private Q_SLOTS:
     void copyLabel();
     void copyMessage();
     void copyAmount();
-    void useLegacyAddressClicked();
-    void useMWEBClicked();
 };
 
 #endif // BITCOIN_QT_RECEIVECOINSDIALOG_H

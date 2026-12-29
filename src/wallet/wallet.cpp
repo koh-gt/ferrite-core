@@ -4072,6 +4072,21 @@ bool CWallet::GetNewDestination(const OutputType type, const std::string label, 
     LOCK(cs_wallet);
     error.clear();
 
+    // Reserve imported keys first so an incompatible address type does not consume a key.
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && GetLegacyScriptPubKeyMan() && type != OutputType::MWEB) {
+        ReserveDestination candidate(this, type);
+        if (!candidate.GetReservedDestination(dest, /* internal */ false)) {
+            error = candidate.GetError().translated;
+            return false;
+        }
+        candidate.KeepDestination();
+        if (!SetAddressBook(dest, label, "receive")) {
+            error = _("Could not save the receiving address in the address book.").translated;
+            return false;
+        }
+        return true;
+    }
+
     bool result = false;
     auto spk_man = GetScriptPubKeyMan(type, false /* internal */);
     if (spk_man) {
@@ -4094,7 +4109,7 @@ bool CWallet::GetNewChangeDestination(const OutputType type, CTxDestination& des
 
     ReserveDestination reservedest(this, type);
     if (!reservedest.GetReservedDestination(dest, true)) {
-        error = _("Error: Keypool ran out, please call keypoolrefill first").translated;
+        error = reservedest.GetError().translated;
         return false;
     }
 

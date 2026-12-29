@@ -7,6 +7,8 @@
 #include <qt/receivecoinsdialog.h>
 #include <qt/forms/ui_receivecoinsdialog.h>
 
+#include <chainparams.h>
+#include <outputtype.h>
 #include <qt/addresstablemodel.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
@@ -18,6 +20,7 @@
 #include <QCursor>
 #include <QMessageBox>
 #include <QScrollBar>
+#include <QStandardItemModel>
 #include <QTextDocument>
 
 ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
@@ -63,8 +66,35 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
 
     connect(ui->clearButton, &QPushButton::clicked, this, &ReceiveCoinsDialog::clear);
 
-    connect(ui->useLegacyAddress, &QCheckBox::clicked, this, &ReceiveCoinsDialog::useLegacyAddressClicked);
-    connect(ui->useMWEB, &QCheckBox::clicked, this, &ReceiveCoinsDialog::useMWEBClicked);
+    addAddressType(OutputType::BECH32, tr("Native SegWit (%1) - recommended").arg(QString::fromStdString(Params().Bech32HRP()) + "1q"),
+        tr("Reduces your transaction fees later on and offers better protection against typos. Some old wallets cannot pay to it."));
+    addAddressType(OutputType::P2SH_SEGWIT, tr("Compatibility (P2SH-SegWit)"),
+        tr("For payers whose wallet does not support native SegWit addresses."));
+    addAddressType(OutputType::LEGACY, tr("Legacy (P2PKH) - advanced"),
+        tr("The oldest type of address. Spending what it receives costs the highest fees. Use it only where nothing else is accepted."));
+    addAddressType(OutputType::MWEB, tr("MWEB - privacy"),
+        tr("Receives coins inside the MimbleWimble Extension Block, which does not show their amounts. The payer's wallet must support MWEB."));
+}
+
+void ReceiveCoinsDialog::addAddressType(OutputType type, const QString& name, const QString& tooltip)
+{
+    ui->addressType->addItem(name, static_cast<int>(type));
+    ui->addressType->setItemData(ui->addressType->count() - 1, tooltip, Qt::ToolTipRole);
+}
+
+void ReceiveCoinsDialog::selectAddressType(OutputType type)
+{
+    const int index = ui->addressType->findData(static_cast<int>(type));
+    if (index != -1) ui->addressType->setCurrentIndex(index);
+}
+
+//! Change the name of an entry, and whether it can be chosen. If it was chosen and cannot be any more, native SegWit is.
+void ReceiveCoinsDialog::updateAddressType(OutputType type, const QString& name, bool enabled)
+{
+    const int index = ui->addressType->findData(static_cast<int>(type));
+    ui->addressType->setItemText(index, name);
+    qobject_cast<QStandardItemModel*>(ui->addressType->model())->item(index)->setEnabled(enabled);
+    if (!enabled && ui->addressType->currentIndex() == index) selectAddressType(OutputType::BECH32);
 }
 
 void ReceiveCoinsDialog::setModel(WalletModel *_model)
@@ -95,10 +125,13 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         // Last 2 columns are set by the columnResizingFixer, when the table geometry is ready.
         columnResizingFixer = new GUIUtil::TableViewLastColumnResizingFixer(tableView, AMOUNT_MINIMUM_COLUMN_WIDTH, DATE_COLUMN_WIDTH, this);
 
-        if (model->wallet().getDefaultAddressType() != OutputType::BECH32) {
-            ui->useLegacyAddress->setCheckState(Qt::Checked);
-        } else {
-            ui->useLegacyAddress->setCheckState(Qt::Unchecked);
+        // Begin with the type that -addresstype sets, which is native SegWit unless the user chose another one.
+        selectAddressType(model->wallet().getDefaultAddressType());
+
+        // A wallet without private keys watches only what was imported into it. Where that is not the P2PKH address of a
+        // key as well, the wallet would never show what such an address receives.
+        if (model->wallet().privateKeysDisabled()) {
+            updateAddressType(OutputType::LEGACY, tr("Legacy (P2PKH) - not available without private keys"), /* enabled */ false);
         }
 
         // Set the button to be enabled or disabled based on whether the wallet can give out new addresses.
@@ -150,14 +183,7 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
     QString address;
     QString label = ui->reqLabel->text();
     /* Generate new receiving address */
-    OutputType address_type;
-    if (ui->useLegacyAddress->isChecked()) {
-        address_type = OutputType::P2SH_SEGWIT;
-    } else if (ui->useMWEB->isChecked()) {
-        address_type = OutputType::MWEB;
-    } else {     
-        address_type = OutputType::BECH32;
-    }
+    const OutputType address_type = static_cast<OutputType>(ui->addressType->currentData().toInt());
     address = model->getAddressTableModel()->addRow(AddressTableModel::Receive, label, "", address_type);
 
     switch(model->getAddressTableModel()->getEditStatus())
@@ -185,6 +211,8 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         QString message = tr("Could not generate new %1 address.").arg(QString::fromStdString(FormatOutputType(address_type)));
         if (address_type == OutputType::MWEB) {
             message += tr("\nTry upgrading your wallet.");
+        } else if (model->wallet().privateKeysDisabled()) {
+            message += tr("\nChoose the address type you imported for the next key in this watch-only wallet.");
         }
 
         QMessageBox::critical(this, windowTitle(), message, QMessageBox::Ok, QMessageBox::Ok);
@@ -308,14 +336,4 @@ void ReceiveCoinsDialog::copyMessage()
 void ReceiveCoinsDialog::copyAmount()
 {
     copyColumnToClipboard(RecentRequestsTableModel::Amount);
-}
-
-void ReceiveCoinsDialog::useLegacyAddressClicked()
-{
-    ui->useMWEB->setChecked(false);
-}
-
-void ReceiveCoinsDialog::useMWEBClicked()
-{
-    ui->useLegacyAddress->setChecked(false);
 }
