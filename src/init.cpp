@@ -935,7 +935,10 @@ void InitParameterInteraction(ArgsManager& args)
 void InitLogging(const ArgsManager& args)
 {
     // MWEB: Initialize MWEB Logger
-    LoggerAPI::Initialize([](const std::string& logstr) { LogPrintf("%s",logstr.c_str()); });
+    // Each place in the MWEB library has its own share of the log file, as each place in this code has.
+    LoggerAPI::Initialize([](const char* function, size_t line, const std::string& logstr) {
+        LogPrintf(LogFormat("%s", LogLocation{function, static_cast<int>(line)}), logstr); /* Continued */
+    });
 
     LogInstance().m_print_to_file = !args.IsArgNegated("-debuglogfile");
     LogInstance().m_file_path = AbsPathForConfigVal(args.GetArg("-debuglogfile", DEFAULT_DEBUGLOGFILE));

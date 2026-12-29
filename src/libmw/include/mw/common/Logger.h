@@ -15,11 +15,17 @@ namespace LoggerAPI
         ERR = 5
     };
 
-    void Initialize(const std::function<void(const std::string&)>& log_callback);
+    /**
+     * The callback gets the name of the function and the line that logged, so that the node can tell the places in
+     * this library apart. The name points to the function's __FUNCTION__, which lasts as long as the program.
+     */
+    using LogCallback = std::function<void(const char* function, size_t line, const std::string& message)>;
+
+    void Initialize(const LogCallback& log_callback);
 
     void Log(
         const LoggerAPI::LogLevel log_level,
-        const std::string& function,
+        const char* function,
         const size_t line,
         const std::string& message
     ) noexcept;
@@ -28,7 +34,7 @@ namespace LoggerAPI
 template<typename ... Args>
 static void LOG_F(
     const LoggerAPI::LogLevel log_level,
-    const std::string& function,
+    const char* function,
     const size_t line,
     const char* format,
     const Args& ... args) noexcept
