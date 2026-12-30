@@ -141,6 +141,13 @@ private:
     void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded);
     /** Process a single headers message from a peer. */
     void ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHeader>& headers, bool via_compact_block);
+    /** Send a getheaders message to the peer, unless one is already in flight: one that was sent
+     *  less than HEADERS_RESPONSE_TIME ago and not yet answered by a headers message.
+     *  @return true if the message was sent */
+    bool MaybeSendGetHeaders(CNode& pfrom, const CBlockLocator& locator);
+    /** Send sendheaders (BIP 130) once the peer has shown a chain with the minimum chain work, so
+     *  that it does not announce new blocks by headers while our headers sync with it runs. */
+    void MaybeSendSendHeaders(CNode& node);
 
     void SendBlockTransactions(CNode& pfrom, const CBlock& block, const BlockTransactionsRequest& req);
 

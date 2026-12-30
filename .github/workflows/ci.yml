@@ -72,7 +72,7 @@ jobs:
             mweb_pre_activation_hogex_marker.py mweb_reorg.py mweb_wallet_basic.py mweb_weight.py \
             mweb_wtxid_recentrejects.py feature_generated_config.py mempool_datacarrier.py tool_v4_counts.py \
             p2p_invalid_messages.py p2p_blockfilters.py p2p_node_network_limited.py p2p_large_messages.py \
-            p2p_send_buffer_timeout.py p2p_unreadable_block.py p2p_timedata.py p2p_onion_permissions.py p2p_orphan_many_inputs.py rpc_misc.py rpc_psbt_prevout_index.py \
+            p2p_send_buffer_timeout.py p2p_unreadable_block.py p2p_timedata.py p2p_onion_permissions.py p2p_orphan_many_inputs.py p2p_getheaders_in_flight.py rpc_misc.py rpc_psbt_prevout_index.py \
             rpc_signrawtransaction_taproot.py feature_p2mr.py feature_p2mr_activation.py \
             "wallet_p2mr.py --legacy-wallet" wallet_p2mr_receive.py wallet_p2mr_early_spend.py wallet_p2mr_refresh.py feature_taproot.py \
             feature_p2mr_guide.py feature_lockin_delay.py \
