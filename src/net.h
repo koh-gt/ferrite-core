@@ -507,8 +507,10 @@ private:
     struct ListenSocket {
     public:
         SOCKET socket;
+        /** Whether the address was given with -bind=<address>:<port>=onion, or is the default one for Tor */
+        bool m_onion;
         inline void AddSocketPermissionFlags(NetPermissionFlags& flags) const { NetPermissions::AddFlag(flags, m_permissions); }
-        ListenSocket(SOCKET socket_, NetPermissionFlags permissions_) : socket(socket_), m_permissions(permissions_) {}
+        ListenSocket(SOCKET socket_, bool onion, NetPermissionFlags permissions_) : socket(socket_), m_onion(onion), m_permissions(permissions_) {}
     private:
         NetPermissionFlags m_permissions;
     };

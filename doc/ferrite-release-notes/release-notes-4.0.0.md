@@ -905,8 +905,10 @@ peers recent enough to answer the node's pings.
 Inbound peers with the `noban` permission do not count toward the total either, so it never disconnects them;
 each of them can make the node hold one unfinished message of up to 32 MB outside the total. `noban` is among the
 default permissions of `-whitelist` and `-whitebind`: every entry without a permission list grants it. Do not
-whitelist an address through which peers you do not know connect, such as a proxy's or the local address of an onion
-service: every peer that connects through it gets the permission.
+whitelist an address through which peers you do not know connect, such as a proxy's: every peer that connects through
+it gets the permission. `-whitelist` gives it to no peer that connects through Tor to the address that the node keeps
+for Tor, `127.0.0.1:9575` or the one given with `-bind=<addr>:<port>=onion`. An onion service that leads to the
+ordinary port 9574 is like a proxy.
 
 #### Built-in peer list
 The fixed seeds, the addresses a node falls back to when it knows no peer addresses a minute after starting, still held

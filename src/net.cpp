@@ -1127,9 +1127,16 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
         }
     }
 
+    const CAddress addr_bind = GetBindAddress(hSocket);
+    // An address like 0.0.0.0 stands for all addresses of the computer, and addr_bind is the one that the peer reached.
+    // So the socket itself tells whether it listens for Tor. An ordinary one can be reached at an address for Tor, too.
+    const bool inbound_onion = hListenSocket.m_onion || std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
+
     NetPermissionFlags permissionFlags = NetPermissionFlags::PF_NONE;
     hListenSocket.AddSocketPermissionFlags(permissionFlags);
-    AddWhitelistPermissionFlags(permissionFlags, addr);
+    // The address of a peer that connects through Tor is that of the local Tor daemon, which says nothing about who
+    // the peer is. So -whitelist gives such a peer no permissions, whichever range it names.
+    if (!inbound_onion) AddWhitelistPermissionFlags(permissionFlags, addr);
     bool legacyWhitelisted = false;
     if (NetPermissions::HasFlag(permissionFlags, NetPermissionFlags::PF_ISIMPLICIT)) {
         NetPermissions::ClearFlag(permissionFlags, PF_ISIMPLICIT);
@@ -1202,14 +1209,12 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
 
     NodeId id = GetNewNodeId();
     uint64_t nonce = GetDeterministicRandomizer(RANDOMIZER_ID_LOCALHOSTNONCE).Write(id).Finalize();
-    CAddress addr_bind = GetBindAddress(hSocket);
 
     ServiceFlags nodeServices = nLocalServices;
     if (NetPermissions::HasFlag(permissionFlags, PF_BLOOMFILTER)) {
         nodeServices = static_cast<ServiceFlags>(nodeServices | NODE_BLOOM);
     }
 
-    const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
     // The operator trusts noban peers, as the node trusts the outbound peers it chooses: their large messages are not
     // counted, so the budget never refuses them (see LargeMessageBudget)
     LargeMessageBudget* const large_message_budget{NetPermissions::HasFlag(permissionFlags, PF_NOBAN) ? nullptr : &m_inbound_large_messages};
@@ -2461,7 +2466,8 @@ bool CConnman::BindListenPort(const CService& addrBind, bilingual_str& strError,
         return false;
     }
 
-    vhListenSocket.push_back(ListenSocket(hListenSocket, permissions));
+    const bool onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addrBind) != m_onion_binds.end();
+    vhListenSocket.push_back(ListenSocket(hListenSocket, onion, permissions));
     return true;
 }
 
