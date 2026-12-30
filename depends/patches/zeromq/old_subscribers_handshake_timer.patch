@@ -1,0 +1,27 @@
+End the time limit for the handshake when a peer that uses ZMTP 2.0 or an
+older version is connected
+
+These versions have no security mechanism, so the end of their handshake is not
+the one that stops the timer. Without this, ZeroMQ 4.3.4 closes the connection
+of a subscriber that uses ZeroMQ 3.2 or older every 30 seconds, and it misses
+what is sent until it is connected again. ZeroMQ 4.3.1 stopped the timer, and
+4.3.5 does so again with these lines.
+
+--- a/src/stream_engine_base.cpp
++++ b/src/stream_engine_base.cpp
+@@ -255,8 +255,14 @@
+             //  Switch into the normal message flow.
+             _handshaking = false;
+ 
+-            if (_mechanism == NULL && _has_handshake_stage)
++            if (_mechanism == NULL && _has_handshake_stage) {
+                 _session->engine_ready ();
++
++                if (_has_handshake_timer) {
++                    cancel_timer (handshake_timer_id);
++                    _has_handshake_timer = false;
++                }
++            }
+         } else
+             return false;
+     }
