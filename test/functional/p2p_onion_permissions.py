@@ -5,8 +5,11 @@
 """Test that -whitelist gives no permissions to peers that connect through Tor.
 
 Each of them reaches the node from the address of the local Tor daemon, so a
-range that holds this address says nothing about them.
+range that holds this address says nothing about them. This holds for each
+address given with -bind=<address>:<port>=onion, one that stands for all
+addresses of the computer included.
 """
+from test_framework.netutil import test_ipv6_local
 from test_framework.p2p import P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -19,10 +22,10 @@ class OnionPermissionsTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
 
-    def permissions_of(self, port):
-        """What a new peer that connects to this port gets"""
+    def permissions_of(self, port, address="127.0.0.1"):
+        """What a new peer that connects to this address and port gets"""
         node = self.nodes[0]
-        node.add_p2p_connection(P2PInterface(), dstport=port)
+        node.add_p2p_connection(P2PInterface(), dstaddr=address, dstport=port)
         info = node.getpeerinfo()
         assert_equal(len(info), 1)
         node.disconnect_p2ps()
@@ -42,6 +45,24 @@ class OnionPermissionsTest(BitcoinTestFramework):
             self.restart_node(0, extra_args=[onion_bind, whitelist])
             assert_equal(self.permissions_of(port), (expected, "unroutable"))
             assert_equal(self.permissions_of(onion_port), ([], "onion"))
+
+        everything = ["download", "mempool", "noban", "relay"]
+
+        self.log.info("Test a bind for Tor on all addresses of the computer")
+        self.restart_node(0, extra_args=["-bind=0.0.0.0:{}=onion".format(onion_port), "-whitelist=0.0.0.0/0"])
+        assert_equal(self.permissions_of(port), (everything, "unroutable"))
+        assert_equal(self.permissions_of(onion_port), ([], "onion"))
+        if test_ipv6_local():
+            self.restart_node(0, extra_args=["-bind=[::]:{}=onion".format(onion_port), "-whitelist=::/0"])
+            assert_equal(self.permissions_of(onion_port, "::1"), ([], "onion"))
+
+        self.log.info("Test an ordinary bind on all addresses that takes the place of the one for Tor")
+        self.restart_node(0, extra_args=["-bind=0.0.0.0:{}".format(onion_port), onion_bind, "-whitelist=0.0.0.0/0"])
+        assert_equal(self.permissions_of(onion_port), ([], "onion"))
+
+        self.log.info("Test that -whitebind still gives permissions to peers that connect through Tor")
+        self.restart_node(0, extra_args=["-whitebind=noban@127.0.0.1:{}".format(onion_port), onion_bind, "-whitelist=0.0.0.0/0"])
+        assert_equal(self.permissions_of(onion_port), (["download", "noban"], "onion"))
 
 
 if __name__ == '__main__':

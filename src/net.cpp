@@ -1128,7 +1128,9 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     }
 
     const CAddress addr_bind = GetBindAddress(hSocket);
-    const bool inbound_onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
+    // An address like 0.0.0.0 stands for all addresses of the computer, and addr_bind is the one that the peer reached.
+    // So the socket itself tells whether it listens for Tor. An ordinary one can be reached at an address for Tor, too.
+    const bool inbound_onion = hListenSocket.m_onion || std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
 
     NetPermissionFlags permissionFlags = NetPermissionFlags::PF_NONE;
     hListenSocket.AddSocketPermissionFlags(permissionFlags);
@@ -2464,7 +2466,8 @@ bool CConnman::BindListenPort(const CService& addrBind, bilingual_str& strError,
         return false;
     }
 
-    vhListenSocket.push_back(ListenSocket(hListenSocket, permissions));
+    const bool onion = std::find(m_onion_binds.begin(), m_onion_binds.end(), addrBind) != m_onion_binds.end();
+    vhListenSocket.push_back(ListenSocket(hListenSocket, onion, permissions));
     return true;
 }
 
