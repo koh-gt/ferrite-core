@@ -5,6 +5,7 @@
 #include <qt/test/fextcomposertests.h>
 
 #include <fext/log.h>
+#include <qt/bitcoinunits.h>
 #include <qt/fext/fextcoindialog.h>
 #include <qt/fext/fextcomposer.h>
 #include <qt/fext/fextfeedialog.h>
@@ -27,6 +28,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QDesktopWidget>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QHeaderView>
@@ -35,6 +37,9 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QRect>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTableView>
 #include <QTest>
 #include <QTimer>
@@ -690,6 +695,64 @@ void FextComposerTests::confirmationNamesTheCoins()
         QCOMPARE(TextOf(dialog, "coinsLabel"), QString("2 coins of 1.25000000 FEC together, which you chose"));
         QCOMPARE(TextOf(dialog, "changeLabel"), QString("1.24998350 FEC comes back to this wallet, to a new address"));
     });
+}
+
+//! A confirmation with everything in it is no higher than the screen: what is read scrolls, and the warnings to tick,
+//! Send and Cancel are in sight without scrolling. A short one needs no scrolling where the screen has the room.
+void FextComposerTests::confirmationFitsTheScreen()
+{
+    const auto amount = [](CAmount value) { return BitcoinUnits::formatWithUnit(BitcoinUnits::BTC, value); };
+    QWidget parent;
+    const int screen{QApplication::desktop()->availableGeometry(&parent).height()};
+    fext::PreparedMessage prepared;
+    prepared.fee = 100000;
+    prepared.vsize = 200;
+    prepared.change = COIN;
+    prepared.payer_address = "fec1qpayer";
+    const auto look = [&](FextSendDialog& dialog, bool& scrolls) {
+        dialog.show();
+        QCoreApplication::processEvents();
+        const QScrollArea& area{*dialog.findChild<QScrollArea*>("factsArea")};
+        scrolls = area.verticalScrollBar()->maximum() > 0;
+        // Nothing is cut off at the side.
+        QCOMPARE(area.horizontalScrollBar()->maximum(), 0);
+        // Whoever has no mouse scrolls with the arrow keys.
+        QCOMPARE(area.focusPolicy(), scrolls ? Qt::StrongFocus : Qt::NoFocus);
+        QVERIFY(dialog.width() == 620 && dialog.minimumHeight() == dialog.height());
+        for (QWidget* const widget : std::vector<QWidget*>{dialog.sendButton(), dialog.cancelButton(), dialog.mayNeverConfirm(), dialog.highFee(), dialog.findChild<QLabel*>("largeLabel"), dialog.findChild<QLabel*>("highFeeLabel")}) {
+            if (!widget) continue;
+            QVERIFY(!area.isAncestorOf(widget));
+            QVERIFY(dialog.rect().contains(QRect(widget->mapTo(&dialog, QPoint()), widget->size())));
+            QVERIFY(widget->height() >= (widget->hasHeightForWidth() ? widget->heightForWidth(widget->width()) : widget->sizeHint().height()));
+        }
+    };
+    bool scrolls{false};
+    FextSendDialog small{std::vector<unsigned char>(20, 'x'), prepared, "main", amount, &parent};
+    look(small, scrolls);
+    const int small_height{small.height()};
+    QCOMPARE(scrolls, small_height >= screen * 9 / 10);
+
+    prepared.fee = 12 * COIN;
+    prepared.chosen_rate = 5 * COIN;
+    prepared.wallet_fee = 1000;
+    prepared.coins = 3;
+    prepared.coins_chosen = prepared.unconfirmed = true;
+    prepared.payers = 3;
+    prepared.wallet_broadcast = false;
+    FextSendDialog all{std::vector<unsigned char>(500, 'x'), prepared, "main", amount, &parent};
+    look(all, scrolls);
+    QVERIFY(all.mayNeverConfirm() && all.highFee());
+    // At least the ticks and what goes with them, and 120 pixels to read in.
+    if (screen >= 600) QVERIFY2(all.height() <= screen * 9 / 10, qPrintable(QString::number(all.height())));
+    fexttest::Shot(all, "send-everything");
+    if (scrolls) {
+        QScrollBar& bar{*all.findChild<QScrollArea*>("factsArea")->verticalScrollBar()};
+        bar.setValue(bar.maximum());
+        const QLabel& last{*all.findChild<QLabel*>("broadcastLabel")};
+        QVERIFY(!last.visibleRegion().isEmpty());
+        QCOMPARE(last.visibleRegion().boundingRect().height(), last.height());
+        fexttest::Shot(all, "send-everything-scrolled");
+    }
 }
 
 //! The fee rate the user chooses goes to the publisher, for one message only: the next one, and another wallet, pay the

@@ -18,18 +18,27 @@
 #include <limits>
 #include <utility>
 
+#include <QApplication>
 #include <QByteArray>
 #include <QCheckBox>
+#include <QDesktopWidget>
 #include <QFontMetrics>
+#include <QFrame>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLayout>
 #include <QLocale>
+#include <QMargins>
 #include <QMimeData>
 #include <QPalette>
 #include <QPointer>
 #include <QPushButton>
+#include <QRect>
+#include <QScreen>
+#include <QScrollArea>
 #include <QShortcut>
 #include <QSize>
 #include <QSizePolicy>
@@ -51,6 +60,8 @@ constexpr int EDIT_LINES{2};
 constexpr int DIALOG_WIDTH{620};
 constexpr int DIALOG_MIN_LINES{2};
 constexpr int DIALOG_MAX_LINES{8};
+//! The least height of the part of the confirmation that scrolls on a low screen.
+constexpr int LEAST_TEXT_HEIGHT{120};
 //! A paragraph of the confirmation's text view holds at most this many code points (see FextTextView).
 constexpr size_t BLOCK_CODE_POINTS{2048};
 constexpr int COUNTDOWN_MS{1000};
@@ -65,6 +76,19 @@ std::vector<uint32_t> CodePoints(const QString& text)
 int HeightOfLines(const QPlainTextEdit& edit, int lines)
 {
     return lines * QFontMetrics(edit.font()).lineSpacing() + 2 * int(edit.document()->documentMargin()) + 2 * edit.frameWidth();
+}
+
+//! The height that a layout needs at this width, its wrapped texts included.
+int HeightAt(QLayout& layout, int width)
+{
+    return layout.hasHeightForWidth() ? layout.totalHeightForWidth(width) : layout.totalSizeHint().height();
+}
+
+//! The height that a dialog can have on the screen of this window, with room for the window's own frame.
+int HeightOnScreen(const QWidget* parent)
+{
+    const QRect screen{parent ? QApplication::desktop()->availableGeometry(parent) : QGuiApplication::primaryScreen()->availableGeometry()};
+    return screen.height() * 9 / 10;
 }
 
 QLabel* PlainLabel(QWidget* parent)
@@ -143,6 +167,16 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     setWindowTitle(tr("Send this message?"));
     setAccessibleName(tr("Send this message?"));
     QVBoxLayout* const layout{new QVBoxLayout(this)};
+    // What the user reads scrolls where the screen is too low for all of it. What the user ticks and presses, with the
+    // warnings that the ticks answer, stands under it and is always in sight.
+    QScrollArea* const area{new QScrollArea(this)};
+    area->setObjectName(QStringLiteral("factsArea"));
+    area->setFrameShape(QFrame::NoFrame);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidgetResizable(true);
+    QWidget* const reading{new QWidget(area)};
+    QVBoxLayout* const to_read{new QVBoxLayout(reading)};
+    to_read->setContentsMargins(0, 0, 0, 0);
 
     // The bytes that the transaction holds, shown as every FEXT tab shows a message of a stranger.
     FextTextView* const text{new FextTextView(this)};
@@ -152,7 +186,7 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     text->setAccessibleName(tr("The message, as readers will see it"));
     const int lines{int(std::count(message.begin(), message.end(), uint8_t{'\n'})) + int(message.size() / 60) + 1};
     text->setFixedHeight(HeightOfLines(*text, std::max(DIALOG_MIN_LINES, std::min(lines, DIALOG_MAX_LINES))));
-    layout->addWidget(text);
+    to_read->addWidget(text);
 
     QGridLayout* const facts{new QGridLayout};
     facts->setColumnStretch(1, 1);
@@ -212,25 +246,25 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
         payer->setAccessibleDescription(tr("The address that readers see as Paid by"));
         add_fact(tr("Paid by"), payer);
     }
-    layout->addLayout(facts);
+    to_read->addLayout(facts);
     if (prepared.payers > 1) {
         QLabel* const linked{PlainLabel(this)};
         linked->setObjectName(QStringLiteral("linkedLabel"));
         linked->setText(tr("Coins of %1 addresses of this wallet pay for this message, so everyone can see that these addresses belong together.")
                             .arg(fext::NumberText(int64_t(prepared.payers))));
-        layout->addWidget(linked);
+        to_read->addWidget(linked);
     }
     if (prepared.unconfirmed) {
         QLabel* const unconfirmed{PlainLabel(this)};
         unconfirmed->setObjectName(QStringLiteral("unconfirmedLabel"));
         unconfirmed->setText(tr("A coin that pays is not confirmed yet. If its transaction never confirms, this message will not confirm either."));
-        layout->addWidget(unconfirmed);
+        to_read->addWidget(unconfirmed);
     }
     if (prepared.chosen_rate != 0 && prepared.wallet_fee > 0) {
         QLabel* const chosen{PlainLabel(this)};
         chosen->setObjectName(QStringLiteral("chosenFeeLabel"));
         chosen->setText(tr("You chose this fee rate. At the wallet's own rate the fee would be about %1.").arg(amount(prepared.wallet_fee)));
-        layout->addWidget(chosen);
+        to_read->addWidget(chosen);
     }
 
     QLabel* const notes{PlainLabel(this)};
@@ -238,13 +272,19 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     notes->setText(tr("The message is public for good: everyone can read it, and nobody can change it or take it back. It is not encrypted.\n\n"
                       "Everyone can see the address that paid, and follow the change. Whoever knows that the address is yours knows that you sent the message.\n\n"
                       "Your node gives the message to its own peers first. Without Tor or a proxy, they can link it to your IP address."));
-    layout->addWidget(notes);
+    to_read->addWidget(notes);
     if (!prepared.wallet_broadcast) {
         QLabel* const broadcast{PlainLabel(this)};
         broadcast->setObjectName(QStringLiteral("broadcastLabel"));
         broadcast->setText(tr("This program was started with -walletbroadcast=0. Send gives the message to the node's peers all the same."));
-        layout->addWidget(broadcast);
+        to_read->addWidget(broadcast);
     }
+    area->setWidget(reading);
+    // As the dialog's own background: setWidget() turns this on.
+    reading->setAutoFillBackground(false);
+    area->viewport()->setAutoFillBackground(false);
+    layout->addWidget(area, 1);
+
     if (message.size() > fext::EVERY_NODE_MAX_BYTES) {
         QLabel* const large{PlainLabel(this)};
         large->setObjectName(QStringLiteral("largeLabel"));
@@ -290,10 +330,21 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     m_countdown.start();
     updateSend();
     m_cancel->setFocus();
-    // The wrapped texts need this height at this width; a window made smaller would cut them off.
-    const QSize size_needed{DIALOG_WIDTH, layout->totalHeightForWidth(DIALOG_WIDTH)};
-    setMinimumSize(size_needed);
-    resize(size_needed);
+    // The wrapped texts need this height at this width; a window made smaller would cut them off, so on a low screen
+    // the part to read scrolls.
+    const QMargins margins{layout->contentsMargins()};
+    const int text_height{HeightAt(*to_read, DIALOG_WIDTH - margins.left() - margins.right())};
+    area->setFixedHeight(text_height);
+    const int full_height{HeightAt(*layout, DIALOG_WIDTH)};
+    area->setMinimumHeight(0);
+    area->setMaximumHeight(QWIDGETSIZE_MAX);
+    const int height{std::min(full_height, std::max(full_height - text_height + LEAST_TEXT_HEIGHT, HeightOnScreen(parent)))};
+    const bool scrolls{height < full_height};
+    area->setFocusPolicy(scrolls ? Qt::StrongFocus : Qt::NoFocus);
+    // A scroll bar that came and went while the window gets its size would leave the texts too narrow to fit.
+    area->setVerticalScrollBarPolicy(scrolls ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAlwaysOff);
+    setMinimumSize(DIALOG_WIDTH, height);
+    resize(DIALOG_WIDTH, height);
 }
 
 void FextSendDialog::updateSend()

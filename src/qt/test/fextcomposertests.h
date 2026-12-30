@@ -38,6 +38,7 @@ private Q_SLOTS:
     void coinDialogTicks();
     void coinDialogSorts();
     void confirmationNamesTheCoins();
+    void confirmationFitsTheScreen();
     void feeRateChosen();
     void feeDialogLimits();
     void highFeeNeedsTheTick();
