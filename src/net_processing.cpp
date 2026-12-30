@@ -599,6 +599,10 @@ static void PushNodeVersion(CNode& pnode, CConnman& connman, int64_t nTime)
  * @param[in] from_peer  A peer id ends only the request that this peer holds;
  *                       use it when a peer answers a request for the block.
  *                       nullopt ends the requests of all peers.
+ * @param[in] answered   false if the node gives this peer's request up and the
+ *                       peer sent no block for it. The peer then gets no more
+ *                       blocks at a time for it, and if the download waits for
+ *                       this peer, the time that it has left goes on.
  * @return  true if the block was requested (from any peer), false if not.
  *
  * Rule for nullopt: another peer's request for a block ends only when the
@@ -607,7 +611,7 @@ static void PushNodeVersion(CNode& pnode, CConnman& connman, int64_t nTime)
  * compact-block handler does. PeerManager::BlockConnected() ends the requests
  * of every block that connects, and needs not ask.
  */
-static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer, bool answered = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     auto range = mapBlocksInFlight.equal_range(hash);
     if (range.first == range.second) return false;
 
@@ -630,7 +634,7 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
             // First block on the queue was received, update the start download time for the next one
             state->nDownloadingSince = std::max(state->nDownloadingSince, count_microseconds(GetTime<std::chrono::microseconds>()));
         }
-        if (from_peer) {
+        if (from_peer && answered) {
             // Each block that comes quickly allows the peer one more at a time, and one that does not ends that: for good if
             // the other peers had to wait for it.
             const bool quick = GetTime<std::chrono::microseconds>() - itInFlight->second.second->request_time < QUICK_BLOCK_TIME;
@@ -643,7 +647,7 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
         }
         state->vBlocksInFlight.erase(itInFlight->second.second);
         state->nBlocksInFlight--;
-        state->nStallingSince = 0;
+        if (answered) state->nStallingSince = 0;
         range.first = mapBlocksInFlight.erase(itInFlight);
     }
     return true;
@@ -4092,11 +4096,11 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         }
 
         if (pindex->nStatus & BLOCK_HAVE_DATA) {
-            // Nothing to do with the block. But if it was requested from this
-            // peer, this compact block answers that request: end it, or the
-            // peer would be disconnected at the download timeout for a block
-            // that the node has.
-            MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId());
+            // Nothing to do with the block. If it was requested from this peer,
+            // end the request without counting this unverified compact block as
+            // an answer, so a stalling peer cannot reset its stall timer by
+            // sending a dummy compact block for a block we already have.
+            MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
             return;
         }
 
@@ -4112,8 +4116,8 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             return;
         }
 
-        // If we're not close to tip yet, give up and let parallel block fetch work its magic
-        if (!already_in_flight && !CanDirectFetch(m_chainparams.GetConsensus()))
+        // If we're not close to tip yet, give up unless we specifically requested this block from this peer
+        if (!requested_block_from_this_peer && !CanDirectFetch(m_chainparams.GetConsensus()))
             return;
 
         if (IsWitnessEnabled(pindex->pprev, m_chainparams.GetConsensus()) && !nodestate->fWantsCmpctWitness) {
@@ -4160,7 +4164,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
-                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false); // Reset in-flight state in case Misbehaving does not result in a disconnect
                     nodestate->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
                     return;
@@ -4173,7 +4177,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                         (*queuedBlockIt)->partialBlock.reset();
                     } else {
                         // Give up for this peer and wait for the other peers. This ends partialBlock.
-                        MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId());
+                        MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
                     }
                     return;
                 }
@@ -4206,7 +4210,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
                 } else {
                     // Give up for this peer and wait for the other peers
-                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId());
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
                 }
             } else {
                 // This block is either already in flight from a different
@@ -4324,7 +4328,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 changed_copy = true;
             }
             if (status == READ_STATUS_INVALID) {
-                MarkBlockAsReceived(resp.blockhash, pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                MarkBlockAsReceived(resp.blockhash, pfrom.GetId(), /*answered=*/false); // Reset in-flight state in case Misbehaving does not result in a disconnect
                 State(pfrom.GetId())->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                 Misbehaving(pfrom.GetId(), 100, "invalid compact block/non-matching block transactions");
                 return;
@@ -4336,7 +4340,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
                     it->second.second->partialBlock.reset();
                 } else {
-                    MarkBlockAsReceived(resp.blockhash, pfrom.GetId());
+                    MarkBlockAsReceived(resp.blockhash, pfrom.GetId(), /*answered=*/false);
                     LogPrint(BCLog::NET, "Peer %d sent us a compact block but it failed to reconstruct, waiting on first download to complete\n", pfrom.GetId());
                     return;
                 }
