@@ -13,6 +13,7 @@
 #include <qt/fext/fextmessageactions.h>
 #include <qt/fext/fextmessagedelegate.h>
 #include <qt/fext/fextmessagemodel.h>
+#include <qt/fext/fextsortbar.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fexttexts.h>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include <QAction>
+#include <QActionGroup>
 #include <QButtonGroup>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -52,6 +54,8 @@
 namespace {
 
 using fext::GuardPlace;
+using fext::SortKey;
+using fext::SortOrder;
 using opreturn::State;
 
 //! How often the page asks the index's state while the index sends no notifications (off or failed).
@@ -87,8 +91,10 @@ constexpr int CELL_PADDING{10};
 //! into what is left.
 int DefaultWidth(const QTableView& view, const FextMessageModel& model, int column)
 {
+    // The state column's header is empty and never holds the arrow of a sorted column, for which the hint leaves room.
+    if (column == FextMessageModel::STATE_COLUMN) return std::max(COLUMN_WIDTHS[column], view.horizontalHeader()->minimumSectionSize());
     int width{std::max(COLUMN_WIDTHS[column], view.horizontalHeader()->sectionSizeHint(column))};
-    if (column == FextMessageModel::STATE_COLUMN || column == FextMessageModel::MESSAGE_COLUMN) return width;
+    if (column == FextMessageModel::MESSAGE_COLUMN) return width;
     // Measured in the font the cells are drawn in: a fixed-pitch column's font takes what it leaves open from the
     // view's, as the delegate's does.
     const QFontMetrics metrics{FextMessageModel::FixedPitchColumn(column) ? fext::FixedPitchFont().resolve(view.font()) : view.font()};
@@ -104,7 +110,7 @@ QString Number(int64_t number)
 } // namespace
 
 FextPage::FextPage(QWidget* parent)
-    : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_delegate(new FextMessageDelegate(this)),
+    : QWidget(parent), ui(new Ui::FextPage), m_model(new FextMessageModel(this)), m_sorted(new FextSortedModel(m_model, this)), m_delegate(new FextMessageDelegate(this)),
       m_card_delegate(new FextCardDelegate(this)), m_view_buttons(new QButtonGroup(this)), m_page_menu(new QMenu(this)),
       m_guard_catches_at_start(fext::GuardCatches().load()), m_guard_catches_seen(m_guard_catches_at_start),
       m_actions(new FextMessageActions(this, m_model))
@@ -128,6 +134,7 @@ FextPage::FextPage(QWidget* parent)
     setUpTable();
     setUpCards();
     for (FextTableView* const list : {ui->tableView, ui->cardView}) m_actions->addView(list);
+    m_actions->setTextView(ui->tableView);
     setUpViewSwitch();
     setUpPageMenu();
     m_actions->addToPageMenu(m_page_menu, [this] { return shownView(); });
@@ -144,6 +151,7 @@ FextPage::FextPage(QWidget* parent)
     setUpIntroCard(m_settings.intro_shown);
     setUpSearch();
     setUpModeration();
+    setUpSort();
     fext::SafeConnect(m_model, &FextMessageModel::unreadChanged, this, GuardPlace::PAGE, [this] { emitUnread(); });
     updateBanners();
     fext::TestFaultAt(fext::TestFault::PAGE_CONSTRUCTED);
@@ -182,10 +190,16 @@ void FextPage::setUpTable()
 {
     FextTableView* const view{ui->tableView};
     view->setItemDelegate(m_delegate);
+    // The rows that the user expands: the delegate draws them, and its arrow asks for them.
+    m_delegate->setExpandedRows(&view->expandedRows());
+    fext::SafeConnect(m_delegate, &FextMessageDelegate::expandClicked, this, GuardPlace::PAGE,
+                      [view](const QModelIndex& index) { view->setExpanded(index.row(), !view->isExpanded(index.row())); });
     view->setMessageModel(m_model);
-    // Every row is one line high and the same height, which keeps a list of millions of rows cheap for Qt.
+    // Every other row is one line high and the same height, which keeps a list of millions of rows cheap for Qt.
     view->verticalHeader()->hide();
     view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    // Some styles have a header no lower than its own font and wide margins, a little more than such a row is high.
+    view->verticalHeader()->setMinimumSectionSize(1);
     view->verticalHeader()->setDefaultSectionSize(fext::RowHeight(view->font()));
     view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -241,7 +255,7 @@ void FextPage::setUpTable()
         fext::SafeConnect(list->verticalScrollBar(), &QScrollBar::rangeChanged, this, GuardPlace::PAGE, [this](int, int) { m_viewport_timer.start(); });
         // Enter or a double click on a row whose read failed reads it again.
         fext::SafeConnect(list, &QAbstractItemView::activated, this, GuardPlace::PAGE,
-                          [this](const QModelIndex& index) { m_model->retryRow(index.row()); });
+                          [this](const QModelIndex& index) { if (!m_sorted_shown) m_model->retryRow(index.row()); });
     }
 }
 
@@ -310,6 +324,8 @@ void FextPage::showView(fext::ListView view)
     ui->viewTableButton->setChecked(view == fext::ListView::TABLE);
     ui->viewCardsButton->setChecked(view == fext::ListView::CARDS);
     if (view == m_view) return;
+    // The cards are always in chain order.
+    leaveSorted(true);
     FextTableView* const from{listView(m_view)};
     FextTableView* const to{listView(view)};
     // Where the list is, what is selected and the current row. The model and its rows are the same for both views
@@ -360,11 +376,20 @@ void FextPage::attachModel(fext::ListView view)
         return;
     }
     // The table's columns as they were before the cards were shown: their widths, order and the user's choice.
+    restoreColumns();
+}
+
+void FextPage::restoreColumns()
+{
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
     m_applying_columns = true;
     header->restoreState(m_table_columns);
     header->setSectionResizeMode(FextMessageModel::STATE_COLUMN, QHeaderView::Fixed);
     header->setSectionResizeMode(FextMessageModel::MESSAGE_COLUMN, QHeaderView::Stretch);
+    // A state kept before the header had its arrow, or by a version without one, hides it.
+    header->setSortIndicatorShown(true);
     m_applying_columns = false;
+    showSortArrow();
     // The font may have changed while the cards were shown.
     if (!m_table_changed) setDefaultWidths();
     applyColumns();
@@ -398,6 +423,7 @@ void FextPage::attachRecord(std::shared_ptr<interfaces::OpReturnRecord> record)
         m_moderation->load(m_list_directory);
         m_model->start(m_loader.get(), m_record.get());
         m_actions->attachRecord(m_record);
+        m_sorted->start(m_record);
         m_had_record = true;
     } catch (...) {
         // Nothing of a half-made attachment stays: no listener with the index, no loader, the page as it was.
@@ -421,6 +447,7 @@ void FextPage::detach()
     m_mempool_handler.reset();
     QObject::disconnect(m_quit_connection);
     m_model->stop();
+    m_sorted->stop();
     m_actions->detach();
     if (m_loader) m_loader->stop();
     m_loader.reset();
@@ -432,6 +459,7 @@ void FextPage::setAmountFormatter(std::function<QString(CAmount)> formatter)
 {
     m_actions->setAmountFormatter(formatter);
     m_model->setAmountFormatter(formatter);
+    m_sorted->refreshCells();
     if (m_composer) m_composer->setAmountFormatter(formatter);
     m_amount_formatter = std::move(formatter);
 }
@@ -445,7 +473,9 @@ void FextPage::setPublisher(std::unique_ptr<FextPublisher> publisher)
     ui->pageLayout->addWidget(m_composer);
     QWidget::setTabOrder(ui->cardView, m_composer->edit());
     QWidget::setTabOrder(m_composer->edit(), m_composer->removeButton());
-    QWidget::setTabOrder(m_composer->removeButton(), m_composer->sendButton());
+    QWidget::setTabOrder(m_composer->removeButton(), m_composer->coinsButton());
+    QWidget::setTabOrder(m_composer->coinsButton(), m_composer->feeButton());
+    QWidget::setTabOrder(m_composer->feeButton(), m_composer->sendButton());
     fext::SafeConnect(m_composer, &FextComposer::sending, this, GuardPlace::PAGE, [this](const uint256& txid) {
         if (m_record && !m_shut_down) m_record->markOwn(txid);
     });
@@ -474,6 +504,7 @@ void FextPage::showNewest()
     // A search would hide the message, and a jump to a message found has nothing more to select.
     m_search_bar->typeText({});
     runSearch(false);
+    leaveSorted(false);
     m_select_found = false;
     FextTableView* const view{shownView()};
     view->forgetChoice();
@@ -768,6 +799,7 @@ void FextPage::onRecordChanged(opreturn::RecordChange change)
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
         m_model->applyRecordChange(change);
+        m_sorted->applyRecordChange(change);
         m_actions->recordChanged();
         refreshStatus();
     });
@@ -779,6 +811,7 @@ void FextPage::onMempoolChanged()
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_shut_down || !m_record) return;
         m_model->applyMempoolChange();
+        m_sorted->applyMempoolChange();
         m_actions->mempoolChanged();
         // Whether the list is kept, for the switches, and what it dropped, for a banner.
         updateBanners();
@@ -945,6 +978,8 @@ void FextPage::updateViewport()
     // The rows as the view will paint them: a change of the model may have left their layout for later, and the
     // view keeps its place (the newest end, at first) only when it lays them out.
     view->layOutNow();
+    // The list in chain order goes on behind a sorted one, with the screen it had.
+    if (m_sorted_shown) return;
     const int height{view->viewport()->height()};
     const int row_height{std::max(1, view->verticalHeader()->defaultSectionSize())};
     const int first{view->rowAt(0)};
@@ -980,7 +1015,10 @@ void FextPage::changeEvent(QEvent* event)
     fext::Guard(GuardPlace::PAGE, [&] {
         QWidget::changeEvent(event);
         // The page's palette: the table's takes it on after the page hears of the change.
-        if (event->type() == QEvent::PaletteChange) m_model->setIconColor(palette().color(QPalette::Text));
+        if (event->type() == QEvent::PaletteChange) {
+            m_model->setIconColor(palette().color(QPalette::Text));
+            m_sorted->refreshCells();
+        }
         // A page that is its own window (in tests) is minimised itself.
         if (event->type() == QEvent::WindowStateChange) updateUnreadCounting();
         if (event->type() == QEvent::FontChange) {
@@ -988,6 +1026,8 @@ void FextPage::changeEvent(QEvent* event)
             ui->tableView->horizontalHeader()->setMinimumSectionSize(fext::RowHeight(ui->tableView->font()));
             if (!m_table_changed) setDefaultWidths();
             applyColumns();
+            // The rows have one height again: the expanded ones get theirs back, in the new font.
+            ui->tableView->layOutExpanded();
             fitIntroCard();
         }
     });
@@ -1058,6 +1098,8 @@ void FextPage::applyColumns()
     FextTableView* const view{ui->tableView};
     QHeaderView* const header{view->horizontalHeader()};
     m_applying_columns = true;
+    // The column that the table is sorted by shows, also where it is hidden otherwise.
+    const int sorted_column{sortedColumn()};
     // The width a column takes: its default width while the user has not set the widths (or while it is Size or Fee
     // and hidden), else its width now; Paid by at its width for the payers' length.
     const auto width_of = [&](int column, bool short_payers) {
@@ -1069,15 +1111,17 @@ void FextPage::applyColumns()
             return width;
         }
         const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
-        return !m_table_changed || (size_or_fee && header->isSectionHidden(column)) ? DefaultWidth(*view, *m_model, column) : header->sectionSize(column);
+        return !m_table_changed || ((size_or_fee || column == sorted_column) && header->isSectionHidden(column)) ? DefaultWidth(*view, *m_model, column) : header->sectionSize(column);
     };
-    // The width the other shown columns take, with Size and Fee shown or not.
+    // The width the other shown columns take, with Size and Fee shown or not. Where the user set the widths, a column
+    // shown for a while because the table is sorted by it takes its room from the message, and changes none of them.
     const auto others = [&](bool size_and_fee, bool short_payers) {
         int width{0};
         for (int column = 0; column < FextMessageModel::COLUMN_COUNT; ++column) {
-            if (column == FextMessageModel::MESSAGE_COLUMN || m_hidden_columns.count(column)) continue;
+            const bool sorted{column == sorted_column && !m_table_changed};
+            if (column == FextMessageModel::MESSAGE_COLUMN || (m_hidden_columns.count(column) && !sorted)) continue;
             const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
-            if (size_or_fee && !size_and_fee) continue;
+            if (size_or_fee && !size_and_fee && !sorted) continue;
             width += width_of(column, short_payers);
         }
         return width;
@@ -1088,10 +1132,17 @@ void FextPage::applyColumns()
     if (m_size_fee_hidden && others(false, short_payers) > room) short_payers = true;
     for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
         const bool size_or_fee{column == FextMessageModel::SIZE_COLUMN || column == FextMessageModel::FEE_RATE_COLUMN};
-        header->setSectionHidden(column, m_hidden_columns.count(column) || (size_or_fee && m_size_fee_hidden));
+        const bool hidden{column != sorted_column && (m_hidden_columns.count(column) || (size_or_fee && m_size_fee_hidden))};
+        const bool appears{column == sorted_column && header->isSectionHidden(column)};
+        header->setSectionHidden(column, hidden);
+        // Its name with the arrow, and its values, whatever width it had when it was last shown.
+        if (appears && m_table_changed) view->setColumnWidth(column, std::max(header->sectionSize(column), DefaultWidth(*view, *m_model, column)));
     }
     const bool payers_changed{short_payers != m_model->shortPayers()};
-    if (payers_changed) m_model->setShortPayers(short_payers);
+    if (payers_changed) {
+        m_model->setShortPayers(short_payers);
+        m_sorted->refreshCells();
+    }
     if (!m_table_changed) {
         // The last step: while the columns at their default widths still leave the message less than its share,
         // they give up width in proportion (their texts then end in an ellipsis); one that would go below the
@@ -1153,10 +1204,11 @@ void FextPage::saveTableState()
 {
     // While the cards are shown the table holds no model: what it had was saved when the cards were shown.
     if (!m_table_changed || m_view != fext::ListView::TABLE) return;
-    // The user's choice is saved, not the columns hidden only while the message needs the room.
+    // The user's choice is saved, not the columns hidden only while the message needs the room, nor the one shown only
+    // while the table is sorted by it.
     QHeaderView* const header{ui->tableView->horizontalHeader()};
     m_applying_columns = true;
-    for (const int column : {int(FextMessageModel::SIZE_COLUMN), int(FextMessageModel::FEE_RATE_COLUMN)}) {
+    for (int column = FextMessageModel::TIME_COLUMN; column < FextMessageModel::COLUMN_COUNT; ++column) {
         header->setSectionHidden(column, m_hidden_columns.count(column) > 0);
     }
     QSettings().setValue(TableStateKey(), header->saveState());
@@ -1292,9 +1344,15 @@ void FextPage::startSearch(const fext::RowFilter& filter)
     m_select_found = false;
     // The newest messages found are at the bottom, as in the list without a search; nothing chosen before is chosen
     // again among them.
-    shownView()->restorePlace(FextTableView::Place{});
-    shownView()->forgetChoice();
+    if (m_sorted_shown) {
+        m_chain_place = {};
+        m_chain_choice = {};
+    } else {
+        shownView()->restorePlace(FextTableView::Place{});
+        shownView()->forgetChoice();
+    }
     m_model->setFilter(filter);
+    sortAgain(filter);
     showSearchProgress();
 }
 
@@ -1303,6 +1361,13 @@ void FextPage::endSearch()
     if (!m_searching) return;
     m_searching = false;
     m_status_line->clear();
+    sortAgain(rulesFilter());
+    if (m_sorted_shown) {
+        m_chain_place = {};
+        m_chain_choice = {};
+        m_model->setFilter(rulesFilter());
+        return;
+    }
     // The message selected among those found keeps its place: the list is read around it.
     FextTableView* const view{shownView()};
     view->forgetChoice();
@@ -1329,6 +1394,8 @@ void FextPage::findAndJump(const FextJob::Find& find)
         m_status_line->showProblem(FextStatusLine::Problem::NO_RECORD);
         return;
     }
+    // A jump goes to a place in the chain.
+    leaveSorted(false);
     m_model->find(find);
 }
 
@@ -1396,11 +1463,288 @@ void FextPage::selectFoundRow()
 void FextPage::showSearchProgress()
 {
     // A problem stays until the next search; a notice for its ten seconds.
-    if (!m_searching || m_status_line->showsProblem() || m_status_line->showsNotice()) return;
+    if (!m_searching || sorted() || m_status_line->showsProblem() || m_status_line->showsNotice()) return;
     // Older history missing on this computer (pruned before the index read it, or removed for the size limit):
     // a search that reached the oldest end says from which block on it could look.
     const bool missing{m_banner_facts.pruned_below_oldest.lo <= m_banner_facts.pruned_below_oldest.hi || m_status.floor > 0};
     m_status_line->showProgress(m_model->progress(), missing ? m_status.oldest_visible : -1);
+}
+
+// ---- the order of the table ----
+
+namespace {
+//! The orders of "Sort table by", as the menu lists them.
+constexpr SortOrder SORT_ORDERS[]{
+    {SortKey::CHAIN, false},
+    {SortKey::NEWEST, false},
+    {SortKey::SIZE, true},
+    {SortKey::SIZE, false},
+    {SortKey::FEE_RATE, true},
+    {SortKey::FEE_RATE, false},
+    {SortKey::BURNED, true},
+    {SortKey::BURNED, false},
+    {SortKey::PAID_BY, false},
+    {SortKey::PAID_BY, true},
+};
+} // namespace
+
+void FextPage::setUpSort()
+{
+    m_sort_bar = new FextSortBar(this);
+    ui->pageLayout->insertWidget(ui->pageLayout->indexOf(ui->listStack), m_sort_bar);
+    QWidget::setTabOrder(m_status_line->undoButton(), m_sort_bar->stopButton());
+    QWidget::setTabOrder(m_sort_bar->stopButton(), m_sort_bar->refreshButton());
+    QWidget::setTabOrder(m_sort_bar->refreshButton(), m_sort_bar->chainButton());
+    QWidget::setTabOrder(m_sort_bar->chainButton(), ui->viewTableButton);
+
+    // From the keyboard, and to name what a click on a header does: the orders in the More menu.
+    m_sort_menu = new QMenu(tr("Sort table by"), this);
+    m_sort_menu->menuAction()->setObjectName(QStringLiteral("sortMenuAction"));
+    QActionGroup* const group{new QActionGroup(m_sort_menu)};
+    for (const SortOrder& order : SORT_ORDERS) {
+        QAction* const action{new QAction(FextSortBar::OrderText(order), this)};
+        action->setCheckable(true);
+        group->addAction(action);
+        m_sort_menu->addAction(action);
+        m_sort_actions.emplace_back(action, order);
+        fext::SafeConnect(action, &QAction::triggered, this, GuardPlace::PAGE, [this, order](bool) { sortBy(order); });
+    }
+    m_page_menu->insertMenu(m_page_menu->findChild<QAction*>(QStringLiteral("historyAction")), m_sort_menu);
+    fext::SafeConnect(m_page_menu, &QMenu::aboutToShow, this, GuardPlace::PAGE,
+                      [this] { m_sort_menu->menuAction()->setEnabled(m_view == fext::ListView::TABLE && m_record && !m_shut_down); });
+
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
+    header->setSectionsClickable(true);
+    header->setSortIndicatorShown(true);
+    fext::SafeConnect(header, &QHeaderView::sectionClicked, this, GuardPlace::PAGE, [this](int column) { sortByColumn(column); });
+    fext::SafeConnect(m_sorted, &FextSortedModel::stateChanged, this, GuardPlace::PAGE, [this] { onSortState(); });
+    fext::SafeConnect(m_sorted, &FextSortedModel::readFinished, this, GuardPlace::PAGE, [this] { onSortRead(); });
+    fext::SafeConnect(m_sorted, &QAbstractItemModel::modelAboutToBeReset, this, GuardPlace::PAGE, [this] { noteSortedPlace(); });
+    fext::SafeConnect(m_sort_bar, &FextSortBar::stopClicked, this, GuardPlace::PAGE, [this] { m_sorted->cancel(); });
+    fext::SafeConnect(m_sort_bar, &FextSortBar::refreshClicked, this, GuardPlace::PAGE, [this] {
+        m_sorted_place.keep = true;
+        m_sorted->refresh();
+    });
+    fext::SafeConnect(m_sort_bar, &FextSortBar::chainClicked, this, GuardPlace::PAGE, [this] { sortBy({}); });
+    onSortState();
+}
+
+void FextPage::sortByColumn(int column)
+{
+    const SortOrder now{m_sorted->order()};
+    // The first order of a column, the one the other way round, then chain order again.
+    const auto next = [&now](SortKey key, bool first_descending) -> SortOrder {
+        if (now.key != key) return {key, first_descending};
+        if (now.descending == first_descending) return {key, !first_descending};
+        return {};
+    };
+    switch (column) {
+    case FextMessageModel::TIME_COLUMN:
+    case FextMessageModel::BLOCK_COLUMN:
+        // The chain's order is the one by age, the oldest at the top.
+        m_age_column = column;
+        sortBy(now.key == SortKey::NEWEST ? SortOrder{} : SortOrder{SortKey::NEWEST, false});
+        return;
+    case FextMessageModel::PAID_BY_COLUMN:
+        sortBy(next(SortKey::PAID_BY, false));
+        return;
+    case FextMessageModel::SIZE_COLUMN:
+        sortBy(next(SortKey::SIZE, true));
+        return;
+    case FextMessageModel::FEE_RATE_COLUMN:
+        sortBy(next(SortKey::FEE_RATE, true));
+        return;
+    case FextMessageModel::BURNED_COLUMN:
+        sortBy(next(SortKey::BURNED, true));
+        return;
+    }
+    // Qt moved the arrow with the click.
+    showSortArrow();
+}
+
+void FextPage::sortBy(const SortOrder& order)
+{
+    if (order.key == SortKey::CHAIN) {
+        // The line above the list goes, and a button of it that had the keyboard focus with it.
+        const bool focused{m_sort_bar->isAncestorOf(focusWidget())};
+        leaveSorted(true);
+        if (focused) ui->tableView->setFocus();
+    } else if (m_record && !m_shut_down && m_view == fext::ListView::TABLE && order != m_sorted->order()) {
+        m_sorted_place.keep = false;
+        // A jump still on its way goes to a place in the chain, and has no row in the sorted list.
+        m_model->forgetFind();
+        m_select_found = false;
+        // The progress of a search is that of the list in chain order.
+        if (!m_status_line->showsProblem() && !m_status_line->showsNotice()) m_status_line->clear();
+        m_sorted->sort(order, m_model->filter());
+    }
+    // Also when nothing changed: a click moved the arrow or the menu's mark.
+    onSortState();
+}
+
+void FextPage::sortAgain(const fext::RowFilter& filter)
+{
+    if (!sorted()) return;
+    m_sorted_place.keep = false;
+    m_sorted->sort(m_sorted->order(), filter);
+}
+
+const FextRowSource& FextPage::shownRows() const
+{
+    if (m_sorted_shown) return *m_sorted;
+    return *m_model;
+}
+
+void FextPage::showSortedRows()
+{
+    if (m_sorted_shown) return;
+    FextTableView* const view{ui->tableView};
+    // A choice of rows, but not the wish for one: a jump that waits for its row has nothing to choose here.
+    m_select_found = false;
+    m_chain_place = view->place();
+    m_chain_choice = view->choice();
+    m_table_columns = view->horizontalHeader()->saveState();
+    view->setSortedModel(m_sorted);
+    m_sorted_shown = true;
+    m_actions->setRows(m_sorted);
+    restoreColumns();
+}
+
+void FextPage::showChainRows()
+{
+    if (!m_sorted_shown) return;
+    FextTableView* const view{ui->tableView};
+    m_table_columns = view->horizontalHeader()->saveState();
+    view->setMessageModel(m_model);
+    m_sorted_shown = false;
+    m_actions->setRows(m_model);
+    restoreColumns();
+    view->restorePlace(m_chain_place);
+    if (m_chain_choice.has_current || !m_chain_choice.ranges.empty()) view->restoreChoice(m_chain_choice);
+    m_chain_choice = {};
+    m_viewport_timer.start();
+}
+
+void FextPage::leaveSorted(bool keep_message)
+{
+    if (!sorted()) return;
+    const QModelIndex current{ui->tableView->currentIndex()};
+    const bool chosen{keep_message && m_sorted_shown && current.isValid() && m_sorted->keysHold()};
+    const FextItemKey message{chosen ? m_sorted->itemKeyAt(current.row()) : FextItemKey{}};
+    showChainRows();
+    m_sorted->clear();
+    if (chosen && message.kind == FextMessageModel::RowKind::MESSAGE && m_record && !m_shut_down) {
+        // The list is read around the message chosen, as when a search ends.
+        FextTableView::Place place;
+        place.anchor.key = message.key;
+        place.at_newest_end = false;
+        ui->tableView->forgetChoice();
+        ui->tableView->restorePlace(place);
+        m_model->setFilter(m_model->filter(), message.key);
+        m_model->setJumpTarget(message.key);
+        m_select_found = true;
+    }
+    showSearchProgress();
+}
+
+void FextPage::onSortState()
+{
+    const FextSortedModel::State state{m_sorted->state()};
+    // Without rows of its own (never read, or a read that failed) the table shows the list in chain order.
+    if (!state.ready) showChainRows();
+    m_sort_bar->showState(state);
+    for (const std::pair<QAction*, SortOrder>& action : m_sort_actions) action.first->setChecked(action.second == state.order);
+    showSortArrow();
+}
+
+void FextPage::showSortArrow()
+{
+    const FextSortedModel::State state{m_sorted->state()};
+    const SortOrder order{state.failed && !state.ready ? SortOrder{} : state.order};
+    int column{m_age_column};
+    bool descending{order.descending};
+    switch (order.key) {
+    case SortKey::CHAIN:
+        break;
+    case SortKey::NEWEST:
+        descending = true;
+        break;
+    case SortKey::PAID_BY:
+        column = FextMessageModel::PAID_BY_COLUMN;
+        break;
+    case SortKey::SIZE:
+        column = FextMessageModel::SIZE_COLUMN;
+        break;
+    case SortKey::FEE_RATE:
+        column = FextMessageModel::FEE_RATE_COLUMN;
+        break;
+    case SortKey::BURNED:
+        column = FextMessageModel::BURNED_COLUMN;
+        break;
+    }
+    QHeaderView* const header{ui->tableView->horizontalHeader()};
+    const Qt::SortOrder direction{descending ? Qt::DescendingOrder : Qt::AscendingOrder};
+    if (header->sortIndicatorSection() == column && header->sortIndicatorOrder() == direction) return;
+    header->setSortIndicator(column, direction);
+    // The column that the table is sorted by shows.
+    applyColumns();
+}
+
+int FextPage::sortedColumn() const
+{
+    // The arrow says it (showSortArrow).
+    const int column{ui->tableView->horizontalHeader()->sortIndicatorSection()};
+    return column == FextMessageModel::TIME_COLUMN || column == FextMessageModel::BLOCK_COLUMN ? -1 : column;
+}
+
+void FextPage::noteSortedPlace()
+{
+    if (!m_sorted_shown || !m_sorted_place.keep) return;
+    FextTableView* const view{ui->tableView};
+    view->layOutNow();
+    const auto id = [this](int row) {
+        const FextRowData* const data{m_sorted->rowDataAt(row)};
+        return data ? COutPoint(data->txid, data->vout) : COutPoint();
+    };
+    SortedPlace place;
+    place.keep = true;
+    const int first{view->rowAt(0)};
+    place.first = id(first);
+    place.offset = first >= 0 ? view->rowViewportPosition(first) : 0;
+    place.at_top = view->verticalScrollBar()->value() == 0;
+    const QModelIndex current{view->currentIndex()};
+    place.has_current = current.isValid();
+    place.current = id(current.row());
+    place.current_selected = current.isValid() && view->selectionModel()->isRowSelected(current.row(), QModelIndex());
+    m_sorted_place = place;
+}
+
+void FextPage::onSortRead()
+{
+    const SortedPlace place{m_sorted_place};
+    m_sorted_place = SortedPlace{};
+    const FextSortedModel::State state{m_sorted->state()};
+    if (!state.ready || state.failed) return;
+    const bool kept{m_sorted_shown && place.keep};
+    showSortedRows();
+    FextTableView* const view{ui->tableView};
+    view->layOutNow();
+    int first{-1};
+    int current{-1};
+    for (int row = 0; kept && row < m_sorted->rowsShown(); ++row) {
+        const FextRowData& data{*m_sorted->rowDataAt(row)};
+        const COutPoint id(data.txid, data.vout);
+        if (id == place.first) first = row;
+        if (place.has_current && id == place.current) current = row;
+    }
+    // A list that showed its first row shows its first row again: that is what the user sorted for.
+    view->verticalScrollBar()->setValue(first >= 0 && !place.at_top ? view->verticalHeader()->sectionPosition(first) - place.offset : 0);
+    if (current >= 0) {
+        view->setAutoScroll(false);
+        view->selectionModel()->setCurrentIndex(m_sorted->index(current, FextMessageModel::MESSAGE_COLUMN),
+                                                place.current_selected ? QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows : QItemSelectionModel::NoUpdate);
+        view->setAutoScroll(true);
+    }
 }
 
 // ---- local moderation ----
@@ -1499,6 +1843,20 @@ void FextPage::applyRules()
         filter.text = m_model->filter().text;
         filter.paid_by = m_model->filter().paid_by;
     }
+    if (sorted()) {
+        m_sorted_place.keep = m_sorted->shownOrder() == m_sorted->order();
+        m_sorted->setFilter(filter);
+    }
+    if (m_sorted_shown) {
+        // The list in chain order follows behind it, around the place it had.
+        if (m_model->narrowFilter(filter) || m_model->showAgain(filter)) return;
+        if (m_chain_place.at_newest_end || m_chain_place.anchor.unconfirmed || m_model->rowCount() == 0) {
+            m_model->setFilter(filter);
+        } else {
+            m_model->setFilter(filter, m_chain_place.anchor.key);
+        }
+        return;
+    }
     // A change that only hides (a hide, a mute, a stricter rule) takes the hidden rows out where they are: the screen
     // keeps its place, and a current row that goes hands over to the row after it (the model and the view see to it).
     // A choice that waits for the rows of an earlier change gives way to that.
@@ -1532,7 +1890,7 @@ std::vector<const FextRowData*> FextPage::chosenRows() const
     const QItemSelection selection{view->selectionModel()->selection()};
     for (const QItemSelectionRange& range : selection) {
         for (int row = range.top(); row <= range.bottom() && rows.size() < MAX_HIDDEN_AT_ONCE; ++row) {
-            if (const FextRowData* const data{m_model->rowDataAt(row)}) rows.push_back(data);
+            if (const FextRowData* const data{shownRows().rowDataAt(row)}) rows.push_back(data);
         }
     }
     if (selection.isEmpty()) {
@@ -1544,7 +1902,7 @@ std::vector<const FextRowData*> FextPage::chosenRows() const
 const FextRowData* FextPage::currentRowData() const
 {
     const QModelIndex current{shownView()->currentIndex()};
-    return current.isValid() ? m_model->rowDataAt(current.row()) : nullptr;
+    return current.isValid() ? shownRows().rowDataAt(current.row()) : nullptr;
 }
 
 FextPage::HidingTarget FextPage::TargetOf(const std::vector<const FextRowData*>& rows, const FextRowData* row)
@@ -1569,7 +1927,7 @@ FextPage::HidingTarget FextPage::rowMenuTarget(int row) const
 {
     // A right click on a selected row keeps the selection, and on another row selects that one alone (Qt's views); the
     // menu key opens the menu on the current row, which may be outside the selection.
-    const FextRowData* const data{m_model->rowDataAt(row)};
+    const FextRowData* const data{shownRows().rowDataAt(row)};
     const QItemSelectionModel* const selection{shownView()->selectionModel()};
     std::vector<const FextRowData*> rows;
     if (row >= 0 && selection && selection->isRowSelected(row, QModelIndex())) {

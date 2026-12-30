@@ -105,6 +105,7 @@ QVariant FextMessageModel::headerData(int section, Qt::Orientation orientation, 
     return fext::Guard(GuardPlace::LIST_MODEL, QVariant{}, [&]() -> QVariant {
         if (orientation != Qt::Horizontal) return {};
         if (role == Qt::TextAlignmentRole) return int((RightAligned(section) ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+        if (role == Qt::ToolTipRole) return SortableColumn(section) ? tr("Click to sort the table by this column") : QVariant{};
         if (role != Qt::DisplayRole && role != Qt::AccessibleTextRole) return {};
         switch (section) {
         case STATE_COLUMN:

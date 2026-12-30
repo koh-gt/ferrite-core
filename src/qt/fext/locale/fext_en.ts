@@ -263,9 +263,193 @@
     </message>
 </context>
 <context>
+    <name>FextCoinDialog</name>
+    <message>
+        <location filename="../fextcoindialog.cpp" line="+208"/>
+        <location line="+1"/>
+        <source>The coins that pay for the next message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <location line="+1"/>
+        <source>Automatic: any of this wallet&apos;s normal coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <location line="+1"/>
+        <source>Only the coins I tick</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>The coins of this wallet; the space key ticks one</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Columns of the list; a click sorts it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+17"/>
+        <source>MWEB coins do not pay for a message, so they are not in the list: %1, worth %2.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <location line="+108"/>
+        <source>1 coin</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-108"/>
+        <location line="+108"/>
+        <source>%1 coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-105"/>
+        <source>Send the change back to the address of the ticked coin (with exactly one coin ticked)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Send the change back to the address of the ticked coin, with exactly one coin ticked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>This wallet does not use an address twice (its avoid_reuse setting), so the change always goes to a new one.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>With the change on this address, later messages paid from it show the same &quot;Paid by&quot; address. Anyone can then tell that they come from one wallet, and link them to the other payments of that address.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <location line="+1"/>
+        <source>OK</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <location line="+1"/>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+86"/>
+        <source>This wallet has no coin that can pay for a message.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>The smallest confirmed coin that covers the fee pays alone; where no single one does, the wallet chooses among its coins.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Tick the coins that are to pay. All of them are spent, and what is left after the fee comes back to this wallet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Selected: %1, %2. That does not cover the fee of the message in the box, about %3.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Selected: %1, %2. Estimated fee for the message in the box: about %3. The exact fee is shown before anything is sent.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Selected: %1, %2. The fee is shown before anything is sent.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Coins of %1 addresses pay together, so everyone can see that these addresses belong to one wallet.
+One of these coins is not confirmed yet. If its transaction never confirms, this message will not confirm either.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Coins of %1 addresses pay together, so everyone can see that these addresses belong to one wallet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>This coin is not confirmed yet. If its transaction never confirms, this message will not confirm either.</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextCoinModel</name>
+    <message>
+        <location line="-302"/>
+        <source>Pays</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Amount</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Label</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Confirmations</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Date</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>locked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>ticked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>not ticked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>a script without an address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>unconfirmed</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>FextComposer</name>
     <message>
-        <location filename="../fextcomposer.cpp" line="+274"/>
+        <location filename="../fextcomposer.cpp" line="+372"/>
         <source>Write a public message</source>
         <translation type="unfinished"></translation>
     </message>
@@ -285,6 +469,16 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <location line="+6"/>
+        <source>Choose the coins that pay for the next message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Choose the fee rate of the next message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <location line="+4"/>
         <source>Send…</source>
         <translation type="unfinished"></translation>
@@ -300,7 +494,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+46"/>
+        <location line="+53"/>
         <source>Send a message</source>
         <translation type="unfinished"></translation>
     </message>
@@ -310,7 +504,62 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+37"/>
+        <location line="+42"/>
+        <source>Coins: automatic…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Coins that pay for the next message: automatic</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>1 coin</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>%1 coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Coins: %1, %2, change back to it…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Coins: %1, %2…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Coins that pay for the next message: %1, %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Fee: the wallet&apos;s own rate…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Fee of the next message: the wallet&apos;s own rate</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Fee: %1 atom/vB…</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Fee of the next message: %1 atom/vB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+60"/>
         <source>Open a wallet to send a message.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -346,16 +595,16 @@
     </message>
     <message>
         <location line="+2"/>
-        <source>%1 bytes. Above %2 bytes, older nodes do not pass a message on, and it may never confirm.</source>
+        <source>%1 bytes. Above %2 bytes, some nodes refuse the message and it may never confirm.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <location line="+2"/>
-        <source>%1 of %2 bytes that every node passes on.</source>
+        <source>%1 of %2 bytes under the older relay limit.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+48"/>
         <source>Nothing was sent.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -370,7 +619,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+9"/>
+        <location line="+10"/>
         <source>Sent. The message shows at the end of the list, as unconfirmed until a block holds it.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -611,7 +860,7 @@
 <context>
     <name>FextExtension</name>
     <message>
-        <location filename="../fextextension.cpp" line="+88"/>
+        <location filename="../fextextension.cpp" line="+101"/>
         <location line="+9"/>
         <location line="+135"/>
         <source>FEXT</source>
@@ -641,6 +890,115 @@
         <location line="+131"/>
         <location line="+1"/>
         <source>Browse the messages written into the chain</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+115"/>
+        <location line="+26"/>
+        <source>Send Coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>The public note changed. Review the payment again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextFeeDialog</name>
+    <message>
+        <location filename="../fextfeedialog.cpp" line="+58"/>
+        <location line="+1"/>
+        <source>The fee of the next message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>The wallet&apos;s own fee rate, now %1 atom/vB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>The wallet&apos;s own fee rate, which it cannot tell now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>The wallet&apos;s own fee rate</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>This fee rate:</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>A fee rate of your choice</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source> atom/vB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Fee rate in atoms for a virtual byte</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+15"/>
+        <source>While blocks are full, miners take the transactions with the highest fee rates first. A higher rate does not help a message that nodes or miners refuse for its length.
+
+The rate you choose is for one message: the one after it pays the wallet&apos;s own rate again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <location line="+1"/>
+        <source>OK</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <location line="+1"/>
+        <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+39"/>
+        <source>%1 for 1,000 vB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+11"/>
+        <source>This node takes %1 atom/vB or more now.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>The message of %1 bytes in the box would cost about %2, and the wallet pays at most %3 for one transaction (-maxtxfee).</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>Write the message first to see here what it would cost. The fee is shown before anything is sent.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>The fee is shown before anything is sent.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>That is a high fee: about %1 for the message of %2 bytes in the box. The exact fee is shown before anything is sent.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>About %1 for the message of %2 bytes in the box. The exact fee is shown before anything is sent.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -812,12 +1170,18 @@
 <context>
     <name>FextMessageActions</name>
     <message>
-        <location filename="../fextmessageactions.cpp" line="+59"/>
+        <location filename="../fextmessageactions.cpp" line="+62"/>
         <source>The message could not be read in time, so nothing was copied. Try again.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+21"/>
+        <location line="+22"/>
+        <location line="+217"/>
+        <source>Expand this row</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-215"/>
         <source>Show details</source>
         <translation type="unfinished"></translation>
     </message>
@@ -868,7 +1232,7 @@
     </message>
     <message>
         <location line="+2"/>
-        <location line="+28"/>
+        <location line="+37"/>
         <source>Export…</source>
         <translation type="unfinished"></translation>
     </message>
@@ -883,8 +1247,26 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+221"/>
+        <location line="+103"/>
+        <source>Fold this row</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+157"/>
         <source>The message could not be read, so nothing was copied. It may have left the chain or the mempool.</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextMessageDelegate</name>
+    <message>
+        <location filename="../fextmessagedelegate.cpp" line="+204"/>
+        <source>The rest of this message could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>There is more: press Enter to read it.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -1342,7 +1724,7 @@
 <context>
     <name>FextMessageModel</name>
     <message>
-        <location filename="../fextmessagemodel.cpp" line="+111"/>
+        <location filename="../fextmessagemodel.cpp" line="+112"/>
         <source>State</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1497,7 +1879,12 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="-8"/>
+        <location line="-168"/>
+        <source>Click to sort the table by this column</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+160"/>
         <source>%1 +%2</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1756,7 +2143,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location filename="../fextpage.cpp" line="+204"/>
+        <location filename="../fextpage.cpp" line="+218"/>
         <source>Columns of the message list</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1771,7 +2158,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+427"/>
+        <location line="+444"/>
         <source>Set the size limit of the FEXT record to %1? If the record is larger than that, its oldest messages are removed to bring it under the limit, as soon as the record runs. A node that keeps only the newest blocks cannot bring them back. Your wallet is not affected.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1797,7 +2184,7 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+143"/>
+        <location line="+145"/>
         <source>FEXT shows the messages that anyone has written into the chain. They are public and permanent: everyone can read them, and nobody can take them back.
 
 The messages are written by strangers and are shown as plain text. FEXT never pays anything because of what a message says; Ferrite Core never asks you to pay through a message.
@@ -1838,7 +2225,12 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+653"/>
+        <location line="+533"/>
+        <source>Sort table by</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+445"/>
         <source>Hide this message</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1853,7 +2245,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="-168"/>
+        <location line="-182"/>
         <source>Messages paid by this payer</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1863,7 +2255,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+154"/>
+        <location line="+168"/>
         <source>Hide the selected messages</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1954,13 +2346,13 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextSendDialog</name>
     <message>
-        <location filename="../fextcomposer.cpp" line="-319"/>
+        <location filename="../fextcomposer.cpp" line="-494"/>
         <location line="+1"/>
         <source>Send this message?</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+8"/>
+        <location line="+18"/>
         <source>The message, as readers will see it</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1975,7 +2367,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+3"/>
+        <location line="+4"/>
         <source>%1 (%2 atom/vB for %3 vB)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1985,8 +2377,38 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+3"/>
-        <source>%1 comes back to this wallet</source>
+        <location line="+7"/>
+        <source>1 coin of %1, which you chose</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>1 coin of %1, which the wallet chose</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1 coins of %2 together, which you chose</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1 coins of %2 together, which the wallet chose</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Paid with</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>%1 goes back to the address that pays</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1 comes back to this wallet, to a new address</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2027,6 +2449,16 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
     </message>
     <message>
         <location line="+7"/>
+        <source>A coin that pays is not confirmed yet. If its transaction never confirms, this message will not confirm either.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>You chose this fee rate. At the wallet&apos;s own rate the fee would be about %1.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>The message is public for good: everyone can read it, and nobody can change it or take it back. It is not encrypted.
 
 Everyone can see the address that paid, and follow the change. Whoever knows that the address is yours knows that you sent the message.
@@ -2040,8 +2472,8 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+6"/>
-        <source>Nodes and miners of older versions do not take a message of more than %1 bytes. Until a miner takes it, the transaction and its change stay unconfirmed, and there is no way to call it back.</source>
+        <location line="+12"/>
+        <source>Nodes and miners with a %1-byte limit refuse longer messages. Until a miner takes it, the transaction and its change stay unconfirmed, and there is no way to call it back.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2051,13 +2483,24 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <location line="+10"/>
+        <source>The fee of this message is high: %1. The miner who takes the message keeps it, and there is no way to get it back.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <location line="+1"/>
+        <source>I want to pay a fee of %1 for this message.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <location line="+8"/>
         <location line="+1"/>
         <source>Cancel</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+24"/>
+        <location line="+35"/>
         <source>Send (%1)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2069,6 +2512,79 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
     <message>
         <location line="+2"/>
         <source>Send this message</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextSendNote</name>
+    <message>
+        <location filename="../fextsendnote.cpp" line="+61"/>
+        <source>Public &amp;note:</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Public note of this payment</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Goes into the chain with this payment, in an OP_RETURN output. Everyone can read it beside the addresses and amounts of the payment, and nobody can change it or take it back.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+11"/>
+        <source>Remove them</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Remove the characters that FEXT does not send from the note</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+33"/>
+        <source>Not in a wallet without private keys</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Off: this node was started with -datacarrier=0 or a -datacarriersize that is too small</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Optional. Everyone can read it, and nobody can take it back.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+16"/>
+        <source>A wallet without private keys sends no note with a payment. Remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>This node sends no note with a payment. Remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>The note has %1 bytes, and at most %2 go with a payment. The FEXT tab sends longer messages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>FEXT does not send control characters or invisible characters, and the note holds %1.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>%1 of %2 bytes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>A public note of %1 bytes goes with this payment. Everyone can read it, and nobody can take it back:</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -2184,6 +2700,185 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <location line="+41"/>
         <location line="+3"/>
         <source>Close</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>FextSortBar</name>
+    <message>
+        <location filename="../fextsortbar.cpp" line="+21"/>
+        <source>Newest at the bottom</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Newest first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Paid by, Z to A</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paid by, A to Z</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Largest first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Smallest first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Highest fee rate first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Lowest fee rate first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>Most burned first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Least burned first</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+20"/>
+        <source>Order of the list</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Stop</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Stop sorting</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Refresh</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <location line="+1"/>
+        <source>Sort again with the messages there are now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Back to chain order</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Show the newest messages at the bottom, and follow new ones</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+21"/>
+        <source> The FEXT record could not be read again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> New messages arrived.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> The messages have changed since.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source> Part of the history is not on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> 1 block could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> %1 blocks could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> 1 long message was searched only in part.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> %1 long messages were searched only in part.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> Long unconfirmed messages can only be searched in part.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> 1 message could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source> %1 messages could not be read.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>%1: sorting, %2 messages read so far.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1: the FEXT record could not be read. Try again with Refresh.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1: the newest %2 messages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1: the first %2 of %3 messages.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1: 1 message.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+2"/>
+        <source>%1: %2 messages.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -3089,7 +3784,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+155"/>
+        <location filename="../fextwalletpublisher.cpp" line="+275"/>
         <source>the node is still catching up with the chain</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3099,28 +3794,99 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+42"/>
+        <location line="+6"/>
+        <source>the fee rate you chose is too low: this node takes %1 atom/vB or more now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+34"/>
+        <source>a coin you chose was spent or locked since; choose the coins again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>the change cannot go back to the address of the coin you chose; choose the coins again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>the coins you chose do not cover the fee</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+18"/>
         <source>MWEB coins do not pay for a message, and the wallet&apos;s other coins do not cover the fee</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+4"/>
+        <location line="+5"/>
         <source>the wallet made another transaction than the message&apos;s</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+26"/>
+        <location line="+34"/>
         <source>the wallet was closed</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+8"/>
+        <location line="+4"/>
+        <source>the selected wallet changed. Review the message again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+14"/>
         <source>a coin was locked while you were reviewing the message</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>a coin was spent while you were reviewing the message</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <location line="+6"/>
         <source>the change address is no longer available</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+27"/>
+        <location line="+93"/>
+        <source>Send Coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="-88"/>
+        <source>This wallet or this node cannot send the note of this payment. Remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+14"/>
+        <source>A payment into or out of the MWEB carries no public note. Remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+18"/>
+        <source>A coin you chose is an MWEB coin, and those pay for no payment with a public note. Choose other coins, or remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>MWEB coins pay for no payment with a public note, and the wallet&apos;s other coins do not cover this one. Remove the note, or pay less.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+15"/>
+        <source>A coin you chose was spent or locked in the meantime. Choose the coins again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>The wallet made another transaction than this payment&apos;s.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+27"/>
+        <source>A payment input was locked, spent or removed during confirmation. Review the payment again.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

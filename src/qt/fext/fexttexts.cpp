@@ -148,6 +148,11 @@ QString NumberText(int64_t number)
     return QLocale().toString(qlonglong(number));
 }
 
+QString RateNumberText(int64_t atoms_per_kvb)
+{
+    return QLocale().toString(double(atoms_per_kvb) / 1000, 'f', atoms_per_kvb % 10 == 0 ? 2 : 3);
+}
+
 QString BlocksText(uint64_t blocks)
 {
     return FextTexts::Blocks(blocks);

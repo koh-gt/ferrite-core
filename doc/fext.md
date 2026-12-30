@@ -33,7 +33,8 @@ Contents:
 ## The program
 
 Everything but the tab is ferrite-qt: the wallet, the Overview, Send, Receive and Transactions tabs, the options and
-`ferrite.conf`. The window's title begins with "Ferrite Core FEXT", and the toolbar has a fifth button, FEXT (Alt+5).
+`ferrite.conf`. Only the Send tab has one more field, for [a note with a payment](#a-note-with-a-payment). The window's
+title begins with "Ferrite Core FEXT", and the toolbar has a fifth button, FEXT (Alt+5).
 At the top of the tab are the search box, the buttons Table and Chat, which choose how the list looks, and More, a menu
 with the tab's other actions; at the bottom is the box to write a message in. The first time, an introduction above
 the list says the most important things of this document in short; Got it closes it for good.
@@ -193,17 +194,37 @@ A message is public for good and not encrypted, and it leads back to the coins t
 one of these addresses is yours knows that the message is.
 
 - **What pays.** The wallet that the window shows, with a transaction of its own: the message in an OP_RETURN output
-  without value, and the change back to the wallet. The fee rate is the wallet's own, as set with `-paytxfee` or
-  estimated. The smallest confirmed coin that covers the fee pays alone, so that a message links no two of your
+  without value, and the change back to the wallet. The smallest confirmed coin that covers the fee pays alone, so that a message links no two of your
   addresses; where no single one does, the wallet chooses among its coins. Coins that you locked are left alone. MWEB
   coins never pay for a message. A wallet with a passphrase asks for it each time and is locked again at once. A
   wallet without private keys cannot send.
+- **Choosing the coins.** The **Coins** button under the box lists the coins that can pay. Tick the ones that shall:
+  they pay all together and no other coin does, also where one of them would do. Coins of more than one address in the
+  same message show everyone that these addresses belong to one wallet. A coin that you locked is in the list and
+  cannot be ticked, and a wallet with the `avoid_reuse` setting leaves out the coins of its used addresses. When a coin
+  you ticked is spent or locked before you send, or the coins do not cover the fee, the tab sends nothing and says so.
+- **The change.** It goes to a new address of the wallet. With exactly one coin ticked, you can have it sent back to the
+  address of that coin instead. To write under one "Paid by" address, tick the coin on that address for each message;
+  the change of the message before is that coin, and it can pay before it is confirmed. Everyone can then tell that the
+  messages come from one wallet, and link them to the other payments of the address. This does not prove who wrote them.
+  Not in a wallet with `avoid_reuse`, which would not spend that change by itself again.
+- **What is chosen, for how long.** The coins and the way of the change hold for one message, as a fee rate does: once
+  it is sent, and when you change to another wallet, the wallet chooses again.
+- **The fee.** The fee rate is the wallet's own, as set with `-paytxfee` or estimated, unless you choose another with
+  the **Fee** button under the box. While blocks are full, miners take the transactions with the highest fee rates
+  first, so a higher rate can bring a message into a block sooner; it does not help one that nodes or miners refuse for
+  its length. The window behind the button shows what the rate comes to for the message in the box. It takes no rate
+  below what the node takes at the moment, and none that brings the fee above `-maxtxfee` (500 FEC, unless you set
+  another). A rate holds for one message: once it is sent, and when you change to another wallet, the wallet's own rate
+  is back. The confirmation says what the wallet's own rate would have cost.
+- **A high fee.** For a fee of 1 FEC or more, whoever chose its rate, the confirmation asks for a tick that names the
+  amount. The miner keeps a fee: nobody can give it back.
 - **What can be sent.** Text in any script and emoji, as plain text; white space at its end is left out. Control
   characters, characters that turn the direction of text, invisible characters and others that the tab would show
   with a mark are not sent; **Remove them** takes them out of the box, and Ctrl+Z brings them back.
-- **Up to 80 bytes** every node passes a message on. A letter of the English alphabet takes one byte, a letter with an
+- **Up to 80 bytes** fits the older default relay limit. A letter of the English alphabet takes one byte, a letter with an
   accent usually two, a Chinese character three and an emoji four or more.
-- **Above 80 bytes** nodes and miners of versions before 4.0.0 do not take a message, so it reaches a block only when
+- **Above 80 bytes** nodes and miners that keep that limit refuse the message. It reaches a block only when
   a miner that takes it hears of it, and it may never. You are asked to confirm that you know. This node takes up to
   99,750 bytes, or fewer with a lower `-datacarriersize`.
 - **When it cannot be sent.** The tab sends nothing while no wallet is open, while the node is still catching up with
@@ -216,6 +237,32 @@ the file `mempool.dat` in the data directory: it holds only transactions that wa
 and the program writes a new one. Start the program once with `-walletbroadcast=0`, choose the transaction in the
 Transactions tab and then **Abandon transaction** in its menu, and start the program again without the option. Nodes
 that already have the message may still bring it into a block, as long as the coin is not spent in another transaction.
+
+### A note with a payment
+
+The Send tab has a field **Public note** above the fee. What you type there goes into the chain with the payment, in an
+OP_RETURN output of the same transaction. Leave it empty and the payment is ferrite-qt's in every way.
+
+- **Everyone can read it, beside the payment.** A note stands in the same transaction as the addresses and amounts, for
+  good, and nobody can take it back. An invoice number or a name in it tells every reader who paid whom for what. The
+  note also shows in the FEXT tab of others, like any message.
+- **It is no message to the recipient alone.** Many wallets show no note to the one who is paid. Ask what the recipient
+  needs before you use it for a reference: an exchange or a shop that wants one gives you a field or an address of its
+  own.
+- **One line of up to 80 bytes** fits the older default limit. A node with a smaller limit or `-datacarrier=0` may
+  still reject the whole payment. A higher fee cannot change that node’s policy. Line breaks in a
+  pasted text go as spaces, white space at the end is left out, and the characters that the FEXT tab does not send are
+  refused here too. Longer messages are for the FEXT tab.
+- **The confirmation shows the note** under the total, as the transaction holds it, and the fee with the note counted: it
+  makes the transaction larger by its bytes and about ten more. The estimate that the coin control section of the Send tab
+  shows does not count them. In the Transactions tab the note has a row of its own, "OP_RETURN data", with an amount of
+  0.
+- **No MWEB.** A payment with a note goes to transparent addresses only, and MWEB coins do not pay for it. The tab says
+  so and sends nothing; without the note, the same payment goes.
+- **Where the field takes no text**: in a wallet without private keys, which makes a transaction for another wallet to
+  sign, and on a node with `-datacarrier=0`.
+- **The message of a payment link** (`ferrite:` links have a private one, for you) never becomes a note. After a payment
+  the field is empty again, and **Clear All** empties it.
 
 ## The list: table and chat cards
 
@@ -230,20 +277,56 @@ The table has these columns:
 | Time | the block's time, which its miner set; for an unconfirmed message the time this node first saw it |
 | Block | the block's height, or "unconfirmed" |
 | Paid by | the address of the coin that paid (a coin, not a person), or "new coins (coinbase)", "MWEB peg-out" (coins that come out of MWEB, the part of the chain whose amounts and addresses are hidden), "script" (a coin whose script has no address), "looking up…" or "not known" |
-| Message | its first 200 characters, on one line |
+| Message | its first 200 characters, on one line, or more of it in an [expanded row](#expanding-a-row) |
 | Size | the message's size |
 | Fee (atom/vB) | the fee rate its transaction paid: atoms (hundred-millionths of a FEC) per virtual byte of its size |
 | Transaction, Output | where the message is (hidden at first) |
 | Burned | coins the output destroys, which no one can spend (hidden at first) |
 
-A right click on the column headers shows or hides columns. The headers do not sort the list. To read confirmed
-outputs in either order, use [searchopreturns](opreturn-index.md#searchopreturns) with `asc` or `desc`.
-In a narrow window, Size and Fee give way first. A message with nothing to see is shown as "(no visible text)",
-or as "(no visible text, 3 spaces)".
+A right click on the column headers shows or hides columns. In a narrow window, Size and Fee give way first. A message
+with nothing to see is shown as "(no visible text)", or as "(no visible text, 3 spaces)".
 
 The chat cards (Chat, or Ctrl+Shift+V) show one card per message: a grey line with the time, the payer, the size and
 the fee rate, and the message on one line under it. The message is drawn only in its own line, so it can never look
 like the grey line.
+
+### Expanding a row
+
+A message that its row cannot show whole has a small arrow at the end of the row. A click on the arrow expands the row
+in place, so that it shows the message on several lines with its own line breaks, and a second click folds it again.
+So do + and - for the current row, and **Expand this row** and **Fold this row** in the row menu.
+
+- **An expanded row shows at most 12 lines** and at most 2,000 characters. Under a longer message it says so, and Enter
+  opens the details window, which shows more.
+- **At most 16 rows are expanded at once.** One more folds the row that was expanded first.
+- **The list keeps its place.** The row grows downwards, and the rows on the screen stay where they are when a row above
+  them changes its height. If the newest messages go below the screen that way, the list follows new messages again once
+  you are back at the bottom.
+- **What folds a row**: sorting the table, a search, the chat cards, and anything else that reads the list again. An
+  unconfirmed message also folds when it gets into a block, because its row moves to that block.
+
+### Sorting the table
+
+A click on a header sorts the table by that column, a second click sorts it the other way round, and a third shows the
+usual order again, with the newest messages at the bottom. That works for Paid by, Size, Fee and Burned; Time and Block
+change between the newest first and the usual order. **Sort table by** in More offers the same orders, also from the
+keyboard. The column that the table is sorted by shows, even if it is hidden otherwise.
+
+- **A sorted table stands still.** New messages do not come into it. The line above it says "New messages arrived." or
+  "The messages have changed since.", and **Refresh** sorts again with what there is now; the table keeps its place and
+  its selected row. What you hide or mute leaves the table at once.
+- **It holds at most 10,000 messages**, the first ones of the order, and the line above it says of how many. Sorting by
+  Size, Paid by, Fee or Burned reads every message of the index, which can take a while with a large history. Meanwhile
+  the table shows what it showed, the line counts the messages read, and **Stop** ends the reading.
+- **Messages that are equal in the order** stand with the newest first. Those whose payer or fee is not known stand at
+  the end, whichever way the table is sorted.
+- **A search and an order go together**: the table sorts what the search finds.
+- **Back to chain order**, the chat cards, going to a transaction, a block or a date, and sending a message show the
+  usual order again. If you selected a message in the sorted table, the list shows that message in its place in the
+  chain. The order is not kept when the program closes.
+
+To read confirmed outputs in either order with a script, use [searchopreturns](opreturn-index.md#searchopreturns) with
+`asc` or `desc`.
 
 ## The count of new messages
 
@@ -427,6 +510,8 @@ choose, in the list's order.
 | Ctrl+F | goes to the search box; there Enter searches at once and Esc empties it |
 | Ctrl+Shift+V | switches between the table and the chat cards |
 | Ctrl+Enter, in the box under the list | shows what sending the message costs and asks before it is sent |
+| Space, in the list of coins | ticks the current coin, or takes the tick away |
+| +, - | expand and fold the current row of the table |
 | Enter | opens the details window of the current message; on a row that could not be read, reads it again |
 | Menu key | opens the row menu |
 | Ctrl+C | copies the current cell |
@@ -456,12 +541,11 @@ again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted
   so hiding one hides the other: in Hindi, काम (work) and कम (less) differ only in a vowel sign.
 - Text search and the plain ASCII filter check the first 64 KiB of each confirmed output script unless you ask for
   whole messages. They check the first 4 KiB for unconfirmed messages. Hiding by text compares about the first 4 KiB.
-- The other limits are given above: the unconfirmed messages, one hide, the hidden and muted lists, the export, and
-  the details window.
+- The other limits are given above: the unconfirmed messages, expanded rows, a sorted table, one hide, the hidden and
+  muted lists, the export, and the details window.
 
 ## Not in this release
 
-- Choosing the coins or the fee rate of a message in the tab, and sending the change back to the address that paid.
 - Saved filters, to keep a search and use it again.
 
 ## Building without the program

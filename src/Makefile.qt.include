@@ -372,7 +372,10 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextbanner.h \
   qt/fext/fextbannerarea.h \
   qt/fext/fextcarddelegate.h \
+  qt/fext/fextcoindialog.h \
   qt/fext/fextcomposer.h \
+  qt/fext/fextexpandedrows.h \
+  qt/fext/fextfeedialog.h \
   qt/fext/fexthistorydialog.h \
   qt/fext/fextlinepainter.h \
   qt/fext/fextloader.h \
@@ -388,8 +391,11 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextpendingswitch.h \
   qt/fext/fextpublisher.h \
   qt/fext/fextsearchbar.h \
+  qt/fext/fextsendnote.h \
   qt/fext/fextsettings.h \
   qt/fext/fextsettingsdialog.h \
+  qt/fext/fextsortbar.h \
+  qt/fext/fextsortedlist.h \
   qt/fext/fextstyle.h \
   qt/fext/fexttableview.h \
   qt/fext/fexttexts.h \
@@ -404,7 +410,10 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextbanner.cpp \
   qt/fext/fextbannerarea.cpp \
   qt/fext/fextcarddelegate.cpp \
+  qt/fext/fextcoindialog.cpp \
   qt/fext/fextcomposer.cpp \
+  qt/fext/fextexpandedrows.cpp \
+  qt/fext/fextfeedialog.cpp \
   qt/fext/fexthistorydialog.cpp \
   qt/fext/fextlinepainter.cpp \
   qt/fext/fextloader.cpp \
@@ -418,8 +427,11 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextmoderationdialog.cpp \
   qt/fext/fextpage.cpp \
   qt/fext/fextsearchbar.cpp \
+  qt/fext/fextsendnote.cpp \
   qt/fext/fextsettings.cpp \
   qt/fext/fextsettingsdialog.cpp \
+  qt/fext/fextsortbar.cpp \
+  qt/fext/fextsortedlist.cpp \
   qt/fext/fextstyle.cpp \
   qt/fext/fexttableview.cpp \
   qt/fext/fexttexts.cpp \
@@ -439,7 +451,9 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextbanner.cpp \
   qt/fext/moc_fextbannerarea.cpp \
   qt/fext/moc_fextcarddelegate.cpp \
+  qt/fext/moc_fextcoindialog.cpp \
   qt/fext/moc_fextcomposer.cpp \
+  qt/fext/moc_fextfeedialog.cpp \
   qt/fext/moc_fexthistorydialog.cpp \
   qt/fext/moc_fextmessageactions.cpp \
   qt/fext/moc_fextmessagedelegate.cpp \
@@ -450,7 +464,10 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextmoderationdialog.cpp \
   qt/fext/moc_fextpage.cpp \
   qt/fext/moc_fextsearchbar.cpp \
+  qt/fext/moc_fextsendnote.cpp \
   qt/fext/moc_fextsettingsdialog.cpp \
+  qt/fext/moc_fextsortbar.cpp \
+  qt/fext/moc_fextsortedlist.cpp \
   qt/fext/moc_fexttransactiondialog.cpp
 
 QT_FEXT_QRC_CPP = qt/fext/qrc_fext.cpp

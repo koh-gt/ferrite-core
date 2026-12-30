@@ -5,13 +5,19 @@
 #ifndef BITCOIN_QT_FEXT_FEXTTABLEVIEW_H
 #define BITCOIN_QT_FEXT_FEXTTABLEVIEW_H
 
+#include <qt/fext/fextexpandedrows.h>
 #include <qt/fext/fextmessagemodel.h>
 
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include <QPersistentModelIndex>
 #include <QTableView>
+
+class FextSortedModel;
 
 /**
  * The table of the FEXT tab's message list. It is a QTableView with these additions the list needs:
@@ -41,8 +47,18 @@
  *    never its shortened form. Esc lets go of the selected rows (the current row stays).
  *  - The keyboard focus is drawn around the whole current row, as the rows are selected whole.
  *
+ *  - A row can expand to show its message on several lines (setTextReader; the arrow at the end of a message that its
+ *    cell cannot show whole, + and -, and the row menu). The expanded row grows downwards: its first line stays where it
+ *    is, unless the row would end below the screen, and the rows on the screen stay in their places when a row above
+ *    them grows, narrows or folds. An expanded row stays expanded while the list changes around it, and folds when the
+ *    list is read anew, is sorted or gives way to the chat cards.
+ *
  * The tab has two of them, the table and the chat cards, of which only the shown one holds the model. When the
  * page switches, it takes the place of the one (place()) and gives it to the other (restorePlace()).
+ *
+ * The table shows the list in another order from another model (setSortedModel), whose rows come and go only when they
+ * are read anew or when the user's rules hide them or show them again. The place, the choice that waits and the spans
+ * belong to the list in chain order and do nothing then: the page keeps them for the way back.
  *
  * GUI thread only. Its overrides run inside a guard (safeconnect.h).
  */
@@ -54,6 +70,10 @@ public:
     //! The model to show, which the view keeps its place in. Null: none. The rows it already holds span as it says at
     //! once, whatever spans the view had: the rows may have changed while the view held no model.
     void setMessageModel(FextMessageModel* model);
+    //! Shows the list in the order the user chose (not null), in place of the model given before. Rows that go or come
+    //! in place (FextSortedModel::setFilter) leave the first row on the screen where it is, and a current row that goes
+    //! hands over to the row after it.
+    void setSortedModel(FextSortedModel* model);
     //! Lays the rows out now if a change of the model left that for later, so that rowAt() tells the rows on the
     //! screen as they will be painted (the view keeps its place while it lays them out).
     void layOutNow();
@@ -107,6 +127,29 @@ public:
     void forgetChoice() { m_choice_waits = false; }
     bool choiceWaits() const { return m_choice_waits; }
 
+    /**
+     * Reads the text of the row `row` of the list for the table to expand it, and hands it to showText() with
+     * `ticket`. It returns the reply that brings it, which the table clears when the row folds first, or null when
+     * nothing can be read.
+     */
+    using TextReader = std::function<std::shared_ptr<FextReply>(int row, uint64_t ticket)>;
+    //! Lets rows expand. The view's delegate must be a FextMessageDelegate, given expandedRows().
+    void setTextReader(TextReader reader) { m_text_reader = std::move(reader); }
+    FextExpandedRows& expandedRows() { return m_expanded; }
+    //! Whether the row is a message that its cell does not show whole, so that it can expand, or is expanded.
+    bool canExpand(int row) const { return !arrowRect(row).isEmpty(); }
+    //! The place of the row's arrow in the viewport; empty for a row that cannot expand.
+    QRect arrowRect(int row) const;
+    bool isExpanded(int row) { return m_expanded.find(row) != nullptr; }
+    //! Expands the row, once its text is read, or folds it; nothing for a row that cannot expand.
+    void setExpanded(int row, bool expand);
+    //! The text that the reader was asked for.
+    void showText(const FextMessageText& text);
+    //! Forgets the rows whose texts are still being read: nothing reads any more.
+    void foldUnread();
+    //! Gives the expanded rows their heights again: the height of a row, or the font, changed.
+    void layOutExpanded();
+
 protected:
     void updateGeometries() override;
     void keyboardSearch(const QString& search) override;
@@ -115,23 +158,48 @@ protected:
     void changeEvent(QEvent* event) override;
 
 private:
+    //! Lays the table out as Qt does, and keeps the place on the screen.
+    void updatePlace();
     //! Notes the first row on the screen, or that the screen shows the bottom of the list. Once per change.
     void noteAnchor();
     //! Before the rows [first, last] go as hidden rows: a current row among them hands over to the row after them.
     void moveCurrentPast(int first, int last);
-    //! The same before hidden rows go in one layout change (FextMessageModel::rowAfterHidden).
-    void moveCurrentPastHidden();
+    //! The same before hidden rows go in one layout change (FextRowSource::rowAfterHidden).
+    void moveCurrentPastHidden(const FextRowSource& rows);
     //! Whether the selection is every row of the list, as one range.
     bool allRowsSelected() const;
     //! After rows went or came in one layout change (FextMessageModel::RowsChange): the spans, the selection of every
     //! row, the choice for rows shown again, and the place, with one layout.
     void takeRowsChange();
+    //! Before and after rows of the sorted model go or come: the first row on the screen that stays, and its place.
+    void noteSortedRow();
+    void showSortedRow();
     //! Makes the rows [first, last] span as the model says.
     void updateSpans(int first, int last);
     //! Chooses again, among the rows [first, last], those of the choice that waits.
     void applyChoice(int first, int last);
+    //! The rows shown, whichever model has them; null without one.
+    const FextRowSource* rowSource() const;
+    //! How the view draws the message cell of a row.
+    QStyleOptionViewItem messageOption(int row) const;
+    //! Folds every row; the heights go back to one line's.
+    void foldAll();
+    //! Gives every row the height of one line, before the rows move: Qt's header keeps the heights by row number.
+    void levelExpanded();
+    //! Gives the expanded rows the heights of their texts.
+    void raiseExpanded();
+    //! Gives an expanded row, or one that has just folded, its height, while its first line stays where it was, or
+    //! that of the row `kept_row`.
+    void resizeInPlace(int row, int height, int kept_row = -1);
+    //! Folds the expanded rows among [first, last] that hold another message now.
+    void foldReplaced(int first, int last);
 
+    //! The model shown: the list in chain order, or the sorted one (one of them at most).
     FextMessageModel* m_message_model{nullptr};
+    FextSortedModel* m_sorted_model{nullptr};
+    //! While rows of the sorted model go or come: the row noted, and how far above the screen's top it began.
+    QPersistentModelIndex m_sorted_row;
+    int m_sorted_offset{0};
     bool m_span_rows{true};
     RowHeight m_row_height{nullptr};
     bool m_follow_setting{true};
@@ -147,6 +215,15 @@ private:
     //! no choice of the user's, and the choice that waits stays.
     bool m_model_changing{false};
     bool m_applying_choice{false};
+    //! The expanded rows, and who reads their texts (null: no row expands).
+    FextExpandedRows m_expanded;
+    TextReader m_text_reader;
+    uint64_t m_text_ticket{0};
+    //! While the heights of rows change: the view does not follow its newest end by itself (updatePlace), and the
+    //! texts are not laid out anew for the width of the message column that comes of it before that has ended.
+    bool m_resizing_rows{false};
+    //! The message column changed its width since the expanded rows were laid out.
+    bool m_column_resized{false};
     //! Every row was selected when a layout change began (allRowsSelected).
     bool m_all_selected{false};
     QList<QMetaObject::Connection> m_connections;

@@ -125,12 +125,9 @@ void SetMessage(FextRowData& data, Span<const unsigned char> head, uint32_t scri
 //! The rows the loader made, for the test that a stopped loader makes none.
 std::atomic<uint64_t> g_rows_made{0};
 
-/**
- * The row the list shows of what a read returned. It encodes the payer's address with the node's chain parameters,
- * so a loader that was stopped must not call it any more (the program may be ending): every read is followed by a
- * test of the stop flag before its row is made.
- */
-FextRowData RowData(const opreturn::RowView& row, const fext::RowFilter& filter)
+} // namespace
+
+FextRowData fext::RowData(const opreturn::RowView& row, const fext::RowFilter& filter)
 {
     ++g_rows_made;
     FextRowData data;
@@ -145,6 +142,8 @@ FextRowData RowData(const opreturn::RowView& row, const fext::RowFilter& filter)
     SetTextHash(data, row.script_prefix, row.flags, filter);
     return data;
 }
+
+namespace {
 
 FextRowData UnreadRow(FextRowData::Read read)
 {
@@ -168,19 +167,10 @@ opreturn::RowView FilterView(const opreturn::MempoolEntry& entry, const opreturn
     return view;
 }
 
-struct UnconfirmedMatches {
-    std::vector<FextRowData> shown;
-    bool partial{false}; //!< The snapshot holds less than the search would need to check every output in full.
-};
+} // namespace
 
-/**
- * The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order. The list
- * keeps the head of each script (at most SCRIPT_HEAD_SIZE bytes), and that is what the rules that read a message's
- * text read: a longer message is searched in part. A search that is cancelled counts as no match; the job is then
- * stopping. `met`: the texts met, for repeated texts.
- */
-UnconfirmedMatches UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter, const std::atomic<bool>& cancel,
-                                   fext::MetTexts* met)
+fext::UnconfirmedMatches fext::UnconfirmedRows(const opreturn::MempoolEntry& entry, const fext::RowFilter& filter,
+                                               const std::atomic<bool>& cancel, fext::MetTexts* met)
 {
     UnconfirmedMatches rows;
     for (const opreturn::MempoolOutput& output : entry.outputs) {
@@ -208,6 +198,8 @@ UnconfirmedMatches UnconfirmedRows(const opreturn::MempoolEntry& entry, const fe
     }
     return rows;
 }
+
+namespace {
 
 //! Whether rows were removed since the snapshot was taken, so that what was read with it may name removed rows.
 bool Stale(interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility)
@@ -294,7 +286,7 @@ struct FextLoader::Shared {
         uint64_t sequence{0};
         uint64_t generation{0};
         bool show{true};
-        UnconfirmedMatches rows;
+        fext::UnconfirmedMatches rows;
     };
     std::map<uint256, Decision> decisions;
     //! The epoch of the list that `decisions` are of.
@@ -398,7 +390,7 @@ FextJobResult ReadRows(FextLoader::Shared& shared, interfaces::OpReturnRecord& r
         if (Cancelled(shared)) break;
         switch (read) {
         case ReadResult::FOUND:
-            result.rows.emplace_back(key, RowData(row, job.filter));
+            result.rows.emplace_back(key, fext::RowData(row, job.filter));
             break;
         case ReadResult::NOT_FOUND:
             result.rows.emplace_back(key, UnreadRow(FextRowData::Read::NOT_FOUND));
@@ -440,23 +432,16 @@ int32_t NextShownHeight(const opreturn::VisibilityRef& visibility, int32_t heigh
     return candidate <= hi ? candidate : -1;
 }
 
-enum class Probe { FOUND, TRANSIENT, UNKNOWN };
+} // namespace
 
-/**
- * A read of rows failed somewhere after `from` (before it, for an older read). Finds the height whose rows could
- * not be read by reading the heights that read meets first, one height at a time, at most FAILED_PROBES heights:
- * FOUND with the height when a read fails again; TRANSIENT when rows read fine where the read had failed (the index
- * has read them again itself, or the failure is gone); UNKNOWN otherwise. Costs at most FAILED_PROBES reads of a
- * height's rows.
- */
-Probe FindFailedHeight(FextLoader::Shared& shared, interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility,
-                       RowKey from, bool older, opreturn::HeightRange heights, int32_t& failed)
+fext::Probe fext::FindFailedHeight(interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility, opreturn::RowKey from,
+                                   bool older, opreturn::HeightRange heights, const std::atomic<bool>& cancel, int32_t& failed)
 {
     // The height `from` lies in, when the read can still meet rows of it there; else the next one.
     int32_t height{older ? (from.n == 0 ? from.height - 1 : from.height) : (from.n == std::numeric_limits<uint32_t>::max() ? from.height + 1 : from.height)};
     if (from.height < 0) height = older ? -1 : 0;
     if (from.height == std::numeric_limits<int32_t>::max()) height = older ? from.height : -1;
-    for (int probe = 0; probe < fext::FAILED_PROBES && height >= 0 && !Cancelled(shared); ++probe) {
+    for (int probe = 0; probe < fext::FAILED_PROBES && height >= 0 && !cancel.load(std::memory_order_relaxed); ++probe) {
         height = NextShownHeight(visibility, height, older, heights);
         if (height < 0) return Probe::UNKNOWN;
         opreturn::RowRequest request;
@@ -481,6 +466,8 @@ Probe FindFailedHeight(FextLoader::Shared& shared, interfaces::OpReturnRecord& r
     }
     return Probe::UNKNOWN;
 }
+
+namespace {
 
 //! What a read of keys found (ReadKeys).
 struct KeyRead {
@@ -552,13 +539,13 @@ KeyRead ReadKeys(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
         }
         if (scan.failed) {
             int32_t height{-1};
-            const Probe probe{++failures > fext::FAILED_HEIGHTS_PER_JOB ? Probe::UNKNOWN :
-                                  FindFailedHeight(shared, record, visibility, scan.next, older, heights, height)};
-            if (probe == Probe::UNKNOWN) {
+            const fext::Probe probe{++failures > fext::FAILED_HEIGHTS_PER_JOB ? fext::Probe::UNKNOWN :
+                                        fext::FindFailedHeight(record, visibility, scan.next, older, heights, shared.abandon, height)};
+            if (probe == fext::Probe::UNKNOWN) {
                 out.failed = true;
                 return out;
             }
-            if (probe == Probe::FOUND) {
+            if (probe == fext::Probe::FOUND) {
                 out.failed_heights.push_back(height);
                 // On past the height: the keys of it read before the failure stay, its failed row says the rest.
                 out.next = older ? RowKey{height, 0} : After(height);
@@ -588,7 +575,7 @@ std::vector<std::pair<RowKey, FextRowData>> ReadCells(FextLoader::Shared& shared
         opreturn::RowView row;
         const ReadResult read{record.readRow(key, row, visibility)};
         if (Cancelled(shared)) break;
-        if (read == ReadResult::FOUND) rows.emplace_back(key, RowData(row, filter));
+        if (read == ReadResult::FOUND) rows.emplace_back(key, fext::RowData(row, filter));
     }
     return rows;
 }
@@ -663,12 +650,12 @@ bool FindStandingHeight(FextLoader::Shared& shared, interfaces::OpReturnRecord& 
  * snapshot only, so they never outgrow what one snapshot holds. Costs a look-up of each transaction whose entry or
  * snapshot is new.
  */
-UnconfirmedMatches DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
-                                     const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility,
-                                     const FextJob& job)
+fext::UnconfirmedMatches DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpReturnRecord& record,
+                                           const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility,
+                                           const FextJob& job)
 {
     const fext::RowFilter& filter{job.filter};
-    UnconfirmedMatches matches;
+    fext::UnconfirmedMatches matches;
     if (!mempool) {
         shared.decisions.clear();
         return matches;
@@ -699,7 +686,7 @@ UnconfirmedMatches DecideUnconfirmed(FextLoader::Shared& shared, interfaces::OpR
             // A failed look-up is made again by the next job (no snapshot has generation 0).
             decision.generation = found == ReadResult::FAILED ? 0 : visibility->generation;
             decision.sequence = entry->sequence;
-            decision.rows = same_entry ? std::move(known->second.rows) : UnconfirmedRows(*entry, filter, shared.abandon, MetFor(shared, filter));
+            decision.rows = same_entry ? std::move(known->second.rows) : fext::UnconfirmedRows(*entry, filter, shared.abandon, MetFor(shared, filter));
             decision.entry = entry;
         }
         if (decision.show) {
@@ -875,7 +862,7 @@ FextJobResult ReadRefresh(FextLoader::Shared& shared, interfaces::OpReturnRecord
         ReadChanges(shared, record, job, visibility, result, stale);
     }
     if (result.reached_newest && !result.failed && !stale) {
-        UnconfirmedMatches matches{DecideUnconfirmed(shared, record, mempool, visibility, job)};
+        fext::UnconfirmedMatches matches{DecideUnconfirmed(shared, record, mempool, visibility, job)};
         result.unconfirmed = std::move(matches.shown);
         result.unconfirmed_partial = matches.partial;
     }

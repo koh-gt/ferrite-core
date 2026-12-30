@@ -485,7 +485,7 @@ void SendCoinsDialog::on_sendButton_clicked()
         }
     } else {
         // now send the prepared transaction
-        WalletModel::SendCoinsReturn sendStatus = model->sendCoins(*m_current_transaction);
+        WalletModel::SendCoinsReturn sendStatus = g_gui_extension ? g_gui_extension->commitSend(*this, *model, *m_current_transaction) : model->sendCoins(*m_current_transaction);
         // process sendStatus and on error generate message shown to user
         processSendCoinsReturn(sendStatus);
 

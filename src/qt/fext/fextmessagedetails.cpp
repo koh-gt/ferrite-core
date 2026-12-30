@@ -21,6 +21,7 @@ using Where = FextMessageStatus::Where;
 const char* const DETAILS_TYPE{"FextMessageDetailsPtr"};
 const char* const STATUS_TYPE{"FextMessageStatusPtr"};
 const char* const COPY_TYPE{"FextCopyResultPtr"};
+const char* const TEXT_TYPE{"FextMessageTextPtr"};
 const char* const TRANSACTION_TYPE{"FextTransactionDetailsPtr"};
 
 //! Where work found a message, with what it read of it there.
@@ -375,6 +376,25 @@ void SetTransaction(const opreturn::TxView& view, const FextMessageId& id, FextT
     }
 }
 
+//! Reads the message's whole script, wherever the message is now. False: it was not found or not read, or no try was
+//! confirmed. One operation.
+bool ReadScriptAnywhere(interfaces::OpReturnRecord& record, const FextMessageId& id, const std::atomic<bool>& stop, std::vector<unsigned char>& script)
+{
+    bool found_whole{false};
+    const bool confirmed{WithSnapshots(record, stop, [&](const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility) {
+        found_whole = false;
+        script.clear();
+        // The block's facts are not needed: where the message is does not change what it says.
+        const Located found{Locate(record, id, mempool, visibility, stop)};
+        if (!found.status.Found()) return true;
+        const ReadResult read{ReadWholeScript(record, found, id, visibility, stop, script)};
+        if (read == ReadResult::NOT_FOUND) return false;
+        found_whole = read == ReadResult::FOUND;
+        return true;
+    })};
+    return confirmed && found_whole && !stop.load();
+}
+
 } // namespace
 
 namespace fext {
@@ -384,6 +404,7 @@ void RegisterDetailsMetaTypes()
     qRegisterMetaType<FextMessageDetailsPtr>(DETAILS_TYPE);
     qRegisterMetaType<FextMessageStatusPtr>(STATUS_TYPE);
     qRegisterMetaType<FextCopyResultPtr>(COPY_TYPE);
+    qRegisterMetaType<FextMessageTextPtr>(TEXT_TYPE);
     qRegisterMetaType<FextTransactionDetailsPtr>(TRANSACTION_TYPE);
 }
 
@@ -457,26 +478,25 @@ FextMessageDetails ReadMessageDetails(interfaces::OpReturnRecord& record, const 
     return details;
 }
 
+FextMessageText ReadMessageText(interfaces::OpReturnRecord& record, const FextMessageId& id, size_t max_code_points, const std::atomic<bool>& stop)
+{
+    FextMessageText result;
+    std::vector<unsigned char> script;
+    result.read = ReadScriptAnywhere(record, id, stop, script);
+    if (!result.read) return result;
+    std::vector<uint32_t> decoded;
+    DecodeUtf8(MessageBytes(script), decoded);
+    // A line of the text is a block, however long it is.
+    result.text = MakeDisplayBlocks(DisplayMap(decoded, DisplayMode::MULTI_LINE), max_code_points, max_code_points, &result.cut);
+    return result;
+}
+
 FextCopyResult ReadMessageForCopy(interfaces::OpReturnRecord& record, const FextMessageId& id, FextCopyKind kind, const std::atomic<bool>& stop)
 {
     FextCopyResult result;
     std::vector<unsigned char> script;
-    const bool confirmed{WithSnapshots(record, stop, [&](const opreturn::MempoolSnapshotRef& mempool, const opreturn::VisibilityRef& visibility) {
-        result.read = false;
-        script.clear();
-        // The block's facts are not needed: where the message is does not change what is copied.
-        const Located found{Locate(record, id, mempool, visibility, stop)};
-        if (!found.status.Found()) return true;
-        const ReadResult read{ReadWholeScript(record, found, id, visibility, stop, script)};
-        if (read == ReadResult::NOT_FOUND) return false;
-        result.read = read == ReadResult::FOUND;
-        return true;
-    })};
-    // No try was confirmed: nothing is copied.
-    if (!confirmed || !result.read || stop.load()) {
-        result.read = false;
-        return result;
-    }
+    result.read = ReadScriptAnywhere(record, id, stop, script);
+    if (!result.read) return result;
     switch (kind) {
     case FextCopyKind::TEXT: {
         std::vector<uint32_t> decoded;

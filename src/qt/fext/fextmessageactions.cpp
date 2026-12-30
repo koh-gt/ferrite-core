@@ -33,6 +33,9 @@ using fext::GuardPlace;
 //! The name of the slot the worker posts a copy to, and of its type.
 const char* const COPY_METHOD{"onCopy"};
 const char* const COPY_TYPE{"FextCopyResultPtr"};
+//! The same for the text of a row that expands.
+const char* const TEXT_METHOD{"onMessageText"};
+const char* const TEXT_TYPE{"FextMessageTextPtr"};
 
 //! Whether two ids name the same message.
 bool SameMessage(const FextMessageId& a, const FextMessageId& b)
@@ -46,7 +49,7 @@ bool SameMessage(const FextMessageId& a, const FextMessageId& b)
 constexpr std::chrono::milliseconds FextMessageActions::COPY_DEADLINE;
 
 FextMessageActions::FextMessageActions(QWidget* page, FextMessageModel* model)
-    : QObject(page), m_page(page), m_model(model), m_copy_timer(new QTimer(this)), m_menu(new QMenu(page))
+    : QObject(page), m_page(page), m_rows(model), m_copy_timer(new QTimer(this)), m_menu(new QMenu(page))
 {
     fext::RegisterDetailsMetaTypes();
     setUpMenu();
@@ -64,6 +67,7 @@ FextMessageActions::FextMessageActions(QWidget* page, FextMessageModel* model)
 FextMessageActions::~FextMessageActions()
 {
     detach();
+    if (m_text_view) m_text_view->setTextReader(nullptr);
     // The windows are the page's children and go with it; nothing of theirs reaches this object any more.
     for (const QPointer<FextMessageDialog>& window : m_details) {
         if (window) QObject::disconnect(window, nullptr, this, nullptr);
@@ -77,6 +81,8 @@ void FextMessageActions::setUpMenu()
 {
     m_menu->setObjectName(QStringLiteral("rowMenu"));
     // No entry's text holds anything of a message: each is the program's own.
+    m_expand = m_menu->addAction(tr("Expand this row"));
+    m_expand->setVisible(false);
     m_show_details = m_menu->addAction(tr("Show details"));
     m_show_transaction = m_menu->addAction(tr("Show transaction"));
     m_menu->addSeparator();
@@ -113,6 +119,15 @@ void FextMessageActions::addView(FextTableView* view)
     fext::SafeConnect(view, &QWidget::customContextMenuRequested, this, GuardPlace::PAGE, [this, view](const QPoint& position) { showRowMenu(view, position); });
     // Enter or a double click on a message opens its details; on a row whose read failed the page reads it again.
     fext::SafeConnect(view, &QAbstractItemView::activated, this, GuardPlace::PAGE, [this](const QModelIndex& index) { showDetails(index.row()); });
+}
+
+void FextMessageActions::setTextView(FextTableView* view)
+{
+    m_text_view = view;
+    view->setTextReader([this](int row, uint64_t ticket) { return readText(row, ticket); });
+    fext::SafeConnect(m_expand, &QAction::triggered, this, GuardPlace::PAGE, [this](bool) {
+        if (m_text_view && m_menu_index.isValid()) m_text_view->setExpanded(m_menu_index.row(), !m_text_view->isExpanded(m_menu_index.row()));
+    });
 }
 
 void FextMessageActions::addToPageMenu(QMenu* menu, std::function<FextTableView*()> shown_view)
@@ -152,13 +167,13 @@ void FextMessageActions::exportMessages(FextTableView* view)
         const int first{std::max(range.first, next)};
         if (first > range.second) continue;
         const size_t room{fext::EXPORT_MAX_ROWS + 1 - std::min(selected_keys.size(), fext::EXPORT_MAX_ROWS + 1)};
-        const std::vector<FextItemKey> part{m_model->messageItems(first, range.second, room, selected_total)};
+        const std::vector<FextItemKey> part{m_rows->messageItems(first, range.second, room, selected_total)};
         selected_keys.insert(selected_keys.end(), part.begin(), part.end());
         next = range.second + 1;
     }
     // All the list holds, or its newest EXPORT_MAX_ROWS when it holds more.
     size_t all_total{0};
-    const std::vector<FextItemKey> all_keys{m_model->messageItems(0, m_model->rowCount() - 1, fext::EXPORT_MAX_ROWS, all_total, true)};
+    const std::vector<FextItemKey> all_keys{m_rows->messageItems(0, m_rows->rowsShown() - 1, fext::EXPORT_MAX_ROWS, all_total, true)};
     const auto items = [](const std::vector<FextItemKey>& keys) {
         std::vector<FextExportItem> out;
         out.reserve(keys.size());
@@ -198,6 +213,8 @@ void FextMessageActions::detach()
     m_worker.reset();
     m_record.reset();
     withdrawCopy();
+    // No text of a row comes any more, and none reaches this object once it has gone.
+    if (m_text_view) m_text_view->foldUnread();
 }
 
 std::shared_ptr<FextWorker> FextMessageActions::worker()
@@ -243,16 +260,17 @@ FextMessageActions::Target FextMessageActions::targetOf(int row) const
 {
     Target target;
     // Only a message the list has read: its id and its facts are known.
-    const FextRowData* const data{m_model->rowDataAt(row)};
+    const FextRowData* const data{m_rows->rowDataAt(row)};
     if (!data) return target;
     target.message = true;
     target.loaded = true;
     target.row = *data;
     target.id.txid = data->txid;
     target.id.vout = data->vout;
-    if (m_model->kindAt(row) == FextMessageModel::RowKind::MESSAGE) {
+    const FextItemKey key{m_rows->itemKeyAt(row)};
+    if (key.kind == FextMessageModel::RowKind::MESSAGE) {
         target.id.confirmed = true;
-        target.id.key = m_model->anchorAt(row).key;
+        target.id.key = key.key;
     }
     return target;
 }
@@ -272,6 +290,16 @@ void FextMessageActions::showTransaction(int row)
 void FextMessageActions::prepareRowMenu(int row)
 {
     m_menu_target = targetOf(row);
+    // Only the table's rows expand, and only those whose message their cell does not show whole.
+    const bool in_table{m_text_view && m_menu_view == m_text_view && m_text_view->model() && row >= 0};
+    m_menu_index = in_table ? m_text_view->model()->index(row, FextMessageModel::MESSAGE_COLUMN) : QModelIndex();
+    m_expand->setVisible(in_table);
+    m_expand->setEnabled(in_table && m_text_view->canExpand(row));
+    if (in_table && m_text_view->isExpanded(row)) {
+        m_expand->setText(tr("Fold this row"));
+    } else {
+        m_expand->setText(tr("Expand this row"));
+    }
     const bool message{m_menu_target.message};
     for (QAction* const action : {m_show_details, m_show_transaction, m_copy_text, m_copy_message_hex, m_copy_script_hex, m_copy_txid, m_copy_message_id}) {
         action->setEnabled(message);
@@ -293,8 +321,8 @@ void FextMessageActions::showRowMenu(FextTableView* view, const QPoint& position
         index = view->currentIndex();
         if (index.isValid()) place = view->visualRect(index).center();
     }
-    prepareRowMenu(index.isValid() ? index.row() : -1);
     m_menu_view = view;
+    prepareRowMenu(index.isValid() ? index.row() : -1);
     m_menu->popup(view->viewport()->mapToGlobal(place));
 }
 
@@ -388,6 +416,32 @@ void FextMessageActions::copyRead(const Target& target, FextCopyKind kind)
         if (!stop.load()) reply->post(COPY_METHOD, COPY_TYPE, FextCopyResultPtr{std::move(result)});
     });
     m_copy_timer->start(int(m_copy_deadline.count()));
+}
+
+std::shared_ptr<FextReply> FextMessageActions::readText(int row, uint64_t ticket)
+{
+    const Target target{targetOf(row)};
+    const std::shared_ptr<FextWorker> reader{worker()};
+    if (!reader || !target.message) return nullptr;
+    const auto reply = std::make_shared<FextReply>(this);
+    const FextMessageId id{target.id};
+    reader->submit([reply, id, ticket](interfaces::OpReturnRecord& record, const std::atomic<bool>& stop) {
+        // The row folded again before its turn came.
+        if (!reply->live()) return;
+        // A read that throws is one that failed, which the row says.
+        auto text = std::make_shared<FextMessageText>();
+        fext::Guard(GuardPlace::LOADER, [&] { *text = fext::ReadMessageText(record, id, FextExpandedRows::TEXT_CODE_POINTS, stop); });
+        text->ticket = ticket;
+        if (!stop.load()) reply->post(TEXT_METHOD, TEXT_TYPE, FextMessageTextPtr{std::move(text)});
+    });
+    return reply;
+}
+
+void FextMessageActions::onMessageText(FextMessageTextPtr text)
+{
+    fext::Guard(GuardPlace::PAGE, [&] {
+        if (m_text_view) m_text_view->showText(*text);
+    });
 }
 
 void FextMessageActions::onCopy(FextCopyResultPtr result)

@@ -744,8 +744,9 @@ tokens, runs a node that does not prune.
 This release adds a second GUI program, ferrite-qt-fext: the wallet of ferrite-qt with one more tab, FEXT, which shows
 the messages written into the chain, the data of its OP_RETURN outputs, read from the node's OP_RETURN index, and
 sends the user's own. Everything else is ferrite-qt's: the wallet and its tabs, the options, `ferrite.conf` and the
-data directory. The window's title begins with "Ferrite Core FEXT", and the tab's button is the fifth of the toolbar
-(Alt+5). ferrite-qt itself has no FEXT tab and is unchanged by it.
+data directory. Only the Send tab has one more field, for a public note. The window's title begins with "Ferrite Core
+FEXT", and the tab's button is the fifth of the toolbar (Alt+5). ferrite-qt itself has no FEXT tab and is unchanged by
+it.
 
 * **Where it is.** On Linux it is the download "Wallet with the FEXT tab", `ferrite-qt-fext`. On Windows the installer
   puts `ferrite-qt-fext.exe` beside `ferrite-qt.exe`, with its own Start menu entry, "Ferrite Core FEXT (64-bit)". The
@@ -767,9 +768,30 @@ data directory. The window's title begins with "Ferrite Core FEXT", and the tab'
   confirms. The transaction holds the message in an OP_RETURN output without value and returns the change to the
   wallet. The smallest confirmed coin that covers the fee pays alone where one does, and MWEB coins never pay. Where
   coins of several addresses pay, the program says so before it sends: everyone can then see that these addresses
-  belong together. Every node passes on a message of up to 80 bytes; nodes and miners of older versions do not take a
+  belong together. A message of up to 80 bytes fits the older default relay limit. Nodes that keep it refuse a
   longer one, so it may never confirm, which the program says before it sends one. A message is public for good and
   leads back to the coins that paid for it.
+* **Sorting and expanding.** A click on a header of the table sorts it by that column: by the paying address, the size,
+  the fee or the amount burned, where a second click turns the order round, and by time or block with the newest first.
+  The next click shows the order of the chain again. A sorted table holds at most 10,000 messages and stands still until
+  the user refreshes it. A message that its row cannot show whole has a small arrow, which expands the row in place to
+  as many as 12 lines.
+* **The coins of a message.** The Coins button under the box chooses the coins that pay for the next message: the ones
+  ticked pay all together, and no other coin does. With one coin ticked, its change can go back to the address of that
+  coin, for a user who wants several messages to show the same "Paid by" address; everyone can then see that they come
+  from one wallet. Without a choice, and again after each message, the wallet chooses the coin and the change goes to
+  a new address. The confirmation shows the number and total value of the coins, the first paying address when
+  available and how the wallet will return change.
+* **The fee of a message.** The Fee button under the box chooses the fee rate of the next message, for example while
+  blocks are full; without a choice, and again after each message, the wallet's own rate holds. `-maxtxfee` limits it
+  as it does any other fee. For a fee of 1 FEC or more, whether the user or the wallet chose the rate, the program asks
+  for a tick that names the amount before it sends.
+* **A public note with a payment.** The Send tab has a field for one line of up to 80 bytes. Nodes with stricter
+  data limits or with data relay disabled can reject the entire payment.
+  It goes into an OP_RETURN output of the payment's own transaction, so everyone can read it beside the addresses and
+  amounts, for good. The confirmation shows it. A payment with a note has no MWEB part, and a wallet without private
+  keys takes none. A payment without a note is made as in ferrite-qt, and the private message of a `ferrite:` link never
+  becomes a note.
 * **The index.** ferrite-qt-fext keeps the OP_RETURN index by default, except with `-disablewallet`, which also
   removes the tab. The index takes about 700 bytes of disk for each short message. Its options are the index's:
   `-opreturnindex`, `-opreturnmaxsize`, `-opreturnmempool` and `-opreturnreindex`, or `-fextindex`, `-fextmaxsize`,
@@ -793,7 +815,7 @@ data directory. The window's title begins with "Ferrite Core FEXT", and the tab'
   millions of messages on a slow disk, a fast scroll can show rows that are not read yet for a while; and when the
   whole list must be read again, after a reorganisation deeper than about 128 blocks with messages and in rarer
   cases, the window does not answer for about a fifth to a quarter of a second per million messages in the list.
-* **Not in this release:** choosing the coins or the fee rate of a message in the tab, and saved filters.
+* **Not in this release:** saved filters.
 
 ### Changed defaults and settings
 Two of these changes affect block templates: the node now mines data carrier (OP_RETURN) transactions with a script of

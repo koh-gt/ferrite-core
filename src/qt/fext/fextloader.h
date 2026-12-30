@@ -298,6 +298,40 @@ static constexpr size_t PREVIEW_CODE_POINTS{200};
 
 //! Registers the types that cross from the loader and the index to the GUI thread. Any thread; may run often.
 void RegisterLoaderMetaTypes();
+
+// What the loader's jobs are made of, for the other thread that reads the list's rows (fextsortedlist.h). Any thread.
+
+/**
+ * The row the list shows of what a read returned. It encodes the payer's address with the node's chain parameters,
+ * so a loader that was stopped must not call it any more (the program may be ending): every read is followed by a
+ * test of the stop flag before its row is made.
+ */
+FextRowData RowData(const opreturn::RowView& row, const RowFilter& filter);
+
+//! The rows an unconfirmed transaction shows.
+struct UnconfirmedMatches {
+    std::vector<FextRowData> shown;
+    bool partial{false}; //!< The snapshot holds less than the search would need to check every output in full.
+};
+/**
+ * The rows an unconfirmed transaction shows: those of its outputs that pass the filter, in output order. The list
+ * keeps the head of each script (at most SCRIPT_HEAD_SIZE bytes), and that is what the rules that read a message's
+ * text read: a longer message is searched in part. A search that is cancelled counts as no match; the job is then
+ * stopping. `met`: the texts met, for repeated texts.
+ */
+UnconfirmedMatches UnconfirmedRows(const opreturn::MempoolEntry& entry, const RowFilter& filter, const std::atomic<bool>& cancel, MetTexts* met);
+
+//! What FindFailedHeight found.
+enum class Probe : uint8_t { FOUND, TRANSIENT, UNKNOWN };
+/**
+ * A read of rows failed somewhere after `from` (before it, for an older read). Finds the height whose rows could
+ * not be read by reading the heights that read meets first, one height at a time, at most FAILED_PROBES heights:
+ * FOUND with the height when a read fails again; TRANSIENT when rows read fine where the read had failed (the index
+ * has read them again itself, or the failure is gone); UNKNOWN otherwise. Costs at most FAILED_PROBES reads of a
+ * height's rows.
+ */
+Probe FindFailedHeight(interfaces::OpReturnRecord& record, const opreturn::VisibilityRef& visibility, opreturn::RowKey from, bool older,
+                       opreturn::HeightRange heights, const std::atomic<bool>& cancel, int32_t& failed);
 } // namespace fext
 
 /**
