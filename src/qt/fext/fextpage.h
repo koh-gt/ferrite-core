@@ -8,6 +8,7 @@
 #include <amount.h>
 #include <interfaces/handler.h>
 #include <interfaces/opreturn.h>
+#include <primitives/transaction.h>
 #include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
@@ -18,11 +19,14 @@
 #include <qt/fext/fextsearchbar.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextsettingsdialog.h>
+#include <qt/fext/fextsortedlist.h>
+#include <qt/fext/fexttableview.h>
 
 #include <functional>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <QByteArray>
@@ -35,8 +39,7 @@ class FextCardDelegate;
 class FextComposer;
 class FextMessageActions;
 class FextMessageDelegate;
-class FextMessageModel;
-class FextTableView;
+class FextSortBar;
 
 namespace Ui {
 class FextPage;
@@ -58,6 +61,12 @@ QT_END_NAMESPACE
  * change of the rows), and the model knows which kind of view it serves (FextMessageModel::setCardsShown). The
  * buttons Table and Chat, and Ctrl+Shift+V, switch: the view that is shown keeps its place (its first row on the
  * screen, or the newest end it followed), its selection and its current row, and the choice is stored (fext/view).
+ *
+ * The table can also show the list in another order: a click on a column's header, or More > Sort table by. A second
+ * model then takes the first one's place in the table (fextsortedlist.h), with a line above the list that says what it
+ * holds (fextsortbar.h). The list in chain order goes on behind it, with the same filter and without a view; the page
+ * notes where it was and gives it back to the table when the user goes back to chain order, jumps to a transaction or
+ * a block, sends a message or switches to the chat cards.
  *
  * Who owns what. The main window owns the page (through the container the GUI extension puts in its middle). The
  * page owns its model, the loader's handle (fextloader.h), the relay that the loader and the index post through,
@@ -173,6 +182,17 @@ public:
     //! The row menu, the windows of one message and the copy actions (fextmessageactions.h).
     FextMessageActions* messageActions() const { return m_actions; }
 
+    /**
+     * Shows the table in this order: the first rows in it once they are read, until then the rows it shows now. CHAIN:
+     * as the list was before, or around the message chosen in the sorted one. The cards are always in chain order. The
+     * choice is not stored: the list begins in chain order.
+     */
+    void sortBy(const fext::SortOrder& order);
+    //! For tests: the list in the order chosen, the line above it, and whether the table shows it.
+    FextSortedModel* sortedModel() const { return m_sorted; }
+    FextSortBar* sortBar() const { return m_sort_bar; }
+    bool sortedShown() const { return m_sorted_shown; }
+
     //! Shows the list as a table or as chat cards; see the class comment. The choice is stored.
     void showView(fext::ListView view);
     fext::ListView view() const { return m_view; }
@@ -210,6 +230,32 @@ private:
     FextTableView* listView(fext::ListView view) const;
     //! Gives a view the model again: the table its columns as they were, the cards their one column.
     void attachModel(fext::ListView view);
+    //! The table's columns as m_table_columns holds them, for a view that was given its model again.
+    void restoreColumns();
+
+    // ---- the order of the table (fextsortedlist.h) ----
+    void setUpSort();
+    //! A click on the header of a column: the next order of that column, and after its last the chain's.
+    void sortByColumn(int column);
+    //! The rows the shown view holds: those in chain order or the sorted ones.
+    const FextRowSource& shownRows() const;
+    //! Puts the sorted list into the table, and the list in chain order back.
+    void showSortedRows();
+    void showChainRows();
+    //! Back to chain order: around the message chosen in the sorted list, if `keep_message` and there is one.
+    void leaveSorted(bool keep_message);
+    //! The sorted list's state changed; its rows are about to go for those of a read that ended; the read ended.
+    void onSortState();
+    void noteSortedPlace();
+    void onSortRead();
+    //! Reads the sorted list again with `filter`, from its top: the list's messages are others (a search).
+    void sortAgain(const fext::RowFilter& filter);
+    //! Shows in the header which order the table has. Not the user's change of the columns.
+    void showSortArrow();
+    //! The column whose values the table is sorted by, -1 when the order is one by age.
+    int sortedColumn() const;
+    //! Whether an order other than the chain's was chosen, also while its rows are still read.
+    bool sorted() const { return m_sorted->order().key != fext::SortKey::CHAIN; }
     //! Shows the banners that the index's state calls for (fextbannerarea.h decides which).
     void updateBanners();
     //! Why? of the pruned-history banner: why a pruned node misses older history.
@@ -346,6 +392,7 @@ private:
 
     Ui::FextPage* const ui;
     FextMessageModel* const m_model;
+    FextSortedModel* const m_sorted;
     FextMessageDelegate* const m_delegate;
     FextCardDelegate* const m_card_delegate;
     QButtonGroup* const m_view_buttons;
@@ -401,6 +448,27 @@ private:
 
     FextSearchBar* m_search_bar{nullptr};
     FextStatusLine* m_status_line{nullptr};
+
+    FextSortBar* m_sort_bar{nullptr};
+    QMenu* m_sort_menu{nullptr};
+    std::vector<std::pair<QAction*, fext::SortOrder>> m_sort_actions;
+    //! The table shows the sorted list; and where the list in chain order was, and what was chosen in it.
+    bool m_sorted_shown{false};
+    FextTableView::Place m_chain_place;
+    FextTableView::Choice m_chain_choice;
+    //! The read that is out keeps the place in the sorted list (a refresh, a change of the rules), and what it was.
+    struct SortedPlace {
+        bool keep{false};
+        COutPoint first;
+        int offset{0};
+        bool at_top{true};
+        bool has_current{false};
+        COutPoint current;
+        bool current_selected{false};
+    };
+    SortedPlace m_sorted_place;
+    //! Which of Time and Block shows the arrow of the two orders by age: the one clicked last.
+    int m_age_column{FextMessageModel::BLOCK_COLUMN};
 
     FextComposer* m_composer{nullptr};
     std::function<QString(CAmount)> m_amount_formatter;

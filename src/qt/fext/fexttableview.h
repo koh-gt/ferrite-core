@@ -11,7 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include <QPersistentModelIndex>
 #include <QTableView>
+
+class FextSortedModel;
 
 /**
  * The table of the FEXT tab's message list. It is a QTableView with these additions the list needs:
@@ -44,6 +47,10 @@
  * The tab has two of them, the table and the chat cards, of which only the shown one holds the model. When the
  * page switches, it takes the place of the one (place()) and gives it to the other (restorePlace()).
  *
+ * The table shows the list in another order from another model (setSortedModel), whose rows come and go only when they
+ * are read anew or when the user's rules hide them or show them again. The place, the choice that waits and the spans
+ * belong to the list in chain order and do nothing then: the page keeps them for the way back.
+ *
  * GUI thread only. Its overrides run inside a guard (safeconnect.h).
  */
 class FextTableView : public QTableView
@@ -54,6 +61,10 @@ public:
     //! The model to show, which the view keeps its place in. Null: none. The rows it already holds span as it says at
     //! once, whatever spans the view had: the rows may have changed while the view held no model.
     void setMessageModel(FextMessageModel* model);
+    //! Shows the list in the order the user chose (not null), in place of the model given before. Rows that go or come
+    //! in place (FextSortedModel::setFilter) leave the first row on the screen where it is, and a current row that goes
+    //! hands over to the row after it.
+    void setSortedModel(FextSortedModel* model);
     //! Lays the rows out now if a change of the model left that for later, so that rowAt() tells the rows on the
     //! screen as they will be painted (the view keeps its place while it lays them out).
     void layOutNow();
@@ -119,19 +130,27 @@ private:
     void noteAnchor();
     //! Before the rows [first, last] go as hidden rows: a current row among them hands over to the row after them.
     void moveCurrentPast(int first, int last);
-    //! The same before hidden rows go in one layout change (FextMessageModel::rowAfterHidden).
-    void moveCurrentPastHidden();
+    //! The same before hidden rows go in one layout change (FextRowSource::rowAfterHidden).
+    void moveCurrentPastHidden(const FextRowSource& rows);
     //! Whether the selection is every row of the list, as one range.
     bool allRowsSelected() const;
     //! After rows went or came in one layout change (FextMessageModel::RowsChange): the spans, the selection of every
     //! row, the choice for rows shown again, and the place, with one layout.
     void takeRowsChange();
+    //! Before and after rows of the sorted model go or come: the first row on the screen that stays, and its place.
+    void noteSortedRow();
+    void showSortedRow();
     //! Makes the rows [first, last] span as the model says.
     void updateSpans(int first, int last);
     //! Chooses again, among the rows [first, last], those of the choice that waits.
     void applyChoice(int first, int last);
 
+    //! The model shown: the list in chain order, or the sorted one (one of them at most).
     FextMessageModel* m_message_model{nullptr};
+    FextSortedModel* m_sorted_model{nullptr};
+    //! While rows of the sorted model go or come: the row noted, and how far above the screen's top it began.
+    QPersistentModelIndex m_sorted_row;
+    int m_sorted_offset{0};
     bool m_span_rows{true};
     RowHeight m_row_height{nullptr};
     bool m_follow_setting{true};

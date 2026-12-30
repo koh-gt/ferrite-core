@@ -392,6 +392,8 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextsearchbar.h \
   qt/fext/fextsettings.h \
   qt/fext/fextsettingsdialog.h \
+  qt/fext/fextsortbar.h \
+  qt/fext/fextsortedlist.h \
   qt/fext/fextstyle.h \
   qt/fext/fexttableview.h \
   qt/fext/fexttexts.h \
@@ -424,6 +426,8 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextsearchbar.cpp \
   qt/fext/fextsettings.cpp \
   qt/fext/fextsettingsdialog.cpp \
+  qt/fext/fextsortbar.cpp \
+  qt/fext/fextsortedlist.cpp \
   qt/fext/fextstyle.cpp \
   qt/fext/fexttableview.cpp \
   qt/fext/fexttexts.cpp \
@@ -457,6 +461,8 @@ QT_FEXT_MOC_CPP = \
   qt/fext/moc_fextpage.cpp \
   qt/fext/moc_fextsearchbar.cpp \
   qt/fext/moc_fextsettingsdialog.cpp \
+  qt/fext/moc_fextsortbar.cpp \
+  qt/fext/moc_fextsortedlist.cpp \
   qt/fext/moc_fexttransactiondialog.cpp
 
 QT_FEXT_QRC_CPP = qt/fext/qrc_fext.cpp

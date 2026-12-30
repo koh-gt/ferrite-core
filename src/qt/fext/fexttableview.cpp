@@ -5,6 +5,7 @@
 #include <qt/fext/fexttableview.h>
 
 #include <qt/fext/displaytext.h>
+#include <qt/fext/fextsortedlist.h>
 #include <qt/fext/safeconnect.h>
 
 #include <algorithm>
@@ -26,6 +27,7 @@ void FextTableView::setMessageModel(FextMessageModel* model)
 {
     for (const QMetaObject::Connection& connection : m_connections) disconnect(connection);
     m_connections.clear();
+    m_sorted_model = nullptr;
     m_message_model = model;
     // A choice that waits is for the model it was made with (the page gives it to the view it shows next).
     m_choice_waits = false;
@@ -48,7 +50,7 @@ void FextTableView::setMessageModel(FextMessageModel* model)
                                            [this](const QList<QPersistentModelIndex>&, QAbstractItemModel::LayoutChangeHint) {
                                                m_model_changing = true;
                                                noteAnchor();
-                                               if (m_message_model->hidingRows()) moveCurrentPastHidden();
+                                               if (m_message_model->hidingRows()) moveCurrentPastHidden(*m_message_model);
                                                m_all_selected = allRowsSelected();
                                            });
     }
@@ -86,6 +88,39 @@ void FextTableView::setMessageModel(FextMessageModel* model)
     if (m_span_rows) {
         for (const int row : model->spanRowNumbers()) updateSpans(row, row);
     }
+}
+
+void FextTableView::setSortedModel(FextSortedModel* model)
+{
+    // No spans, no choice that waits and no place of the list in chain order: every row is a message that was read.
+    setMessageModel(nullptr);
+    m_sorted_model = model;
+    // Before setModel, as in setMessageModel.
+    m_connections << fext::SafeConnect(model, &QAbstractItemModel::layoutAboutToBeChanged, this, fext::GuardPlace::LIST_VIEW,
+                                       [this](const QList<QPersistentModelIndex>&, QAbstractItemModel::LayoutChangeHint) {
+                                           noteSortedRow();
+                                           if (m_sorted_model->hidingRows()) moveCurrentPastHidden(*m_sorted_model);
+                                       });
+    setModel(model);
+    m_connections << fext::SafeConnect(model, &QAbstractItemModel::layoutChanged, this, fext::GuardPlace::LIST_VIEW,
+                                       [this](const QList<QPersistentModelIndex>&, QAbstractItemModel::LayoutChangeHint) { showSortedRow(); });
+}
+
+void FextTableView::noteSortedRow()
+{
+    layOutNow();
+    const int row{rowAt(0)};
+    const int stays{row >= 0 ? m_sorted_model->rowAfterHidden(row) : -1};
+    m_sorted_row = stays >= 0 ? QPersistentModelIndex(m_sorted_model->index(stays, FextMessageModel::MESSAGE_COLUMN)) : QPersistentModelIndex();
+    // A row that hands its place over gives the next one the top of the screen.
+    m_sorted_offset = stays == row && row >= 0 ? rowViewportPosition(row) : 0;
+}
+
+void FextTableView::showSortedRow()
+{
+    layOutNow();
+    if (m_sorted_row.isValid()) verticalScrollBar()->setValue(verticalHeader()->sectionPosition(m_sorted_row.row()) - m_sorted_offset);
+    m_sorted_row = QPersistentModelIndex();
 }
 
 void FextTableView::layOutNow()
@@ -230,11 +265,11 @@ void FextTableView::moveCurrentPast(int first, int last)
     selectionModel()->setCurrentIndex(model()->index(next, current.column()), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 }
 
-void FextTableView::moveCurrentPastHidden()
+void FextTableView::moveCurrentPastHidden(const FextRowSource& rows)
 {
     const QModelIndex current{currentIndex()};
     if (!current.isValid()) return;
-    const int next{m_message_model->rowAfterHidden(current.row())};
+    const int next{rows.rowAfterHidden(current.row())};
     if (next == current.row() || next < 0) return;
     selectionModel()->setCurrentIndex(model()->index(next, current.column()), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 }

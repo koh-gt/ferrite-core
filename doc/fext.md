@@ -256,14 +256,35 @@ The table has these columns:
 | Transaction, Output | where the message is (hidden at first) |
 | Burned | coins the output destroys, which no one can spend (hidden at first) |
 
-A right click on the column headers shows or hides columns. The headers do not sort the list. To read confirmed
-outputs in either order, use [searchopreturns](opreturn-index.md#searchopreturns) with `asc` or `desc`.
-In a narrow window, Size and Fee give way first. A message with nothing to see is shown as "(no visible text)",
-or as "(no visible text, 3 spaces)".
+A right click on the column headers shows or hides columns. In a narrow window, Size and Fee give way first. A message
+with nothing to see is shown as "(no visible text)", or as "(no visible text, 3 spaces)".
 
 The chat cards (Chat, or Ctrl+Shift+V) show one card per message: a grey line with the time, the payer, the size and
 the fee rate, and the message on one line under it. The message is drawn only in its own line, so it can never look
 like the grey line.
+
+### Sorting the table
+
+A click on a header sorts the table by that column, a second click sorts it the other way round, and a third shows the
+usual order again, with the newest messages at the bottom. That works for Paid by, Size, Fee and Burned; Time and Block
+change between the newest first and the usual order. **Sort table by** in More offers the same orders, also from the
+keyboard. The column that the table is sorted by shows, even if it is hidden otherwise.
+
+- **A sorted table stands still.** New messages do not come into it. The line above it says "New messages arrived." or
+  "The messages have changed since.", and **Refresh** sorts again with what there is now; the table keeps its place and
+  its selected row. What you hide or mute leaves the table at once.
+- **It holds at most 10,000 messages**, the first ones of the order, and the line above it says of how many. Sorting by
+  Size, Paid by, Fee or Burned reads every message of the index, which can take a while with a large history. Meanwhile
+  the table shows what it showed, the line counts the messages read, and **Stop** ends the reading.
+- **Messages that are equal in the order** stand with the newest first. Those whose payer or fee is not known stand at
+  the end, whichever way the table is sorted.
+- **A search and an order go together**: the table sorts what the search finds.
+- **Back to chain order**, the chat cards, going to a transaction, a block or a date, and sending a message show the
+  usual order again. If you selected a message in the sorted table, the list shows that message in its place in the
+  chain. The order is not kept when the program closes.
+
+To read confirmed outputs in either order with a script, use [searchopreturns](opreturn-index.md#searchopreturns) with
+`asc` or `desc`.
 
 ## The count of new messages
 
@@ -477,8 +498,8 @@ again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted
   so hiding one hides the other: in Hindi, काम (work) and कम (less) differ only in a vowel sign.
 - Text search and the plain ASCII filter check the first 64 KiB of each confirmed output script unless you ask for
   whole messages. They check the first 4 KiB for unconfirmed messages. Hiding by text compares about the first 4 KiB.
-- The other limits are given above: the unconfirmed messages, one hide, the hidden and muted lists, the export, and
-  the details window.
+- The other limits are given above: the unconfirmed messages, a sorted table, one hide, the hidden and muted lists, the
+  export, and the details window.
 
 ## Not in this release
 

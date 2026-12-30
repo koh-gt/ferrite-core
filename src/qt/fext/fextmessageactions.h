@@ -27,6 +27,7 @@ class FextExportDialog;
 class FextMessageDialog;
 class FextMessageModel;
 class FextReply;
+class FextRowSource;
 class FextTableView;
 class FextTransactionDialog;
 class FextWorker;
@@ -85,6 +86,9 @@ public:
     FextMessageActions(QWidget* page, FextMessageModel* model);
     ~FextMessageActions();
 
+    //! The rows the views show from now on, which the row numbers below are of: the list in chain order (at first) or
+    //! in the order the user chose. It must outlive the actions, or another one be given first.
+    void setRows(const FextRowSource* rows) { m_rows = rows; }
     //! Gives a view of the list the row menu and the opening of the details window.
     void addView(FextTableView* view);
     //! Adds Export… to the page's More menu; `shown_view` tells the view whose selection it exports.
@@ -157,7 +161,7 @@ private:
     void makeRoom(std::deque<QPointer<Window>>& windows);
 
     QWidget* const m_page;
-    FextMessageModel* const m_model;
+    const FextRowSource* m_rows;
     std::shared_ptr<interfaces::OpReturnRecord> m_record;
     std::shared_ptr<FextWorker> m_worker;
     std::function<QString(CAmount)> m_amount_formatter;

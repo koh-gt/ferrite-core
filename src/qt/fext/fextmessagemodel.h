@@ -37,6 +37,24 @@
 struct FextItemKey;
 
 /**
+ * The rows a view of the list shows, as the actions on the rows the user chose need them, whichever order the list is
+ * in: the list in chain order (FextMessageModel) or a sorted one (fextsortedlist.h). Nothing here reads the index.
+ * GUI thread only.
+ */
+class FextRowSource
+{
+public:
+    virtual ~FextRowSource() = default;
+    virtual int rowsShown() const = 0;
+    //! See FextMessageModel, for each of these.
+    virtual const FextRowData* rowDataAt(int row) const = 0;
+    virtual FextItemKey itemKeyAt(int row) const = 0;
+    virtual std::vector<FextItemKey> messageItems(int first, int last, size_t limit, size_t& total, bool newest = false) const = 0;
+    virtual bool hidingRows() const = 0;
+    virtual int rowAfterHidden(int row) const = 0;
+};
+
+/**
  * The message list of the FEXT tab: the messages written into the chain as OP_RETURN outputs, oldest at the top
  * and newest at the bottom, then the unconfirmed messages of this node's mempool. A history can hold millions of
  * messages, so the model holds only keys, reads the cells of the rows on the screen, and lets the loader thread
@@ -177,7 +195,7 @@ struct FextItemKey;
  *
  * Threads: the GUI thread only. Results come from the loader through the page as queued calls.
  */
-class FextMessageModel : public QAbstractTableModel
+class FextMessageModel : public QAbstractTableModel, public FextRowSource
 {
     Q_OBJECT
 
@@ -262,12 +280,18 @@ public:
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     int columnCount(const QModelIndex& parent = QModelIndex()) const override;
+    int rowsShown() const override { return rowCount(); }
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
     Qt::ItemFlags flags(const QModelIndex& index) const override;
 
     //! Whether the column shows its text in the fixed-pitch font (addresses and ids).
     static bool FixedPitchColumn(int column) { return column == PAID_BY_COLUMN || column == TRANSACTION_COLUMN; }
+    //! Whether a click on the column's header sorts the table by it (FextPage::sortByColumn).
+    static bool SortableColumn(int column)
+    {
+        return column != STATE_COLUMN && column != MESSAGE_COLUMN && column != TRANSACTION_COLUMN && column != OUTPUT_COLUMN;
+    }
     //! Whether the column's text (and header) is right-aligned: the numbers.
     static bool RightAligned(int column);
     //! Texts that cells of the column often show and that are among its widest: the page makes the column at least
@@ -320,6 +344,13 @@ public:
      */
     std::vector<int> spanRowNumbers() const;
 
+    /**
+     * What a cell of a message shows, for a list that keeps the rows itself (fextsortedlist.h): the same text, icon,
+     * font and roles as in this list, with its amounts, colours and shortened addresses. The key of a confirmed
+     * message (KeyRole) is the caller's to answer.
+     */
+    QVariant cellOf(const FextRowData& row, bool unconfirmed, int column, int role) const { return rowData(&row, unconfirmed, column, role); }
+
     RowKind kindAt(int row) const;
     /**
      * The facts the list has read of a message's row (a confirmed message whose cell is cached and was read, or an
@@ -328,7 +359,7 @@ public:
      * have been read. Asks for nothing and leaves the cache's order alone. The pointer holds until the model next
      * changes.
      */
-    const FextRowData* rowDataAt(int row) const;
+    const FextRowData* rowDataAt(int row) const override;
     /**
      * The messages among rows [first, last], in the list's order: confirmed ones by their keys, with the transaction
      * and output the list read at the key (null when it has not read the row), unconfirmed ones by their transaction
@@ -336,7 +367,7 @@ public:
      * `total` grows by how many there are in all. Reads nothing and leaves the cache's order alone. Costs a pass over
      * the rows and a look-up in the cache per message.
      */
-    std::vector<FextItemKey> messageItems(int first, int last, size_t limit, size_t& total, bool newest = false) const;
+    std::vector<FextItemKey> messageItems(int first, int last, size_t limit, size_t& total, bool newest = false) const override;
     //! Whether the window reaches the newest row of the index, so that new rows are appended at the bottom.
     bool reachesNewestEnd() const { return m_newer_end; }
     //! The identity of a row, and the row with that identity, or the first row after where it was.
@@ -355,7 +386,7 @@ public:
     int placeRow(const Anchor& anchor) const;
     //! The identity of a row, as KeyRole gives it, without reading anything: a confirmed row (a message, gap row or
     //! failed row) by its key, an unconfirmed row by its transaction and output. A default one for no row.
-    FextItemKey itemKeyAt(int row) const;
+    FextItemKey itemKeyAt(int row) const override;
     //! The row with this identity, or -1 while the list does not hold it. A binary search of the window, or a pass
     //! over the unconfirmed rows (which the interface bounds).
     int rowOfItem(const FextItemKey& item) const;
@@ -398,7 +429,7 @@ public:
     bool showAgain(const fext::RowFilter& filter);
     //! Whether the rows being removed now are rows a filter that hides more has hidden (the view then makes the row
     //! after them current).
-    bool hidingRows() const { return m_hiding_rows; }
+    bool hidingRows() const override { return m_hiding_rows; }
     /**
      * Rows that go or come in several places at once (rows a hide takes out, rows shown again in place) change in one
      * pass: one layoutAboutToBeChanged, the window rebuilt, the persistent indexes moved (changePersistentIndexList:
@@ -417,7 +448,7 @@ public:
      * stays, else the row after its run of rows that go, or the row before it at the end of the list (as numbered
      * before the change); -1 when no row stays. A binary search of the rows that go and a walk over the run.
      */
-    int rowAfterHidden(int row) const;
+    int rowAfterHidden(int row) const override;
     //! Reads the window anew around `anchor`: the row at that key or the first one after it, and the rows on
     //! either side as the screen needs them. Before start(), nothing.
     void jumpTo(const opreturn::RowKey& anchor);

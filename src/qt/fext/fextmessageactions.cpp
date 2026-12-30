@@ -46,7 +46,7 @@ bool SameMessage(const FextMessageId& a, const FextMessageId& b)
 constexpr std::chrono::milliseconds FextMessageActions::COPY_DEADLINE;
 
 FextMessageActions::FextMessageActions(QWidget* page, FextMessageModel* model)
-    : QObject(page), m_page(page), m_model(model), m_copy_timer(new QTimer(this)), m_menu(new QMenu(page))
+    : QObject(page), m_page(page), m_rows(model), m_copy_timer(new QTimer(this)), m_menu(new QMenu(page))
 {
     fext::RegisterDetailsMetaTypes();
     setUpMenu();
@@ -152,13 +152,13 @@ void FextMessageActions::exportMessages(FextTableView* view)
         const int first{std::max(range.first, next)};
         if (first > range.second) continue;
         const size_t room{fext::EXPORT_MAX_ROWS + 1 - std::min(selected_keys.size(), fext::EXPORT_MAX_ROWS + 1)};
-        const std::vector<FextItemKey> part{m_model->messageItems(first, range.second, room, selected_total)};
+        const std::vector<FextItemKey> part{m_rows->messageItems(first, range.second, room, selected_total)};
         selected_keys.insert(selected_keys.end(), part.begin(), part.end());
         next = range.second + 1;
     }
     // All the list holds, or its newest EXPORT_MAX_ROWS when it holds more.
     size_t all_total{0};
-    const std::vector<FextItemKey> all_keys{m_model->messageItems(0, m_model->rowCount() - 1, fext::EXPORT_MAX_ROWS, all_total, true)};
+    const std::vector<FextItemKey> all_keys{m_rows->messageItems(0, m_rows->rowsShown() - 1, fext::EXPORT_MAX_ROWS, all_total, true)};
     const auto items = [](const std::vector<FextItemKey>& keys) {
         std::vector<FextExportItem> out;
         out.reserve(keys.size());
@@ -243,16 +243,17 @@ FextMessageActions::Target FextMessageActions::targetOf(int row) const
 {
     Target target;
     // Only a message the list has read: its id and its facts are known.
-    const FextRowData* const data{m_model->rowDataAt(row)};
+    const FextRowData* const data{m_rows->rowDataAt(row)};
     if (!data) return target;
     target.message = true;
     target.loaded = true;
     target.row = *data;
     target.id.txid = data->txid;
     target.id.vout = data->vout;
-    if (m_model->kindAt(row) == FextMessageModel::RowKind::MESSAGE) {
+    const FextItemKey key{m_rows->itemKeyAt(row)};
+    if (key.kind == FextMessageModel::RowKind::MESSAGE) {
         target.id.confirmed = true;
-        target.id.key = m_model->anchorAt(row).key;
+        target.id.key = key.key;
     }
     return target;
 }

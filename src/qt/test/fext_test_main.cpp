@@ -15,6 +15,7 @@
 #include <qt/test/fextpagetests.h>
 #include <qt/test/fextsafetytests.h>
 #include <qt/test/fextsearchtests.h>
+#include <qt/test/fextsorttests.h>
 #include <qt/test/fextviewtests.h>
 #include <test/util/setup_common.h>
 
@@ -105,6 +106,8 @@ int main(int argc, char* argv[])
     run(safety_tests);
     FextSearchTests search_tests;
     run(search_tests);
+    FextSortTests sort_tests;
+    run(sort_tests);
     FextModerationTests moderation_tests;
     run(moderation_tests);
     FextComposerTests composer_tests;

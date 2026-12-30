@@ -108,6 +108,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -375,11 +376,13 @@ QString Title(const QString& program, const QString& wallet = {})
 }
 
 //! What makes a main window ferrite-qt's: its central widget, the actions of its action groups and those on its
-//! toolbars (not counting the widgets there), as text.
+//! toolbars (not counting the widgets there), as text. The groups inside a menu, such as the orders of the FEXT page's
+//! table, are left out.
 QString Describe(const BitcoinGUI& window)
 {
     QStringList parts{QString{"central widget: "} + (window.centralWidget() ? window.centralWidget()->metaObject()->className() : "none")};
     for (const QActionGroup* group : window.findChildren<QActionGroup*>()) {
+        if (qobject_cast<const QMenu*>(group->parent())) continue;
         QStringList actions;
         for (const QAction* action : group->actions()) actions << action->text();
         parts << QString{group->isExclusive() ? "exclusive group: " : "group: "} + actions.join(", ");
