@@ -25,7 +25,7 @@ These are the dependencies currently used by Ferrite Core. You can find instruct
 | SQLite | [3.32.1](https://sqlite.org/download.html) | [3.7.17](https://github.com/bitcoin/bitcoin/pull/19077) |  |  |  |
 | XCB | [1.10](https://xcb.freedesktop.org/dist/) |  |  | Yes | [Yes](https://github.com/bitcoin/bitcoin/blob/master/depends/packages/qt.mk) (Linux only) |
 | xkbcommon |  |  |  |  | [Yes](https://github.com/bitcoin/bitcoin/blob/master/depends/packages/qt.mk) (Linux only) |
-| ZeroMQ | [4.3.1](https://github.com/zeromq/libzmq/releases) | 4.0.0 | No |  |  |
+| ZeroMQ | [4.3.4](https://github.com/zeromq/libzmq/releases) | 4.0.0 | No |  |  |
 | zlib | [1.3.1](https://github.com/madler/zlib/releases) |  |  |  | No |
 
 Shared: in the Linux build with depends, `ferrite-qt` loads these from the system at run time
