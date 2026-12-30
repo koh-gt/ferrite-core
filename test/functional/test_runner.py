@@ -118,6 +118,7 @@ BASE_SCRIPTS = [
     'p2p_sendheaders.py',
     'p2p_getheaders_in_flight.py',
     'p2p_initial_headers_sync.py',
+    'p2p_headers_presync.py',
     'wallet_importmulti.py --legacy-wallet',
     'mempool_limit.py',
     'rpc_txoutproof.py',

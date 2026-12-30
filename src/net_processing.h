@@ -195,6 +195,8 @@ struct CNodeStateStats {
     std::vector<int> vHeightInFlight;
     uint64_t m_addr_processed = 0;
     uint64_t m_addr_rate_limited = 0;
+    //! The height that a low-work headers sync with this peer has reached, or -1 when none runs
+    int64_t m_presync_height = -1;
 };
 
 /** Get statistics from node state */

@@ -588,8 +588,8 @@ static PeerRef GetPeerRef(NodeId id)
     return it != g_peer_map.end() ? it->second : nullptr;
 }
 
-/** Protects g_extra_headers_sync and g_extra_headers_sync_limits. Taken after cs_main or a Peer's
- *  m_headers_sync_mutex, never before them. */
+/** Protects g_extra_headers_sync, g_extra_headers_sync_limits and g_headers_presync_stats. Taken after cs_main or a
+ *  Peer's m_headers_sync_mutex, never before them. */
 static Mutex g_extra_headers_sync_mutex;
 
 /** While the best header has less than the minimum chain work, at most one low-work headers sync runs besides
@@ -606,6 +606,16 @@ static ExtraHeadersSync g_extra_headers_sync GUARDED_BY(g_extra_headers_sync_mut
 /** For each peer that has held the place, the limit it got the first time: a peer that takes the place again
  *  keeps it, so that a sync that is ended and started again cannot hold the place for longer. */
 static std::map<NodeId, int64_t> g_extra_headers_sync_limits GUARDED_BY(g_extra_headers_sync_mutex);
+
+/** How far a low-work headers sync has come */
+struct HeadersPresyncStats {
+    //! The work of the chain up to the last header of the first pass
+    arith_uint256 work;
+    //! The height and the time of that header, or -1 for the height once the first pass is done
+    int64_t height;
+    int64_t time;
+};
+static std::map<NodeId, HeadersPresyncStats> g_headers_presync_stats GUARDED_BY(g_extra_headers_sync_mutex);
 
 /** The last block whose inv made us send a getheaders to a peer before our headers sync with it started */
 static uint256 g_last_block_inv_triggering_headers_sync GUARDED_BY(cs_main);
@@ -643,6 +653,7 @@ static void EndHeadersSync(Peer& peer) EXCLUSIVE_LOCKS_REQUIRED(peer.m_headers_s
     peer.m_headers_sync.reset();
     peer.m_headers_sync_progress = 0;
     LOCK(g_extra_headers_sync_mutex);
+    g_headers_presync_stats.erase(peer.m_id);
     if (g_extra_headers_sync.peer == peer.m_id) g_extra_headers_sync = ExtraHeadersSync{};
 }
 
@@ -666,6 +677,30 @@ static void EndOtherHeadersSyncs(NodeId nodeid)
             peer->m_headers_sync_ended = now;
         }
     }
+}
+
+/** Say in the log how far the first pass of the headers sync with a peer has come, during the initial headers sync
+ *  only, if no other low-work headers sync has more work, and at most once a second. */
+static void LogHeadersPresync(NodeId nodeid, const Consensus::Params& consensusParams)
+{
+    HeadersPresyncStats stats;
+    {
+        LOCK(g_extra_headers_sync_mutex);
+        const auto it = g_headers_presync_stats.find(nodeid);
+        if (it == g_headers_presync_stats.end() || it->second.height < 0) return;
+        stats = it->second;
+        for (const auto& entry : g_headers_presync_stats) {
+            if (entry.second.work > stats.work) return;
+        }
+    }
+    LOCK(cs_main);
+    if (!BestHeaderBelowMinimumWork() || !::ChainstateActive().IsInitialBlockDownload()) return;
+    static int64_t last_log{0};
+    const int64_t now = GetTimeMillis();
+    if (now >= last_log && now < last_log + 1000) return;
+    last_log = now;
+    const int64_t blocks_left = std::max<int64_t>(0, GetAdjustedTime() - stats.time) / consensusParams.nPowTargetSpacing;
+    LogPrintf("Pre-synchronizing blockheaders, height: %d (~%.2f%%)\n", stats.height, 100.0 * stats.height / (stats.height + blocks_left));
 }
 
 /** Whether a header is stored and an ancestor of the best header or of the tip */
@@ -1246,6 +1281,7 @@ void PeerManager::FinalizeNode(const CNode& node, bool& fUpdateConnectionTime) {
         LOCK(g_extra_headers_sync_mutex);
         if (g_extra_headers_sync.peer == nodeid) g_extra_headers_sync = ExtraHeadersSync{};
         g_extra_headers_sync_limits.erase(nodeid);
+        g_headers_presync_stats.erase(nodeid);
     }
     nPreferredDownload -= state->fPreferredDownload;
     nPeersWithValidatedDownloads -= (state->nBlocksInFlightValidHeaders != 0);
@@ -1288,6 +1324,10 @@ bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats) {
     stats.m_misbehavior_score = WITH_LOCK(peer->m_misbehavior_mutex, return peer->m_misbehavior_score);
     stats.m_addr_processed = peer->m_addr_processed.load();
     stats.m_addr_rate_limited = peer->m_addr_rate_limited.load();
+    {
+        LOCK(peer->m_headers_sync_mutex);
+        if (peer->m_headers_sync) stats.m_presync_height = peer->m_headers_sync->GetPresyncHeight();
+    }
 
     return true;
 }
@@ -2673,8 +2713,11 @@ bool PeerManager::IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<C
             // The headers were taken: the sync advances.
             const int64_t now = GetTime();
             peer->m_headers_sync_progress = now;
+            const bool first_pass = peer->m_headers_sync->GetState() == HeadersSyncState::State::PRESYNC;
             LOCK(g_extra_headers_sync_mutex);
             if (g_extra_headers_sync.peer == peer->m_id) g_extra_headers_sync.progress = now;
+            g_headers_presync_stats[peer->m_id] = {peer->m_headers_sync->GetPresyncWork(),
+                first_pass ? peer->m_headers_sync->GetPresyncHeight() : -1, peer->m_headers_sync->GetPresyncTime()};
         }
 
         if (result.success) {
@@ -2728,8 +2771,7 @@ bool PeerManager::MayStartLowWorkHeadersSync(CNode& pfrom)
             LOCK(other->m_headers_sync_mutex);
             if (other->m_headers_sync) {
                 LogPrint(BCLog::NET, "Ending the low-work headers sync with peer=%d, which has stalled or reached its limit, for peer=%d\n", ended, pfrom.GetId());
-                other->m_headers_sync.reset();
-                other->m_headers_sync_progress = 0;
+                EndHeadersSync(*other);
                 other->m_headers_sync_ended = now;
             }
         }
@@ -4910,7 +4952,9 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             ReadCompactSize(vRecv); // ignore tx count; assume it is 0.
         }
 
-        return ProcessHeadersMessage(pfrom, std::move(headers), /*via_compact_block=*/false);
+        ProcessHeadersMessage(pfrom, std::move(headers), /*via_compact_block=*/false);
+        LogHeadersPresync(pfrom.GetId(), m_chainparams.GetConsensus());
+        return;
     }
 
     if (msg_type == NetMsgType::BLOCK)
