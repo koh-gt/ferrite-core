@@ -11,7 +11,10 @@
 #include <net.h>
 #include <sync.h>
 #include <txrequest.h>
+#include <uint256.h>
 #include <validationinterface.h>
+
+#include <set>
 
 class BlockTransactionsRequest;
 class BlockValidationState;
@@ -184,6 +187,12 @@ private:
     ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     TxRequestTracker m_txrequest GUARDED_BY(::cs_main);
+
+    /** Hashes of headers whose proof of work was checked and which were not in the block index then, as the headers of
+     *  a chain with too little work are not stored. The hash of a header covers every field that its proof of work
+     *  depends on, so a hash that is here needs no second check. This is an exact set, so that no header passes
+     *  unchecked, and it is emptied before it grows past MAX_CHECKED_HEADERS (about 2.5 MB). */
+    std::set<uint256> m_checked_headers GUARDED_BY(::cs_main);
 
     int64_t m_stale_tip_check_time; //!< Next time to check for stale tip
 };

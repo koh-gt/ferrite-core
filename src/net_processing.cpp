@@ -112,6 +112,8 @@ static const unsigned int BLOCK_STALLING_TIMEOUT = 2;
 /** Number of headers sent in one getheaders result. We rely on the assumption that if a peer sends
  *  less than this number, we reached its tip. Changing this value is a protocol upgrade. */
 static const unsigned int MAX_HEADERS_RESULTS = 2000;
+/** Number of headers outside the block index whose proof of work is remembered as checked: 16 full messages. */
+static constexpr size_t MAX_CHECKED_HEADERS{16 * MAX_HEADERS_RESULTS};
 /** Maximum depth of blocks we're willing to serve as compact blocks to peers
  *  when requested. For older blocks, a regular BLOCK response will be sent. */
 static const int MAX_CMPCTBLOCK_DEPTH = 5;
@@ -2657,10 +2659,29 @@ bool PeerManager::CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>&
     }
 
     // Do these headers have proof-of-work matching what's claimed? This is the scrypt hash of each header, as
-    // CheckBlockHeader checks it.
-    if (!HasValidProofOfWork(headers, m_chainparams.GetConsensus())) {
+    // CheckBlockHeader checks it. It takes longer than everything else that is done with a header, so it is computed
+    // once: a header in the block index was checked before it was added, and m_checked_headers has those that were
+    // checked and not added.
+    std::vector<CBlockHeader> unchecked;
+    {
+        LOCK(cs_main);
+        for (const CBlockHeader& header : headers) {
+            const uint256 hash{header.GetHash()};
+            if (m_checked_headers.count(hash)) continue;
+            const CBlockIndex* pindex = LookupBlockIndex(hash);
+            if (pindex != nullptr && pindex->IsValid(BLOCK_VALID_TREE)) continue;
+            unchecked.push_back(header);
+        }
+    }
+    LogPrint(BCLog::NET, "Checking the proof of work of %u of %u headers from peer=%d\n", unchecked.size(), headers.size(), pfrom.GetId());
+    if (!HasValidProofOfWork(unchecked, m_chainparams.GetConsensus())) {
         Misbehaving(pfrom.GetId(), 100, "header with invalid proof of work");
         return false;
+    }
+    if (!unchecked.empty()) {
+        LOCK(cs_main);
+        if (m_checked_headers.size() + unchecked.size() > MAX_CHECKED_HEADERS) m_checked_headers.clear();
+        for (const CBlockHeader& header : unchecked) m_checked_headers.insert(header.GetHash());
     }
     return true;
 }
