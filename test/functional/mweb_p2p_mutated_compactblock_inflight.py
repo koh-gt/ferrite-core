@@ -4,7 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test when a compact block from one peer ends a block request sent to another.
 
-The node requests each block from one peer at a time. When the block arrives
+The node asks one peer at a time for a whole block. When the block arrives
 from a different peer as a compact block, the node ends the request to the
 first peer only once the block has connected: part of a block's MWEB data is
 checked only then, and a copy of the block that turns out to be different must
