@@ -2212,13 +2212,14 @@ struct PaymentReview {
     bool required{false};
     bool enabled{false};
     bool readable{false};
+    QString high_fee_text;
     QStringList lines;
     QTimer timer;
     QElapsedTimer elapsed;
 
-    explicit PaymentReview(bool approve, std::function<void()> after = {}, const QString& shot = {})
+    explicit PaymentReview(bool approve, std::function<void()> after = {}, const QString& shot = {}, bool check_only_risk = false)
     {
-        QObject::connect(&timer, &QTimer::timeout, [this, approve, after, shot] {
+        QObject::connect(&timer, &QTimer::timeout, [this, approve, after, shot, check_only_risk] {
             auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             if (!dialog || dialog->objectName() != "fextPaymentReview") return;
             auto* send = dialog->findChild<QPushButton*>("confirmPayment");
@@ -2241,12 +2242,15 @@ struct PaymentReview {
                        warning->height() >= warning->heightForWidth(warning->width()) &&
                        warning->text().contains("whole payment may never confirm");
             high_fee = high != nullptr;
+            if (high) high_fee_text = high->text();
             if (!shot.isEmpty()) fexttest::Shot(*dialog, shot);
             required = !send->isEnabled();
             send->click();
             required &= dialog->isVisible();
             if (!approve) {
-                dialog->accept(); // A direct accept without the required tick must also fail.
+                if (check_only_risk && risk) risk->setChecked(true);
+                required &= !send->isEnabled();
+                dialog->accept(); // A direct accept without every required tick must also fail.
                 return;
             }
             if (risk) risk->setChecked(true);
@@ -2296,12 +2300,34 @@ void FextHookTests::paymentNoteLimits()
         const auto result = FextWalletPublisher::PreparePayment(model, tx, CCoinControl{}, send.note.bytes());
         QCOMPARE(result.status == WalletModel::OK, size == limit);
         QCOMPARE(bool(tx.getWtx()), size == limit);
-        if (size == limit) QVERIFY(FextWalletPublisher::NoteOf(*tx.getWtx()) == send.note.bytes());
+        if (size == limit) {
+            QVERIFY(FextWalletPublisher::NoteOf(*tx.getWtx()) == send.note.bytes());
+            PaymentReview max_review(false);
+            QVERIFY(f.extension.reviewSend(send.page, model, tx) == GuiExtension::Review::CANCEL);
+            QVERIFY(max_review.seen && max_review.long_note && max_review.readable && max_review.required);
+        }
+    }
+    // The wallet builder enforces the same UTF-8, single-line and character rules as the Send field.
+    for (const std::vector<unsigned char>& bad : {
+             std::vector<unsigned char>{0xFF},
+             std::vector<unsigned char>{'a', 0x00, 'b'},
+             std::vector<unsigned char>{'a', 0xE2, 0x80, 0xAE, 'b'},
+             std::vector<unsigned char>{'a', '\n', 'b'},
+             std::vector<unsigned char>{' ', ' '},
+         }) {
+        WalletModelTransaction tx({payee});
+        const auto result = FextWalletPublisher::PreparePayment(model, tx, CCoinControl{}, bad);
+        QCOMPARE(result.status, WalletModel::TransactionCreationFailed);
+        QVERIFY(!tx.getWtx());
     }
 
     const QString text{"Payment for the community garden, including tools, seeds and delivery in December"};
     QCOMPARE(text.size(), 81);
     send.note.edit()->setText(text);
+    QApplication::processEvents();
+    QVERIFY(send.note.problemLabel()->isVisible());
+    QVERIFY(send.note.problemLabel()->height() >= send.note.problemLabel()->heightForWidth(send.note.problemLabel()->width()));
+    fexttest::Shot(f.window, QStringLiteral("send-tab-long-note"));
     {
         PaymentReview review(false);
         send.press();
@@ -2341,7 +2367,7 @@ void FextHookTests::paymentNoteLimits()
 //! The absolute fee limit is inclusive, independently of the payment size.
 void FextHookTests::paymentFeeEdges()
 {
-    SendingFixture f(*this, {"feecheck"});
+    SendingFixture f(*this, {"feecheck", "other"});
     QVERIFY(f.start());
     const NotePage send{f};
     auto& test = f.wallets.test;
@@ -2380,6 +2406,12 @@ void FextHookTests::paymentFeeEdges()
                     QVERIFY(f.extension.reviewSend(send.page, model, tx) == GuiExtension::Review::DEFAULT);
                     continue;
                 }
+                if (bytes == 81 && goal == COIN) {
+                    // Checking only the long-note box without the high-fee box must still refuse direct accept().
+                    PaymentReview partial(false, {}, {}, true);
+                    QVERIFY(f.extension.reviewSend(send.page, model, tx) == GuiExtension::Review::CANCEL);
+                    QVERIFY(partial.long_note && partial.high_fee && partial.required);
+                }
                 PaymentReview review(true, {}, bytes == 81 && goal == COIN ? "long-note-high-fee" : "");
                 const auto result = f.extension.reviewSend(send.page, model, tx);
                 QVERIFY(result == GuiExtension::Review::ACCEPT);
@@ -2393,15 +2425,30 @@ void FextHookTests::paymentFeeEdges()
             }
         }
     }
-    // The regular wallet builder still creates a payment without a note. High fees need consent there too.
+    // The regular wallet builder still creates a payment without a note. High fees need consent there too,
+    // honor the selected display unit, and reject a wallet switch during modal review.
     WalletModelTransaction plain({payee});
     control.m_feerate = CFeeRate(COIN * 10);
     QCOMPARE(model.prepareTransaction(plain, control).status, WalletModel::OK);
     QVERIFY(plain.getTransactionFee() >= COIN);
     QVERIFY(FextWalletPublisher::NoteOf(*plain.getWtx()).empty());
-    PaymentReview review(false);
-    QVERIFY(f.extension.reviewSend(send.page, model, plain) == GuiExtension::Review::CANCEL);
-    QVERIFY(review.required && !review.long_note && review.high_fee);
+    {
+        OptionsModel& options = *model.getOptionsModel();
+        const QVariant unit_before{options.getDisplayUnit()};
+        options.setDisplayUnit(BitcoinUnits::mBTC);
+        const auto m_amount = fext::AmountFormatter(BitcoinUnits::mBTC);
+        PaymentReview unit_review(false);
+        QVERIFY(f.extension.reviewSend(send.page, model, plain) == GuiExtension::Review::CANCEL);
+        QVERIFY(unit_review.required && !unit_review.long_note && unit_review.high_fee);
+        QVERIFY(unit_review.lines.contains("Transaction fee " + m_amount(plain.getTransactionFee())));
+        QVERIFY(unit_review.lines.contains("Total including fee " + m_amount(COIN + plain.getTransactionFee())));
+        QVERIFY(unit_review.high_fee_text.contains(m_amount(plain.getTransactionFee())));
+        options.setDisplayUnit(unit_before);
+    }
+    QVERIFY(f.extension.guardSend(send.page, model, plain) != nullptr);
+    f.window.setCurrentWallet(f.wallets.wallet_models[1].get());
+    QVERIFY(f.extension.guardSend(send.page, model, plain) == nullptr);
+    f.window.setCurrentWallet(&model);
     QVERIFY(f.pool().empty());
 }
 

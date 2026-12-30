@@ -894,18 +894,18 @@ One of these coins is not confirmed yet. If its transaction never confirms, this
     </message>
     <message>
         <location line="+115"/>
-        <location line="+47"/>
+        <location line="+50"/>
         <location line="+9"/>
         <source>Send Coins</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="-25"/>
+        <location line="-27"/>
         <source>%1 to %2</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+16"/>
+        <location line="+18"/>
         <source>The public note changed. Review the payment again.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2529,12 +2529,12 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextSendNote</name>
     <message>
-        <location filename="../fextsendnote.cpp" line="+61"/>
+        <location filename="../fextsendnote.cpp" line="+60"/>
         <source>The whole payment may never confirm. Nodes that relay only 80 bytes reject it even at a higher fee. A higher fee can make it more attractive to miners that accept longer notes. Consider 1 to 100 FEC, or up to 500 FEC for a very large note. Your chosen fee rate stays the same.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+10"/>
+        <location line="+11"/>
         <source>Confirm payment</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2584,7 +2584,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+41"/>
+        <location line="+49"/>
         <source>Public &amp;note:</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2599,7 +2599,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+11"/>
+        <location line="+12"/>
         <source>Remove them</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2609,7 +2609,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+33"/>
+        <location line="+39"/>
         <source>Not in a wallet without private keys</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2649,7 +2649,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+21"/>
+        <location line="+37"/>
         <source>A public note of %1 bytes goes with this payment. Everyone can read it, and nobody can take it back:</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3850,7 +3850,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+275"/>
+        <location filename="../fextwalletpublisher.cpp" line="+291"/>
         <source>the node is still catching up with the chain</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3916,13 +3916,18 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
     </message>
     <message>
         <location line="+27"/>
-        <location line="+93"/>
+        <location line="+96"/>
         <source>Send Coins</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="-88"/>
+        <location line="-91"/>
         <source>This wallet or this node cannot send the note of this payment. Remove the note.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+3"/>
+        <source>This payment note contains characters that FEXT does not send. Edit or remove the note.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

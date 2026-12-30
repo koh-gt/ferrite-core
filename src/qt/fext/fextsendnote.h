@@ -20,6 +20,7 @@ QT_BEGIN_NAMESPACE
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QResizeEvent;
 class QShowEvent;
 QT_END_NAMESPACE
 
@@ -46,7 +47,8 @@ class FextSendNote : public QWidget
 public:
     //! The facts and note come from the signed transaction. Each applicable risk needs a separate tick.
     static bool Confirm(QWidget* parent, const QString& wallet, const QStringList& recipients,
-                        const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay);
+                        const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay,
+                        const std::function<QString(CAmount)>& amount);
 
     //! `facts` says what the wallet of the page can send.
     FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* parent);
@@ -74,6 +76,7 @@ public:
     QPushButton* removeButton() const { return m_remove; }
 
 protected:
+    void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
 
 private:
@@ -81,6 +84,7 @@ private:
     void refresh();
     void textChanged();
     void updateTexts();
+    void updateProblemHeight();
     size_t maxBytes() const;
     static QString LongNoteWarning();
 

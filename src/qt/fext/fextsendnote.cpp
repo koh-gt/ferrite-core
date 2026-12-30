@@ -9,7 +9,6 @@
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
 #include <qt/fext/fexttextview.h>
-#include <qt/fext/fextunits.h>
 #include <qt/fext/safeconnect.h>
 
 #include <algorithm>
@@ -64,7 +63,8 @@ QString FextSendNote::LongNoteWarning()
 }
 
 bool FextSendNote::Confirm(QWidget* parent, const QString& wallet, const QStringList& recipients,
-                           const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay)
+                           const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay,
+                           const std::function<QString(CAmount)>& amount)
 {
     QDialog dialog(parent);
     dialog.setObjectName(QStringLiteral("fextPaymentReview"));
@@ -93,7 +93,6 @@ bool FextSendNote::Confirm(QWidget* parent, const QString& wallet, const QString
         text->setMinimumHeight(4 * text->fontMetrics().lineSpacing());
         contents->addWidget(text, 1);
     }
-    const auto amount = fext::AmountFormatter(fext::DefaultUnit());
     const bool long_note{bytes.size() > fext::LEGACY_RELAY_BYTES};
     area->setWidget(details);
     layout->addWidget(area, 1);
@@ -188,6 +187,7 @@ FextSendNote::FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* p
     layout->addLayout(row);
     QHBoxLayout* const problem_row{new QHBoxLayout};
     m_problem->setObjectName(QStringLiteral("fextSendNoteProblem"));
+    m_problem->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     m_problem->setWordWrap(true);
     m_problem->hide();
     problem_row->addWidget(m_problem, 1);
@@ -212,6 +212,12 @@ FextSendNote::FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* p
 size_t FextSendNote::maxBytes() const
 {
     return m_facts.max_bytes;
+}
+
+void FextSendNote::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    fext::Guard(GuardPlace::PAGE, [this] { updateProblemHeight(); });
 }
 
 void FextSendNote::showEvent(QShowEvent* event)
@@ -275,6 +281,22 @@ void FextSendNote::updateTexts()
     fext::SetPlain(*m_problem, fext::DataText(text));
     m_problem->setVisible(!text.isEmpty());
     m_remove->setVisible(m_facts.state == PublishState::READY && m_typed.refused > 0);
+    updateProblemHeight();
+}
+
+void FextSendNote::updateProblemHeight()
+{
+    if (m_problem->isHidden()) {
+        m_problem->setMinimumHeight(0);
+        return;
+    }
+    int label_width{width()};
+    if (!m_remove->isHidden()) {
+        label_width -= m_remove->sizeHint().width() + layout()->spacing();
+    }
+    if (label_width > 0) {
+        m_problem->setMinimumHeight(m_problem->heightForWidth(label_width));
+    }
 }
 
 void FextSendNote::clear()
