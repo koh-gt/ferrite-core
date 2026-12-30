@@ -1484,9 +1484,9 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
 void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_set, std::set<SOCKET> &error_set)
 {
     std::set<SOCKET> recv_select_set, send_select_set, error_select_set;
-    // Exceptional conditions are only watched on sockets that are also
-    // watched for reading (see below). With no socket to watch for reading or
-    // sending, sleep instead: select() fails on Windows when given no socket.
+    // Sockets are only watched for reading and sending (see below). With no
+    // socket to watch for either, sleep instead: select() fails on Windows when
+    // given no socket.
     if (!GenerateSelectSet(recv_select_set, send_select_set, error_select_set) ||
         (recv_select_set.empty() && send_select_set.empty())) {
         interruptNet.sleep_for(std::chrono::milliseconds(SELECT_TIMEOUT_MILLISECONDS));
@@ -1502,10 +1502,8 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
 
     fd_set fdsetRecv;
     fd_set fdsetSend;
-    fd_set fdsetError;
     FD_ZERO(&fdsetRecv);
     FD_ZERO(&fdsetSend);
-    FD_ZERO(&fdsetError);
     SOCKET hSocketMax = 0;
 
     for (SOCKET hSocket : recv_select_set) {
@@ -1518,17 +1516,11 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
         hSocketMax = std::max(hSocketMax, hSocket);
     }
 
-    // Watch a socket for exceptional conditions only while also waiting to
-    // read from it. SocketHandler() reads from every socket reported here,
-    // which must not happen while receiving from that peer is paused or
-    // while its send buffer is being drained first.
-    for (SOCKET hSocket : error_select_set) {
-        if (recv_select_set.count(hSocket)) {
-            FD_SET(hSocket, &fdsetError);
-        }
-    }
-
-    int nSelect = select(hSocketMax + 1, &fdsetRecv, &fdsetSend, &fdsetError, &timeout);
+    // Do not watch for exceptional conditions, as the poll() code does not
+    // either. A closed or broken connection counts as ready for reading, and
+    // recv() returns nothing for the conditions that only the third set of
+    // select() reports. error_set stays empty.
+    int nSelect = select(hSocketMax + 1, &fdsetRecv, &fdsetSend, nullptr, &timeout);
 
     if (interruptNet)
         return;
@@ -1540,7 +1532,6 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
         for (unsigned int i = 0; i <= hSocketMax; i++)
             FD_SET(i, &fdsetRecv);
         FD_ZERO(&fdsetSend);
-        FD_ZERO(&fdsetError);
         if (!interruptNet.sleep_for(std::chrono::milliseconds(SELECT_TIMEOUT_MILLISECONDS)))
             return;
     }
@@ -1554,12 +1545,6 @@ void CConnman::SocketEvents(std::set<SOCKET> &recv_set, std::set<SOCKET> &send_s
     for (SOCKET hSocket : send_select_set) {
         if (FD_ISSET(hSocket, &fdsetSend)) {
             send_set.insert(hSocket);
-        }
-    }
-
-    for (SOCKET hSocket : error_select_set) {
-        if (FD_ISSET(hSocket, &fdsetError)) {
-            error_set.insert(hSocket);
         }
     }
 }
