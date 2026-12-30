@@ -211,6 +211,7 @@ BASE_SCRIPTS = [
     'p2p_invalid_messages.py',
     'p2p_large_messages.py',
     'p2p_invalid_tx.py',
+    'p2p_orphan_many_inputs.py',
     'feature_assumevalid.py',
     'example_test.py',
     'wallet_txn_doublespend.py',
