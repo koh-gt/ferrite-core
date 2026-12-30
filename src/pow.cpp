@@ -11,6 +11,8 @@
 #include <uint256.h>
 #include <math.h>
 
+#include <algorithm>
+
 unsigned int static KimotoGravityWell(const CBlockIndex* pindexLast, const Consensus::Params& params) {
     const CBlockIndex *BlockLastSolved = pindexLast;
     const CBlockIndex *BlockReading = pindexLast;
@@ -247,6 +249,21 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
 }
 
 
+
+int GetNextWorkRequiredLookback(const Consensus::Params& params)
+{
+    // Keep this in step with the functions above. How far back from pindexLast each one reads:
+    // - GetNextWorkRequiredFerrite: DifficultyAdjustmentInterval() steps for a retarget; the
+    //   testnet walk stops sooner, at a multiple of the interval.
+    // - KimotoGravityWell: PastBlocksMax steps (after PastBlocksMax entries it still reads the
+    //   nHeight of the next one before it stops).
+    // - DarkGravityWave: nPastBlocks - 1 = 23 steps.
+    const int64_t ferrite = params.DifficultyAdjustmentInterval();
+    const uint64_t kgw_past_seconds_max = params.nPowTargetTimespan * 7;
+    const int64_t kgw = kgw_past_seconds_max / params.nPowTargetSpacing;
+    const int64_t dgw = 24 - 1;
+    return std::max({ferrite, kgw, dgw});
+}
 
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params& params)
 {

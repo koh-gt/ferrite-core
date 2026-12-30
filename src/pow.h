@@ -17,6 +17,11 @@ class uint256;
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params&);
 unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params&);
 
+/** The largest number of pprev steps GetNextWorkRequired may take back from pindexLast, on any
+ *  height of a chain with these parameters. A caller that gives it a chain of fewer ancestors than
+ *  that (such as the headers presync) must give it at least this many, plus pindexLast itself. */
+int GetNextWorkRequiredLookback(const Consensus::Params&);
+
 /** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
 
