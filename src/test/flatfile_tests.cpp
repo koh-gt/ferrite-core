@@ -2,11 +2,21 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chain.h>
+#include <chainparams.h>
 #include <clientversion.h>
+#include <consensus/validation.h>
 #include <flatfile.h>
+#include <key.h>
+#include <script/interpreter.h>
+#include <script/script.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <undo.h>
 #include <util/system.h>
+#include <validation.h>
+
+#include <limits>
 
 #include <boost/test/unit_test.hpp>
 
@@ -122,5 +132,122 @@ BOOST_AUTO_TEST_CASE(flatfile_flush)
     seq.Flush(FlatFilePos(0, 1), true);
     BOOST_CHECK_EQUAL(fs::file_size(seq.FileName(FlatFilePos(0, 1))), 1U);
 }
+
+BOOST_AUTO_TEST_CASE(flatfile_large_position_serialization)
+{
+    // A position is stored as before: with as many bytes as its value needs, so that older files are read the same.
+    for (const uint32_t pos : {uint32_t{0}, uint32_t{127}, uint32_t{128}, uint32_t{0x08000000}, std::numeric_limits<uint32_t>::max()}) {
+        CDataStream now(SER_DISK, CLIENT_VERSION);
+        now << FlatFilePos(3, pos);
+        CDataStream before(SER_DISK, CLIENT_VERSION);
+        before << VARINT(uint32_t{3}) << VARINT(pos);
+        BOOST_CHECK(now.str() == before.str());
+    }
+
+    // Positions past 4 GiB keep their value.
+    const uint64_t large{(uint64_t{1} << 32) + 1000};
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    ss << FlatFilePos(3, large);
+    FlatFilePos read;
+    ss >> read;
+    BOOST_CHECK_EQUAL(read.nFile, 3);
+    BOOST_CHECK_EQUAL(read.nPos, large);
+    BOOST_CHECK(read != FlatFilePos(3, 1000));
+
+    CBlockFileInfo info;
+    info.nSize = large;
+    info.nUndoSize = large + 1;
+    ss << info;
+    CBlockFileInfo info_read;
+    ss >> info_read;
+    BOOST_CHECK_EQUAL(info_read.nSize, large);
+    BOOST_CHECK_EQUAL(info_read.nUndoSize, large + 1);
+}
+
+// The files of these tests have a hole of 4 GiB, which takes no space except on the usual file system of Windows.
+#ifndef WIN32
+BOOST_AUTO_TEST_CASE(flatfile_large_position_file)
+{
+    FlatFileSeq seq(GetDataDir(), "a", 16 * 1024);
+
+    for (const uint64_t large : {(uint64_t{1} << 31) + 1000, (uint64_t{1} << 32) + 1000}) {
+        const std::string near_text{"near the start"};
+        const std::string far_text{"far from the start"};
+        const uint64_t end{large + GetSerializeSize(far_text, CLIENT_VERSION)};
+        {
+            CAutoFile file(seq.Open(FlatFilePos(0, 1000)), SER_DISK, CLIENT_VERSION);
+            file << near_text;
+        }
+        {
+            CAutoFile file(seq.Open(FlatFilePos(0, large)), SER_DISK, CLIENT_VERSION);
+            BOOST_REQUIRE(!file.IsNull());
+            BOOST_CHECK_EQUAL(FileTell64(file.Get()), static_cast<int64_t>(large));
+            file << far_text;
+            BOOST_CHECK_EQUAL(FileTell64(file.Get()), static_cast<int64_t>(end));
+        }
+        BOOST_CHECK_EQUAL(fs::file_size(seq.FileName(FlatFilePos(0, 0))), end);
+        std::string text;
+        CAutoFile(seq.Open(FlatFilePos(0, 1000), true), SER_DISK, CLIENT_VERSION) >> text;
+        BOOST_CHECK_EQUAL(text, near_text);
+        CAutoFile(seq.Open(FlatFilePos(0, large), true), SER_DISK, CLIENT_VERSION) >> text;
+        BOOST_CHECK_EQUAL(text, far_text);
+
+        // A file ends where its last data does.
+        {
+            CAutoFile file(seq.Open(FlatFilePos(0, end + 5000)), SER_DISK, CLIENT_VERSION);
+            file << near_text;
+        }
+        BOOST_CHECK(seq.Flush(FlatFilePos(0, end), true));
+        BOOST_CHECK_EQUAL(fs::file_size(seq.FileName(FlatFilePos(0, 0))), end);
+        fs::remove(seq.FileName(FlatFilePos(0, 0)));
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(undo_data_past_4_gib, TestChain100Setup)
+{
+    // The file of the undo data is full to just past 4 GiB when the next block is connected.
+    const uint64_t large{(uint64_t{1} << 32) + 8};
+    CBlockFileInfo* const info{GetBlockFileInfo(0)};
+    BOOST_REQUIRE_GT(info->nUndoSize, uint64_t{0});
+    info->nUndoSize = large;
+
+    const CScript script{CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint(m_coinbase_txns[0]->GetHash(), 0));
+    spend.vout.emplace_back(11 * CENT, script);
+    std::vector<unsigned char> sig;
+    BOOST_CHECK(coinbaseKey.Sign(SignatureHash(script, spend, 0, SIGHASH_ALL, 0, SigVersion::BASE), sig));
+    sig.push_back(SIGHASH_ALL);
+    spend.vin[0].scriptSig << sig;
+    const CBlock block{CreateAndProcessBlock({spend}, script)};
+
+    CBlockIndex* tip;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+        BOOST_REQUIRE(tip->GetBlockHash() == block.GetHash());
+
+        // Its undo data is there, after the eight bytes that go before it, and in the undo files its size is counted.
+        BOOST_CHECK_EQUAL(tip->GetUndoPos().nPos, large + 8);
+        BOOST_CHECK_GT(info->nUndoSize, large + 40);
+        CBlockUndo undo;
+        BOOST_REQUIRE(UndoReadFromDisk(undo, tip));
+        BOOST_REQUIRE_EQUAL(undo.vtxundo.size(), 1U);
+        BOOST_REQUIRE_EQUAL(undo.vtxundo[0].vprevout.size(), 1U);
+        BOOST_CHECK(undo.vtxundo[0].vprevout[0].out == m_coinbase_txns[0]->vout[0]);
+
+        // The undo data of the earlier blocks is as it was.
+        for (const CBlockIndex* index = tip->pprev; index->pprev; index = index->pprev) {
+            BOOST_CHECK_MESSAGE(UndoReadFromDisk(undo, index), "undo data of block " << index->nHeight);
+        }
+    }
+
+    // So every one of these blocks can be taken off the chain again.
+    BlockValidationState state;
+    CBlockIndex* const first{WITH_LOCK(cs_main, return ::ChainActive()[1])};
+    BOOST_CHECK(InvalidateBlock(state, Params(), first));
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return ::ChainActive().Height()), 0);
+}
+#endif // WIN32
 
 BOOST_AUTO_TEST_SUITE_END()

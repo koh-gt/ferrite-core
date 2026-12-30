@@ -96,6 +96,9 @@ static const bool DEFAULT_PROXYRANDOMIZE = true;
 static const bool DEFAULT_REST_ENABLE = false;
 static const bool DEFAULT_STOPAFTERBLOCKIMPORT = false;
 
+//! The most that -maxmempool can be on a 32-bit system, in MB, because a process has 4 GiB of address space at most there
+static constexpr int64_t MAX_32BIT_MEMPOOL_MB{500};
+
 #ifdef WIN32
 // Win32 LevelDB doesn't use filedescriptors, and the ones used for
 // accessing block files don't count towards the fd_set size limit
@@ -1175,6 +1178,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     // mempool limits
     int64_t nMempoolSizeMax = args.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
     int64_t nMempoolSizeMin = args.GetArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000 * 40;
+    if (sizeof(void*) == 4 && nMempoolSizeMax > MAX_32BIT_MEMPOOL_MB * 1000000) {
+        return InitError(strprintf(_("-maxmempool is set to %d MB but can't be over %d MB on 32-bit systems"), nMempoolSizeMax / 1000000, MAX_32BIT_MEMPOOL_MB));
+    }
     if (nMempoolSizeMax < 0 || nMempoolSizeMax < nMempoolSizeMin)
         return InitError(strprintf(_("-maxmempool must be at least %d MB"), std::ceil(nMempoolSizeMin / 1000000.0)));
     // incremental relay fee sets the minimum feerate increase necessary for BIP 125 replacement in the mempool
