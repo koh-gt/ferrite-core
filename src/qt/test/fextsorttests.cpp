@@ -811,7 +811,7 @@ void FextSortTests::actionsOnSortedRows()
     view.selectionModel()->select(QItemSelection(view.model()->index(2, 0), view.model()->index(4, FextMessageModel::COLUMN_COUNT - 1)), QItemSelectionModel::ClearAndSelect);
     const QStringList before{Shown(f)};
     f.page->findChild<QAction*>(QStringLiteral("hideAction"))->trigger();
-    QCOMPARE(Shown(f), before.mid(0, 2) + before.mid(5));
+    QCOMPARE(Shown(f), QStringList(before.mid(0, 2) + before.mid(5)));
     // Only this payer's: found and sorted.
     QVERIFY(f.settle());
     Choose(*f.page, 6);
