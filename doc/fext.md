@@ -193,11 +193,19 @@ A message is public for good and not encrypted, and it leads back to the coins t
 one of these addresses is yours knows that the message is.
 
 - **What pays.** The wallet that the window shows, with a transaction of its own: the message in an OP_RETURN output
-  without value, and the change back to the wallet. The fee rate is the wallet's own, as set with `-paytxfee` or
-  estimated. The smallest confirmed coin that covers the fee pays alone, so that a message links no two of your
+  without value, and the change back to the wallet. The smallest confirmed coin that covers the fee pays alone, so that a message links no two of your
   addresses; where no single one does, the wallet chooses among its coins. Coins that you locked are left alone. MWEB
   coins never pay for a message. A wallet with a passphrase asks for it each time and is locked again at once. A
   wallet without private keys cannot send.
+- **The fee.** The fee rate is the wallet's own, as set with `-paytxfee` or estimated, unless you choose another with
+  the **Fee** button under the box. While blocks are full, miners take the transactions with the highest fee rates
+  first, so a higher rate can bring a message into a block sooner; it does not help one that nodes or miners refuse for
+  its length. The window behind the button shows what the rate comes to for the message in the box. It takes no rate
+  below what the node takes at the moment, and none that brings the fee above `-maxtxfee` (500 FEC, unless you set
+  another). A rate holds for one message: once it is sent, and when you change to another wallet, the wallet's own rate
+  is back. The confirmation says what the wallet's own rate would have cost.
+- **A high fee.** For a fee of 1 FEC or more, whoever chose its rate, the confirmation asks for a tick that names the
+  amount. The miner keeps a fee: nobody can give it back.
 - **What can be sent.** Text in any script and emoji, as plain text; white space at its end is left out. Control
   characters, characters that turn the direction of text, invisible characters and others that the tab would show
   with a mark are not sent; **Remove them** takes them out of the box, and Ctrl+Z brings them back.
@@ -461,7 +469,7 @@ again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted
 
 ## Not in this release
 
-- Choosing the coins or the fee rate of a message in the tab, and sending the change back to the address that paid.
+- Choosing the coins of a message in the tab, and sending the change back to the address that paid.
 - Saved filters, to keep a search and use it again.
 
 ## Building without the program

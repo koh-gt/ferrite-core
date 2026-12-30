@@ -35,6 +35,7 @@
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextbannerarea.h>
 #include <qt/fext/fextcomposer.h>
+#include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextextension.h>
 #include <qt/fext/fexthistorydialog.h>
 #include <qt/fext/fextloader.h>
@@ -100,6 +101,7 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QLayout>
@@ -660,8 +662,8 @@ bool WaitFor(Condition condition)
     return condition();
 }
 
-//! Confirms every message that the FEXT tab asks about while it lives, without the confirmation's wait, and types this
-//! passphrase when a wallet asks for one (an empty one cancels). It keeps what the confirmations said.
+//! Confirms every message that the FEXT tab asks about while it lives, without the confirmation's wait, types this
+//! passphrase when a wallet asks for one (an empty one cancels), and this fee rate when the tab asks for one. It keeps what the confirmations said.
 class MessageConfirmer
 {
 public:
@@ -679,6 +681,12 @@ public:
                         ask->accept();
                     }
                     return;
+                } else if (FextFeeDialog* const fees{qobject_cast<FextFeeDialog*>(widget)}) {
+                    fees->ownRate()->setChecked(true);
+                    fees->rateBox()->setValue(rate);
+                    fexttest::Shot(*fees, "window-fee");
+                    fees->okButton()->click();
+                    return;
                 } else if (FextSendDialog* const dialog{qobject_cast<FextSendDialog*>(widget)}) {
                     ++confirmed;
                     fee = dialog->findChild<QLabel*>("feeLabel")->text();
@@ -690,6 +698,8 @@ public:
                     fexttest::Shot(*dialog, "window-confirmation");
                     if (at_confirmation) at_confirmation();
                     if (dialog->mayNeverConfirm()) dialog->mayNeverConfirm()->setChecked(true);
+                    asked_high_fee = dialog->highFee() != nullptr;
+                    if (dialog->highFee()) dialog->highFee()->setChecked(true);
                     dialog->sendButton()->setEnabled(true);
                     dialog->sendButton()->click();
                     // What at_confirmation did may have destroyed others of these widgets.
@@ -703,6 +713,8 @@ public:
     std::function<void()> at_confirmation;
     int asked{0};
     int confirmed{0};
+    double rate{0}; //!< What the fee dialog gets, in atoms per virtual byte.
+    bool asked_high_fee{false};
     QString fee;
     QString payer;
     QString linked;
@@ -1167,6 +1179,70 @@ void FextHookTests::severalAddressesPay()
     QVERIFY(tx->vin.size() > 1);
     // Each of the coins has its own address.
     QVERIFY2(confirmer.linked.startsWith(QString("Coins of %1 addresses of this wallet pay").arg(tx->vin.size())), qPrintable(confirmer.linked));
+}
+
+//! The fee rate chosen in the tab is the one that the message pays, for that message alone. A rate that the node would
+//! refuse makes nothing, also when the node's own minimum rose after the choice, and nor does one that takes the fee
+//! above -maxtxfee.
+void FextHookTests::feeRateOfOneMessage()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"fee"});
+    QVERIFY(f.start());
+    FextComposer& composer{*f.page->composer()};
+    CWallet& wallet{f.wallet()};
+    MessageConfirmer confirmer;
+    const auto choose = [&](double rate) {
+        confirmer.rate = rate;
+        composer.feeButton()->click();
+        QCOMPARE(composer.choices().fee_rate, CAmount(rate * 1000 + 0.5));
+    };
+    const auto rate_of = [&](const CTransaction& tx) {
+        CAmount in{0};
+        for (const CTxIn& txin : tx.vin) in += WITH_LOCK(wallet.cs_wallet, return wallet.GetWalletTx(txin.prevout.hash)->tx->vout.at(txin.prevout.n).nValue);
+        return double(in - tx.GetValueOut()) / GetVirtualTransactionSize(tx);
+    };
+    choose(25.5);
+    f.send("in a hurry");
+    QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+    QVERIFY(!confirmer.asked_high_fee);
+    QCOMPARE(int(f.pool().size()), 1);
+    const CTransactionRef first{f.pool()[0]};
+    QCOMPARE(QString::fromStdString(f.wrong(*first, "in a hurry")), QString{});
+    // The wallet counts the longest signature that there can be.
+    QVERIFY2(rate_of(*first) >= 25.5 && rate_of(*first) < 26, qPrintable(QString::number(rate_of(*first))));
+
+    f.send("no hurry");
+    QCOMPARE(int(f.pool().size()), 2);
+    for (const CTransactionRef& tx : f.pool()) {
+        if (tx->GetHash() != first->GetHash()) QVERIFY2(rate_of(*tx) >= 1 && rate_of(*tx) < 1.1, qPrintable(QString::number(rate_of(*tx))));
+    }
+
+    // The node's minimum rises between the choice and Send….
+    choose(2);
+    const CFeeRate min_fee{wallet.m_min_fee};
+    wallet.m_min_fee = CFeeRate{3000};
+    f.send("too late");
+    QVERIFY2(composer.note().contains("the fee rate you chose is too low: this node takes 3.00 atom/vB or more now"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 2);
+    wallet.m_min_fee = min_fee;
+
+    // The limit of -maxtxfee holds for a rate that the user chose too.
+    choose(1000000);
+    const CAmount max_fee{wallet.m_default_max_tx_fee};
+    wallet.m_default_max_tx_fee = COIN;
+    f.send("more than the limit");
+    QVERIFY2(composer.note().contains("maxtxfee"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 2);
+    QCOMPARE(int(f.pool().size()), 2);
+    QCOMPARE(composer.choices().fee_rate, CAmount{1000000000});
+    // Below it, a fee of more than one coin needs the user's tick.
+    wallet.m_default_max_tx_fee = max_fee;
+    f.send("worth it");
+    QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+    QVERIFY(confirmer.asked_high_fee);
+    QCOMPARE(int(f.pool().size()), 3);
+    QCOMPARE(composer.choices().fee_rate, CAmount{0});
 }
 
 //! In a wallet with MWEB coins, the tab names them as the reason only where the wallet's other coins do not cover the

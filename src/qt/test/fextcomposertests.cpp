@@ -6,6 +6,7 @@
 
 #include <fext/log.h>
 #include <qt/fext/fextcomposer.h>
+#include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextpage.h>
 #include <qt/fext/fextpublisher.h>
 #include <qt/fext/fextsearchbar.h>
@@ -24,12 +25,14 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMimeData>
 #include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QTest>
 #include <QTimer>
 
@@ -56,6 +59,8 @@ class FakePublisher final : public FextPublisher
 public:
     struct State {
         fext::PublishFacts facts;
+        fext::FeeFacts fees;
+        CAmount fee{1650};
         PublishResult prepare_result{PublishResult::DONE};
         PublishResult publish_result{PublishResult::DONE};
         QString reason;
@@ -63,19 +68,24 @@ public:
         //! Called by publish.
         std::function<void()> at_publish;
         std::vector<std::vector<unsigned char>> prepared;
+        std::vector<fext::PaymentChoices> choices; //!< of each message prepared
         std::vector<uint256> published;
     };
 
     explicit FakePublisher(std::shared_ptr<State> state) : m_state(std::move(state)) {}
     fext::PublishFacts facts() const override { return m_state->facts; }
-    PublishResult prepare(const std::vector<unsigned char>& message, fext::PreparedMessage& prepared, fext::DisplayText& reason) override
+    fext::FeeFacts feeFacts() const override { return m_state->fees; }
+    PublishResult prepare(const std::vector<unsigned char>& message, const fext::PaymentChoices& choices, fext::PreparedMessage& prepared, fext::DisplayText& reason) override
     {
         m_state->prepared.push_back(message);
+        m_state->choices.push_back(choices);
         CMutableTransaction tx;
         tx.vout.emplace_back(0, CScript() << OP_RETURN << message);
         prepared.tx = MakeTransactionRef(tx);
-        prepared.fee = 1650;
+        prepared.fee = m_state->fee;
         prepared.vsize = 165;
+        prepared.chosen_rate = choices.fee_rate;
+        prepared.wallet_fee = 165;
         prepared.change = 124998350;
         prepared.payer_address = PAYER;
         prepared.payers = m_state->payers;
@@ -103,6 +113,9 @@ struct ComposerFixture : PageFixture {
         publisher->facts.state = PublishState::READY;
         publisher->facts.wallet = "main";
         publisher->facts.max_bytes = MAX_BYTES;
+        publisher->fees.wallet_rate = 1000;
+        publisher->fees.lowest_rate = 1000;
+        publisher->fees.max_fee = 500 * COIN;
         page->setAmountFormatter(fext::AmountFormatter(fext::DefaultUnit()));
         page->setPublisher(std::make_unique<FakePublisher>(publisher));
         // A widget that joins a page that shows already shows at the next turn of the event loop.
@@ -122,21 +135,22 @@ std::vector<uint256> OwnTransactions(const fexttest::FakeRecord& record)
     return txids;
 }
 
-//! While it lives, hands every confirmation that shows to the case, once each.
-class Confirmation
+//! While it lives, hands every dialog of a class that shows to the case, once each.
+template <typename Dialog>
+class DialogAnswer
 {
 public:
-    explicit Confirmation(std::function<void(FextSendDialog&)> answer) : m_answer(std::move(answer))
+    explicit DialogAnswer(std::function<void(Dialog&)> answer) : m_answer(std::move(answer))
     {
         QObject::connect(&m_timer, &QTimer::timeout, [this] {
             for (QWidget* const widget : QApplication::topLevelWidgets()) {
-                FextSendDialog* const dialog{qobject_cast<FextSendDialog*>(widget)};
+                Dialog* const dialog{qobject_cast<Dialog*>(widget)};
                 if (!dialog || !dialog->isVisible()) continue;
                 m_timer.stop();
                 ++shown;
-                const QPointer<FextSendDialog> shown_dialog{dialog};
+                const QPointer<Dialog> shown_dialog{dialog};
                 m_answer(*dialog);
-                // A check that failed in the answer left it: the case would wait for the confirmation for ever.
+                // A check that failed in the answer left it: the case would wait for the dialog for ever.
                 if (shown_dialog && shown_dialog->isVisible()) shown_dialog->reject();
                 m_timer.start(10);
                 return;
@@ -147,14 +161,18 @@ public:
     int shown{0};
 
 private:
-    const std::function<void(FextSendDialog&)> m_answer;
+    const std::function<void(Dialog&)> m_answer;
     QTimer m_timer;
 };
+
+using Confirmation = DialogAnswer<FextSendDialog>;
+using FeeChoice = DialogAnswer<FextFeeDialog>;
 
 //! Confirms without the wait, which sentOnceConfirmed looks at.
 void SendAtOnce(FextSendDialog& dialog)
 {
     if (dialog.mayNeverConfirm()) dialog.mayNeverConfirm()->setChecked(true);
+    if (dialog.highFee()) dialog.highFee()->setChecked(true);
     dialog.sendButton()->setEnabled(true);
     dialog.sendButton()->click();
 }
@@ -390,6 +408,201 @@ void FextComposerTests::longMessageNeedsTheTick()
     QCOMPARE(short_one.shown, 1);
 }
 
+//! The fee rate the user chooses goes to the publisher, for one message only: the next one, and another wallet, pay the
+//! wallet's own rate again. Cancel and a message that was not sent leave the choice as it was.
+void FextComposerTests::feeRateChosen()
+{
+    ComposerFixture f;
+    FextComposer& composer{f.composer()};
+    const QString wallet_rate{composer.feeButton()->text()};
+    QCOMPARE(wallet_rate, QString("Fee: the wallet's own rate…"));
+    f.type("in a hurry");
+    const auto choose = [&](double rate) {
+        FeeChoice choice{[&](FextFeeDialog& dialog) {
+            dialog.ownRate()->setChecked(true);
+            QVERIFY(dialog.rateBox()->isEnabled());
+            dialog.rateBox()->setValue(rate);
+            QVERIFY(dialog.okButton()->isEnabled());
+            dialog.okButton()->click();
+        }};
+        composer.feeButton()->click();
+        QCOMPARE(choice.shown, 1);
+    };
+    choose(25.125);
+    QCOMPARE(composer.feeButton()->text(), QString("Fee: 25.125 atom/vB…"));
+    {
+        FeeChoice cancelled{[](FextFeeDialog& dialog) {
+            QVERIFY(dialog.ownRate()->isChecked());
+            QCOMPARE(dialog.rate(), CAmount{25125});
+            dialog.walletRate()->setChecked(true);
+            QCOMPARE(dialog.rate(), CAmount{0});
+            dialog.reject();
+        }};
+        composer.feeButton()->click();
+        QCOMPARE(cancelled.shown, 1);
+        QCOMPARE(composer.choices().fee_rate, CAmount{25125});
+    }
+    {
+        Confirmation refused{[](FextSendDialog& dialog) {
+            const QLabel* const chosen{dialog.findChild<QLabel*>("chosenFeeLabel")};
+            QVERIFY(chosen && chosen->text().contains("At the wallet's own rate the fee would be about 0.00000165 FEC"));
+            QVERIFY(!dialog.highFee());
+            dialog.reject();
+        }};
+        composer.send();
+        QCOMPARE(refused.shown, 1);
+        QCOMPARE(composer.choices().fee_rate, CAmount{25125});
+    }
+    {
+        Confirmation confirmed{SendAtOnce};
+        composer.send();
+    }
+    QCOMPARE(int(f.publisher->published.size()), 1);
+    QCOMPARE(f.publisher->choices.back().fee_rate, CAmount{25125});
+    QCOMPARE(composer.feeButton()->text(), wallet_rate);
+    f.type("no hurry");
+    {
+        Confirmation confirmed{[](FextSendDialog& dialog) {
+            QVERIFY(!dialog.findChild<QLabel*>("chosenFeeLabel"));
+            SendAtOnce(dialog);
+        }};
+        composer.send();
+    }
+    QCOMPARE(f.publisher->choices.back().fee_rate, CAmount{0});
+
+    // Another wallet decides for itself, also when it comes while the dialog is open.
+    f.type("again");
+    choose(30);
+    f.publisher->facts.wallet = "other";
+    f.page->walletChanged();
+    QCOMPARE(composer.feeButton()->text(), wallet_rate);
+    FeeChoice late{[&](FextFeeDialog& dialog) {
+        dialog.ownRate()->setChecked(true);
+        dialog.rateBox()->setValue(40);
+        f.publisher->facts.wallet = "main";
+        f.page->walletChanged();
+        dialog.okButton()->click();
+    }};
+    composer.feeButton()->click();
+    QCOMPARE(late.shown, 1);
+    QCOMPARE(composer.choices().fee_rate, CAmount{0});
+    // No wallet, no choice.
+    f.publisher->facts.state = PublishState::NO_WALLET;
+    f.publisher->facts.wallet.clear();
+    f.page->walletChanged();
+    QVERIFY(!composer.feeButton()->isEnabled());
+}
+
+//! The dialog says what the rate comes to for the message in the box, and takes neither a rate that the node refuses nor
+//! one that takes the message above -maxtxfee.
+void FextComposerTests::feeDialogLimits()
+{
+    ComposerFixture f;
+    f.publisher->fees.wallet_rate = 2000;
+    f.publisher->fees.lowest_rate = 1500;
+    const auto open = [&](const std::function<void(FextFeeDialog&, const std::function<QString()>&)>& look) {
+        FeeChoice choice{[&](FextFeeDialog& dialog) {
+            look(dialog, [&dialog] {
+                const QLabel& label{*dialog.findChild<QLabel*>("estimateLabel")};
+                if (label.heightForWidth(label.width()) > label.height()) return "cut off: " + label.text();
+                return label.text();
+            });
+            dialog.reject();
+        }};
+        f.composer().feeButton()->click();
+        QCOMPARE(choice.shown, 1);
+    };
+    open([](FextFeeDialog& dialog, const std::function<QString()>& estimate) {
+        QVERIFY(dialog.walletRate()->isChecked() && !dialog.rateBox()->isEnabled());
+        QVERIFY(dialog.walletRate()->text().contains("now 2.00 atom/vB"));
+        QVERIFY(estimate().startsWith("Write the message first"));
+    });
+    f.type(QString(875, 'x'));
+    open([](FextFeeDialog& dialog, const std::function<QString()>& estimate) {
+        QVERIFY(estimate().startsWith("About 0.00002000 FEC for the message of 875 bytes"));
+        dialog.ownRate()->setChecked(true);
+        dialog.rateBox()->setValue(1.499);
+        QVERIFY(!dialog.okButton()->isEnabled());
+        QCOMPARE(estimate(), QString("This node takes 1.50 atom/vB or more now."));
+        QTest::keyClick(dialog.rateBox(), Qt::Key_Return);
+        QVERIFY(dialog.isVisible());
+        dialog.rateBox()->setValue(0);
+        QVERIFY(!dialog.okButton()->isEnabled());
+        dialog.rateBox()->setValue(1.5);
+        QVERIFY(dialog.okButton()->isEnabled());
+        QCOMPARE(dialog.findChild<QLabel*>("perKvbLabel")->text(), QString("0.00001500 FEC for 1,000 vB"));
+        fexttest::Shot(dialog, "fee-dialog");
+        // 1,000 virtual bytes at 100,000 atom/vB are one coin, and at 50 million atom/vB the 500 of -maxtxfee.
+        dialog.rateBox()->setValue(99999);
+        QVERIFY(estimate().startsWith("About "));
+        dialog.rateBox()->setValue(100000);
+        QVERIFY(estimate().startsWith("That is a high fee: about 1.00000000 FEC"));
+        QVERIFY(dialog.okButton()->isEnabled());
+        fexttest::Shot(dialog, "fee-dialog-high");
+        dialog.rateBox()->setValue(50000000);
+        QVERIFY(dialog.okButton()->isEnabled());
+        dialog.rateBox()->setValue(50000001);
+        QVERIFY(!dialog.okButton()->isEnabled());
+        QVERIFY(estimate().contains("at most 500.00000000 FEC for one transaction (-maxtxfee)"));
+        // The wallet's own rate can always be taken.
+        dialog.walletRate()->setChecked(true);
+        QVERIFY(dialog.okButton()->isEnabled());
+    });
+    // A wallet that cannot tell its rate, and a node that takes transactions without a fee.
+    f.publisher->fees.wallet_rate = 0;
+    f.publisher->fees.lowest_rate = 0;
+    open([](FextFeeDialog& dialog, const std::function<QString()>& estimate) {
+        QVERIFY(dialog.walletRate()->text().contains("cannot tell now"));
+        QCOMPARE(estimate(), QString("The fee is shown before anything is sent."));
+        dialog.ownRate()->setChecked(true);
+        QVERIFY(!dialog.okButton()->isEnabled());
+        dialog.rateBox()->setValue(0.001);
+        QVERIFY(dialog.okButton()->isEnabled());
+        QCOMPARE(dialog.rate(), CAmount{1});
+    });
+}
+
+//! A fee of one coin or more needs a tick that names it, whatever made it so high, and a long message both ticks; one
+//! atom less needs none.
+void FextComposerTests::highFeeNeedsTheTick()
+{
+    ComposerFixture f;
+    f.type(QString(81, 'x'));
+    f.publisher->fee = 12 * COIN + 34;
+    {
+        Confirmation confirmation{[](FextSendDialog& dialog) {
+            QVERIFY(dialog.highFee() && !dialog.highFee()->isChecked() && dialog.mayNeverConfirm());
+            QCOMPARE(dialog.highFee()->text(), QString("I want to pay a fee of 12.00000034 FEC for this message."));
+            QCOMPARE(dialog.highFee()->accessibleName(), dialog.highFee()->text());
+            const QLabel* const high{dialog.findChild<QLabel*>("highFeeLabel")};
+            QVERIFY(high && high->text().startsWith("The fee of this message is high: 12.00000034 FEC."));
+            fexttest::Shot(dialog, "send-high-fee");
+            QTest::qWait(FextSendDialog::DELAY_SECONDS * 1000 + 500);
+            QVERIFY(!dialog.sendButton()->isEnabled());
+            dialog.mayNeverConfirm()->setChecked(true);
+            QVERIFY(!dialog.sendButton()->isEnabled());
+            dialog.highFee()->setChecked(true);
+            QVERIFY(dialog.sendButton()->isEnabled());
+            dialog.mayNeverConfirm()->setChecked(false);
+            QVERIFY(!dialog.sendButton()->isEnabled());
+            dialog.mayNeverConfirm()->setChecked(true);
+            dialog.sendButton()->click();
+        }};
+        f.composer().send();
+        QCOMPARE(int(f.publisher->published.size()), 1);
+    }
+    f.type("short");
+    for (const CAmount fee : {COIN - 1, COIN}) {
+        f.publisher->fee = fee;
+        Confirmation confirmation{[&](FextSendDialog& dialog) {
+            QCOMPARE(bool(dialog.highFee()), fee >= COIN);
+            dialog.reject();
+        }};
+        f.composer().send();
+        QCOMPARE(confirmation.shown, 1);
+    }
+}
+
 //! A wallet that cannot pay, a passphrase not given and a node that refuses: the text stays, and the line says why.
 void FextComposerTests::failuresKeepTheText()
 {
@@ -548,7 +761,8 @@ void FextComposerTests::nothingCutOff()
 }
 
 //! A page without a publisher has no composer. With one, its controls have names for a screen reader, and Tab goes from
-//! the list to the box, with at most the list's header between them, and from there to Send.
+//! the list to the box, with at most the list's header between them, and from there to
+//! the fee and to Send.
 void FextComposerTests::namesAndTabOrder()
 {
     PageFixture without;
@@ -568,6 +782,8 @@ void FextComposerTests::namesAndTabOrder()
         QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
     }
     QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.composer().edit()));
-    QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
-    QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.composer().sendButton()));
+    for (QPushButton* const button : {f.composer().feeButton(), f.composer().sendButton()}) {
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(button));
+    }
 }

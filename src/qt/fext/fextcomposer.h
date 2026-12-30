@@ -65,7 +65,8 @@ protected:
 /**
  * Asks before a message is sent: the message as readers will see it, what it costs, the address that readers will see
  * as Paid by, what comes back, and that it is public for good. A message of more than EVERY_NODE_MAX_BYTES bytes also
- * needs a tick that it may never confirm. Send works after DELAY_SECONDS, as on the Send page, and Cancel is the default
+ * needs a tick that it may never confirm, and a fee of HIGH_FEE or more, whatever made it so high, one that names it.
+ * Send works after DELAY_SECONDS, as on the Send page, and Cancel is the default
  * button, so that neither Enter nor a second click on the composer's button sends.
  */
 class FextSendDialog : public QDialog
@@ -82,6 +83,7 @@ public:
     QPushButton* sendButton() const { return m_send; }
     QPushButton* cancelButton() const { return m_cancel; }
     QCheckBox* mayNeverConfirm() const { return m_may_never_confirm; }
+    QCheckBox* highFee() const { return m_high_fee; }
 
 private:
     void updateSend();
@@ -89,6 +91,7 @@ private:
     QPushButton* const m_send;
     QPushButton* const m_cancel;
     QCheckBox* m_may_never_confirm{nullptr}; //!< null for a message that every node relays
+    QCheckBox* m_high_fee{nullptr};          //!< null for a fee below HIGH_FEE
     int m_seconds_left{DELAY_SECONDS};
     QTimer m_countdown;
 };
@@ -99,7 +102,11 @@ private:
  * and signs the transaction, the user confirms it (FextSendDialog), and the publisher gives it to the node. Until the
  * last step nothing leaves the program, and Cancel at any step keeps the text.
  *
- * The composer knows the publisher, not the wallet, and gives it nothing but the bytes typed. The page (fextpage.h) owns
+ * Under the box the user can choose how the next message is paid for (fext::PaymentChoices): its fee rate
+ * (FextFeeDialog). A choice is for one message of one wallet: once a message is sent, or another wallet is to pay, the
+ * wallet decides again, so that a high fee rate cannot be paid twice by mistake. The button names what was chosen.
+ *
+ * The composer knows the publisher, not the wallet, and gives it nothing but the bytes typed and these choices. The page (fextpage.h) owns
  * it, tells it when the wallet or the node's state may have changed (refresh), and hears of a message that is about to
  * be sent and of one that was. GUI thread only.
  */
@@ -132,6 +139,8 @@ public:
     FextMessageEdit* edit() const { return m_edit; }
     QPushButton* sendButton() const { return m_send; }
     QPushButton* removeButton() const { return m_remove; }
+    QPushButton* feeButton() const { return m_fee; }
+    const fext::PaymentChoices& choices() const { return m_choices; }
     QString note() const;
 
 Q_SIGNALS:
@@ -145,6 +154,10 @@ private:
     void showNote(const QString& text, bool problem = false);
     void textChanged();
     void updateNote();
+    //! Asks for the fee rate of the next message.
+    void chooseFee();
+    //! Takes the user's choices of how to pay, and names them on the buttons.
+    void setChoices(const fext::PaymentChoices& choices);
 
     const std::unique_ptr<FextPublisher> m_publisher;
     std::function<QString(CAmount)> m_amount;
@@ -152,9 +165,11 @@ private:
     FextMessageEdit* const m_edit;
     QLabel* const m_note;
     QPushButton* const m_remove;
+    QPushButton* const m_fee;
     QPushButton* const m_send;
 
     fext::PublishFacts m_facts;
+    fext::PaymentChoices m_choices;
     fext::TypedMessage m_typed;
     bool m_syncing{false};
     ShownIn m_shown_in{ShownIn::LIST_NOW};

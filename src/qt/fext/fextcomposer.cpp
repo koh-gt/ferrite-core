@@ -6,6 +6,7 @@
 
 #include <fext/text.h>
 #include <qt/fext/displaytext.h>
+#include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
 #include <qt/fext/fexttextview.h>
@@ -166,9 +167,10 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     QLabel* const size{PlainLabel(this)};
     size->setText(tr("%1 bytes").arg(fext::NumberText(int64_t(message.size()))));
     add_fact(tr("Size"), size);
+    const QString fee_text{amount(prepared.fee)};
     QLabel* const fee{PlainLabel(this)};
     fee->setObjectName(QStringLiteral("feeLabel"));
-    fee->setText(tr("%1 (%2 atom/vB for %3 vB)").arg(amount(prepared.fee), locale.toString(prepared.vsize > 0 ? double(prepared.fee) / double(prepared.vsize) : 0.0, 'f', 2), fext::NumberText(prepared.vsize)));
+    fee->setText(tr("%1 (%2 atom/vB for %3 vB)").arg(fee_text, locale.toString(prepared.vsize > 0 ? double(prepared.fee) / double(prepared.vsize) : 0.0, 'f', 2), fext::NumberText(prepared.vsize)));
     add_fact(tr("Fee"), fee);
     QLabel* const change{PlainLabel(this)};
     if (prepared.change > 0) {
@@ -199,6 +201,12 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
                             .arg(fext::NumberText(int64_t(prepared.payers))));
         layout->addWidget(linked);
     }
+    if (prepared.chosen_rate != 0 && prepared.wallet_fee > 0) {
+        QLabel* const chosen{PlainLabel(this)};
+        chosen->setObjectName(QStringLiteral("chosenFeeLabel"));
+        chosen->setText(tr("You chose this fee rate. At the wallet's own rate the fee would be about %1.").arg(amount(prepared.wallet_fee)));
+        layout->addWidget(chosen);
+    }
 
     QLabel* const notes{PlainLabel(this)};
     notes->setObjectName(QStringLiteral("notesLabel"));
@@ -223,6 +231,19 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
         m_may_never_confirm->setAccessibleName(tr("I understand that this message may never confirm."));
         layout->addWidget(m_may_never_confirm);
         fext::SafeConnect(m_may_never_confirm, &QCheckBox::toggled, this, GuardPlace::PAGE, [this](bool) { updateSend(); });
+    }
+    if (prepared.fee >= fext::HIGH_FEE) {
+        QLabel* const high{PlainLabel(this)};
+        high->setObjectName(QStringLiteral("highFeeLabel"));
+        QPalette palette{high->palette()};
+        palette.setColor(QPalette::WindowText, fext::ProblemColour(palette.color(QPalette::Window)));
+        high->setPalette(palette);
+        high->setText(tr("The fee of this message is high: %1. The miner who takes the message keeps it, and there is no way to get it back.").arg(fee_text));
+        layout->addWidget(high);
+        m_high_fee = new QCheckBox(tr("I want to pay a fee of %1 for this message.").arg(fee_text), this);
+        m_high_fee->setAccessibleName(tr("I want to pay a fee of %1 for this message.").arg(fee_text));
+        layout->addWidget(m_high_fee);
+        fext::SafeConnect(m_high_fee, &QCheckBox::toggled, this, GuardPlace::PAGE, [this](bool) { updateSend(); });
     }
 
     QHBoxLayout* const buttons{new QHBoxLayout};
@@ -258,12 +279,13 @@ void FextSendDialog::updateSend()
         m_send->setText(tr("Send"));
     }
     m_send->setAccessibleName(tr("Send this message"));
-    m_send->setEnabled(m_seconds_left <= 0 && (!m_may_never_confirm || m_may_never_confirm->isChecked()));
+    const auto ticked = [](const QCheckBox* box) { return !box || box->isChecked(); };
+    m_send->setEnabled(m_seconds_left <= 0 && ticked(m_may_never_confirm) && ticked(m_high_fee));
 }
 
 FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* parent)
     : QWidget(parent), m_publisher(std::move(publisher)), m_title(PlainLabel(this)), m_edit(new FextMessageEdit(this)),
-      m_note(PlainLabel(this)), m_remove(new QPushButton(this)), m_send(new QPushButton(this))
+      m_note(PlainLabel(this)), m_remove(new QPushButton(this)), m_fee(new QPushButton(this)), m_send(new QPushButton(this))
 {
     // Its wrapped texts would take a share of a tall page: the list gets it.
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
@@ -282,12 +304,19 @@ FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* pa
     m_remove->setAutoDefault(false);
     m_remove->hide();
     row->addWidget(m_remove, 0, Qt::AlignTop);
+    layout->addLayout(row);
+    QHBoxLayout* const buttons{new QHBoxLayout};
+    m_fee->setToolTip(tr("Choose the fee rate of the next message"));
+    m_fee->setAutoDefault(false);
+    buttons->addWidget(m_fee);
+    buttons->addStretch(1);
     m_send->setText(tr("Send…"));
     m_send->setAccessibleName(tr("Send the message"));
     m_send->setToolTip(tr("Shows the fee and asks before anything is sent (Ctrl+Enter)"));
     m_send->setAutoDefault(false);
-    row->addWidget(m_send, 0, Qt::AlignTop);
-    layout->addLayout(row);
+    buttons->addWidget(m_send);
+    layout->addLayout(buttons);
+    setChoices({});
 
     fext::SafeConnect(m_edit, &QPlainTextEdit::textChanged, this, GuardPlace::PAGE, [this] { textChanged(); });
     fext::SafeConnect(m_remove, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) {
@@ -298,6 +327,7 @@ FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* pa
         cursor.insertText(cleaned);
         m_edit->setFocus();
     });
+    fext::SafeConnect(m_fee, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { chooseFee(); });
     fext::SafeConnect(m_send, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { send(); });
     for (const int key : {Qt::Key_Return, Qt::Key_Enter}) {
         QShortcut* const shortcut{new QShortcut(QKeySequence(Qt::CTRL + key), m_edit)};
@@ -327,8 +357,12 @@ void FextComposer::refresh()
     if (m_stopped) return;
     const QString wallet_before{m_facts.wallet};
     m_facts = m_publisher->facts();
-    // What became of a message of another wallet says nothing about this one.
-    if (m_facts.wallet != wallet_before) m_outcome_shown = false;
+    // What became of a message of another wallet says nothing about this one, and what was chosen for it is not chosen
+    // for this one.
+    if (m_facts.wallet != wallet_before) {
+        m_outcome_shown = false;
+        setChoices({});
+    }
     if (m_facts.wallet.isEmpty()) {
         m_title->setText(tr("Send a message"));
     } else {
@@ -343,6 +377,7 @@ void FextComposer::stop()
 {
     m_stopped = true;
     m_send->setEnabled(false);
+    m_fee->setEnabled(false);
 }
 
 void FextComposer::textChanged()
@@ -360,12 +395,45 @@ void FextComposer::showNote(const QString& text, bool problem)
     fext::SetPlain(*m_note, fext::DataText(text));
 }
 
+void FextComposer::setChoices(const fext::PaymentChoices& choices)
+{
+    m_choices = choices;
+    if (m_choices.fee_rate == 0) {
+        m_fee->setText(tr("Fee: the wallet's own rate…"));
+        m_fee->setAccessibleName(tr("Fee of the next message: the wallet's own rate"));
+    } else {
+        const QString rate{fext::RateNumberText(m_choices.fee_rate)};
+        m_fee->setText(tr("Fee: %1 atom/vB…").arg(rate));
+        m_fee->setAccessibleName(tr("Fee of the next message: %1 atom/vB").arg(rate));
+    }
+}
+
+void FextComposer::chooseFee()
+{
+    if (m_sending || m_stopped) return;
+    refresh();
+    if (!m_fee->isEnabled()) return;
+    // The dialog runs an event loop: the composer may be gone after it, and another wallet may be the one to pay.
+    const QPointer<FextComposer> self{this};
+    const QString wallet{m_facts.wallet};
+    const int64_t bytes{m_typed.blank ? 0 : int64_t(m_typed.bytes.size())};
+    const QPointer<FextFeeDialog> dialog{new FextFeeDialog(m_publisher->feeFacts(), m_choices.fee_rate, bytes, m_amount, this)};
+    const bool chosen{dialog->exec() == QDialog::Accepted};
+    const CAmount rate{chosen && dialog ? dialog->rate() : 0};
+    delete dialog.data();
+    if (!self || m_stopped || !chosen || wallet != m_facts.wallet) return;
+    fext::PaymentChoices choices{m_choices};
+    choices.fee_rate = rate;
+    setChoices(choices);
+}
+
 void FextComposer::updateNote()
 {
     const PublishState state{m_facts.state == PublishState::READY && m_syncing ? PublishState::SYNCING : m_facts.state};
     const bool too_long{m_typed.bytes.size() > m_facts.max_bytes};
     m_send->setEnabled(!m_stopped && !m_sending && state == PublishState::READY && !m_typed.blank && !too_long && m_typed.refused == 0);
     m_remove->setVisible(state == PublishState::READY && m_typed.refused > 0);
+    m_fee->setEnabled(!m_stopped && !m_sending && state == PublishState::READY);
     if (m_outcome_shown) return;
     switch (state) {
     case PublishState::NO_WALLET:
@@ -405,10 +473,12 @@ void FextComposer::send()
     // The passphrase dialog and the confirmation run event loops: the composer may be gone after each.
     const QPointer<FextComposer> self{this};
     const std::vector<unsigned char> message{m_typed.bytes};
+    const fext::PaymentChoices choices{m_choices};
     const QString wallet{m_facts.wallet};
     m_sending = true;
     m_outcome_shown = false;
     m_send->setEnabled(false);
+    m_fee->setEnabled(false);
     // Whatever happens below, also an exception, the composer can send again.
     struct Done {
         const QPointer<FextComposer>& composer;
@@ -422,7 +492,7 @@ void FextComposer::send()
 
     fext::PreparedMessage prepared;
     fext::DisplayText reason;
-    PublishResult result{m_publisher->prepare(message, prepared, reason)};
+    PublishResult result{m_publisher->prepare(message, choices, prepared, reason)};
     if (!self || m_stopped) return;
     if (result == PublishResult::DONE) {
         const QPointer<FextSendDialog> dialog{new FextSendDialog(message, prepared, wallet, m_amount, this)};
@@ -448,6 +518,7 @@ void FextComposer::send()
     // The text goes, and with it what the box could bring back by Undo: it was sent. That changes the text, and so the
     // line, which says what became of the message from here on.
     m_edit->clear();
+    setChoices({});
     m_outcome_shown = true;
     switch (m_shown_in) {
     case ShownIn::LIST_NOW:

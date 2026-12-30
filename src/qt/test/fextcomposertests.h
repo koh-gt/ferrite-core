@@ -34,6 +34,9 @@ private Q_SLOTS:
     void nothingWithoutAYes();
     void sentOnceConfirmed();
     void longMessageNeedsTheTick();
+    void feeRateChosen();
+    void feeDialogLimits();
+    void highFeeNeedsTheTick();
     void failuresKeepTheText();
     void nothingSentAfterShutdown();
     void newestEndAfterSending();

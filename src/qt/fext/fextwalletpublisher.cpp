@@ -6,11 +6,14 @@
 
 #include <chain.h>
 #include <fext/text.h>
+#include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
 #include <node/transaction.h>
+#include <policy/feerate.h>
 #include <policy/policy.h>
+#include <qt/fext/fexttexts.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/walletframe.h>
 #include <qt/walletmodel.h>
@@ -37,6 +40,9 @@ using fext::PublishState;
 //! Room for the rest of a message's transaction, in virtual bytes: one input of the largest kind the wallet spends by
 //! itself (148), one change output (34) and the transaction's own fields.
 constexpr size_t REST_OF_TRANSACTION{250};
+
+//! The virtual bytes a fee rate is given for (CFeeRate).
+constexpr unsigned int RATE_BYTES{1000};
 
 //! How long the window waits until the wallet knows a message that was sent. Mostly that takes no time.
 constexpr std::chrono::seconds LONGEST_WAIT{1};
@@ -102,6 +108,15 @@ COutPoint SmallestCoin(interfaces::Wallet& wallet, CAmount amount)
     return smallest;
 }
 
+//! The least fee for 1,000 virtual bytes that the wallet and this node take now. The wallet does not hold a rate that the
+//! user chose to what the node's list of unconfirmed transactions asks while it is full.
+CAmount LowestFeeRate(WalletModel& model)
+{
+    const CAmount required{model.wallet().getRequiredFee(RATE_BYTES, 0 /* mweb_weight */)};
+    const NodeContext* const node{model.node().context()};
+    return node && node->chain ? std::max(required, node->chain->mempoolMinFee().GetFeePerK()) : required;
+}
+
 //! Whether the wallet could not find enough coins to pay for a message, as txassembler.cpp says it.
 bool LacksCoins(const bilingual_str& error)
 {
@@ -143,7 +158,19 @@ fext::PublishFacts FextWalletPublisher::facts() const
     return facts;
 }
 
-PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& message, fext::PreparedMessage& prepared, fext::DisplayText& reason)
+fext::FeeFacts FextWalletPublisher::feeFacts() const
+{
+    fext::FeeFacts facts;
+    WalletModel* const model{currentWallet()};
+    if (!model) return facts;
+    interfaces::Wallet& wallet{model->wallet()};
+    facts.wallet_rate = wallet.getMinimumFee(RATE_BYTES, 0 /* mweb_weight */, CCoinControl{}, nullptr, nullptr);
+    facts.lowest_rate = LowestFeeRate(*model);
+    facts.max_fee = wallet.getDefaultMaxTxFee();
+    return facts;
+}
+
+PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& message, const fext::PaymentChoices& choices, fext::PreparedMessage& prepared, fext::DisplayText& reason)
 {
     prepared = {};
     m_signer = nullptr;
@@ -159,6 +186,12 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         reason = fext::DataText(tr("the wallet does not know your last message yet; try again in a moment"));
         return PublishResult::FAILED;
     }
+    // The node would refuse the transaction only after the user has confirmed it.
+    const CAmount lowest_rate{choices.fee_rate != 0 ? LowestFeeRate(*model) : 0};
+    if (choices.fee_rate < lowest_rate) {
+        reason = fext::DataText(tr("the fee rate you chose is too low: this node takes %1 atom/vB or more now").arg(fext::RateNumberText(lowest_rate)));
+        return PublishResult::FAILED;
+    }
 
     const CScript script{MessageScript(message)};
     const std::vector<CRecipient> recipients{{script, 0 /* nAmount */, false /* fSubtractFeeFromAmount */}};
@@ -168,6 +201,7 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     // Named for peg-ins, which take no MWEB coins: neither does a message. And no MWEB part at all.
     coins.fPegIn = true;
     coins.m_allow_mweb_tx = false;
+    if (choices.fee_rate != 0) coins.m_feerate = CFeeRate{choices.fee_rate};
 
     // An RPC unload removes the wallet from the node before Qt can destroy its model.
     // The controller defers destruction while the passphrase or confirmation dialog is open.
@@ -215,10 +249,12 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         std::set<CScript> payers;
         for (const interfaces::WalletTxOut& coin : wallet.getCoins(spent)) payers.insert(coin.txout.GetScriptPubKey());
         prepared.payers = int(payers.size());
+        prepared.wallet_fee = wallet.getMinimumFee(GetVirtualTransactionSize(*tx), 0 /* mweb_weight */, CCoinControl{}, nullptr, nullptr);
     }
     prepared.tx = tx;
     prepared.fee = fee;
     prepared.vsize = GetVirtualTransactionSize(*tx);
+    prepared.chosen_rate = choices.fee_rate;
     prepared.change = tx->GetValueOut();
     prepared.wallet_broadcast = gArgs.GetBoolArg("-walletbroadcast", DEFAULT_WALLETBROADCAST);
     return PublishResult::DONE;

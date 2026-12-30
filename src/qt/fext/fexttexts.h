@@ -39,6 +39,10 @@ QString GapText(GapKind kind, int32_t lo, int32_t hi);
 //! A number with the separators of the locale: "1,234,567".
 QString NumberText(int64_t number);
 
+//! A fee rate given in atoms for 1,000 virtual bytes, as the number of atoms for one: "1.00", or "1.234" where it has a
+//! third decimal.
+QString RateNumberText(int64_t atoms_per_kvb);
+
 //! "1 block" or "1,234 blocks".
 QString BlocksText(uint64_t blocks);
 
