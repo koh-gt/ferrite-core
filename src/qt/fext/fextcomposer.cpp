@@ -6,6 +6,7 @@
 
 #include <fext/text.h>
 #include <qt/fext/displaytext.h>
+#include <qt/fext/fextcoindialog.h>
 #include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
@@ -172,9 +173,27 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     fee->setObjectName(QStringLiteral("feeLabel"));
     fee->setText(tr("%1 (%2 atom/vB for %3 vB)").arg(fee_text, locale.toString(prepared.vsize > 0 ? double(prepared.fee) / double(prepared.vsize) : 0.0, 'f', 2), fext::NumberText(prepared.vsize)));
     add_fact(tr("Fee"), fee);
+    // The message itself has no value: what the coins hold is the fee and the change.
+    QLabel* const coins{PlainLabel(this)};
+    coins->setObjectName(QStringLiteral("coinsLabel"));
+    const QString value{amount(prepared.fee + prepared.change)};
+    const QString number{fext::NumberText(prepared.coins)};
+    if (prepared.coins == 1 && prepared.coins_chosen) {
+        coins->setText(tr("1 coin of %1, which you chose").arg(value));
+    } else if (prepared.coins == 1) {
+        coins->setText(tr("1 coin of %1, which the wallet chose").arg(value));
+    } else if (prepared.coins_chosen) {
+        coins->setText(tr("%1 coins of %2 together, which you chose").arg(number, value));
+    } else {
+        coins->setText(tr("%1 coins of %2 together, which the wallet chose").arg(number, value));
+    }
+    add_fact(tr("Paid with"), coins);
     QLabel* const change{PlainLabel(this)};
-    if (prepared.change > 0) {
-        change->setText(tr("%1 comes back to this wallet").arg(amount(prepared.change)));
+    change->setObjectName(QStringLiteral("changeLabel"));
+    if (prepared.change > 0 && prepared.change_to_payer) {
+        change->setText(tr("%1 goes back to the address that pays").arg(amount(prepared.change)));
+    } else if (prepared.change > 0) {
+        change->setText(tr("%1 comes back to this wallet, to a new address").arg(amount(prepared.change)));
     } else {
         change->setText(tr("nothing comes back"));
     }
@@ -200,6 +219,12 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
         linked->setText(tr("Coins of %1 addresses of this wallet pay for this message, so everyone can see that these addresses belong together.")
                             .arg(fext::NumberText(int64_t(prepared.payers))));
         layout->addWidget(linked);
+    }
+    if (prepared.unconfirmed) {
+        QLabel* const unconfirmed{PlainLabel(this)};
+        unconfirmed->setObjectName(QStringLiteral("unconfirmedLabel"));
+        unconfirmed->setText(tr("A coin that pays is not confirmed yet. If its transaction never confirms, this message will not confirm either."));
+        layout->addWidget(unconfirmed);
     }
     if (prepared.chosen_rate != 0 && prepared.wallet_fee > 0) {
         QLabel* const chosen{PlainLabel(this)};
@@ -285,7 +310,7 @@ void FextSendDialog::updateSend()
 
 FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* parent)
     : QWidget(parent), m_publisher(std::move(publisher)), m_title(PlainLabel(this)), m_edit(new FextMessageEdit(this)),
-      m_note(PlainLabel(this)), m_remove(new QPushButton(this)), m_fee(new QPushButton(this)), m_send(new QPushButton(this))
+      m_note(PlainLabel(this)), m_remove(new QPushButton(this)), m_coins(new QPushButton(this)), m_fee(new QPushButton(this)), m_send(new QPushButton(this))
 {
     // Its wrapped texts would take a share of a tall page: the list gets it.
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
@@ -306,6 +331,9 @@ FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* pa
     row->addWidget(m_remove, 0, Qt::AlignTop);
     layout->addLayout(row);
     QHBoxLayout* const buttons{new QHBoxLayout};
+    m_coins->setToolTip(tr("Choose the coins that pay for the next message"));
+    m_coins->setAutoDefault(false);
+    buttons->addWidget(m_coins);
     m_fee->setToolTip(tr("Choose the fee rate of the next message"));
     m_fee->setAutoDefault(false);
     buttons->addWidget(m_fee);
@@ -327,6 +355,7 @@ FextComposer::FextComposer(std::unique_ptr<FextPublisher> publisher, QWidget* pa
         cursor.insertText(cleaned);
         m_edit->setFocus();
     });
+    fext::SafeConnect(m_coins, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { chooseCoins(); });
     fext::SafeConnect(m_fee, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { chooseFee(); });
     fext::SafeConnect(m_send, &QPushButton::clicked, this, GuardPlace::PAGE, [this](bool) { send(); });
     for (const int key : {Qt::Key_Return, Qt::Key_Enter}) {
@@ -377,6 +406,7 @@ void FextComposer::stop()
 {
     m_stopped = true;
     m_send->setEnabled(false);
+    m_coins->setEnabled(false);
     m_fee->setEnabled(false);
 }
 
@@ -395,9 +425,30 @@ void FextComposer::showNote(const QString& text, bool problem)
     fext::SetPlain(*m_note, fext::DataText(text));
 }
 
-void FextComposer::setChoices(const fext::PaymentChoices& choices)
+void FextComposer::setAmountFormatter(std::function<QString(CAmount)> formatter)
+{
+    m_amount = std::move(formatter);
+    // The button can name an amount.
+    setChoices(m_choices, m_chosen_value);
+}
+
+void FextComposer::setChoices(const fext::PaymentChoices& choices, CAmount chosen_value)
 {
     m_choices = choices;
+    m_chosen_value = chosen_value;
+    if (m_choices.coins.empty()) {
+        m_coins->setText(tr("Coins: automatic…"));
+        m_coins->setAccessibleName(tr("Coins that pay for the next message: automatic"));
+    } else {
+        const QString coins{m_choices.coins.size() == 1 ? tr("1 coin") : tr("%1 coins").arg(fext::NumberText(int64_t(m_choices.coins.size())))};
+        const QString value{m_amount ? m_amount(m_chosen_value) : QString{}};
+        if (m_choices.change_to_payer) {
+            m_coins->setText(tr("Coins: %1, %2, change back to it…").arg(coins, value));
+        } else {
+            m_coins->setText(tr("Coins: %1, %2…").arg(coins, value));
+        }
+        m_coins->setAccessibleName(tr("Coins that pay for the next message: %1, %2").arg(coins, value));
+    }
     if (m_choices.fee_rate == 0) {
         m_fee->setText(tr("Fee: the wallet's own rate…"));
         m_fee->setAccessibleName(tr("Fee of the next message: the wallet's own rate"));
@@ -406,6 +457,28 @@ void FextComposer::setChoices(const fext::PaymentChoices& choices)
         m_fee->setText(tr("Fee: %1 atom/vB…").arg(rate));
         m_fee->setAccessibleName(tr("Fee of the next message: %1 atom/vB").arg(rate));
     }
+}
+
+void FextComposer::chooseCoins()
+{
+    if (m_sending || m_stopped) return;
+    refresh();
+    if (!m_coins->isEnabled()) return;
+    // As for the fee, below.
+    const QPointer<FextComposer> self{this};
+    const QString wallet{m_facts.wallet};
+    const int64_t bytes{m_typed.blank ? 0 : int64_t(m_typed.bytes.size())};
+    const CAmount rate{m_choices.fee_rate != 0 ? m_choices.fee_rate : m_publisher->feeFacts().wallet_rate};
+    const QPointer<FextCoinDialog> dialog{new FextCoinDialog(m_publisher->coinFacts(), m_choices, rate, bytes, m_amount, this)};
+    const bool chosen{dialog->exec() == QDialog::Accepted};
+    const fext::PaymentChoices choices{chosen && dialog ? dialog->choices() : fext::PaymentChoices{}};
+    CAmount value{0};
+    if (chosen && dialog) {
+        for (const fext::PayingCoin& coin : dialog->model()->ticked()) value += coin.value;
+    }
+    delete dialog.data();
+    if (!self || m_stopped || !chosen || wallet != m_facts.wallet) return;
+    setChoices(choices, value);
 }
 
 void FextComposer::chooseFee()
@@ -424,7 +497,7 @@ void FextComposer::chooseFee()
     if (!self || m_stopped || !chosen || wallet != m_facts.wallet) return;
     fext::PaymentChoices choices{m_choices};
     choices.fee_rate = rate;
-    setChoices(choices);
+    setChoices(choices, m_chosen_value);
 }
 
 void FextComposer::updateNote()
@@ -433,7 +506,8 @@ void FextComposer::updateNote()
     const bool too_long{m_typed.bytes.size() > m_facts.max_bytes};
     m_send->setEnabled(!m_stopped && !m_sending && state == PublishState::READY && !m_typed.blank && !too_long && m_typed.refused == 0);
     m_remove->setVisible(state == PublishState::READY && m_typed.refused > 0);
-    m_fee->setEnabled(!m_stopped && !m_sending && state == PublishState::READY);
+    m_coins->setEnabled(!m_stopped && !m_sending && state == PublishState::READY);
+    m_fee->setEnabled(m_coins->isEnabled());
     if (m_outcome_shown) return;
     switch (state) {
     case PublishState::NO_WALLET:
@@ -478,6 +552,7 @@ void FextComposer::send()
     m_sending = true;
     m_outcome_shown = false;
     m_send->setEnabled(false);
+    m_coins->setEnabled(false);
     m_fee->setEnabled(false);
     // Whatever happens below, also an exception, the composer can send again.
     struct Done {

@@ -66,7 +66,7 @@ size_t MaxMessageBytes()
     return bytes;
 }
 
-//! A text of the node or the wallet (an error), through the display rules like any other.
+//! A text of the node or the wallet (an error, a label), through the display rules like any other.
 fext::DisplayText NodeText(const std::string& text)
 {
     std::vector<uint32_t> decoded;
@@ -106,6 +106,39 @@ COutPoint SmallestCoin(interfaces::Wallet& wallet, CAmount amount)
         }
     }
     return smallest;
+}
+
+//! About the virtual bytes that spending a coin of this script takes, as the wallet spends its own: with one key.
+int64_t InputBytes(const CScript& script)
+{
+    int version;
+    std::vector<unsigned char> program;
+    if (script.IsWitnessProgram(version, program)) return 68;
+    return script.IsPayToScriptHash() ? 91 : 148;
+}
+
+//! Whether each of these coins is one that the wallet would spend by itself: confirmed or its own change, neither spent
+//! nor locked, and no MWEB coin.
+bool AreFree(interfaces::Wallet& wallet, const std::vector<COutPoint>& coins)
+{
+    std::set<COutPoint> free;
+    for (const auto& group : wallet.listCoins()) {
+        for (const auto& coin : group.second) {
+            const OutputIndex& index{std::get<0>(coin)};
+            const interfaces::WalletTxOut& out{std::get<1>(coin)};
+            if (index.type() != typeid(COutPoint) || out.depth_in_main_chain < 0 || out.is_spent || wallet.isLockedCoin(index)) continue;
+            free.insert(boost::get<COutPoint>(index));
+        }
+    }
+    return std::all_of(coins.begin(), coins.end(), [&](const COutPoint& coin) { return free.count(coin) > 0; });
+}
+
+//! Whether the transaction spends these coins and no others.
+bool Spends(const CTransaction& tx, const std::vector<COutPoint>& coins)
+{
+    std::set<COutPoint> spent;
+    for (const CTxIn& input : tx.vin) spent.insert(input.prevout);
+    return spent == std::set<COutPoint>(coins.begin(), coins.end());
 }
 
 //! The least fee for 1,000 virtual bytes that the wallet and this node take now. The wallet does not hold a rate that the
@@ -170,6 +203,44 @@ fext::FeeFacts FextWalletPublisher::feeFacts() const
     return facts;
 }
 
+fext::CoinFacts FextWalletPublisher::coinFacts() const
+{
+    fext::CoinFacts facts;
+    WalletModel* const model{currentWallet()};
+    if (!model) return facts;
+    interfaces::Wallet& wallet{model->wallet()};
+    facts.reuse_avoided = wallet.wallet()->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
+    for (const auto& group : wallet.listCoins()) {
+        for (const auto& listed : group.second) {
+            const OutputIndex& index{std::get<0>(listed)};
+            const interfaces::WalletTxOut& out{std::get<1>(listed)};
+            if (out.is_spent) continue;
+            if (index.type() != typeid(COutPoint)) {
+                ++facts.mweb_coins;
+                facts.mweb_amount += out.nValue;
+                continue;
+            }
+            fext::PayingCoin coin;
+            coin.outpoint = boost::get<COutPoint>(index);
+            coin.value = out.nValue;
+            coin.confirmations = out.depth_in_main_chain;
+            coin.time = out.time;
+            coin.locked = wallet.isLockedCoin(index);
+            // Not the address of the list's group, which for change is the one of the payment it comes from.
+            const CScript& script{out.txout.GetScriptPubKey()};
+            coin.input_vsize = InputBytes(script);
+            CTxDestination address;
+            if (ExtractDestination(script, address)) {
+                coin.address = fext::AddressText(address);
+                std::string label;
+                if (wallet.getAddress(address, &label, nullptr /* is_mine */, nullptr /* purpose */)) coin.label = NodeText(label);
+            }
+            facts.coins.push_back(std::move(coin));
+        }
+    }
+    return facts;
+}
+
 PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& message, const fext::PaymentChoices& choices, fext::PreparedMessage& prepared, fext::DisplayText& reason)
 {
     prepared = {};
@@ -214,28 +285,51 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     CAmount fee{0};
     bilingual_str error;
     CTransactionRef tx;
+    CScript change_script; // where the user wants the change to go; empty for a new address
     {
         // Asks for the passphrase when the wallet is locked, and locks it again at the end of this block.
         const WalletModel::UnlockContext unlocked{model->requestUnlock()};
         if (!unlocked.isValid() || !watch || !m_signer) return PublishResult::CANCELLED;
         interfaces::Wallet& wallet{model->wallet()};
-        const CAmount likely_fee{wallet.getMinimumFee(message.size() + REST_OF_TRANSACTION, 0 /* mweb_weight */, coins, nullptr, nullptr)};
-        const COutPoint one{SmallestCoin(wallet, likely_fee)};
-        if (!one.IsNull()) {
-            CCoinControl one_coin{coins};
-            one_coin.Select(one);
-            tx = wallet.createTransaction(recipients, one_coin, true /* sign */, change_position, fee, error);
-        }
-        if (!tx) {
-            change_position = -1;
+        if (!choices.coins.empty()) {
+            if (!AreFree(wallet, choices.coins)) {
+                reason = fext::DataText(tr("a coin you chose was spent or locked since; choose the coins again"));
+                return PublishResult::FAILED;
+            }
+            for (const COutPoint& coin : choices.coins) coins.Select(coin);
+            if (choices.change_to_payer) {
+                const std::vector<interfaces::WalletTxOut> payer{wallet.getCoins({choices.coins[0]})};
+                if (choices.coins.size() != 1 || wallet.wallet()->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE) || !ExtractDestination(payer.at(0).txout.GetScriptPubKey(), coins.destChange)) {
+                    reason = fext::DataText(tr("the change cannot go back to the address of the coin you chose; choose the coins again"));
+                    return PublishResult::FAILED;
+                }
+                change_script = GetScriptForDestination(coins.destChange);
+            }
             tx = wallet.createTransaction(recipients, coins, true /* sign */, change_position, fee, error);
+            if (!tx && LacksCoins(error)) {
+                reason = fext::DataText(tr("the coins you chose do not cover the fee"));
+                return PublishResult::FAILED;
+            }
+        } else {
+            const CAmount likely_fee{wallet.getMinimumFee(message.size() + REST_OF_TRANSACTION, 0 /* mweb_weight */, coins, nullptr, nullptr)};
+            const COutPoint one{SmallestCoin(wallet, likely_fee)};
+            if (!one.IsNull()) {
+                CCoinControl one_coin{coins};
+                one_coin.Select(one);
+                tx = wallet.createTransaction(recipients, one_coin, true /* sign */, change_position, fee, error);
+            }
+            if (!tx) {
+                change_position = -1;
+                tx = wallet.createTransaction(recipients, coins, true /* sign */, change_position, fee, error);
+            }
         }
         if (!tx) {
             // The wallet's own reason would be that it has no funds, beside a balance that says otherwise.
             reason = LacksCoins(error) && HasMwebCoins(wallet) ? fext::DataText(tr("MWEB coins do not pay for a message, and the wallet's other coins do not cover the fee")) : NodeText(error.translated);
             return PublishResult::FAILED;
         }
-        if (!PaysOnlyFor(wallet, *tx, script)) {
+        const bool change_as_chosen{change_script.empty() || std::all_of(tx->vout.begin(), tx->vout.end(), [&](const CTxOut& out) { return out.scriptPubKey == script || out.scriptPubKey == change_script; })};
+        if (!PaysOnlyFor(wallet, *tx, script) || !change_as_chosen || (!choices.coins.empty() && !Spends(*tx, choices.coins))) {
             reason = fext::DataText(tr("the wallet made another transaction than the message's"));
             return PublishResult::FAILED;
         }
@@ -247,7 +341,10 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
         std::vector<OutputIndex> spent;
         for (const CTxIn& input : tx->vin) spent.push_back(input.prevout);
         std::set<CScript> payers;
-        for (const interfaces::WalletTxOut& coin : wallet.getCoins(spent)) payers.insert(coin.txout.GetScriptPubKey());
+        for (const interfaces::WalletTxOut& coin : wallet.getCoins(spent)) {
+            payers.insert(coin.txout.GetScriptPubKey());
+            prepared.unconfirmed |= coin.depth_in_main_chain < 1;
+        }
         prepared.payers = int(payers.size());
         prepared.wallet_fee = wallet.getMinimumFee(GetVirtualTransactionSize(*tx), 0 /* mweb_weight */, CCoinControl{}, nullptr, nullptr);
     }
@@ -256,6 +353,9 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     prepared.vsize = GetVirtualTransactionSize(*tx);
     prepared.chosen_rate = choices.fee_rate;
     prepared.change = tx->GetValueOut();
+    prepared.coins = int(tx->vin.size());
+    prepared.coins_chosen = !choices.coins.empty();
+    prepared.change_to_payer = !change_script.empty();
     prepared.wallet_broadcast = gArgs.GetBoolArg("-walletbroadcast", DEFAULT_WALLETBROADCAST);
     return PublishResult::DONE;
 }

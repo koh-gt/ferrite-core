@@ -102,9 +102,9 @@ private:
  * and signs the transaction, the user confirms it (FextSendDialog), and the publisher gives it to the node. Until the
  * last step nothing leaves the program, and Cancel at any step keeps the text.
  *
- * Under the box the user can choose how the next message is paid for (fext::PaymentChoices): its fee rate
- * (FextFeeDialog). A choice is for one message of one wallet: once a message is sent, or another wallet is to pay, the
- * wallet decides again, so that a high fee rate cannot be paid twice by mistake. The button names what was chosen.
+ * Under the box the user can choose how the next message is paid for (fext::PaymentChoices): the coins that pay and where
+ * the change goes (FextCoinDialog), and its fee rate (FextFeeDialog). A choice is for one message of one wallet: once a message is sent, or another wallet is to pay, the
+ * wallet decides again, so that a high fee rate cannot be paid twice by mistake. The buttons name what was chosen.
  *
  * The composer knows the publisher, not the wallet, and gives it nothing but the bytes typed and these choices. The page (fextpage.h) owns
  * it, tells it when the wallet or the node's state may have changed (refresh), and hears of a message that is about to
@@ -119,7 +119,7 @@ public:
     ~FextComposer();
 
     //! How the confirmation writes an amount.
-    void setAmountFormatter(std::function<QString(CAmount)> formatter) { m_amount = std::move(formatter); }
+    void setAmountFormatter(std::function<QString(CAmount)> formatter);
     //! Where a message shows once it is sent.
     enum class ShownIn {
         LIST_NOW,     //!< at the end of the list, as unconfirmed
@@ -139,6 +139,7 @@ public:
     FextMessageEdit* edit() const { return m_edit; }
     QPushButton* sendButton() const { return m_send; }
     QPushButton* removeButton() const { return m_remove; }
+    QPushButton* coinsButton() const { return m_coins; }
     QPushButton* feeButton() const { return m_fee; }
     const fext::PaymentChoices& choices() const { return m_choices; }
     QString note() const;
@@ -154,10 +155,12 @@ private:
     void showNote(const QString& text, bool problem = false);
     void textChanged();
     void updateNote();
+    //! Asks for the coins that pay for the next message.
+    void chooseCoins();
     //! Asks for the fee rate of the next message.
     void chooseFee();
     //! Takes the user's choices of how to pay, and names them on the buttons.
-    void setChoices(const fext::PaymentChoices& choices);
+    void setChoices(const fext::PaymentChoices& choices, CAmount chosen_value = 0);
 
     const std::unique_ptr<FextPublisher> m_publisher;
     std::function<QString(CAmount)> m_amount;
@@ -165,11 +168,13 @@ private:
     FextMessageEdit* const m_edit;
     QLabel* const m_note;
     QPushButton* const m_remove;
+    QPushButton* const m_coins;
     QPushButton* const m_fee;
     QPushButton* const m_send;
 
     fext::PublishFacts m_facts;
     fext::PaymentChoices m_choices;
+    CAmount m_chosen_value{0}; //!< what the coins in m_choices hold
     fext::TypedMessage m_typed;
     bool m_syncing{false};
     ShownIn m_shown_in{ShownIn::LIST_NOW};

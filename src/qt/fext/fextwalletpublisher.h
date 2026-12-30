@@ -29,7 +29,12 @@ class WalletModel;
  *
  * Which coins pay. Never MWEB coins: a message paid for with one would become a peg-out. The smallest confirmed coin
  * that covers the fee pays alone, so that a message links no two addresses of the wallet, and one that never confirms
- * holds up as little as possible; where no single confirmed coin does, the wallet chooses among its other coins.
+ * holds up as little as possible; where no single confirmed coin does, the wallet chooses among its other coins. Coins
+ * that the user chose pay all together and alone: where one of them is gone, or they do not cover the fee, no message is
+ * made, rather than one that spends other coins or links other addresses than the user saw.
+ *
+ * The change goes to a new address of the wallet, or, if the user chose so for one coin, back to the coin's own. Not in a
+ * wallet with avoid_reuse, which would leave out the coin of such an address from then on.
  *
  * The fee rate is the wallet's own, or the one the user chose. A rate below what the node takes now is refused before
  * anyone is asked, since the node would only refuse the transaction later, and no fee goes above the wallet's -maxtxfee.
@@ -46,6 +51,7 @@ public:
 
     fext::PublishFacts facts() const override;
     fext::FeeFacts feeFacts() const override;
+    fext::CoinFacts coinFacts() const override;
     fext::PublishResult prepare(const std::vector<unsigned char>& message, const fext::PaymentChoices& choices, fext::PreparedMessage& prepared, fext::DisplayText& reason) override;
     fext::PublishResult publish(const fext::PreparedMessage& prepared, fext::DisplayText& reason) override;
 

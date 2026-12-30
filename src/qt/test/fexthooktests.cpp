@@ -34,6 +34,7 @@
 #include <qt/coincontroldialog.h>
 #include <qt/fext/fextbanner.h>
 #include <qt/fext/fextbannerarea.h>
+#include <qt/fext/fextcoindialog.h>
 #include <qt/fext/fextcomposer.h>
 #include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextextension.h>
@@ -45,6 +46,7 @@
 #include <qt/fext/fexttableview.h>
 #include <qt/fext/fextunits.h>
 #include <qt/fext/fextunread.h>
+#include <qt/fext/fextwalletpublisher.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/guiconstants.h>
 #include <qt/guiextension.h>
@@ -663,7 +665,8 @@ bool WaitFor(Condition condition)
 }
 
 //! Confirms every message that the FEXT tab asks about while it lives, without the confirmation's wait, types this
-//! passphrase when a wallet asks for one (an empty one cancels), and this fee rate when the tab asks for one. It keeps what the confirmations said.
+//! passphrase when a wallet asks for one (an empty one cancels), and this fee rate and these coins when the tab asks for
+//! them. It keeps what the confirmations said.
 class MessageConfirmer
 {
 public:
@@ -687,8 +690,22 @@ public:
                     fexttest::Shot(*fees, "window-fee");
                     fees->okButton()->click();
                     return;
+                } else if (FextCoinDialog* const coins{qobject_cast<FextCoinDialog*>(widget)}) {
+                    coins->onlyTicked()->setChecked(true);
+                    FextCoinModel& model{*coins->model()};
+                    for (int row = 0; row < model.rowCount(); ++row) {
+                        if (model.isTicked(row) != (tick.count(model.coin(row).outpoint) > 0)) model.toggle(row);
+                    }
+                    coins->changeBack()->setChecked(change_back);
+                    fexttest::Shot(*coins, "window-coins");
+                    coins->okButton()->click();
+                    if (coins->isVisible()) coins->reject();
+                    return;
                 } else if (FextSendDialog* const dialog{qobject_cast<FextSendDialog*>(widget)}) {
                     ++confirmed;
+                    coins_label = dialog->findChild<QLabel*>("coinsLabel")->text();
+                    change = dialog->findChild<QLabel*>("changeLabel")->text();
+                    unconfirmed = dialog->findChild<QLabel*>("unconfirmedLabel") != nullptr;
                     fee = dialog->findChild<QLabel*>("feeLabel")->text();
                     const QLabel* const payer_label{dialog->findChild<QLabel*>("payerLabel")};
                     payer = payer_label ? payer_label->text() : QString{};
@@ -714,7 +731,12 @@ public:
     int asked{0};
     int confirmed{0};
     double rate{0}; //!< What the fee dialog gets, in atoms per virtual byte.
+    std::set<COutPoint> tick; //!< The coins to tick in the coin dialog, and no others.
+    bool change_back{false};
     bool asked_high_fee{false};
+    bool unconfirmed{false};
+    QString coins_label;
+    QString change;
     QString fee;
     QString payer;
     QString linked;
@@ -1179,6 +1201,348 @@ void FextHookTests::severalAddressesPay()
     QVERIFY(tx->vin.size() > 1);
     // Each of the coins has its own address.
     QVERIFY2(confirmer.linked.startsWith(QString("Coins of %1 addresses of this wallet pay").arg(tx->vin.size())), qPrintable(confirmer.linked));
+}
+
+//! A transaction that spends this output of the test chain's coinbase key into these outputs.
+CMutableTransaction SpendCoinbase(TestChain100Setup& test, const COutPoint& coin, const CTxOut& coin_out, const std::vector<CTxOut>& outputs)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(coin);
+    tx.vout = outputs;
+    FillableSigningProvider keys;
+    keys.AddKey(test.coinbaseKey);
+    std::map<COutPoint, Coin> spent;
+    spent[coin] = Coin(coin_out, 1, true, false);
+    std::map<int, std::string> errors;
+    const bool signed_tx{::SignTransaction(tx, &keys, spent, SIGHASH_ALL, errors)};
+    assert(signed_tx);
+    return tx;
+}
+
+//! The coins that the user ticks pay all together and no other coin does, for one message, also where the wallet would
+//! have chosen another coin or a single one.
+void FextHookTests::chosenCoinsPay()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"chosen"});
+    QVERIFY(f.start());
+    FextComposer& composer{*f.page->composer()};
+    TestChain100Setup& test{f.wallets.test};
+    LegacyScriptPubKeyMan& spk_man{*f.wallet().GetOrCreateLegacyScriptPubKeyMan()};
+    const auto new_key = [&](const std::function<CScript(const CPubKey&)>& script) {
+        CKey key;
+        key.MakeNewKey(true /* fCompressed */);
+        LOCK2(f.wallet().cs_wallet, spk_man.cs_KeyStore);
+        const bool added{spk_man.AddKeyPubKey(key, key.GetPubKey())};
+        assert(added);
+        return script(key.GetPubKey());
+    };
+    const CScript legacy{new_key([](const CPubKey& key) { return GetScriptForDestination(PKHash(key)); })};
+    const CScript segwit{new_key([](const CPubKey& key) { return GetScriptForDestination(WitnessV0KeyHash(key)); })};
+    const CAmount total{test.m_coinbase_txns[0]->vout[0].nValue};
+    const CMutableTransaction coins{SpendCoinbase(test, COutPoint(test.m_coinbase_txns[0]->GetHash(), 0), test.m_coinbase_txns[0]->vout[0],
+                                                  {CTxOut(100, legacy), CTxOut(300000, legacy), CTxOut(COIN, segwit), CTxOut(2 * COIN, segwit), CTxOut(total / 2, legacy)})};
+    test.CreateAndProcessBlock({coins}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    const auto out = [&](uint32_t n) { return COutPoint(coins.GetHash(), n); };
+    MessageConfirmer confirmer;
+    // Automatic, 300,000 atoms would pay: see coinsThatPay.
+    confirmer.tick = {out(2)};
+    composer.coinsButton()->click();
+    QCOMPARE(int(composer.choices().coins.size()), 1);
+    f.send("from this one");
+    QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+    QCOMPARE(int(f.pool().size()), 1);
+    const CTransactionRef one{f.pool()[0]};
+    QCOMPARE(QString::fromStdString(f.wrong(*one, "from this one")), QString{});
+    QCOMPARE(int(one->vin.size()), 1);
+    QVERIFY(one->vin[0].prevout == out(2));
+    QVERIFY(confirmer.coins_label.startsWith("1 coin of 1.00000000") && confirmer.coins_label.endsWith("which you chose"));
+    QVERIFY(confirmer.change.endsWith("to a new address"));
+    QVERIFY(!confirmer.unconfirmed);
+    for (const CTxOut& change : one->vout) QVERIFY(change.scriptPubKey != segwit);
+
+    // The next message is the wallet's choice again.
+    QVERIFY(composer.choices().coins.empty());
+
+    // The smallest coin first, which alone pays nothing, and the change of the last message, which is not confirmed.
+    COutPoint change;
+    for (size_t i = 0; i < one->vout.size(); ++i) {
+        if (one->vout[i].nValue > 0) change = COutPoint(one->GetHash(), i);
+    }
+    confirmer.tick = {out(0)};
+    composer.coinsButton()->click();
+    f.send("too poor");
+    QVERIFY2(composer.note().contains("the coins you chose do not cover the fee"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 1);
+    // What was chosen stays, to add a coin.
+    QCOMPARE(int(composer.choices().coins.size()), 1);
+    confirmer.tick = {out(0), out(3), change};
+    composer.coinsButton()->click();
+    f.send("all three");
+    QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+    QCOMPARE(int(f.pool().size()), 2);
+    const CTransactionRef three{f.pool()[0]->GetHash() == one->GetHash() ? f.pool()[1] : f.pool()[0]};
+    QCOMPARE(QString::fromStdString(f.wrong(*three, "all three")), QString{});
+    std::set<COutPoint> spent;
+    for (const CTxIn& input : three->vin) spent.insert(input.prevout);
+    QVERIFY(spent == confirmer.tick);
+    QVERIFY(confirmer.unconfirmed);
+    QVERIFY(confirmer.linked.startsWith("Coins of 3 addresses"));
+    QVERIFY(confirmer.coins_label.startsWith("3 coins of "));
+}
+
+//! The change goes back to the address of the coin that pays where the user chose so: of a key hash, a witness program,
+//! and the bare public key that a coinbase paid, whose address is the one of its key. The wallet can spend it again.
+//! Not in a wallet with avoid_reuse, where the change would be lost to the wallet's own choice.
+void FextHookTests::changeGoesBack()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"back"});
+    QVERIFY(f.start());
+    FextComposer& composer{*f.page->composer()};
+    CWallet& wallet{f.wallet()};
+    TestChain100Setup& test{f.wallets.test};
+    const CPubKey key{test.coinbaseKey.GetPubKey()};
+    const CTransactionRef coinbase{test.m_coinbase_txns[0]};
+    const std::vector<CScript> scripts{GetScriptForDestination(PKHash(key)), GetScriptForDestination(WitnessV0KeyHash(key)), GetScriptForDestination(ScriptHash(GetScriptForDestination(WitnessV0KeyHash(key))))};
+    std::vector<CTxOut> outputs;
+    for (const CScript& script : scripts) outputs.emplace_back(COIN, script);
+    const CMutableTransaction coins{SpendCoinbase(test, COutPoint(coinbase->GetHash(), 0), coinbase->vout[0], outputs)};
+    test.CreateAndProcessBlock({coins}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    std::vector<std::pair<COutPoint, CScript>> cases{{COutPoint(test.m_coinbase_txns[1]->GetHash(), 0), scripts[0]}};
+    for (uint32_t i = 0; i < scripts.size(); ++i) cases.emplace_back(COutPoint(coins.GetHash(), i), scripts[i]);
+    MessageConfirmer confirmer;
+    confirmer.change_back = true;
+    std::set<uint256> seen;
+    COutPoint last;
+    for (size_t i = 0; i <= cases.size(); ++i) {
+        // The last one spends the change of the one before, unconfirmed as it is, and sends it back once more.
+        const COutPoint coin{i < cases.size() ? cases[i].first : last};
+        const CScript home{i < cases.size() ? cases[i].second : cases.back().second};
+        confirmer.tick = {coin};
+        composer.coinsButton()->click();
+        QVERIFY(composer.choices().change_to_payer);
+        const std::string text{"stay here " + std::to_string(i)};
+        f.send(QString::fromStdString(text));
+        QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+        QVERIFY(confirmer.change.endsWith("goes back to the address that pays"));
+        CTransactionRef tx;
+        for (const CTransactionRef& in_pool : f.pool()) {
+            if (seen.insert(in_pool->GetHash()).second) tx = in_pool;
+        }
+        QVERIFY(tx);
+        QCOMPARE(QString::fromStdString(f.wrong(*tx, text)), QString{});
+        QCOMPARE(int(tx->vin.size()), 1);
+        QVERIFY(tx->vin[0].prevout == coin);
+        QCOMPARE(int(tx->vout.size()), 2);
+        const uint32_t n{tx->vout[0].nValue > 0 ? 0u : 1u};
+        QVERIFY(tx->vout[n].scriptPubKey == home);
+        CTxDestination address;
+        QVERIFY(ExtractDestination(home, address));
+        QCOMPARE(confirmer.payer, QString::fromStdString(EncodeDestination(address)));
+        last = COutPoint(tx->GetHash(), n);
+        SyncWithValidationInterfaceQueue();
+    }
+    const size_t sent{f.pool().size()};
+    // The setting can come on after the choice.
+    confirmer.tick = {last};
+    composer.coinsButton()->click();
+    QVERIFY(composer.choices().change_to_payer);
+    wallet.SetWalletFlag(WALLET_FLAG_AVOID_REUSE);
+    const int confirmed{confirmer.confirmed};
+    f.send("not here");
+    QVERIFY2(composer.note().contains("the change cannot go back"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, confirmed);
+    QCOMPARE(f.pool().size(), sent);
+}
+
+//! A P2MR coin (BIP 360) pays like any other once the soft fork is active, chosen by the user or by the wallet, and its
+//! change can go back to it.
+void FextHookTests::p2mrCoinPays()
+{
+    if (SkipOnMacMinimal()) return;
+    struct Activation {
+        const bool was_set{gArgs.IsArgSet("-vbparams")};
+        const std::string before{gArgs.GetArg("-vbparams", "")};
+        Activation()
+        {
+            gArgs.ForceSetArg("-vbparams", "p2mr:-1:0");
+            SelectParams(CBaseChainParams::REGTEST);
+        }
+        ~Activation()
+        {
+            // Without the argument, regtest does not schedule the soft fork; to name it so far off is the same.
+            gArgs.ForceSetArg("-vbparams", was_set ? before : "p2mr:0:0:0:99999999:3");
+            SelectParams(CBaseChainParams::REGTEST);
+        }
+    };
+    SendingFixture f(*this, {"p2mr"});
+    const Activation activation;
+    QVERIFY(f.start());
+    TestChain100Setup& test{f.wallets.test};
+    CWallet& wallet{f.wallet()};
+    const CScript script{GetScriptForDestination(GetP2MRDestination(GetP2MRRootForKey(test.coinbaseKey.GetPubKey())))};
+    test.CreateAndProcessBlock({}, CScript() << OP_TRUE);
+    const CMutableTransaction coins{SpendCoinbase(test, COutPoint(test.m_coinbase_txns[0]->GetHash(), 0), test.m_coinbase_txns[0]->vout[0], {CTxOut(COIN, script)})};
+    test.CreateAndProcessBlock({coins}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    QVERIFY(wallet.IsP2MRActive());
+    MessageConfirmer confirmer;
+    confirmer.tick = {COutPoint(coins.GetHash(), 0)};
+    confirmer.change_back = true;
+    f.page->composer()->coinsButton()->click();
+    f.send("from a P2MR coin");
+    QVERIFY2(f.page->composer()->note().startsWith("Sent."), qPrintable(f.page->composer()->note()));
+    QCOMPARE(int(f.pool().size()), 1);
+    const CTransactionRef tx{f.pool()[0]};
+    QCOMPARE(QString::fromStdString(f.wrong(*tx, "from a P2MR coin")), QString{});
+    QCOMPARE(int(tx->vin.size()), 1);
+    QVERIFY(tx->vin[0].prevout == COutPoint(coins.GetHash(), 0));
+    QVERIFY(tx->vout[0].scriptPubKey == script || tx->vout[1].scriptPubKey == script);
+    // What the coin dialog counts for such an input is about right.
+    const int64_t estimate{fext::TRANSACTION_WITHOUT_COINS + 68 + 9 + 2 + 16};
+    const int64_t size{GetVirtualTransactionSize(*tx)};
+    QVERIFY2(size > estimate - 10 && size < estimate + 10, qPrintable(QString("%1 for %2").arg(size).arg(estimate)));
+}
+
+//! A chosen coin that is locked or spent before Send… makes no message: neither one from the wallet's other coins nor
+//! one from the rest of the coins chosen.
+void FextHookTests::chosenCoinGoneMeanwhile()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"gone"});
+    QVERIFY(f.start());
+    FextComposer& composer{*f.page->composer()};
+    CWallet& wallet{f.wallet()};
+    const COutPoint first{f.wallets.test.m_coinbase_txns[0]->GetHash(), 0};
+    const COutPoint second{f.wallets.test.m_coinbase_txns[1]->GetHash(), 0};
+    MessageConfirmer confirmer;
+    confirmer.tick = {first, second};
+    composer.coinsButton()->click();
+    QCOMPARE(int(composer.choices().coins.size()), 2);
+    WITH_LOCK(wallet.cs_wallet, wallet.LockCoin(second));
+    f.send("with both");
+    QVERIFY2(composer.note().contains("a coin you chose was spent or locked since; choose the coins again"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 0);
+    QCOMPARE(composer.edit()->toPlainText(), QString("with both"));
+    WITH_LOCK(wallet.cs_wallet, wallet.UnlockCoin(second));
+    // Spent by a payment of the wallet.
+    {
+        CCoinControl control;
+        control.Select(first);
+        control.fAllowOtherInputs = false;
+        CKey stranger;
+        stranger.MakeNewKey(true /* fCompressed */);
+        CTransactionRef payment;
+        CAmount fee{0};
+        int change_position{-1};
+        bilingual_str error;
+        FeeCalculation calculation;
+        const std::vector<CRecipient> recipients{{GetScriptForDestination(PKHash(stranger.GetPubKey())), COIN, false}};
+        QVERIFY2(wallet.CreateTransaction(recipients, payment, fee, change_position, error, control, calculation, true), error.original.c_str());
+        wallet.CommitTransaction(payment, {}, {});
+    }
+    composer.send();
+    QVERIFY2(composer.note().contains("a coin you chose was spent or locked since"), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 0);
+    QCOMPARE(int(f.pool().size()), 1);
+    // The one that is left.
+    confirmer.tick = {second};
+    composer.coinsButton()->click();
+    composer.send();
+    QVERIFY2(composer.note().startsWith("Sent."), qPrintable(composer.note()));
+    QCOMPARE(confirmer.confirmed, 1);
+    QCOMPARE(int(f.pool().size()), 2);
+}
+
+//! The coins that the tab offers are the ones that the wallet would spend: without coinbases that are not mature, coins
+//! that are only watched, and MWEB coins, which it counts; and with a coin's own address, not the one of the payment that
+//! a change comes from. Coins that the user locked are there, as locked.
+void FextHookTests::coinsOfTheList()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"list"});
+    CWallet& wallet{f.wallet()};
+    TestChain100Setup& test{f.wallets.test};
+    const auto facts = [&] { return FextWalletPublisher{*f.frame}.coinFacts(); };
+    const std::string coinbase_address{EncodeDestination(PKHash(test.coinbaseKey.GetPubKey()))};
+    // Five coinbases are mature.
+    QCOMPARE(int(facts().coins.size()), 5);
+    for (const fext::PayingCoin& coin : facts().coins) {
+        QCOMPARE(coin.address, QString::fromStdString(coinbase_address));
+        QCOMPARE(coin.value, test.m_coinbase_txns[0]->vout[0].nValue);
+        QVERIFY(coin.confirmations >= COINBASE_MATURITY && !coin.locked && coin.time > 0);
+        QCOMPARE(coin.input_vsize, int64_t{148});
+    }
+    CKey watched;
+    watched.MakeNewKey(true /* fCompressed */);
+    CTxDestination change_address;
+    {
+        LegacyScriptPubKeyMan& spk_man{*wallet.GetOrCreateLegacyScriptPubKeyMan()};
+        CKey key;
+        key.MakeNewKey(true /* fCompressed */);
+        LOCK2(wallet.cs_wallet, spk_man.cs_KeyStore);
+        QVERIFY(spk_man.AddWatchOnly(GetScriptForDestination(WitnessV0KeyHash(watched.GetPubKey())), 1));
+        QVERIFY(spk_man.AddKeyPubKey(key, key.GetPubKey()));
+        change_address = WitnessV0KeyHash(key.GetPubKey()); // without an entry in the address book: change
+        wallet.SetAddressBook(PKHash(test.coinbaseKey.GetPubKey()), "mining <i>\n", "receive");
+        wallet.LockCoin(COutPoint(test.m_coinbase_txns[2]->GetHash(), 0));
+    }
+    const CMutableTransaction coins{SpendCoinbase(test, COutPoint(test.m_coinbase_txns[1]->GetHash(), 0), test.m_coinbase_txns[1]->vout[0],
+                                                  {CTxOut(COIN, GetScriptForDestination(change_address)), CTxOut(COIN, GetScriptForDestination(WitnessV0KeyHash(watched.GetPubKey())))})};
+    test.CreateAndProcessBlock({coins}, CScript() << OP_TRUE);
+    SyncWithValidationInterfaceQueue();
+    mw::Coin mweb;
+    mweb.address_index = 1;
+    mweb.amount = 5 * COIN;
+    mweb.output_id = mw::Hash::FromHex(std::string(64, '1'));
+    mweb.address = StealthAddress(PublicKey::From(SecretKey::Random()), PublicKey::From(SecretKey::Random()));
+    wallet.GetMWWallet()->SaveToWallet({mweb});
+    CWalletTx::Confirmation confirm;
+    {
+        LOCK(cs_main);
+        const CBlockIndex& tip{*::ChainActive().Tip()};
+        confirm = {CWalletTx::Status::CONFIRMED, tip.nHeight, tip.GetBlockHash(), 0};
+    }
+    QVERIFY(wallet.AddToWallet(MakeTransactionRef(), boost::make_optional<MWEB::WalletTxInfo>(mweb), confirm));
+
+    const fext::CoinFacts now{facts()};
+    QCOMPARE(now.mweb_coins, 1);
+    QCOMPARE(now.mweb_amount, 5 * COIN);
+    QVERIFY(!now.reuse_avoided);
+    // Four coinbases of the five are left, one more is mature, and one coin of the two in the last block is the wallet's.
+    QCOMPARE(int(now.coins.size()), 6);
+    int locked{0};
+    int change{0};
+    for (const fext::PayingCoin& coin : now.coins) {
+        locked += coin.locked;
+        if (coin.outpoint.hash != coins.GetHash()) {
+            QVERIFY(coin.locked == (coin.outpoint.hash == test.m_coinbase_txns[2]->GetHash()));
+            QVERIFY(coin.label.text().startsWith("mining <i>") && !coin.label.text().contains('\n'));
+            continue;
+        }
+        ++change;
+        QCOMPARE(coin.outpoint.n, uint32_t{0});
+        QCOMPARE(coin.address, QString::fromStdString(EncodeDestination(change_address)));
+        QVERIFY(coin.label.text().isEmpty());
+        QCOMPARE(coin.input_vsize, int64_t{68});
+        QCOMPARE(coin.confirmations, 1);
+    }
+    QCOMPARE(locked, 1);
+    QCOMPARE(change, 1);
+
+    // Coins on a used address stay out of a wallet with avoid_reuse, as they do for the wallet's own choice.
+    wallet.SetWalletFlag(WALLET_FLAG_AVOID_REUSE);
+    {
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch{wallet.GetDatabase()};
+        std::set<CTxDestination> changed;
+        wallet.SetSpentKeyState(batch, test.m_coinbase_txns[0]->GetHash(), 0, true, changed);
+    }
+    QVERIFY(facts().reuse_avoided);
+    for (const fext::PayingCoin& coin : facts().coins) QVERIFY(coin.locked || coin.outpoint.hash == coins.GetHash());
 }
 
 //! The fee rate chosen in the tab is the one that the message pays, for that message alone. A rate that the node would

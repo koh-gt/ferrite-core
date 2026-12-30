@@ -5,6 +5,7 @@
 #include <qt/test/fextcomposertests.h>
 
 #include <fext/log.h>
+#include <qt/fext/fextcoindialog.h>
 #include <qt/fext/fextcomposer.h>
 #include <qt/fext/fextfeedialog.h>
 #include <qt/fext/fextpage.h>
@@ -18,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QTableView>
 #include <QTest>
 #include <QTimer>
 
@@ -60,7 +63,9 @@ public:
     struct State {
         fext::PublishFacts facts;
         fext::FeeFacts fees;
+        fext::CoinFacts coins;
         CAmount fee{1650};
+        bool unconfirmed{false};
         PublishResult prepare_result{PublishResult::DONE};
         PublishResult publish_result{PublishResult::DONE};
         QString reason;
@@ -75,6 +80,7 @@ public:
     explicit FakePublisher(std::shared_ptr<State> state) : m_state(std::move(state)) {}
     fext::PublishFacts facts() const override { return m_state->facts; }
     fext::FeeFacts feeFacts() const override { return m_state->fees; }
+    fext::CoinFacts coinFacts() const override { return m_state->coins; }
     PublishResult prepare(const std::vector<unsigned char>& message, const fext::PaymentChoices& choices, fext::PreparedMessage& prepared, fext::DisplayText& reason) override
     {
         m_state->prepared.push_back(message);
@@ -84,6 +90,10 @@ public:
         prepared.tx = MakeTransactionRef(tx);
         prepared.fee = m_state->fee;
         prepared.vsize = 165;
+        prepared.coins = choices.coins.empty() ? 1 : int(choices.coins.size());
+        prepared.coins_chosen = !choices.coins.empty();
+        prepared.change_to_payer = choices.change_to_payer;
+        prepared.unconfirmed = m_state->unconfirmed;
         prepared.chosen_rate = choices.fee_rate;
         prepared.wallet_fee = 165;
         prepared.change = 124998350;
@@ -167,6 +177,27 @@ private:
 
 using Confirmation = DialogAnswer<FextSendDialog>;
 using FeeChoice = DialogAnswer<FextFeeDialog>;
+using CoinChoice = DialogAnswer<FextCoinDialog>;
+
+//! A coin of a wallet, told apart by its number.
+fext::PayingCoin TestCoin(uint8_t number, CAmount value, const QString& address, int confirmations = 10)
+{
+    fext::PayingCoin coin;
+    coin.outpoint = COutPoint(uint256(std::vector<unsigned char>(32, number)), number);
+    coin.value = value;
+    coin.address = address;
+    coin.confirmations = confirmations;
+    coin.time = 1700000000 + number;
+    coin.input_vsize = 68;
+    return coin;
+}
+
+//! The text of a label of a dialog; empty without the label or while it is hidden.
+QString TextOf(const QWidget& dialog, const char* name)
+{
+    const QLabel* const label{dialog.findChild<QLabel*>(name)};
+    return label && label->isVisibleTo(&dialog) ? label->text() : QString{};
+}
 
 //! Confirms without the wait, which sentOnceConfirmed looks at.
 void SendAtOnce(FextSendDialog& dialog)
@@ -406,6 +437,259 @@ void FextComposerTests::longMessageNeedsTheTick()
     }};
     f.composer().send();
     QCOMPARE(short_one.shown, 1);
+}
+
+//! The coins the user ticks go to the publisher with the way of the change, for one message only, and beside the fee rate
+//! chosen. Cancel changes nothing.
+void FextComposerTests::coinsChosen()
+{
+    ComposerFixture f;
+    FextComposer& composer{f.composer()};
+    const QString automatic{composer.coinsButton()->text()};
+    QCOMPARE(automatic, QString("Coins: automatic…"));
+    f.publisher->coins.coins = {TestCoin(1, COIN, "fec1qfirst"), TestCoin(2, COIN / 4, "fec1qsecond"), TestCoin(3, 3 * COIN, "fec1qfirst")};
+    f.type("from the same address");
+    const auto open = [&](const std::function<void(FextCoinDialog&)>& answer) {
+        CoinChoice choice{answer};
+        composer.coinsButton()->click();
+        QCOMPARE(choice.shown, 1);
+    };
+    // Rows from the largest amount to the smallest: 3, 1, 1/4.
+    open([](FextCoinDialog& dialog) {
+        QVERIFY(dialog.automatic()->isChecked() && !dialog.table()->isEnabled() && !dialog.changeBack()->isEnabled());
+        dialog.onlyTicked()->setChecked(true);
+        dialog.model()->toggle(1);
+        QVERIFY(dialog.changeBack()->isEnabled() && !dialog.changeBack()->isChecked());
+        dialog.changeBack()->setChecked(true);
+        dialog.okButton()->click();
+    });
+    QCOMPARE(composer.coinsButton()->text(), QString("Coins: 1 coin, 1.00000000 FEC, change back to it…"));
+    QVERIFY(composer.choices().coins == std::vector<COutPoint>{f.publisher->coins.coins[0].outpoint});
+    QVERIFY(composer.choices().change_to_payer);
+    {
+        FeeChoice rate{[](FextFeeDialog& dialog) {
+            dialog.ownRate()->setChecked(true);
+            dialog.rateBox()->setValue(7);
+            dialog.okButton()->click();
+        }};
+        composer.feeButton()->click();
+    }
+    QCOMPARE(composer.coinsButton()->text(), QString("Coins: 1 coin, 1.00000000 FEC, change back to it…"));
+    open([](FextCoinDialog& dialog) {
+        QVERIFY(dialog.onlyTicked()->isChecked() && dialog.model()->isTicked(1) && dialog.changeBack()->isChecked());
+        // The rate chosen: 7 atoms for each of the 146 virtual bytes that the message is likely to take.
+        QVERIFY2(TextOf(dialog, "selectedLabel").contains("about 0.00001022 FEC"), qPrintable(TextOf(dialog, "selectedLabel")));
+        dialog.automatic()->setChecked(true);
+        QVERIFY(dialog.choices().coins.empty() && !dialog.choices().change_to_payer);
+        dialog.reject();
+    });
+    QCOMPARE(int(composer.choices().coins.size()), 1);
+    QCOMPARE(composer.choices().fee_rate, CAmount{7000});
+    {
+        Confirmation cancelled{[](FextSendDialog& dialog) { dialog.reject(); }};
+        composer.send();
+    }
+    {
+        Confirmation confirmed{SendAtOnce};
+        composer.send();
+    }
+    QCOMPARE(int(f.publisher->choices.size()), 2);
+    for (const fext::PaymentChoices& choices : f.publisher->choices) {
+        QVERIFY(choices.coins == std::vector<COutPoint>{f.publisher->coins.coins[0].outpoint});
+        QVERIFY(choices.change_to_payer);
+        QCOMPARE(choices.fee_rate, CAmount{7000});
+    }
+    QCOMPARE(composer.coinsButton()->text(), automatic);
+    QVERIFY(composer.choices().coins.empty() && !composer.choices().change_to_payer && composer.choices().fee_rate == 0);
+
+    // Two coins: no address for the change, whatever was ticked before.
+    f.type("two");
+    open([](FextCoinDialog& dialog) {
+        dialog.onlyTicked()->setChecked(true);
+        dialog.model()->toggle(0);
+        dialog.changeBack()->setChecked(true);
+        dialog.model()->toggle(2);
+        QVERIFY(!dialog.changeBack()->isEnabled());
+        dialog.okButton()->click();
+    });
+    QCOMPARE(composer.coinsButton()->text(), QString("Coins: 2 coins, 3.25000000 FEC…"));
+    QCOMPARE(int(composer.choices().coins.size()), 2);
+    QVERIFY(!composer.choices().change_to_payer);
+    // A coin that is gone meanwhile, or locked, is not ticked any more.
+    f.publisher->coins.coins.pop_back();
+    f.publisher->coins.coins[1].locked = true;
+    open([](FextCoinDialog& dialog) {
+        QVERIFY(dialog.onlyTicked()->isChecked());
+        QVERIFY(dialog.model()->ticked().empty());
+        QVERIFY(!dialog.okButton()->isEnabled());
+        dialog.reject();
+    });
+    // The coins of one wallet are not another's.
+    f.publisher->facts.wallet = "other";
+    f.page->walletChanged();
+    QCOMPARE(composer.coinsButton()->text(), automatic);
+}
+
+//! What the dialog says of the ticked coins, what it lets the user tick, and with the keyboard as well.
+void FextComposerTests::coinDialogTicks()
+{
+    ComposerFixture f;
+    f.publisher->coins.coins = {TestCoin(1, 5 * COIN, "fec1qfirst"), TestCoin(2, COIN, "fec1qsecond", 0), TestCoin(3, 100, "fec1qthird"), TestCoin(4, 50, {}), TestCoin(5, 40, "fec1qlocked")};
+    f.publisher->coins.coins[4].locked = true;
+    f.publisher->coins.coins[0].label = fext::DataText(QString::fromUtf8("rent <b>\u202Egnp.exe"));
+    f.publisher->coins.mweb_coins = 4;
+    f.publisher->coins.mweb_amount = 2 * COIN;
+    const auto open = [&](const std::function<void(FextCoinDialog&)>& answer) {
+        CoinChoice choice{[&](FextCoinDialog& dialog) {
+            answer(dialog);
+            dialog.reject();
+        }};
+        f.composer().coinsButton()->click();
+        QCOMPARE(choice.shown, 1);
+    };
+    f.type("which one?");
+    open([](FextCoinDialog& dialog) {
+        FextCoinModel& model{*dialog.model()};
+        QCOMPARE(TextOf(dialog, "mwebLabel"), QString("MWEB coins do not pay for a message, so they are not in the list: 4 coins, worth 2.00000000 FEC."));
+        dialog.onlyTicked()->setChecked(true);
+        QVERIFY(!dialog.okButton()->isEnabled());
+        QVERIFY(TextOf(dialog, "consequenceLabel").isEmpty());
+        QTableView& table{*dialog.table()};
+        QCOMPARE(dialog.focusWidget(), static_cast<QWidget*>(&table));
+        // Space ticks the coin of the current row, whatever the column.
+        table.setCurrentIndex(model.index(0, FextCoinModel::DATE_COLUMN));
+        QTest::keyClick(&table, Qt::Key_Space);
+        QVERIFY(model.isTicked(0) && dialog.okButton()->isEnabled());
+        QCOMPARE(model.index(0, FextCoinModel::TICK_COLUMN).data(Qt::AccessibleTextRole).toString(), QString("ticked"));
+        QVERIFY2(TextOf(dialog, "selectedLabel").startsWith("Selected: 1 coin, 5.00000000 FEC. Estimated fee for the message in the box: about 0.00000135 FEC."), qPrintable(TextOf(dialog, "selectedLabel")));
+        QVERIFY(TextOf(dialog, "consequenceLabel").isEmpty());
+        QTest::keyClick(&table, Qt::Key_Down);
+        QTest::keyClick(&table, Qt::Key_Space);
+        QVERIFY(TextOf(dialog, "consequenceLabel").startsWith("Coins of 2 addresses pay together"));
+        QVERIFY(TextOf(dialog, "consequenceLabel").contains("One of these coins is not confirmed yet."));
+        fexttest::Shot(dialog, "coin-dialog");
+        model.toggle(0);
+        QVERIFY(TextOf(dialog, "consequenceLabel").startsWith("This coin is not confirmed yet."));
+        model.toggle(1);
+        // The box itself, with the mouse.
+        const QRect box{table.visualRect(model.index(2, FextCoinModel::TICK_COLUMN))};
+        QTest::mouseClick(table.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(box.left() + 10, box.center().y()));
+        QVERIFY(model.isTicked(2));
+        QVERIFY(TextOf(dialog, "selectedLabel").contains("That does not cover the fee of the message in the box, about 0.00000135 FEC."));
+        model.toggle(2);
+        // Without an address there is nowhere to send the change back to.
+        model.toggle(3);
+        QVERIFY(!dialog.changeBack()->isEnabled());
+        QCOMPARE(model.index(3, FextCoinModel::ADDRESS_COLUMN).data().toString(), QString("a script without an address"));
+        model.toggle(3);
+        // A locked coin can be reached and not ticked.
+        table.setCurrentIndex(model.index(4, FextCoinModel::AMOUNT_COLUMN));
+        QCOMPARE(table.currentIndex().row(), 4);
+        QTest::keyClick(&table, Qt::Key_Space);
+        QVERIFY(model.ticked().empty());
+        QVERIFY(!model.setData(model.index(4, FextCoinModel::TICK_COLUMN), Qt::Checked, Qt::CheckStateRole));
+        QCOMPARE(model.index(4, FextCoinModel::TICK_COLUMN).data().toString(), QString("locked"));
+        QVERIFY(!model.index(4, FextCoinModel::TICK_COLUMN).data(Qt::CheckStateRole).isValid());
+        // The row's tick changes nothing else, and Tab leaves the list.
+        QTest::keyClick(&table, Qt::Key_Tab);
+        QVERIFY(dialog.focusWidget() != &table);
+    });
+    // A wallet that does not use an address twice sends no change back.
+    f.publisher->coins.reuse_avoided = true;
+    open([](FextCoinDialog& dialog) {
+        dialog.onlyTicked()->setChecked(true);
+        dialog.model()->toggle(0);
+        dialog.changeBack()->setChecked(true);
+        QVERIFY(!dialog.changeBack()->isEnabled());
+        QVERIFY(TextOf(dialog, "changeNoteLabel").contains("avoid_reuse"));
+        QVERIFY(!dialog.choices().change_to_payer);
+        QCOMPARE(int(dialog.choices().coins.size()), 1);
+    });
+    f.publisher->coins = {};
+    open([](FextCoinDialog& dialog) {
+        QVERIFY(!dialog.onlyTicked()->isEnabled() && dialog.okButton()->isEnabled());
+        QCOMPARE(TextOf(dialog, "selectedLabel"), QString("This wallet has no coin that can pay for a message."));
+        QVERIFY(TextOf(dialog, "mwebLabel").isEmpty());
+    });
+}
+
+//! A click on a header sorts the coins; the ticks stay with their coins, and so does the current row.
+void FextComposerTests::coinDialogSorts()
+{
+    std::vector<fext::PayingCoin> coins{TestCoin(1, 30, "b", 3), TestCoin(2, 10, "c", 1), TestCoin(3, 20, "a", 2), TestCoin(4, 20, "d", 0)};
+    coins[1].locked = true;
+    coins[3].label = fext::DataText("Beta");
+    coins[2].label = fext::DataText("alpha");
+    FextCoinModel model{coins, {coins[2].outpoint, coins[1].outpoint}, [](CAmount amount) { return QString::number(amount); }, nullptr};
+    const auto rows = [&] {
+        QString numbers;
+        for (int row = 0; row < model.rowCount(); ++row) numbers += QString::number(model.coin(row).outpoint.n);
+        return numbers;
+    };
+    QCOMPARE(rows(), QString("1234"));
+    // A locked coin that was chosen before is not ticked.
+    QCOMPARE(int(model.ticked().size()), 1);
+    const QPersistentModelIndex third{model.index(2, FextCoinModel::DATE_COLUMN)};
+    const std::vector<std::tuple<int, Qt::SortOrder, QString>> cases{
+        std::make_tuple(int(FextCoinModel::AMOUNT_COLUMN), Qt::AscendingOrder, QString("2341")),
+        std::make_tuple(int(FextCoinModel::AMOUNT_COLUMN), Qt::DescendingOrder, QString("1342")),
+        std::make_tuple(int(FextCoinModel::ADDRESS_COLUMN), Qt::AscendingOrder, QString("3124")),
+        std::make_tuple(int(FextCoinModel::CONFIRMATIONS_COLUMN), Qt::DescendingOrder, QString("1324")),
+        std::make_tuple(int(FextCoinModel::LABEL_COLUMN), Qt::DescendingOrder, QString("4312")),
+        std::make_tuple(int(FextCoinModel::DATE_COLUMN), Qt::AscendingOrder, QString("1234")),
+        std::make_tuple(int(FextCoinModel::TICK_COLUMN), Qt::AscendingOrder, QString("3142")),
+    };
+    for (const auto& c : cases) {
+        model.sort(std::get<0>(c), std::get<1>(c));
+        QCOMPARE(rows(), std::get<2>(c));
+        QCOMPARE(third.row(), rows().indexOf("3"));
+        QCOMPARE(third.column(), int(FextCoinModel::DATE_COLUMN));
+        QVERIFY(model.isTicked(third.row()) && model.ticked().size() == 1);
+    }
+}
+
+//! The confirmation says with how many coins of which value the message is paid, who chose them, where the change goes,
+//! and that a coin is not confirmed.
+void FextComposerTests::confirmationNamesTheCoins()
+{
+    ComposerFixture f;
+    f.publisher->coins.coins = {TestCoin(1, COIN, "fec1qfirst"), TestCoin(2, COIN / 4, "fec1qsecond")};
+    f.type("who pays?");
+    const auto confirm = [&](const std::function<void(FextSendDialog&)>& look) {
+        Confirmation confirmation{[&](FextSendDialog& dialog) {
+            look(dialog);
+            dialog.reject();
+        }};
+        f.composer().send();
+        QCOMPARE(confirmation.shown, 1);
+    };
+    const auto choose = [&](std::vector<int> rows, bool back) {
+        CoinChoice choice{[&](FextCoinDialog& dialog) {
+            dialog.onlyTicked()->setChecked(true);
+            for (const int row : rows) dialog.model()->toggle(row);
+            dialog.changeBack()->setChecked(back);
+            dialog.okButton()->click();
+        }};
+        f.composer().coinsButton()->click();
+    };
+    confirm([](FextSendDialog& dialog) {
+        QCOMPARE(TextOf(dialog, "coinsLabel"), QString("1 coin of 1.25000000 FEC, which the wallet chose"));
+        QCOMPARE(TextOf(dialog, "changeLabel"), QString("1.24998350 FEC comes back to this wallet, to a new address"));
+        QVERIFY(TextOf(dialog, "unconfirmedLabel").isEmpty());
+    });
+    f.publisher->unconfirmed = true;
+    choose({0}, true);
+    confirm([](FextSendDialog& dialog) {
+        QCOMPARE(TextOf(dialog, "coinsLabel"), QString("1 coin of 1.25000000 FEC, which you chose"));
+        QCOMPARE(TextOf(dialog, "changeLabel"), QString("1.24998350 FEC goes back to the address that pays"));
+        QVERIFY(TextOf(dialog, "unconfirmedLabel").startsWith("A coin that pays is not confirmed yet."));
+        fexttest::Shot(dialog, "send-chosen-coin");
+    });
+    choose({1}, false);
+    confirm([](FextSendDialog& dialog) {
+        QCOMPARE(TextOf(dialog, "coinsLabel"), QString("2 coins of 1.25000000 FEC together, which you chose"));
+        QCOMPARE(TextOf(dialog, "changeLabel"), QString("1.24998350 FEC comes back to this wallet, to a new address"));
+    });
 }
 
 //! The fee rate the user chooses goes to the publisher, for one message only: the next one, and another wallet, pay the
@@ -762,7 +1046,7 @@ void FextComposerTests::nothingCutOff()
 
 //! A page without a publisher has no composer. With one, its controls have names for a screen reader, and Tab goes from
 //! the list to the box, with at most the list's header between them, and from there to
-//! the fee and to Send.
+//! the coins, the fee and to Send.
 void FextComposerTests::namesAndTabOrder()
 {
     PageFixture without;
@@ -782,7 +1066,7 @@ void FextComposerTests::namesAndTabOrder()
         QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
     }
     QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(f.composer().edit()));
-    for (QPushButton* const button : {f.composer().feeButton(), f.composer().sendButton()}) {
+    for (QPushButton* const button : {f.composer().coinsButton(), f.composer().feeButton(), f.composer().sendButton()}) {
         QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
         QCOMPARE(QApplication::focusWidget(), static_cast<QWidget*>(button));
     }

@@ -445,7 +445,8 @@ void FextPage::setPublisher(std::unique_ptr<FextPublisher> publisher)
     ui->pageLayout->addWidget(m_composer);
     QWidget::setTabOrder(ui->cardView, m_composer->edit());
     QWidget::setTabOrder(m_composer->edit(), m_composer->removeButton());
-    QWidget::setTabOrder(m_composer->removeButton(), m_composer->feeButton());
+    QWidget::setTabOrder(m_composer->removeButton(), m_composer->coinsButton());
+    QWidget::setTabOrder(m_composer->coinsButton(), m_composer->feeButton());
     QWidget::setTabOrder(m_composer->feeButton(), m_composer->sendButton());
     fext::SafeConnect(m_composer, &FextComposer::sending, this, GuardPlace::PAGE, [this](const uint256& txid) {
         if (m_record && !m_shut_down) m_record->markOwn(txid);

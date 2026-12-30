@@ -197,6 +197,18 @@ one of these addresses is yours knows that the message is.
   addresses; where no single one does, the wallet chooses among its coins. Coins that you locked are left alone. MWEB
   coins never pay for a message. A wallet with a passphrase asks for it each time and is locked again at once. A
   wallet without private keys cannot send.
+- **Choosing the coins.** The **Coins** button under the box lists the coins that can pay. Tick the ones that shall:
+  they pay all together and no other coin does, also where one of them would do. Coins of more than one address in the
+  same message show everyone that these addresses belong to one wallet. A coin that you locked is in the list and
+  cannot be ticked, and a wallet with the `avoid_reuse` setting leaves out the coins of its used addresses. When a coin
+  you ticked is spent or locked before you send, or the coins do not cover the fee, the tab sends nothing and says so.
+- **The change.** It goes to a new address of the wallet. With exactly one coin ticked, you can have it sent back to the
+  address of that coin instead. To write under one "Paid by" address, tick the coin on that address for each message;
+  the change of the message before is that coin, and it can pay before it is confirmed. Everyone can then tell that the
+  messages come from one wallet, and link them to the other payments of the address. This does not prove who wrote them.
+  Not in a wallet with `avoid_reuse`, which would not spend that change by itself again.
+- **What is chosen, for how long.** The coins and the way of the change hold for one message, as a fee rate does: once
+  it is sent, and when you change to another wallet, the wallet chooses again.
 - **The fee.** The fee rate is the wallet's own, as set with `-paytxfee` or estimated, unless you choose another with
   the **Fee** button under the box. While blocks are full, miners take the transactions with the highest fee rates
   first, so a higher rate can bring a message into a block sooner; it does not help one that nodes or miners refuse for
@@ -435,6 +447,7 @@ choose, in the list's order.
 | Ctrl+F | goes to the search box; there Enter searches at once and Esc empties it |
 | Ctrl+Shift+V | switches between the table and the chat cards |
 | Ctrl+Enter, in the box under the list | shows what sending the message costs and asks before it is sent |
+| Space, in the list of coins | ticks the current coin, or takes the tick away |
 | Enter | opens the details window of the current message; on a row that could not be read, reads it again |
 | Menu key | opens the row menu |
 | Ctrl+C | copies the current cell |
@@ -469,7 +482,6 @@ again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted
 
 ## Not in this release
 
-- Choosing the coins of a message in the tab, and sending the change back to the address that paid.
 - Saved filters, to keep a search and use it again.
 
 ## Building without the program

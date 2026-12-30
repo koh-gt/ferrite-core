@@ -77,6 +77,11 @@ private Q_SLOTS:
     void longestMessage();
     void coinsThatPay();
     void severalAddressesPay();
+    void chosenCoinsPay();
+    void changeGoesBack();
+    void p2mrCoinPays();
+    void chosenCoinGoneMeanwhile();
+    void coinsOfTheList();
     void feeRateOfOneMessage();
     void reasonBesideMwebCoins();
     void respectAvoidReuse();
