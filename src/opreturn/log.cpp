@@ -88,8 +88,12 @@ std::string FormatLogLine(LogEvent event, int64_t a, int64_t b, int64_t c)
 
 void Log(LogEvent event, int64_t a, int64_t b, int64_t c)
 {
-    if (GetLogEventFormat(event).bench && !LogAcceptCategory(BCLog::BENCH)) return;
-    LogPrintf("%s\n", FormatLogLine(event, a, b, c));
+    if (GetLogEventFormat(event).bench) {
+        LogPrint(BCLog::BENCH, "%s\n", FormatLogLine(event, a, b, c));
+    } else {
+        // Give each non-bench event its own rate-limit bucket so repeated warnings cannot starve STATE/FAILED lines.
+        LogPrintf(LogFormat("%s\n", LogLocation{__FILE__, __LINE__ + static_cast<int>(event)}), FormatLogLine(event, a, b, c));
+    }
 }
 
 void LogNotMade(const std::string& system_text)

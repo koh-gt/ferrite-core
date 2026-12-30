@@ -12,10 +12,15 @@
 #include <util/string.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static const bool DEFAULT_LOGTIMEMICROS = false;
@@ -31,7 +36,106 @@ struct LogCategory {
     bool active;
 };
 
+/** The place in the source code that a log message comes from. */
+struct LogLocation {
+    const char* file;
+    int line;
+};
+
+struct LogLocationEqual {
+    bool operator()(const LogLocation& a, const LogLocation& b) const noexcept;
+};
+
+struct LogLocationHasher {
+    size_t operator()(const LogLocation& location) const noexcept;
+};
+
+// The compiler fills in the place of the call where a default argument uses __builtin_FILE() and __builtin_LINE(). GCC
+// has both since 4.8, Clang since 9 and MSVC since 19.26.
+#if defined(__clang__)
+#if __has_builtin(__builtin_FILE) && __has_builtin(__builtin_LINE)
+#define HAVE_CALLER_LOCATION 1
+#endif
+#elif defined(__GNUC__) || (defined(_MSC_VER) && _MSC_VER >= 1926)
+#define HAVE_CALLER_LOCATION 1
+#endif
+
+/**
+ * A format string together with the place of the call that passed it. A function takes one in place of a plain
+ * `const char*` so that its callers stay as they are, and hands it on to say which call a message belongs to.
+ */
+struct LogFormat {
+    const char* fmt;
+    LogLocation location;
+
+#ifdef HAVE_CALLER_LOCATION
+    LogFormat(const char* fmt_in, const char* file = __builtin_FILE(), int line = __builtin_LINE())
+        : fmt{fmt_in}, location{file, line} {}
+#else
+    //! Without the place of the call, the format string itself tells one kind of message from another.
+    LogFormat(const char* fmt_in) : fmt{fmt_in}, location{fmt_in, 0} {}
+#endif
+    LogFormat(const char* fmt_in, const LogLocation& location_in) : fmt{fmt_in}, location(location_in) {}
+};
+
 namespace BCLog {
+    constexpr uint64_t RATELIMIT_MAX_BYTES{1024 * 1024}; //!< bytes that one place in the code can log to the file within RATELIMIT_WINDOW
+    constexpr std::chrono::hours RATELIMIT_WINDOW{1}; //!< time after which every place can log to the file again
+    constexpr bool DEFAULT_LOGRATELIMIT{true};
+
+    /** Fixed window rate limiter for the log file. */
+    class LogRateLimiter
+    {
+    public:
+        /** What one place in the code has logged in this window. */
+        struct Stats {
+            //! Bytes that still fit
+            uint64_t m_available_bytes;
+            //! Bytes that were dropped from the log file
+            uint64_t m_dropped_bytes{0};
+            //! Whether this location has entered suppression in the current window
+            bool m_suppressed{false};
+
+            explicit Stats(uint64_t max_bytes) : m_available_bytes{max_bytes} {}
+            //! Takes the bytes from what still fits, and returns whether they all fit.
+            bool Consume(uint64_t bytes);
+        };
+
+        enum class Status {
+            UNSUPPRESSED,     //!< the message fits within the limit
+            NEWLY_SUPPRESSED, //!< the first message that does not fit
+            STILL_SUPPRESSED, //!< an earlier message in this window did not fit
+        };
+
+        using SchedulerFunction = std::function<void(std::function<void()>, std::chrono::milliseconds)>;
+
+        /**
+         * @param scheduler_func  Schedules its first argument to be called again and again, each time after the
+         *                        interval that is its second argument. It is used to reset the window.
+         * @param max_bytes       Bytes that each place in the code can log within a window
+         * @param reset_window    Length of the window
+         */
+        static std::shared_ptr<LogRateLimiter> Create(const SchedulerFunction& scheduler_func, uint64_t max_bytes, std::chrono::seconds reset_window);
+
+        const uint64_t m_max_bytes;
+        const std::chrono::seconds m_reset_window;
+
+        /** Counts a message of this size for its place in the code, and says whether it fits. */
+        Status Consume(const LogLocation& location, size_t bytes);
+        /** Starts a new window. The scheduler calls this. */
+        void Reset();
+        /** Whether any place in the code is over its limit in this window */
+        bool SuppressionsActive() const { return m_suppression_active; }
+
+    private:
+        LogRateLimiter(uint64_t max_bytes, std::chrono::seconds reset_window) : m_max_bytes{max_bytes}, m_reset_window{reset_window} {}
+
+        mutable StdMutex m_mutex;
+        //! One entry for each place in the code that has logged in this window
+        std::unordered_map<LogLocation, Stats, LogLocationHasher, LogLocationEqual> m_locations GUARDED_BY(m_mutex);
+        std::atomic<bool> m_suppression_active{false};
+    };
+
     enum LogFlags : uint32_t {
         NONE        = 0,
         NET         = (1 <<  0),
@@ -75,6 +179,9 @@ namespace BCLog {
          */
         std::atomic_bool m_started_new_line{true};
 
+        //! Limits what each place in the code can write to the log file. There is no limit where this is null.
+        std::shared_ptr<LogRateLimiter> m_limiter GUARDED_BY(m_cs);
+
         /** Log categories bitfield. */
         std::atomic<uint32_t> m_categories{0};
 
@@ -82,6 +189,8 @@ namespace BCLog {
 
         /** Slots that connect to the print signal */
         std::list<std::function<void(const std::string&)>> m_print_callbacks GUARDED_BY(m_cs) {};
+
+        void LogPrintStr_(const std::string& str, const LogLocation& location, bool should_ratelimit) EXCLUSIVE_LOCKS_REQUIRED(m_cs);
 
     public:
         bool m_print_to_console = false;
@@ -94,8 +203,20 @@ namespace BCLog {
         fs::path m_file_path;
         std::atomic<bool> m_reopen_file{false};
 
-        /** Send a string to the log output */
-        void LogPrintStr(const std::string& str);
+        /**
+         * Send a string to the log output
+         *
+         * @param should_ratelimit  Whether the string counts towards what its place in the code can write to the log
+         *                          file. The console and the callbacks get every string.
+         */
+        void LogPrintStr(const std::string& str, const LogLocation& location, bool should_ratelimit);
+
+        /** Set the limiter for the log file, or null for no limit. */
+        void SetRateLimiting(std::shared_ptr<LogRateLimiter> limiter)
+        {
+            StdLockGuard scoped_lock(m_cs);
+            m_limiter = std::move(limiter);
+        }
 
         /** Returns whether logs will be written to any output */
         bool Enabled() const
@@ -158,31 +279,47 @@ static inline bool LogAcceptCategory(BCLog::LogFlags category)
 /** Return true if str parses as a log category and set the flag */
 bool GetLogCategory(BCLog::LogFlags& flag, const std::string& str);
 
-// Be conservative when using LogPrintf/error or other things which
-// unconditionally log to debug.log! It should not be the case that an inbound
-// peer can fill up a user's disk with debug.log entries.
-
 template <typename... Args>
-static inline void LogPrintf(const char* fmt, const Args&... args)
+static inline void LogPrintFormatted(bool should_ratelimit, const LogFormat& format, const Args&... args)
 {
     if (LogInstance().Enabled()) {
         std::string log_msg;
         try {
-            log_msg = tfm::format(fmt, args...);
+            log_msg = tfm::format(format.fmt, args...);
         } catch (tinyformat::format_error& fmterr) {
             /* Original format string will have newline so don't add one here */
-            log_msg = "Error \"" + std::string(fmterr.what()) + "\" while formatting log message: " + fmt;
+            log_msg = "Error \"" + std::string(fmterr.what()) + "\" while formatting log message: " + format.fmt;
         }
-        LogInstance().LogPrintStr(log_msg);
+        LogInstance().LogPrintStr(log_msg, format.location, should_ratelimit);
     }
 }
 
+// Be conservative when using LogPrintf/error or other things which
+// unconditionally log to debug.log! Each call to LogPrintf or error can write
+// BCLog::RATELIMIT_MAX_BYTES to the file per BCLog::RATELIMIT_WINDOW and the
+// rest is dropped, so that a peer cannot fill up a user's disk with debug.log
+// entries. A message that a peer can cause often should still use LogPrint.
+
+template <typename... Args>
+static inline void LogPrintf(const LogFormat& format, const Args&... args)
+{
+    LogPrintFormatted(/* should_ratelimit */ true, format, args...);
+}
+
+/** Like LogPrintf, for a message that has to reach the log file each time and that no peer can cause at will. */
+template <typename... Args>
+static inline void LogPrintfUnlimited(const LogFormat& format, const Args&... args)
+{
+    LogPrintFormatted(/* should_ratelimit */ false, format, args...);
+}
+
 // Use a macro instead of a function for conditional logging to prevent
-// evaluating arguments when logging for the category is not enabled.
+// evaluating arguments when logging for the category is not enabled. Who turns
+// a category on wants all of its messages, so they are not limited.
 #define LogPrint(category, ...)              \
     do {                                     \
         if (LogAcceptCategory((category))) { \
-            LogPrintf(__VA_ARGS__);          \
+            LogPrintfUnlimited(__VA_ARGS__); \
         }                                    \
     } while (0)
 

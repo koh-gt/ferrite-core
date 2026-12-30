@@ -18,12 +18,12 @@ FALSE_POSITIVES = [
     ("src/netbase.cpp", "LogConnectFailure(bool manual_connection, const char* fmt, const Args&... args)"),
     ("src/util/system.cpp", "strprintf(_(COPYRIGHT_HOLDERS).translated, COPYRIGHT_HOLDERS_SUBSTITUTION)"),
     ("src/validationinterface.cpp", "LogPrint(BCLog::VALIDATION, fmt \"\\n\", __VA_ARGS__)"),
-    ("src/wallet/wallet.h",  "WalletLogPrintf(std::string fmt, Params... parameters)"),
-    ("src/wallet/wallet.h", "LogPrintf((\"%s \" + fmt).c_str(), GetDisplayName(), parameters...)"),
-    ("src/wallet/scriptpubkeyman.h",  "WalletLogPrintf(std::string fmt, Params... parameters)"),
-    ("src/wallet/scriptpubkeyman.h", "LogPrintf((\"%s \" + fmt).c_str(), m_storage.GetDisplayName(), parameters...)"),
-    ("src/logging.h", "LogPrintf(const char* fmt, const Args&... args)"),
-    ("src/wallet/scriptpubkeyman.h", "WalletLogPrintf(const std::string& fmt, const Params&... parameters)"),
+    ("src/logging.h", "LogPrintf(const LogFormat& format, const Args&... args)"),
+    ("src/util/system.h", "LogPrintf(LogFormat{\"ERROR: %s\\n\", format.location}, tfm::format(format.fmt, args...))"),
+    ("src/wallet/wallet.h", "WalletLogPrintf(const LogFormat& format, Params... parameters)"),
+    ("src/wallet/wallet.h", "LogPrintf(LogFormat{(\"%s \" + std::string{format.fmt}).c_str(), format.location}, GetDisplayName(), parameters...)"),
+    ("src/wallet/scriptpubkeyman.h", "WalletLogPrintf(const LogFormat& format, Params... parameters)"),
+    ("src/wallet/scriptpubkeyman.h", "LogPrintf(LogFormat{(\"%s \" + std::string{format.fmt}).c_str(), format.location}, m_storage.GetDisplayName(), parameters...)"),
 ]
 
 

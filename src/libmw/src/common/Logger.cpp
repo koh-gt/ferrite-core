@@ -1,13 +1,13 @@
 #include <mw/common/Logger.h>
 
-void null_logger(const std::string&) {}
+void null_logger(const char*, size_t, const std::string&) {}
 
-static std::function<void(const std::string&)> LOGGER_CALLBACK = null_logger;
+static LoggerAPI::LogCallback LOGGER_CALLBACK = null_logger;
 static LoggerAPI::LogLevel MIN_LOG_LEVEL = LoggerAPI::DBG;
 
 namespace LoggerAPI
 {
-    void Initialize(const std::function<void(const std::string&)>& log_callback)
+    void Initialize(const LogCallback& log_callback)
     {
         if (log_callback) {
             LOGGER_CALLBACK = log_callback;
@@ -18,7 +18,7 @@ namespace LoggerAPI
 
     void Log(
         const LoggerAPI::LogLevel log_level,
-        const std::string& function,
+        const char* function,
         const size_t line,
         const std::string& message) noexcept
     {
@@ -29,7 +29,7 @@ namespace LoggerAPI
                 formatted += "\n";
             }
 
-            LOGGER_CALLBACK(formatted);
+            LOGGER_CALLBACK(function, line, formatted);
         }
     }
 }

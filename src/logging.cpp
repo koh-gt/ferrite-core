@@ -4,9 +4,12 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <logging.h>
+
+#include <crypto/siphash.h>
 #include <util/threadnames.h>
 #include <util/time.h>
 
+#include <cstring>
 #include <mutex>
 
 const char * const DEFAULT_DEBUGLOGFILE = "debug.log";
@@ -236,24 +239,114 @@ namespace BCLog {
     }
 }
 
-void BCLog::Logger::LogPrintStr(const std::string& str)
+bool LogLocationEqual::operator()(const LogLocation& a, const LogLocation& b) const noexcept
+{
+    return a.line == b.line && std::strcmp(a.file, b.file) == 0;
+}
+
+size_t LogLocationHasher::operator()(const LogLocation& location) const noexcept
+{
+    // The keys come from the source code and not from a peer, so a fixed key is enough for an even spread.
+    return size_t(CSipHasher(0, 0)
+                      .Write(uint64_t(location.line))
+                      .Write(reinterpret_cast<const unsigned char*>(location.file), std::strlen(location.file))
+                      .Finalize());
+}
+
+std::shared_ptr<BCLog::LogRateLimiter> BCLog::LogRateLimiter::Create(const SchedulerFunction& scheduler_func, uint64_t max_bytes, std::chrono::seconds reset_window)
+{
+    std::shared_ptr<LogRateLimiter> limiter{new LogRateLimiter(max_bytes, reset_window)};
+    std::weak_ptr<LogRateLimiter> weak_limiter{limiter};
+    scheduler_func([weak_limiter] {
+        if (auto shared_limiter = weak_limiter.lock()) shared_limiter->Reset();
+    }, reset_window);
+    return limiter;
+}
+
+bool BCLog::LogRateLimiter::Stats::Consume(uint64_t bytes)
+{
+    if (m_suppressed) {
+        m_dropped_bytes += bytes;
+        return false;
+    }
+    if (bytes > m_available_bytes) {
+        m_available_bytes = 0;
+        m_suppressed = true;
+        return false;
+    }
+    m_available_bytes -= bytes;
+    return true;
+}
+
+BCLog::LogRateLimiter::Status BCLog::LogRateLimiter::Consume(const LogLocation& location, size_t bytes)
+{
+    StdLockGuard scoped_lock(m_mutex);
+    Stats& stats = m_locations.emplace(location, Stats{m_max_bytes}).first->second;
+    const bool was_suppressed = stats.m_suppressed;
+    const bool fits = stats.Consume(bytes);
+    if (was_suppressed) return Status::STILL_SUPPRESSED;
+    if (fits) return Status::UNSUPPRESSED;
+    m_suppression_active = true;
+    return Status::NEWLY_SUPPRESSED;
+}
+
+void BCLog::LogRateLimiter::Reset()
+{
+    decltype(m_locations) locations;
+    {
+        StdLockGuard scoped_lock(m_mutex);
+        locations.swap(m_locations);
+        m_suppression_active = false;
+    }
+    // The logger's own lock is taken before m_mutex, so log only after m_mutex is released.
+    for (const auto& entry : locations) {
+        if (!entry.second.m_suppressed) continue;
+        LogPrintfUnlimited("Restarting logging from %s:%d: %d bytes were dropped during the last %d s.\n",
+            entry.first.file, entry.first.line, entry.second.m_dropped_bytes, m_reset_window.count());
+    }
+}
+
+void BCLog::Logger::LogPrintStr(const std::string& str, const LogLocation& location, bool should_ratelimit)
 {
     StdLockGuard scoped_lock(m_cs);
-    std::string str_prefixed = LogEscapeMessage(str);
+    LogPrintStr_(str, location, should_ratelimit);
+}
 
-    if (m_log_threadnames && m_started_new_line) {
+void BCLog::Logger::LogPrintStr_(const std::string& str, const LogLocation& location, bool should_ratelimit)
+{
+    std::string str_prefixed = LogEscapeMessage(str);
+    const bool starts_new_line = m_started_new_line;
+
+    if (m_log_threadnames && starts_new_line) {
         str_prefixed.insert(0, "[" + util::ThreadGetInternalName() + "] ");
     }
 
     str_prefixed = LogTimestampStr(str_prefixed);
 
-    m_started_new_line = !str.empty() && str[str.size()-1] == '\n';
-
     if (m_buffering) {
         // buffer if we haven't started logging yet
+        m_started_new_line = !str.empty() && str[str.size()-1] == '\n';
         m_msgs_before_open.push_back(str_prefixed);
         return;
     }
+
+    bool suppress_file = false;
+    if (m_print_to_file && should_ratelimit && m_limiter) {
+        const LogRateLimiter::Status status = m_limiter->Consume(location, str_prefixed.size());
+        if (status == LogRateLimiter::Status::NEWLY_SUPPRESSED) {
+            // This message is not limited itself, so it cannot lead back here.
+            LogPrintStr_(strprintf("%sExcessive logging detected from %s:%d: more than %d bytes logged during the last "
+                                   "time window of %d s. Suppressing logging to disk from this source location until "
+                                   "the time window resets. Console logging is unaffected. Last log entry:\n",
+                                   starts_new_line ? "" : "\n", location.file, location.line, m_limiter->m_max_bytes,
+                                   m_limiter->m_reset_window.count()),
+                location, /* should_ratelimit */ false);
+        } else if (status == LogRateLimiter::Status::STILL_SUPPRESSED) {
+            suppress_file = true;
+        }
+    }
+
+    m_started_new_line = !str.empty() && str[str.size()-1] == '\n';
 
     if (m_print_to_console) {
         // print to console
@@ -263,7 +356,7 @@ void BCLog::Logger::LogPrintStr(const std::string& str)
     for (const auto& cb : m_print_callbacks) {
         cb(str_prefixed);
     }
-    if (m_print_to_file) {
+    if (m_print_to_file && !suppress_file) {
         assert(m_fileout != nullptr);
 
         // reopen the log file, if requested
@@ -275,6 +368,10 @@ void BCLog::Logger::LogPrintStr(const std::string& str)
                 fclose(m_fileout);
                 m_fileout = new_fileout;
             }
+        }
+        // While messages are being dropped, mark each line written to the file so readers know it has gaps.
+        if (starts_new_line && m_limiter && m_limiter->SuppressionsActive()) {
+            str_prefixed.insert(0, "[*] ");
         }
         FileWriteStr(str_prefixed, m_fileout);
     }
