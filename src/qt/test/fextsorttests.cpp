@@ -92,46 +92,6 @@ void Choose(FextPage& page, int row)
     view.selectionModel()->setCurrentIndex(view.model()->index(row, FextMessageModel::MESSAGE_COLUMN), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 }
 
-//! Holds every read of the record that is not made on the GUI thread, from Hold to Release.
-class ReadGate
-{
-public:
-    explicit ReadGate(FakeRecord& record)
-    {
-        QThread* const gui{QCoreApplication::instance()->thread()};
-        record.BeforeRead([this, gui](const VisibilityRef&) {
-            ++reads;
-            if (QThread::currentThread() == gui) {
-                ++on_gui;
-                return;
-            }
-            std::unique_lock<std::mutex> lock(m_mutex);
-            if (m_held) ++waiting;
-            m_changed.wait(lock, [this] { return !m_held; });
-        });
-    }
-    ~ReadGate() { Release(); }
-    void Hold()
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_held = true;
-    }
-    void Release()
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_held = false;
-        m_changed.notify_all();
-    }
-    std::atomic<int> reads{0};
-    std::atomic<int> on_gui{0};
-    std::atomic<int> waiting{0};
-
-private:
-    std::mutex m_mutex;
-    std::condition_variable m_changed;
-    bool m_held{false};
-};
-
 } // namespace
 
 void FextSortTests::init()

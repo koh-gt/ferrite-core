@@ -4571,9 +4571,10 @@ void FextViewTests::rowMenuAndCopy()
         return QApplication::clipboard()->text();
     };
 
-    // A confirmed message.
+    // A confirmed message. (Only a menu opened on the table shows its entry to expand a row, see fextexpandtests.cpp.)
     actions.prepareRowMenu(0);
-    for (const auto& entry : entries) QVERIFY2(entry.second->isEnabled(), qPrintable(entry.first));
+    QVERIFY(!entries["Expand this row"]->isVisible());
+    for (const auto& entry : entries) QVERIFY2(entry.second->isEnabled() == (entry.first != "Expand this row"), qPrintable(entry.first));
     QCOMPARE(copied("Copy transaction ID"), fext::TxidText(Txid(1)));
     QCOMPARE(copied("Copy message ID"), fext::TxidText(Txid(1)) + ":0");
     QCOMPARE(copied("Copy paid-by address"), AddressOf(Brief(1, 0).paid_by));

@@ -160,6 +160,18 @@ struct FextCopyResult {
 using FextCopyResultPtr = std::shared_ptr<const FextCopyResult>;
 Q_DECLARE_METATYPE(FextCopyResultPtr)
 
+//! What work read for a row of the table that shows its message on several lines (fextexpandedrows.h).
+struct FextMessageText {
+    uint64_t ticket{0};
+    //! The message was read; otherwise `text` says nothing.
+    bool read{false};
+    //! The beginning of the text, a block per line, and whether anything was left out.
+    std::vector<fext::DisplayBlock> text;
+    bool cut{false};
+};
+using FextMessageTextPtr = std::shared_ptr<const FextMessageText>;
+Q_DECLARE_METATYPE(FextMessageTextPtr)
+
 //! An input of a transaction as its view shows it.
 struct FextTxInput {
     COutPoint prevout;
@@ -254,6 +266,9 @@ FextMessageDetails ReadMessageDetails(interfaces::OpReturnRecord& record, const 
 //! What a copy action copies of the message: its text (at most DETAILS_TEXT_CODE_POINTS code points), or its
 //! bytes or its whole script in hexadecimal. One operation.
 FextCopyResult ReadMessageForCopy(interfaces::OpReturnRecord& record, const FextMessageId& id, FextCopyKind kind, const std::atomic<bool>& stop);
+
+//! The first `max_code_points` code points of the message's text, on several lines. One operation.
+FextMessageText ReadMessageText(interfaces::OpReturnRecord& record, const FextMessageId& id, size_t max_code_points, const std::atomic<bool>& stop);
 
 /**
  * The transaction of the message, wherever it is now, for the transaction view: its facts, its inputs with the

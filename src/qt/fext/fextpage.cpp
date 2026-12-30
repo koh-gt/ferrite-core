@@ -134,6 +134,7 @@ FextPage::FextPage(QWidget* parent)
     setUpTable();
     setUpCards();
     for (FextTableView* const list : {ui->tableView, ui->cardView}) m_actions->addView(list);
+    m_actions->setTextView(ui->tableView);
     setUpViewSwitch();
     setUpPageMenu();
     m_actions->addToPageMenu(m_page_menu, [this] { return shownView(); });
@@ -189,10 +190,16 @@ void FextPage::setUpTable()
 {
     FextTableView* const view{ui->tableView};
     view->setItemDelegate(m_delegate);
+    // The rows that the user expands: the delegate draws them, and its arrow asks for them.
+    m_delegate->setExpandedRows(&view->expandedRows());
+    fext::SafeConnect(m_delegate, &FextMessageDelegate::expandClicked, this, GuardPlace::PAGE,
+                      [view](const QModelIndex& index) { view->setExpanded(index.row(), !view->isExpanded(index.row())); });
     view->setMessageModel(m_model);
-    // Every row is one line high and the same height, which keeps a list of millions of rows cheap for Qt.
+    // Every other row is one line high and the same height, which keeps a list of millions of rows cheap for Qt.
     view->verticalHeader()->hide();
     view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    // Some styles have a header no lower than its own font and wide margins, a little more than such a row is high.
+    view->verticalHeader()->setMinimumSectionSize(1);
     view->verticalHeader()->setDefaultSectionSize(fext::RowHeight(view->font()));
     view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1019,6 +1026,8 @@ void FextPage::changeEvent(QEvent* event)
             ui->tableView->horizontalHeader()->setMinimumSectionSize(fext::RowHeight(ui->tableView->font()));
             if (!m_table_changed) setDefaultWidths();
             applyColumns();
+            // The rows have one height again: the expanded ones get theirs back, in the new font.
+            ui->tableView->layOutExpanded();
             fitIntroCard();
         }
     });

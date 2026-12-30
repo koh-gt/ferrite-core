@@ -250,7 +250,7 @@ The table has these columns:
 | Time | the block's time, which its miner set; for an unconfirmed message the time this node first saw it |
 | Block | the block's height, or "unconfirmed" |
 | Paid by | the address of the coin that paid (a coin, not a person), or "new coins (coinbase)", "MWEB peg-out" (coins that come out of MWEB, the part of the chain whose amounts and addresses are hidden), "script" (a coin whose script has no address), "looking up…" or "not known" |
-| Message | its first 200 characters, on one line |
+| Message | its first 200 characters, on one line, or more of it in an [expanded row](#expanding-a-row) |
 | Size | the message's size |
 | Fee (atom/vB) | the fee rate its transaction paid: atoms (hundred-millionths of a FEC) per virtual byte of its size |
 | Transaction, Output | where the message is (hidden at first) |
@@ -262,6 +262,21 @@ with nothing to see is shown as "(no visible text)", or as "(no visible text, 3 
 The chat cards (Chat, or Ctrl+Shift+V) show one card per message: a grey line with the time, the payer, the size and
 the fee rate, and the message on one line under it. The message is drawn only in its own line, so it can never look
 like the grey line.
+
+### Expanding a row
+
+A message that its row cannot show whole has a small arrow at the end of the row. A click on the arrow expands the row
+in place, so that it shows the message on several lines with its own line breaks, and a second click folds it again.
+So do + and - for the current row, and **Expand this row** and **Fold this row** in the row menu.
+
+- **An expanded row shows at most 12 lines** and at most 2,000 characters. Under a longer message it says so, and Enter
+  opens the details window, which shows more.
+- **At most 16 rows are expanded at once.** One more folds the row that was expanded first.
+- **The list keeps its place.** The row grows downwards, and the rows on the screen stay where they are when a row above
+  them changes its height. If the newest messages go below the screen that way, the list follows new messages again once
+  you are back at the bottom.
+- **What folds a row**: sorting the table, a search, the chat cards, and anything else that reads the list again. An
+  unconfirmed message also folds when it gets into a block, because its row moves to that block.
 
 ### Sorting the table
 
@@ -469,6 +484,7 @@ choose, in the list's order.
 | Ctrl+Shift+V | switches between the table and the chat cards |
 | Ctrl+Enter, in the box under the list | shows what sending the message costs and asks before it is sent |
 | Space, in the list of coins | ticks the current coin, or takes the tick away |
+| +, - | expand and fold the current row of the table |
 | Enter | opens the details window of the current message; on a row that could not be read, reads it again |
 | Menu key | opens the row menu |
 | Ctrl+C | copies the current cell |
@@ -498,8 +514,8 @@ again. Nothing in the tab goes away on a timer except Undo, and Hidden and muted
   so hiding one hides the other: in Hindi, काम (work) and कम (less) differ only in a vowel sign.
 - Text search and the plain ASCII filter check the first 64 KiB of each confirmed output script unless you ask for
   whole messages. They check the first 4 KiB for unconfirmed messages. Hiding by text compares about the first 4 KiB.
-- The other limits are given above: the unconfirmed messages, a sorted table, one hide, the hidden and muted lists, the
-  export, and the details window.
+- The other limits are given above: the unconfirmed messages, expanded rows, a sorted table, one hide, the hidden and
+  muted lists, the export, and the details window.
 
 ## Not in this release
 

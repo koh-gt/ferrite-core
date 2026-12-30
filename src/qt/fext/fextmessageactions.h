@@ -20,6 +20,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QTimer>
 
@@ -91,6 +92,9 @@ public:
     void setRows(const FextRowSource* rows) { m_rows = rows; }
     //! Gives a view of the list the row menu and the opening of the details window.
     void addView(FextTableView* view);
+    //! Lets the rows of `view`, the table, expand to show their messages on several lines (FextTableView::setExpanded):
+    //! reads their texts, and adds the entry that expands and folds a row to the row menu. Once, after addView().
+    void setTextView(FextTableView* view);
     //! Adds Export… to the page's More menu; `shown_view` tells the view whose selection it exports.
     void addToPageMenu(QMenu* menu, std::function<FextTableView*()> shown_view);
     /**
@@ -133,8 +137,9 @@ public:
     void setExportFileForTest(const QString& path) { m_export_file_for_test = path; }
 
 public Q_SLOTS:
-    // A queued call from the worker (FextReply), by this name.
+    // Queued calls from the worker (FextReply), by these names.
     void onCopy(FextCopyResultPtr result);
+    void onText(FextMessageTextPtr text);
 
 private:
     //! The message a row menu acts on, as the list knew it when the menu opened.
@@ -151,6 +156,8 @@ private:
     std::shared_ptr<FextWorker> worker();
     void openDetails(const Target& target);
     void openTransaction(const FextMessageId& id);
+    //! Asks the worker for the text of a row that expands (FextTableView::TextReader).
+    std::shared_ptr<FextReply> readText(int row, uint64_t ticket);
     //! Copies what a worker reads of the target's message.
     void copyRead(const Target& target, FextCopyKind kind);
     void copyNow(const QString& text);
@@ -182,8 +189,12 @@ private:
 
     QMenu* m_menu;
     Target m_menu_target;
-    //! The view the menu was last opened on.
+    //! The view the menu was last opened on, and its row (-1: none).
     QPointer<FextTableView> m_menu_view;
+    QPersistentModelIndex m_menu_index;
+    //! The view whose rows expand (setTextView).
+    QPointer<FextTableView> m_text_view;
+    QAction* m_expand;
     QAction* m_show_details;
     QAction* m_show_transaction;
     QAction* m_copy_text;

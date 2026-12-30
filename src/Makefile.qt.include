@@ -374,6 +374,7 @@ BITCOIN_QT_FEXT_STRICT_H = \
   qt/fext/fextcarddelegate.h \
   qt/fext/fextcoindialog.h \
   qt/fext/fextcomposer.h \
+  qt/fext/fextexpandedrows.h \
   qt/fext/fextfeedialog.h \
   qt/fext/fexthistorydialog.h \
   qt/fext/fextlinepainter.h \
@@ -410,6 +411,7 @@ BITCOIN_QT_FEXT_STRICT_CPP = \
   qt/fext/fextcarddelegate.cpp \
   qt/fext/fextcoindialog.cpp \
   qt/fext/fextcomposer.cpp \
+  qt/fext/fextexpandedrows.cpp \
   qt/fext/fextfeedialog.cpp \
   qt/fext/fexthistorydialog.cpp \
   qt/fext/fextlinepainter.cpp \
