@@ -145,7 +145,11 @@ private:
     void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded);
     /** Process a single headers message from a peer. */
     void ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&& headers, bool via_compact_block);
-    /** Check that the headers are continuous and have valid proof of work; punish the peer if not.
+    /** Check that each header builds on the one before it; punish the peer if not.
+     *  @return true if they pass */
+    bool CheckHeadersAreContinuous(CNode& pfrom, const std::vector<CBlockHeader>& headers);
+    /** Check that the headers have valid proof of work; punish the peer if not. The scrypt hash is only computed for
+     *  headers that were not checked before.
      *  @return true if they pass */
     bool CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>& headers);
     /** The work a chain of headers must have before its headers are stored: the minimum chain work, or the

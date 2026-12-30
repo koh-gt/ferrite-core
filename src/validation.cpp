@@ -4184,6 +4184,23 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     return true;
 }
 
+bool CheckFirstNewHeader(const std::vector<CBlockHeader>& headers, BlockValidationState& state, const CChainParams& chainparams)
+{
+    AssertLockHeld(cs_main);
+    for (const CBlockHeader& header : headers) {
+        if (const CBlockIndex* index = LookupBlockIndex(header.GetHash())) {
+            // Storing the headers stops at one that is marked invalid, so what follows it is not looked at here.
+            if (index->nStatus & BLOCK_FAILED_MASK) return true;
+            continue;
+        }
+        const CBlockIndex* prev = LookupBlockIndex(header.hashPrevBlock);
+        if (prev == nullptr || ContextualCheckBlockHeader(header, state, chainparams, prev, GetAdjustedTime())) return true;
+        LogPrint(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, header.GetHash().ToString(), state.ToString());
+        return false;
+    }
+    return true;
+}
+
 /** NOTE: This function is not currently invoked by ConnectBlock(), so we
  *  should consider upgrade issues if we change which consensus rules are
  *  enforced in this function (eg by adding a new consensus rule). See comment

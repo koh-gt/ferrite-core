@@ -309,6 +309,11 @@ bool UndoReadFromDisk(CBlockUndo& blockundo, const CBlockIndex* pindex);
  *  (GetPoWHash) is checked, as for blocks. A header that is stored already is not hashed again. */
 bool HasValidProofOfWork(const std::vector<CBlockHeader>& headers, const Consensus::Params& consensusParams);
 
+/** Check the first of the headers that is not in the block index, if any, by the rules that depend on its place in the
+ *  chain: those that it has to pass when it is stored. The proof of work itself is not computed.
+ *  @return false if it breaks one, with the reason in state */
+bool CheckFirstNewHeader(const std::vector<CBlockHeader>& headers, BlockValidationState& state, const CChainParams& chainparams) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
 /** Return the sum of the work on a given set of headers */
 arith_uint256 CalculateHeadersWork(const std::vector<CBlockHeader>& headers);
 

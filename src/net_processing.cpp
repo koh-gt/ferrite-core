@@ -2646,9 +2646,8 @@ void PeerManager::MaybeSendSendHeaders(CNode& node)
     }
 }
 
-bool PeerManager::CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>& headers)
+bool PeerManager::CheckHeadersAreContinuous(CNode& pfrom, const std::vector<CBlockHeader>& headers)
 {
-    // Are these headers connected to each other? (Checked first, as it costs far less than the proof of work.)
     uint256 hashLastBlock;
     for (const CBlockHeader& header : headers) {
         if (!hashLastBlock.IsNull() && header.hashPrevBlock != hashLastBlock) {
@@ -2657,7 +2656,11 @@ bool PeerManager::CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>&
         }
         hashLastBlock = header.GetHash();
     }
+    return true;
+}
 
+bool PeerManager::CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>& headers)
+{
     // Do these headers have proof-of-work matching what's claimed? This is the scrypt hash of each header, as
     // CheckBlockHeader checks it. It takes longer than everything else that is done with a header, so it is computed
     // once: a header in the block index was checked before it was added, and m_checked_headers has those that were
@@ -2873,7 +2876,28 @@ void PeerManager::ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&
     // We'll rely on headers having valid proof-of-work further down, as an
     // anti-DoS criteria (note: this check is required before passing any
     // headers into HeadersSyncState).
-    if (!CheckHeadersPoW(pfrom, headers)) {
+    if (!CheckHeadersAreContinuous(pfrom, headers)) return;
+
+    // The proof of work takes far longer to compute than anything else here, so look at the place of the headers in
+    // the chain first. The first header that we don't have must follow the rules of its place, as it has to when it
+    // is stored. (One that is refused without counting against its sender, such as one from the future, is left to
+    // the checks below.)
+    bool usable = WITH_LOCK(peer->m_headers_sync_mutex, return peer->m_headers_sync && peer->m_headers_sync->IsContinuedBy(headers[0]));
+    if (!usable) {
+        BlockValidationState state;
+        {
+            LOCK(cs_main);
+            usable = LookupBlockIndex(headers[0].hashPrevBlock) != nullptr;
+            if (usable) CheckFirstNewHeader(headers, state, m_chainparams);
+        }
+        if (state.GetResult() == BlockValidationResult::BLOCK_INVALID_HEADER || state.GetResult() == BlockValidationResult::BLOCK_CHECKPOINT) {
+            MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
+            return;
+        }
+    }
+    // Headers that neither continue the headers sync with this peer nor connect to a header that we have are not used,
+    // so the first one is enough to see whether the peer sends real headers.
+    if (!CheckHeadersPoW(pfrom, usable ? headers : std::vector<CBlockHeader>{headers[0]})) {
         // Misbehaving() calls are handled within CheckHeadersPoW(), so we can
         // just return. (Note that even if a header is announced via compact
         // block, the header itself should be valid, so this type of error can
@@ -2906,7 +2930,8 @@ void PeerManager::ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&
     const bool have_headers_sync = WITH_LOCK(peer->m_headers_sync_mutex, return peer->m_headers_sync != nullptr);
 
     // Do these headers connect to something in our block index?
-    const CBlockIndex *chain_start_header{WITH_LOCK(cs_main, return LookupBlockIndex(headers[0].hashPrevBlock))};
+    // (If they did not above, they don't now either: only the first one's proof of work was checked.)
+    const CBlockIndex *chain_start_header{usable ? WITH_LOCK(cs_main, return LookupBlockIndex(headers[0].hashPrevBlock)) : nullptr};
 
     if (chain_start_header == nullptr) {
         LOCK(cs_main);

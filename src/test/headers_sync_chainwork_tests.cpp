@@ -98,7 +98,9 @@ bool Feed(HeadersSyncState& sync, const std::vector<CBlockHeader>& headers, std:
         if (before == HeadersSyncState::State::FINAL) break;
         const size_t end = std::min(headers.size(), pos + 2000);
         const std::vector<CBlockHeader> message(headers.begin() + pos, headers.begin() + end);
+        const bool continued = sync.IsContinuedBy(message.front());
         const auto result = sync.ProcessNextHeaders(message, /* full_headers_message= */ true);
+        BOOST_CHECK(continued || !result.success);
         released.insert(released.end(), result.pow_validated_headers.begin(), result.pow_validated_headers.end());
         if (!result.success) return false;
         // On reaching the work, the sync starts again from the chain start.
@@ -230,11 +232,15 @@ BOOST_AUTO_TEST_CASE(headers_sync_state)
     result = hss->ProcessNextHeaders(second_chain, true);
     BOOST_CHECK(!result.success); // foiled!
     BOOST_CHECK(hss->GetState() == HeadersSyncState::State::FINAL);
+    BOOST_CHECK(!hss->IsContinuedBy(first_chain.front()));
 
     // Now try again, this time feeding the first chain twice.
     hss = NewSync(consensus, first.Start(), chain_work);
     (void)hss->ProcessNextHeaders(first_chain, true);
     BOOST_CHECK(hss->GetState() == HeadersSyncState::State::REDOWNLOAD);
+    // The second pass goes on from the chain start.
+    BOOST_CHECK(hss->IsContinuedBy(first_chain.front()));
+    BOOST_CHECK(!hss->IsContinuedBy(first_chain.back()));
 
     result = hss->ProcessNextHeaders(first_chain, true);
     BOOST_CHECK(result.success);
@@ -248,9 +254,13 @@ BOOST_AUTO_TEST_CASE(headers_sync_state)
     // succeed (too little work)
     hss = NewSync(consensus, first.Start(), chain_work);
     BOOST_CHECK(hss->GetState() == HeadersSyncState::State::PRESYNC);
+    BOOST_CHECK(hss->IsContinuedBy(second_chain[0]));
+    BOOST_CHECK(!hss->IsContinuedBy(second_chain[1]));
      // Pretend just the first message is "full", so we don't abort.
     (void)hss->ProcessNextHeaders({second_chain.front()}, true);
     BOOST_CHECK(hss->GetState() == HeadersSyncState::State::PRESYNC);
+    BOOST_CHECK(!hss->IsContinuedBy(second_chain[0]));
+    BOOST_CHECK(hss->IsContinuedBy(second_chain[1]));
 
     headers_batch.clear();
     headers_batch.insert(headers_batch.end(), std::next(second_chain.begin(), 1), second_chain.end());

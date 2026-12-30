@@ -216,6 +216,10 @@ public:
     ProcessingResult ProcessNextHeaders(const std::vector<CBlockHeader>&
             received_headers, bool full_headers_message);
 
+    /** Whether a headers message that starts with this header goes on where the last one ended, in the phase that this
+     *  sync is in. ProcessNextHeaders gives up the sync with the first header of any other. */
+    bool IsContinuedBy(const CBlockHeader& first) const;
+
     /** Issue the next GETHEADERS message to our peer.
      *
      * This will return a locator appropriate for the current sync object, to continue the

@@ -349,6 +349,16 @@ std::vector<CBlockHeader> HeadersSyncState::PopHeadersReadyForAcceptance()
     return ret;
 }
 
+bool HeadersSyncState::IsContinuedBy(const CBlockHeader& first) const
+{
+    switch (m_download_state) {
+    case State::PRESYNC: return first.hashPrevBlock == m_last_header_received.GetHash();
+    case State::REDOWNLOAD: return first.hashPrevBlock == m_redownload_buffer_last_hash;
+    case State::FINAL: break;
+    }
+    return false;
+}
+
 CBlockLocator HeadersSyncState::NextHeadersRequestLocator() const
 {
     if (m_download_state == State::FINAL) return {};
