@@ -138,7 +138,7 @@ private:
      *                             entry for this block, as opposed to finding
      *                             one left by an earlier delivery.
      */
-    void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool source_recorded);
+    void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded);
     /** Process a single headers message from a peer. */
     void ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHeader>& headers, bool via_compact_block);
 

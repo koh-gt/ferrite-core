@@ -1320,6 +1320,10 @@ bool PeerManager::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidationSt
     switch (state.GetResult()) {
     case BlockValidationResult::BLOCK_RESULT_UNSET:
         break;
+    case BlockValidationResult::BLOCK_HEADER_LOW_WORK:
+        // We didn't try to process the block because the header chain may have
+        // too little work.
+        break;
     // The node is providing invalid data:
     case BlockValidationResult::BLOCK_MUTATED:
         // BIP 152 permits compact-block peers to forward blocks after checking
@@ -2471,7 +2475,7 @@ void PeerManager::ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHe
     }
 
     BlockValidationState state;
-    if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast)) {
+    if (!m_chainman.ProcessNewBlockHeaders(headers, /* min_pow_checked= */ true, state, m_chainparams, &pindexLast)) {
         if (state.IsInvalid()) {
             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
             return;
@@ -2998,10 +3002,10 @@ static void ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv, const CChainPar
     connman.PushMessage(&peer, std::move(msg));
 }
 
-void PeerManager::ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool source_recorded)
+void PeerManager::ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded)
 {
     bool fNewBlock = false;
-    m_chainman.ProcessNewBlock(m_chainparams, pblock, fForceProcessing, &fNewBlock);
+    m_chainman.ProcessNewBlock(m_chainparams, pblock, fForceProcessing, min_pow_checked, &fNewBlock);
     if (fNewBlock) {
         pfrom.nLastBlockTime = GetTime();
     } else if (source_recorded) {
@@ -4046,7 +4050,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
 
         const CBlockIndex *pindex = nullptr;
         BlockValidationState state;
-        if (!m_chainman.ProcessNewBlockHeaders({cmpctblock.header}, state, m_chainparams, &pindex)) {
+        if (!m_chainman.ProcessNewBlockHeaders({cmpctblock.header}, /* min_pow_checked= */ true, state, m_chainparams, &pindex)) {
             if (state.IsInvalid()) {
                 MaybePunishNodeForBlock(pfrom.GetId(), state, /*via_compact_block*/ true, "invalid header via cmpctblock");
                 return;
@@ -4275,7 +4279,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             // we have a chain with at least nMinimumChainWork), and we ignore
             // compact blocks with less work than our tip, it is safe to treat
             // reconstructed compact blocks as having been requested.
-            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, source_recorded);
+            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, /* min_pow_checked= */ true, source_recorded);
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
             if (CanClearOtherPeersRequests(*pindex)) {
                 // Clear download state for this block, which is in
@@ -4380,7 +4384,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             // disk-space attacks), but this should be safe due to the
             // protections in the compact block handler -- see related comment
             // in compact block optimistic reconstruction handling.
-            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, source_recorded);
+            ProcessBlock(pfrom, pblock, /*fForceProcessing=*/true, /* min_pow_checked= */ true, source_recorded);
         }
         return;
     }
@@ -4453,7 +4457,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             // cs_main in ProcessNewBlock is fine.
             source_recorded = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        ProcessBlock(pfrom, pblock, forceProcessing, source_recorded);
+        ProcessBlock(pfrom, pblock, forceProcessing, /* min_pow_checked= */ true, source_recorded);
         return;
     }
 

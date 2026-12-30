@@ -860,7 +860,7 @@ struct ChainSetup : public TestChain100Setup {
         CBlock block = CreateBlockOnTip();
         BlockValidationState state;
         const CBlockIndex* index = nullptr;
-        BOOST_REQUIRE(m_node.chainman->ProcessNewBlockHeaders({block.GetBlockHeader()}, state, Params(), &index));
+        BOOST_REQUIRE(m_node.chainman->ProcessNewBlockHeaders({block.GetBlockHeader()}, /* min_pow_checked= */ true, state, Params(), &index));
         return index;
     }
 

@@ -163,10 +163,10 @@ BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
     std::transform(blocks.begin(), blocks.end(), std::back_inserter(headers), [](std::shared_ptr<const CBlock> b) { return b->GetBlockHeader(); });
 
     // Process all the headers so we understand the toplogy of the chain
-    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlockHeaders(headers, state, Params()));
+    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlockHeaders(headers, /* min_pow_checked= */ true, state, Params()));
 
     // Connect the genesis block and drain any outstanding events
-    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<CBlock>(Params().GenesisBlock()), true, &ignored));
+    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<CBlock>(Params().GenesisBlock()), true, /* min_pow_checked= */ true, &ignored));
     SyncWithValidationInterfaceQueue();
 
     // subscribe to events (this subscriber will validate event ordering)
@@ -188,13 +188,13 @@ BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
             FastRandomContext insecure;
             for (int i = 0; i < 1000; i++) {
                 auto block = blocks[insecure.randrange(blocks.size() - 1)];
-                Assert(m_node.chainman)->ProcessNewBlock(Params(), block, true, &ignored);
+                Assert(m_node.chainman)->ProcessNewBlock(Params(), block, true, /* min_pow_checked= */ true, &ignored);
             }
 
             // to make sure that eventually we process the full chain - do it here
             for (auto block : blocks) {
                 if (block->vtx.size() == 1) {
-                    bool processed = Assert(m_node.chainman)->ProcessNewBlock(Params(), block, true, &ignored);
+                    bool processed = Assert(m_node.chainman)->ProcessNewBlock(Params(), block, true, /* min_pow_checked= */ true, &ignored);
                     assert(processed);
                 }
             }
@@ -229,11 +229,44 @@ BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
  * or consistent with the chain state after the reorg, and not just consistent
  * with some intermediate state during the reorg.
  */
+// A new header or block is stored only when the caller says that its chain has enough work; one
+// that is stored already is found either way.
+BOOST_AUTO_TEST_CASE(min_pow_checked)
+{
+    const uint256 genesis = Params().GenesisBlock().GetHash();
+    const auto block = GoodBlock(genesis);
+    const auto other = GoodBlock(genesis);
+    BOOST_REQUIRE(block->GetHash() != other->GetHash());
+    const auto known = [&](const uint256& hash) { return WITH_LOCK(cs_main, return LookupBlockIndex(hash)) != nullptr; };
+
+    BlockValidationState state;
+    BOOST_CHECK(!Assert(m_node.chainman)->ProcessNewBlockHeaders({block->GetBlockHeader()}, /* min_pow_checked= */ false, state, Params()));
+    BOOST_CHECK(state.GetResult() == BlockValidationResult::BLOCK_HEADER_LOW_WORK);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "too-little-chainwork");
+    BOOST_CHECK(!known(block->GetHash()));
+
+    bool new_block = true;
+    BOOST_CHECK(!Assert(m_node.chainman)->ProcessNewBlock(Params(), other, /* fForceProcessing= */ true, /* min_pow_checked= */ false, &new_block));
+    BOOST_CHECK(!new_block);
+    BOOST_CHECK(!known(other->GetHash()));
+
+    state = BlockValidationState{};
+    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlockHeaders({block->GetBlockHeader()}, /* min_pow_checked= */ true, state, Params()));
+    BOOST_CHECK(known(block->GetHash()));
+    state = BlockValidationState{};
+    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlockHeaders({block->GetBlockHeader()}, /* min_pow_checked= */ false, state, Params()));
+    BOOST_CHECK(state.IsValid());
+
+    // The block of a stored header is taken without the work check.
+    BOOST_CHECK(Assert(m_node.chainman)->ProcessNewBlock(Params(), block, /* fForceProcessing= */ true, /* min_pow_checked= */ false, &new_block));
+    BOOST_CHECK(new_block);
+}
+
 BOOST_AUTO_TEST_CASE(mempool_locks_reorg)
 {
     bool ignored;
     auto ProcessBlock = [&](std::shared_ptr<const CBlock> block) -> bool {
-        return Assert(m_node.chainman)->ProcessNewBlock(Params(), block, /* fForceProcessing */ true, /* fNewBlock */ &ignored);
+        return Assert(m_node.chainman)->ProcessNewBlock(Params(), block, /* fForceProcessing */ true, /* min_pow_checked= */ true, /* fNewBlock */ &ignored);
     };
 
     // Process all mined blocks
