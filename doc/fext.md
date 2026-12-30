@@ -33,7 +33,8 @@ Contents:
 ## The program
 
 Everything but the tab is ferrite-qt: the wallet, the Overview, Send, Receive and Transactions tabs, the options and
-`ferrite.conf`. The window's title begins with "Ferrite Core FEXT", and the toolbar has a fifth button, FEXT (Alt+5).
+`ferrite.conf`. Only the Send tab has one more field, for [a note with a payment](#a-note-with-a-payment). The window's
+title begins with "Ferrite Core FEXT", and the toolbar has a fifth button, FEXT (Alt+5).
 At the top of the tab are the search box, the buttons Table and Chat, which choose how the list looks, and More, a menu
 with the tab's other actions; at the bottom is the box to write a message in. The first time, an introduction above
 the list says the most important things of this document in short; Got it closes it for good.
@@ -236,6 +237,31 @@ the file `mempool.dat` in the data directory: it holds only transactions that wa
 and the program writes a new one. Start the program once with `-walletbroadcast=0`, choose the transaction in the
 Transactions tab and then **Abandon transaction** in its menu, and start the program again without the option. Nodes
 that already have the message may still bring it into a block, as long as the coin is not spent in another transaction.
+
+### A note with a payment
+
+The Send tab has a field **Public note** above the fee. What you type there goes into the chain with the payment, in an
+OP_RETURN output of the same transaction. Leave it empty and the payment is ferrite-qt's in every way.
+
+- **Everyone can read it, beside the payment.** A note stands in the same transaction as the addresses and amounts, for
+  good, and nobody can take it back. An invoice number or a name in it tells every reader who paid whom for what. The
+  note also shows in the FEXT tab of others, like any message.
+- **It is no message to the recipient alone.** Many wallets show no note to the one who is paid. Ask what the recipient
+  needs before you use it for a reference: an exchange or a shop that wants one gives you a field or an address of its
+  own.
+- **One line of up to 80 bytes**, which every node passes on, so that a note never holds up a payment. Line breaks in a
+  pasted text go as spaces, white space at the end is left out, and the characters that the FEXT tab does not send are
+  refused here too. Longer messages are for the FEXT tab.
+- **The confirmation shows the note** under the total, as the transaction holds it, and the fee with the note counted: it
+  makes the transaction larger by its bytes and about ten more. The estimate that the coin control section of the Send tab
+  shows does not count them. In the Transactions tab the note has a row of its own, "OP_RETURN data", with an amount of
+  0.
+- **No MWEB.** A payment with a note goes to transparent addresses only, and MWEB coins do not pay for it. The tab says
+  so and sends nothing; without the note, the same payment goes.
+- **Where the field takes no text**: in a wallet without private keys, which makes a transaction for another wallet to
+  sign, and on a node with `-datacarrier=0`.
+- **The message of a payment link** (`ferrite:` links have a private one, for you) never becomes a note. After a payment
+  the field is empty again, and **Clear All** empties it.
 
 ## The list: table and chat cards
 

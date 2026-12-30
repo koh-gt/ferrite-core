@@ -9,14 +9,17 @@
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <interfaces/wallet.h>
+#include <key_io.h>
 #include <node/context.h>
 #include <node/transaction.h>
+#include <node/ui_interface.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <qt/fext/fexttexts.h>
 #include <qt/fext/safeconnect.h>
 #include <qt/walletframe.h>
 #include <qt/walletmodel.h>
+#include <qt/walletmodeltransaction.h>
 #include <script/standard.h>
 #include <util/error.h>
 #include <util/system.h>
@@ -178,17 +181,21 @@ WalletModel* FextWalletPublisher::currentWallet() const
     return m_frame ? m_frame->currentWalletModel() : nullptr;
 }
 
-fext::PublishFacts FextWalletPublisher::facts() const
+fext::PublishFacts FextWalletPublisher::FactsOf(WalletModel& model)
 {
     fext::PublishFacts facts;
-    WalletModel* const model{currentWallet()};
-    if (!model) return facts;
-    facts.wallet = model->getDisplayName();
+    facts.wallet = model.getDisplayName();
     facts.max_bytes = MaxMessageBytes();
-    facts.state = model->wallet().privateKeysDisabled() ? PublishState::WATCH_ONLY :
+    facts.state = model.wallet().privateKeysDisabled() ? PublishState::WATCH_ONLY :
                   facts.max_bytes == 0 ? PublishState::DATA_OFF :
                                          PublishState::READY;
     return facts;
+}
+
+fext::PublishFacts FextWalletPublisher::facts() const
+{
+    WalletModel* const model{currentWallet()};
+    return model ? FactsOf(*model) : fext::PublishFacts{};
 }
 
 fext::FeeFacts FextWalletPublisher::feeFacts() const
@@ -405,4 +412,94 @@ PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared
     const std::string known{TransactionErrorString(error).translated};
     reason = NodeText(error_text.empty() ? known : known + " (" + error_text + ")");
     return PublishResult::FAILED;
+}
+
+WalletModel::SendCoinsReturn FextWalletPublisher::PreparePayment(WalletModel& model, WalletModelTransaction& transaction, const CCoinControl& coin_control, const std::vector<unsigned char>& note)
+{
+    interfaces::Wallet& wallet{model.wallet()};
+    // As WalletModel::prepareTransaction tells its reasons: the page then says that nothing was made.
+    const auto refuse = [&model](const QString& reason) {
+        Q_EMIT model.message(tr("Send Coins"), reason, CClientUIInterface::MSG_ERROR);
+        return WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed};
+    };
+    const fext::PublishFacts now{FactsOf(model)};
+    if (now.state != PublishState::READY || note.empty() || note.size() > std::min(now.max_bytes, fext::EVERY_NODE_MAX_BYTES)) {
+        return refuse(tr("This wallet or this node cannot send the note of this payment. Remove the note."));
+    }
+
+    const QList<SendCoinsRecipient> payees{transaction.getRecipients()};
+    std::vector<CRecipient> outputs;
+    std::set<QString> addresses;
+    CAmount total{0};
+    bool fee_from_amount{false};
+    for (const SendCoinsRecipient& payee : payees) {
+        if (!model.validateAddress(payee.address)) return WalletModel::InvalidAddress;
+        if (payee.amount <= 0) return WalletModel::InvalidAmount;
+        if (!addresses.insert(payee.address).second) return WalletModel::DuplicateAddress;
+        const DestinationAddr address{DecodeDestination(payee.address.toStdString())};
+        if (payee.type != SendCoinsRecipient::REGULAR || address.IsMWEB()) {
+            return refuse(tr("A payment into or out of the MWEB carries no public note. Remove the note."));
+        }
+        outputs.push_back({address, payee.amount, payee.fSubtractFeeFromAmount});
+        total += payee.amount;
+        fee_from_amount |= payee.fSubtractFeeFromAmount;
+    }
+    if (outputs.empty()) return WalletModel::TransactionCreationFailed;
+    // After the recipients: WalletModelTransaction::reassignAmounts takes the first outputs for theirs.
+    const CScript script{MessageScript(note)};
+    outputs.push_back({script, 0 /* nAmount */, false /* fSubtractFeeFromAmount */});
+
+    CCoinControl coins{coin_control};
+    // As for a message: named for peg-ins, which take no MWEB coins.
+    coins.fPegIn = true;
+    coins.m_allow_mweb_tx = false;
+    std::vector<OutputIndex> chosen;
+    coins.ListSelected(chosen);
+    if (std::any_of(chosen.begin(), chosen.end(), [](const OutputIndex& coin) { return coin.type() != typeid(COutPoint); })) {
+        return refuse(tr("A coin you chose is an MWEB coin, and those pay for no payment with a public note. Choose other coins, or remove the note."));
+    }
+    const CAmount balance{wallet.getAvailableBalance(coins)};
+    // The wallet's balance on the page includes the MWEB coins.
+    const bool without_mweb{chosen.empty() && HasMwebCoins(wallet)};
+    const QString mweb_text{tr("MWEB coins pay for no payment with a public note, and the wallet's other coins do not cover this one. Remove the note, or pay less.")};
+    if (total > balance) return without_mweb ? refuse(mweb_text) : WalletModel::SendCoinsReturn{WalletModel::AmountExceedsBalance};
+
+    int change_position{-1};
+    CAmount fee{0};
+    bilingual_str error;
+    const CTransactionRef tx{wallet.createTransaction(outputs, coins, true /* sign */, change_position, fee, error)};
+    transaction.setTransactionFee(fee);
+    if (!tx) {
+        // The wallet names no fee for a payment that it could not make, so the page has none to name either.
+        return LacksCoins(error) && without_mweb ? refuse(mweb_text) : refuse(NodeText(error.translated).text());
+    }
+    // The wallet leaves out a chosen coin that is not free any more.
+    std::vector<COutPoint> payers;
+    for (const OutputIndex& coin : chosen) payers.push_back(boost::get<COutPoint>(coin));
+    if (!payers.empty() && !Spends(*tx, payers)) return refuse(tr("A coin you chose was spent or locked in the meantime. Choose the coins again."));
+    // The recipients in their order with their amounts, less a share of the fee where the user wanted that, then the note,
+    // and the change somewhere among them.
+    bool as_asked{!tx->HasMWEBTx() && tx->vout.size() == outputs.size() + (change_position >= 0 ? 1 : 0)};
+    for (size_t i = 0, out = 0; as_asked && i < outputs.size(); ++i, ++out) {
+        if (int(out) == change_position) ++out;
+        const CTxOut& paid{tx->vout.at(out)};
+        as_asked = DestinationAddr{paid.scriptPubKey} == outputs[i].receiver && (paid.nValue == outputs[i].nAmount || (outputs[i].fSubtractFeeFromAmount && paid.nValue < outputs[i].nAmount));
+    }
+    if (!as_asked) return refuse(tr("The wallet made another transaction than this payment's."));
+    transaction.getWtx() = tx;
+    if (fee_from_amount) transaction.reassignAmounts(wallet, change_position);
+    if (fee > wallet.getDefaultMaxTxFee()) return WalletModel::AbsurdFee;
+    return WalletModel::OK;
+}
+
+std::vector<unsigned char> FextWalletPublisher::NoteOf(const CTransaction& tx)
+{
+    for (const CTxOut& out : tx.vout) {
+        CScript::const_iterator position{out.scriptPubKey.begin()};
+        opcodetype opcode;
+        std::vector<unsigned char> bytes;
+        if (!out.scriptPubKey.GetOp(position, opcode) || opcode != OP_RETURN) continue;
+        if (out.scriptPubKey.GetOp(position, opcode, bytes)) return bytes;
+    }
+    return {};
 }

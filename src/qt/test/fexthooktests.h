@@ -51,6 +51,11 @@ private Q_SLOTS:
     void cleanup();
     void titleAndUsage();
     void sendPageHooksInert();
+    void noteOfAPayment();
+    void noteKeepsThePayment();
+    void notesThatDoNotGo();
+    void noteFromALockedWallet();
+    void noteField();
     void throwingHooks();
     void attachNodeCall();
     void optionsRegistered();

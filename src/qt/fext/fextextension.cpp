@@ -7,11 +7,13 @@
 #include <fext/log.h>
 #include <interfaces/opreturn.h>
 #include <node/context.h>
+#include <node/ui_interface.h>
 #include <opreturn/node.h>
 #include <opreturn/registry.h>
 #include <qt/bitcoingui.h>
 #include <qt/fext/fextloader.h>
 #include <qt/fext/fextpage.h>
+#include <qt/fext/fextsendnote.h>
 #include <qt/fext/fextsettings.h>
 #include <qt/fext/fextunits.h>
 #include <qt/fext/fextunread.h>
@@ -20,17 +22,22 @@
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
+#include <qt/sendcoinsdialog.h>
 #include <qt/walletframe.h>
 #include <qt/walletmodel.h>
+#include <qt/walletmodeltransaction.h>
+#include <qt/walletview.h>
 #include <util/system.h>
 
 #include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <QAction>
 #include <QActionGroup>
+#include <QBoxLayout>
 #include <QKeySequence>
 #include <QSettings>
 #include <QStackedWidget>
@@ -72,6 +79,12 @@ private:
     QWidget* m_container;
     WalletFrame& m_frame;
 };
+
+//! The Send page's field for a public note, or null when it was not made.
+FextSendNote* NoteField(const SendCoinsDialog& dialog)
+{
+    return dialog.findChild<FextSendNote*>(QString{}, Qt::FindDirectChildrenOnly);
+}
 } // namespace
 
 void FextExtension::ShowUnread(QAction& action, int count, bool cut)
@@ -320,25 +333,54 @@ QString FextExtension::usageHeader(const QString& plain_header)
 
 void FextExtension::extendSendPage(SendCoinsDialog& dialog, QBoxLayout& layout, int index)
 {
-    guarded(Hook::EXTEND_SEND_PAGE, [] {});
+    guarded(Hook::EXTEND_SEND_PAGE, [&] {
+        // The page is given its wallet, and put into the wallet's view, after this.
+        const auto facts = [&dialog] {
+            for (QWidget* widget{&dialog}; widget; widget = widget->parentWidget()) {
+                WalletView* const view{qobject_cast<WalletView*>(widget)};
+                if (view && view->getWalletModel()) return FextWalletPublisher::FactsOf(*view->getWalletModel());
+            }
+            // Not known yet: prepareSend asks the wallet that pays.
+            fext::PublishFacts unknown;
+            unknown.state = fext::PublishState::READY;
+            unknown.max_bytes = FextSendNote::MAX_BYTES;
+            return unknown;
+        };
+        layout.insertWidget(index, new FextSendNote(facts, &dialog));
+    });
 }
 
 WalletModel::SendCoinsReturn FextExtension::prepareSend(SendCoinsDialog& dialog, WalletModel& model,
     WalletModelTransaction& transaction, const CCoinControl& coin_control)
 {
-    // Exactly the call the Send page makes without an extension. On an error nothing may be sent, so the fallback
-    // is a failure, never OK.
-    return guarded(Hook::PREPARE_SEND, WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed},
-        [&model, &transaction, &coin_control] { return model.prepareTransaction(transaction, coin_control); });
+    // On an error nothing may be sent, so the fallback is a failure, never OK.
+    return guarded(Hook::PREPARE_SEND, WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed}, [&] {
+        const FextSendNote* const note{NoteField(dialog)};
+        // Without a note, exactly the call the Send page makes without an extension.
+        if (!note || note->isBlank()) return model.prepareTransaction(transaction, coin_control);
+        const QString problem{note->problem()};
+        if (!problem.isEmpty()) {
+            Q_EMIT model.message(tr("Send Coins"), problem, CClientUIInterface::MSG_ERROR);
+            return WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed};
+        }
+        return FextWalletPublisher::PreparePayment(model, transaction, coin_control, note->bytes());
+    });
 }
 
 void FextExtension::describeSend(SendCoinsDialog& dialog, WalletModelTransaction& transaction,
     QString& question, QString& informative, QString& detailed)
 {
-    guarded(Hook::DESCRIBE_SEND, [] {});
+    guarded(Hook::DESCRIBE_SEND, [&] {
+        // What the transaction holds, not what the field does.
+        if (!transaction.getWtx()) return;
+        const std::vector<unsigned char> note{FextWalletPublisher::NoteOf(*transaction.getWtx())};
+        if (!note.empty()) FextSendNote::Describe(note, informative, detailed);
+    });
 }
 
 void FextExtension::clearSendPage(SendCoinsDialog& dialog)
 {
-    guarded(Hook::CLEAR_SEND_PAGE, [] {});
+    guarded(Hook::CLEAR_SEND_PAGE, [&dialog] {
+        if (FextSendNote* const note{NoteField(dialog)}) note->clear();
+    });
 }

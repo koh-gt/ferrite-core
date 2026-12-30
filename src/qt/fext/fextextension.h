@@ -37,9 +37,11 @@ QT_END_NAMESPACE
  *    puts it on the toolbar, right of Transactions;
  *  - the start options of the OP_RETURN index, which attachNode works out with the FEXT tab's stored choices and
  *    hands to the index that init has made, before it hands the index to the page;
- *  - the program's name, in the window title and in the usage line of the command-line help.
+ *  - the program's name, in the window title and in the usage line of the command-line help;
+ *  - a field for a public note on the Send page (fextsendnote.h).
  * The page gets a publisher (fextwalletpublisher.h), with which it sends messages from the window's current wallet. The
- * Send page is ferrite-qt's: it builds its transaction with WalletModel::prepareTransaction.
+ * Send page is ferrite-qt's but for the note: a payment without one is built with WalletModel::prepareTransaction, as
+ * there, and one with a note by FextWalletPublisher::PreparePayment.
  *
  * Who owns what. Each main window owns its FEXT page; the extension keeps only weak pointers to the pages and to
  * the widgets around them, so that a window can go at any time. The index belongs to the node's chain client,
