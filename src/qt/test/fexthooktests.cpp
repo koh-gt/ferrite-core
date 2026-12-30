@@ -954,6 +954,51 @@ void FextHookTests::coinLockedWhileConfirming()
     QVERIFY(f.page->composer()->note().contains("locked"));
 }
 
+//! A payment made from the RPC console while the confirmation is still on screen can spend the coin of the message. Here
+//! it signals that it may be replaced and pays less, on a node with -mempoolreplacement=1, which would drop it for the
+//! message.
+void FextHookTests::coinSpentWhileConfirming()
+{
+    if (SkipOnMacMinimal()) return;
+    SendingFixture f(*this, {"spent"});
+    QVERIFY(f.start());
+    CWallet& wallet{f.wallet()};
+    // One coin is free, so the message and the payment want the same.
+    {
+        LOCK(wallet.cs_wallet);
+        for (size_t i = 1; i < f.wallets.test.m_coinbase_txns.size(); ++i) wallet.LockCoin(COutPoint(f.wallets.test.m_coinbase_txns[i]->GetHash(), 0));
+    }
+    wallet.m_pay_tx_fee = CFeeRate(100000);
+    struct Replacement {
+        Replacement() { gArgs.ForceSetArg("-mempoolreplacement", "1"); }
+        ~Replacement() { gArgs.ForceSetArg("-mempoolreplacement", "0"); }
+    } const replacement;
+    MessageConfirmer confirmer;
+    CTransactionRef payment;
+    confirmer.at_confirmation = [&] {
+        CCoinControl control;
+        control.m_feerate = CFeeRate(2000);
+        control.m_signal_bip125_rbf = true;
+        CKey stranger;
+        stranger.MakeNewKey(true /* fCompressed */);
+        CAmount fee{0};
+        int change_position{-1};
+        bilingual_str error;
+        FeeCalculation calculation;
+        const std::vector<CRecipient> recipients{{GetScriptForDestination(PKHash(stranger.GetPubKey())), COIN, false}};
+        QVERIFY2(wallet.CreateTransaction(recipients, payment, fee, change_position, error, control, calculation, true), error.original.c_str());
+        wallet.CommitTransaction(payment, {}, {});
+        QCOMPARE(int(f.pool().size()), 1);
+    };
+    f.send("not in its place");
+    QCOMPARE(confirmer.confirmed, 1);
+    QVERIFY(payment);
+    QCOMPARE(int(f.pool().size()), 1);
+    QVERIFY(f.pool()[0]->GetHash() == payment->GetHash());
+    QVERIFY2(f.page->composer()->note().contains("a coin was spent while you were reviewing the message"), qPrintable(f.page->composer()->note()));
+    QCOMPARE(f.page->composer()->edit()->toPlainText(), QString("not in its place"));
+}
+
 //! The thread that tells the wallet of transactions can be waiting for the window, to show a message box. So the window
 //! does not wait for it for good, and no other message is made until the wallet knows the last one and its coins.
 void FextHookTests::sendingDoesNotWaitForGood()

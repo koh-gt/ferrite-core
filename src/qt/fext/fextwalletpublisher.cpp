@@ -239,6 +239,13 @@ PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared
             reason = fext::DataText(tr("a coin was locked while you were reviewing the message"));
             return PublishResult::FAILED;
         }
+        // With -mempoolreplacement the node need not refuse this one: a payment that signals replacement (BIP 125) and
+        // pays a lower fee than the message would leave its mempool for the message, and never reach whom it pays.
+        const std::vector<interfaces::WalletTxOut> coin{wallet.getCoins({input.prevout})};
+        if (coin.empty() || coin[0].depth_in_main_chain < 0 || coin[0].is_spent) {
+            reason = fext::DataText(tr("a coin was spent while you were reviewing the message"));
+            return PublishResult::FAILED;
+        }
     }
     for (size_t i = 0; i < prepared.tx->vout.size(); ++i) {
         if (prepared.tx->vout[i].nValue > 0 && wallet.txoutIsMine(prepared.tx->GetOutput(i)) != ISMINE_SPENDABLE) {

@@ -70,6 +70,7 @@ private Q_SLOTS:
     void watchOnlyBalances();
     void unreadOnTheButton();
     void coinLockedWhileConfirming();
+    void coinSpentWhileConfirming();
     void messageSentAndShown();
     void sendingDoesNotWaitForGood();
     void lockedWalletIsUnlockedForOne();
