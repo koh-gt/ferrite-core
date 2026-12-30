@@ -2203,11 +2203,147 @@ void FextHookTests::lockDuringNote()
     QCOMPARE(send.note.edit()->text(), QString("new note"));
 }
 
+//! Drive the real dialog after its countdown. Never enable its Send button from the test.
+struct PaymentReview {
+    bool seen{false};
+    bool delayed{false};
+    bool long_note{false};
+    bool high_fee{false};
+    bool required{false};
+    bool enabled{false};
+    bool readable{false};
+    QStringList lines;
+    QTimer timer;
+    QElapsedTimer elapsed;
+
+    explicit PaymentReview(bool approve, std::function<void()> after = {}, const QString& shot = {})
+    {
+        QObject::connect(&timer, &QTimer::timeout, [this, approve, after, shot] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog->objectName() != "fextPaymentReview") return;
+            auto* send = dialog->findChild<QPushButton*>("confirmPayment");
+            if (!send || elapsed.elapsed() > 15000) {
+                dialog->reject();
+                return;
+            }
+            if (!seen) {
+                seen = true;
+                delayed = !send->isEnabled() && send->text().startsWith("Send (");
+            }
+            if (send->text() != "Send") return;
+            timer.stop();
+            for (const auto* label : dialog->findChildren<QLabel*>()) lines << label->text();
+            auto* risk = dialog->findChild<QCheckBox*>("longNoteCheck");
+            auto* high = dialog->findChild<QCheckBox*>("highFeeCheck");
+            long_note = risk != nullptr;
+            auto* warning = dialog->findChild<QLabel*>("paymentWarning");
+            readable = warning && warning->isVisible() && warning->textFormat() == Qt::PlainText &&
+                       warning->height() >= warning->heightForWidth(warning->width()) &&
+                       warning->text().contains("whole payment may never confirm");
+            high_fee = high != nullptr;
+            if (!shot.isEmpty()) fexttest::Shot(*dialog, shot);
+            required = !send->isEnabled();
+            send->click();
+            required &= dialog->isVisible();
+            if (!approve) {
+                dialog->accept(); // A direct accept without the required tick must also fail.
+                return;
+            }
+            if (risk) risk->setChecked(true);
+            if (high) high->setChecked(true);
+            for (auto* box : {risk, high}) {
+                if (!box) continue;
+                box->setChecked(false);
+                required &= !send->isEnabled();
+                box->setChecked(true);
+            }
+            enabled = send->isEnabled();
+            if (enabled) send->click();
+            else dialog->reject();
+            if (after) after();
+        });
+        elapsed.start();
+        timer.start(20);
+    }
+};
+
+void FextHookTests::paymentNoteLimits()
+{
+    SendingFixture f(*this, {"payments", "other"});
+    QVERIFY(f.start());
+    const NotePage send{f};
+    auto& model = *f.wallets.wallet_models[0];
+    FillPayment(send.page, send.payee, 10 * COIN);
+    UseRecommendedFee(send.page, model.wallet().getConfirmTarget());
+    BoxAnswerer boxes;
+    send.note.edit()->setText(QString(26, QChar(0x4F60)) + "ab");
+    QCOMPARE(send.note.bytes().size(), size_t{80});
+    QVERIFY(send.note.problem().isEmpty() && send.note.problemLabel()->isHidden());
+    send.note.edit()->setText(QString(27, QChar(0x4F60)));
+    QCOMPARE(send.note.bytes().size(), size_t{81});
+    QVERIFY(send.note.problem().isEmpty());
+    QVERIFY(send.note.problemLabel()->text().contains("whole payment may never confirm"));
+
+    const size_t limit{FextWalletPublisher::FactsOf(model).max_bytes};
+    QCOMPARE(limit, size_t{99750});
+    SendCoinsRecipient payee{QString::fromStdString(EncodeDestination(send.payee)), "", COIN, ""};
+    payee.type = SendCoinsRecipient::REGULAR;
+    for (const size_t size : {limit, limit + 1}) {
+        send.note.edit()->setText(QString(int(size), 'x'));
+        QCOMPARE(send.note.bytes().size(), size);
+        QCOMPARE(send.note.problem().isEmpty(), size == limit);
+        WalletModelTransaction tx({payee});
+        const auto result = FextWalletPublisher::PreparePayment(model, tx, CCoinControl{}, send.note.bytes());
+        QCOMPARE(result.status == WalletModel::OK, size == limit);
+        QCOMPARE(bool(tx.getWtx()), size == limit);
+        if (size == limit) QVERIFY(FextWalletPublisher::NoteOf(*tx.getWtx()) == send.note.bytes());
+    }
+
+    const QString text{"Payment for the community garden, including tools, seeds and delivery in December"};
+    QCOMPARE(text.size(), 81);
+    send.note.edit()->setText(text);
+    {
+        PaymentReview review(false);
+        send.press();
+        QVERIFY(review.seen && review.delayed && review.long_note && !review.high_fee && review.required);
+        QVERIFY(f.pool().empty());
+        QCOMPARE(send.note.edit()->text(), text);
+    }
+    {
+        PaymentReview review(true, [&] { send.note.edit()->setText("edited"); });
+        send.press();
+        QVERIFY(review.enabled);
+        QVERIFY(f.pool().empty());
+        QCOMPARE(send.note.edit()->text(), QString("edited"));
+    }
+    send.note.edit()->setText(text);
+    {
+        PaymentReview review(true, [&] { f.window.setCurrentWallet(f.wallets.wallet_models[1].get()); });
+        send.press();
+        QVERIFY(review.enabled);
+        QVERIFY(f.pool().empty());
+        f.window.setCurrentWallet(&model);
+        send.show();
+        QCOMPARE(send.note.edit()->text(), text);
+    }
+    PaymentReview review(true, {}, "long-note-warning");
+    send.press();
+    QVERIFY(review.long_note && review.readable && !review.high_fee && review.required && review.enabled);
+    QCOMPARE(f.pool().size(), size_t{1});
+    CAmount fee{0};
+    QCOMPARE(QString::fromStdString(send.wrong(*f.pool().front(), {{send.payee, 10 * COIN}}, text.toStdString(), &fee)), QString{});
+    const auto amount = fext::AmountFormatter(fext::DefaultUnit());
+    QVERIFY(review.lines.contains("Transaction fee " + amount(fee)));
+    QVERIFY(review.lines.contains("Total including fee " + amount(10 * COIN + fee)));
+    QVERIFY(send.note.isBlank());
+}
+
 //! The absolute fee limit is inclusive, independently of the payment size.
 void FextHookTests::paymentFeeEdges()
 {
     SendingFixture f(*this, {"feecheck"});
     QVERIFY(f.start());
+    const NotePage send{f};
     auto& test = f.wallets.test;
     test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
     SyncWithValidationInterfaceQueue();
@@ -2219,27 +2355,53 @@ void FextHookTests::paymentFeeEdges()
     key.MakeNewKey(true);
     SendCoinsRecipient payee{QString::fromStdString(EncodeDestination(PKHash(key.GetPubKey()))), "", COIN, ""};
     payee.type = SendCoinsRecipient::REGULAR;
-    const std::vector<unsigned char> text(80, 'a');
     BoxAnswerer boxes;
-    WalletModelTransaction base({payee});
-    control.m_feerate = CFeeRate(1000);
-    QCOMPARE(FextWalletPublisher::PreparePayment(model, base, control, text).status, WalletModel::OK);
-    const CAmount size{base.getTransactionFee()};
-    QVERIFY(size > 0 && size <= 1000);
-    for (CAmount goal : {COIN - 1, COIN, 100 * COIN, 500 * COIN, 500 * COIN + 1}) {
-        WalletModelTransaction tx({payee});
-        control.m_feerate = CFeeRate((goal * 1000 + size - 1) / size);
-        const auto status = FextWalletPublisher::PreparePayment(model, tx, control, text).status;
-        if (goal > 500 * COIN) {
-            QVERIFY(status != WalletModel::OK);
-            QVERIFY(!tx.getWtx());
-        } else {
-            QCOMPARE(status, WalletModel::OK);
-            QCOMPARE(tx.getTransactionFee(), goal);
-            QCOMPARE(600 * COIN - tx.getWtx()->GetValueOut(), goal);
-            QVERIFY(FextWalletPublisher::NoteOf(*tx.getWtx()) == text);
+    for (size_t bytes : {80U, 81U}) {
+        const std::string example{"Payment for the community garden, including tools, seeds and delivery in December"};
+        const std::vector<unsigned char> text(example.begin(), example.begin() + bytes);
+        WalletModelTransaction base({payee});
+        control.m_feerate = CFeeRate(1000);
+        QCOMPARE(FextWalletPublisher::PreparePayment(model, base, control, text).status, WalletModel::OK);
+        const CAmount size{base.getTransactionFee()};
+        QVERIFY(size > 0 && size <= 1000);
+        for (CAmount goal : {COIN - 1, COIN, 100 * COIN, 500 * COIN, 500 * COIN + 1}) {
+            WalletModelTransaction tx({payee});
+            control.m_feerate = CFeeRate((goal * 1000 + size - 1) / size);
+            const auto status = FextWalletPublisher::PreparePayment(model, tx, control, text).status;
+            if (goal > 500 * COIN) {
+                QVERIFY(status != WalletModel::OK);
+                QVERIFY(!tx.getWtx());
+            } else {
+                QCOMPARE(status, WalletModel::OK);
+                QCOMPARE(tx.getTransactionFee(), goal);
+                QCOMPARE(600 * COIN - tx.getWtx()->GetValueOut(), goal);
+                QVERIFY(FextWalletPublisher::NoteOf(*tx.getWtx()) == text);
+                if (bytes == 80 && goal < COIN) {
+                    QVERIFY(f.extension.reviewSend(send.page, model, tx) == GuiExtension::Review::DEFAULT);
+                    continue;
+                }
+                PaymentReview review(true, {}, bytes == 81 && goal == COIN ? "long-note-high-fee" : "");
+                const auto result = f.extension.reviewSend(send.page, model, tx);
+                QVERIFY(result == GuiExtension::Review::ACCEPT);
+                QVERIFY(review.delayed && review.required && review.enabled);
+                QCOMPARE(review.long_note, bytes > 80);
+                QCOMPARE(review.readable, bytes > 80);
+                QCOMPARE(review.high_fee, goal >= COIN);
+                const auto amount = fext::AmountFormatter(fext::DefaultUnit());
+                QVERIFY(review.lines.contains("Transaction fee " + amount(goal)));
+                QVERIFY(review.lines.contains("Total including fee " + amount(COIN + goal)));
+            }
         }
     }
+    // The regular wallet builder still creates a payment without a note. High fees need consent there too.
+    WalletModelTransaction plain({payee});
+    control.m_feerate = CFeeRate(COIN * 10);
+    QCOMPARE(model.prepareTransaction(plain, control).status, WalletModel::OK);
+    QVERIFY(plain.getTransactionFee() >= COIN);
+    QVERIFY(FextWalletPublisher::NoteOf(*plain.getWtx()).empty());
+    PaymentReview review(false);
+    QVERIFY(f.extension.reviewSend(send.page, model, plain) == GuiExtension::Review::CANCEL);
+    QVERIFY(review.required && !review.long_note && review.high_fee);
     QVERIFY(f.pool().empty());
 }
 
@@ -2248,8 +2410,11 @@ void FextHookTests::paymentFeeEdges()
 void FextHookTests::publicChainPayment_data()
 {
     QTest::addColumn<QString>("network");
-    QTest::newRow("mainnet") << QString::fromStdString(CBaseChainParams::MAIN);
-    QTest::newRow("testnet") << QString::fromStdString(CBaseChainParams::TESTNET);
+    QTest::addColumn<int>("length");
+    QTest::newRow("mainnet") << QString::fromStdString(CBaseChainParams::MAIN) << 80;
+    QTest::newRow("testnet") << QString::fromStdString(CBaseChainParams::TESTNET) << 80;
+    QTest::newRow("mainnet-long") << QString::fromStdString(CBaseChainParams::MAIN) << 81;
+    QTest::newRow("testnet-long") << QString::fromStdString(CBaseChainParams::TESTNET) << 81;
 }
 
 void FextHookTests::publicChainPayment()
@@ -2294,12 +2459,20 @@ void FextHookTests::publicChainPayment()
     control.Select(input);
     control.destChange = address;
     control.m_feerate = CFeeRate(10000);
-    const std::vector<unsigned char> bytes(80, 'a');
+    QFETCH(int, length);
+    const std::vector<unsigned char> bytes(length, 'a');
     WalletModelTransaction payment({payee});
     QCOMPARE(FextWalletPublisher::PreparePayment(model, payment, control, bytes).status, WalletModel::OK);
     const auto tx = payment.getWtx();
     QVERIFY(tx && tx->vin.size() == 1 && tx->vin[0].prevout == input);
     QVERIFY(FextWalletPublisher::NoteOf(*tx) == bytes);
+    std::string reason;
+    QVERIFY(IsStandardTx(*tx, true, CFeeRate(DUST_RELAY_TX_FEE), reason));
+    const unsigned relayed{nMaxDatacarrierBytes};
+    nMaxDatacarrierBytes = 83;
+    const bool legacy{IsStandardTx(*tx, true, CFeeRate(DUST_RELAY_TX_FEE), reason)};
+    nMaxDatacarrierBytes = relayed;
+    QCOMPARE(legacy, length == 80);
     QCOMPARE(tx->vout.size(), size_t{3});
     QVERIFY(std::find(tx->vout.begin(), tx->vout.end(), CTxOut(COIN, GetScriptForDestination(destination))) != tx->vout.end());
     QVERIFY(std::find(tx->vout.begin(), tx->vout.end(), CTxOut(9 * COIN - payment.getTransactionFee(), script)) != tx->vout.end());
@@ -2485,11 +2658,11 @@ void FextHookTests::noteKeepsThePayment()
         QCOMPARE(paid, 7 * COIN - fee);
     }
 
-    // All there is, from which the fee is taken: no change is left. 80 bytes are the longest note.
+    // All there is, from which the fee is taken: no change is left. 80 bytes fit the former relay limit.
     const CAmount all{f.wallets.wallet_models[0]->wallet().getAvailableBalance(CCoinControl{})};
     FillPayment(send.page, send.payee, all);
     Entries(send.page)[0]->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount")->setChecked(true);
-    const std::string longest(FextSendNote::MAX_BYTES, 'x');
+    const std::string longest(fext::LEGACY_RELAY_BYTES, 'x');
     send.note.edit()->setText(QString::fromStdString(longest));
     QVERIFY(send.note.problem().isEmpty());
     {
@@ -2526,10 +2699,17 @@ void FextHookTests::notesThatDoNotGo()
         return told && f.pool().empty() && send.note.edit()->text() == note;
     };
     FillPayment(send.page, send.payee, 10 * COIN);
+    const unsigned relayed{nMaxDatacarrierBytes};
+    nMaxDatacarrierBytes = 83;
+    f.window.findChild<QAction*>("fextAction")->trigger();
+    send.show();
     QVERIFY(said(QString(81, 'x'), "The note has 81 bytes, and at most 80 go with a payment."));
     QVERIFY(send.note.problemLabel()->text().startsWith("The note has 81 bytes"));
     // Characters count as their UTF-8 bytes.
     QVERIFY(said(QString(27, QChar(0x4F60)), "The note has 81 bytes"));
+    nMaxDatacarrierBytes = relayed;
+    f.window.findChild<QAction*>("fextAction")->trigger();
+    send.show();
     QVERIFY(said(QString("pay") + QChar(0x202E) + "me", "invisible characters, and the note holds 1."));
     QCoreApplication::processEvents();
     fexttest::Shot(f.window, "send-note-refused");
@@ -2795,6 +2975,10 @@ void FextHookTests::throwingHooks()
 
     // Failure in the last check must never fall through to an unguarded commit.
     FillPayment(page, payee, 7 * COIN);
+    extension.arm(Hook::REVIEW_SEND);
+    QVERIFY(PressSend(wallet, page, false, txid).isEmpty());
+    QVERIFY(!extension.armed());
+    QVERIFY(txid.IsNull());
     extension.arm(Hook::GUARD_SEND);
     QCOMPARE(PressSend(wallet, page, false, txid).size(), 1);
     QVERIFY(!extension.armed());
@@ -2815,9 +2999,9 @@ void FextHookTests::throwingHooks()
     QVERIFY(Entries(page)[0]->findChild<QValidatedLineEdit*>("payTo")->text().isEmpty());
 
     // One line in the log for each hook that threw.
-    QCOMPARE(extension.thrown(), 11);
+    QCOMPARE(extension.thrown(), 12);
     for (const char* name : {"attachNode", "wrapCentralWidget", "addTabActions", "addToolBarActions", "windowTitle",
-             "usageHeader", "extendSendPage", "prepareSend", "describeSend", "clearSendPage", "guardSend"}) {
+             "usageHeader", "extendSendPage", "prepareSend", "describeSend", "clearSendPage", "guardSend", "reviewSend"}) {
         QCOMPARE(log.count(strprintf("FEXT: an unexpected error in the %s hook was caught\n", name)), 1);
     }
 }

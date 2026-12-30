@@ -8,18 +8,27 @@
 #include <qt/fext/displaytext.h>
 #include <qt/fext/fextstyle.h>
 #include <qt/fext/fexttexts.h>
+#include <qt/fext/fexttextview.h>
+#include <qt/fext/fextunits.h>
 #include <qt/fext/safeconnect.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
+#include <QApplication>
+#include <QCheckBox>
+#include <QDesktopWidget>
+#include <QDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPalette>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTextDocument>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace {
@@ -47,7 +56,113 @@ QString OneLine(QString text)
 
 } // namespace
 
-constexpr size_t FextSendNote::MAX_BYTES;
+QString FextSendNote::LongNoteWarning()
+{
+    return tr("The whole payment may never confirm. Nodes that relay only 80 bytes reject it even at a higher fee. "
+              "A higher fee can make it more attractive to miners that accept longer notes. "
+              "Consider 1 to 100 FEC, or up to 500 FEC for a very large note. Your chosen fee rate stays the same.");
+}
+
+bool FextSendNote::Confirm(QWidget* parent, const QString& wallet, const QStringList& recipients,
+                           const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay)
+{
+    QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("fextPaymentReview"));
+    dialog.setWindowTitle(tr("Confirm payment"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* area = new QScrollArea(&dialog);
+    area->setWidgetResizable(true);
+    auto* details = new QWidget(area);
+    auto* contents = new QVBoxLayout(details);
+    const auto line = [](QVBoxLayout* box, const QString& text) {
+        QLabel* const label{PlainLabel(box->parentWidget())};
+        label->setWordWrap(true);
+        fext::SetPlain(*label, fext::DataText(text));
+        box->addWidget(label);
+        return label;
+    };
+    line(contents, tr("From wallet %1").arg(wallet));
+    for (const auto& recipient : recipients) line(contents, recipient);
+    if (!bytes.empty()) {
+        line(contents, tr("Public note (%1 bytes). Anyone can read it. It cannot be removed.").arg(fext::NumberText(int64_t(bytes.size()))));
+        auto* text = new FextTextView(details);
+        std::vector<uint32_t> decoded;
+        fext::DecodeUtf8(bytes, decoded);
+        text->showBlocks(fext::MakeDisplayBlocks(fext::DisplayMap(decoded, fext::DisplayMode::ONE_LINE), std::numeric_limits<size_t>::max(), 2048));
+        text->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+        text->setMinimumHeight(4 * text->fontMetrics().lineSpacing());
+        contents->addWidget(text, 1);
+    }
+    const auto amount = fext::AmountFormatter(fext::DefaultUnit());
+    const bool long_note{bytes.size() > fext::LEGACY_RELAY_BYTES};
+    area->setWidget(details);
+    layout->addWidget(area, 1);
+    QLabel* warning{nullptr};
+    if (long_note) {
+        // The note and recipients may scroll. Keep the consequence of sending visible beside the ticks.
+        warning = line(layout, LongNoteWarning());
+        warning->setObjectName(QStringLiteral("paymentWarning"));
+        QPalette palette{warning->palette()};
+        palette.setColor(QPalette::WindowText, fext::ProblemColour(palette.color(QPalette::Window)));
+        warning->setPalette(palette);
+    }
+    line(layout, tr("Transaction fee %1").arg(amount(fee)));
+    auto* debit = line(layout, tr("Total including fee %1").arg(amount(total)));
+    QFont font{debit->font()};
+    font.setBold(true);
+    debit->setFont(font);
+
+    auto* risk = long_note ? new QCheckBox(tr("I understand that the whole payment may never confirm."), &dialog) : nullptr;
+    auto* high = fee >= fext::HIGH_FEE ? new QCheckBox(tr("I want to pay a fee of %1 for this payment.").arg(amount(fee)), &dialog) : nullptr;
+    auto* send = new QPushButton(&dialog);
+    send->setObjectName(QStringLiteral("confirmPayment"));
+    send->setAutoDefault(false);
+    auto* cancel = new QPushButton(tr("Cancel"), &dialog);
+    cancel->setDefault(true);
+    QTimer timer;
+    const auto ready = [&] { return delay <= 0 && (!risk || risk->isChecked()) && (!high || high->isChecked()); };
+    const auto update = [&] {
+        send->setEnabled(ready());
+        if (delay > 0) send->setText(tr("Send (%1)").arg(delay));
+        else send->setText(tr("Send"));
+    };
+    for (auto* box : {risk, high}) {
+        if (!box) continue;
+        box->setObjectName(box == risk ? QStringLiteral("longNoteCheck") : QStringLiteral("highFeeCheck"));
+        layout->addWidget(box);
+        fext::SafeConnect(box, &QCheckBox::toggled, &dialog, GuardPlace::PAGE, [&](bool) { update(); });
+    }
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch();
+    buttons->addWidget(send);
+    buttons->addWidget(cancel);
+    layout->addLayout(buttons);
+    bool approved{false};
+    fext::SafeConnect(send, &QPushButton::clicked, &dialog, GuardPlace::PAGE, [&](bool) {
+        if (!ready()) return;
+        approved = true;
+        dialog.accept();
+    });
+    fext::SafeConnect(cancel, &QPushButton::clicked, &dialog, GuardPlace::PAGE, [&](bool) { dialog.reject(); });
+    fext::SafeConnect(&timer, &QTimer::timeout, &dialog, GuardPlace::PAGE, [&] {
+        if (--delay <= 0) timer.stop();
+        update();
+    });
+    update();
+    if (delay > 0) timer.start(1000);
+    cancel->setFocus();
+    const QRect screen{QApplication::desktop()->availableGeometry(parent)};
+    const int width{std::max(std::min(640, screen.width()), layout->minimumSize().width())};
+    if (warning) {
+        // On low screens Qt may otherwise shrink a wrapped label below its height for this width.
+        const QMargins margins{layout->contentsMargins()};
+        warning->setMinimumHeight(warning->heightForWidth(width - margins.left() - margins.right()));
+        dialog.setMinimumWidth(width);
+        area->setMinimumHeight(2 * warning->fontMetrics().lineSpacing());
+    }
+    dialog.resize(width, std::min(long_note ? 500 : 320, screen.height() - 40));
+    return dialog.exec() == QDialog::Accepted && approved && ready();
+}
 
 FextSendNote::FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* parent)
     : QWidget(parent), m_facts_source(std::move(facts)), m_edit(new QLineEdit(this)), m_counter(PlainLabel(this)),
@@ -62,6 +177,8 @@ FextSendNote::FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* p
     name->setBuddy(m_edit);
     row->addWidget(name);
     m_edit->setObjectName(QStringLiteral("fextSendNoteEdit"));
+    // The QLineEdit default truncates a paste at 32,767 UTF-16 units. Let the byte check report overflow.
+    m_edit->setMaxLength(std::numeric_limits<int>::max());
     m_edit->setAccessibleName(tr("Public note of this payment"));
     m_edit->setToolTip(tr("Goes into the chain with this payment, in an OP_RETURN output. Everyone can read it beside the addresses and amounts of the payment, "
                           "and nobody can change it or take it back."));
@@ -94,7 +211,7 @@ FextSendNote::FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* p
 
 size_t FextSendNote::maxBytes() const
 {
-    return std::min(MAX_BYTES, m_facts.max_bytes);
+    return m_facts.max_bytes;
 }
 
 void FextSendNote::showEvent(QShowEvent* event)
@@ -135,7 +252,7 @@ QString FextSendNote::problem() const
         break;
     }
     if (m_typed.bytes.size() > maxBytes()) {
-        return tr("The note has %1 bytes, and at most %2 go with a payment. The FEXT tab sends longer messages.")
+        return tr("The note has %1 bytes, and at most %2 go with a payment. Shorten it before sending.")
             .arg(fext::NumberText(int64_t(m_typed.bytes.size())), fext::NumberText(int64_t(maxBytes())));
     }
     if (m_typed.refused > 0) {
@@ -147,8 +264,11 @@ QString FextSendNote::problem() const
 void FextSendNote::updateTexts()
 {
     m_counter->setVisible(m_facts.state == PublishState::READY);
-    m_counter->setText(tr("%1 of %2 bytes").arg(fext::NumberText(int64_t(isBlank() ? 0 : m_typed.bytes.size())), fext::NumberText(int64_t(maxBytes()))));
-    const QString text{problem()};
+    const size_t size{isBlank() ? 0 : m_typed.bytes.size()};
+    const size_t limit{size <= fext::LEGACY_RELAY_BYTES ? std::min(fext::LEGACY_RELAY_BYTES, maxBytes()) : maxBytes()};
+    m_counter->setText(tr("%1 of %2 bytes").arg(fext::NumberText(int64_t(size)), fext::NumberText(int64_t(limit))));
+    QString text{problem()};
+    if (text.isEmpty() && size > fext::LEGACY_RELAY_BYTES) text = LongNoteWarning();
     QPalette palette{this->palette()};
     palette.setColor(QPalette::WindowText, fext::ProblemColour(palette.color(QPalette::Window)));
     m_problem->setPalette(palette);

@@ -18,7 +18,7 @@
 #  - The GUI's extension points (qt/guiextension.h, g_gui_extension) are named only by their own files, the FEXT
 #    GUI, its tests and the check of the plain GUI that no extension is set. The four files of the plain GUI that
 #    call them hold exactly the lines listed below, each once: the include and the calls.
-#  - Without those lines, and with the two lines that two of the calls replace put back, each of the four files is
+#  - Without those lines, and with the four lines that four of the calls replace put back, each of the four files is
 #    the file of the plain GUI, whose git blob this lint records; and the call made after the node's base
 #    initialization comes right after that initialization succeeds and right before the node is started. So any
 #    other change to these files, which ferrite-qt is built from, fails until its blob is recorded here on purpose.
@@ -98,6 +98,7 @@ hook_lines() {
             echo "if (g_gui_extension) g_gui_extension->extendSendPage(*this, *ui->verticalLayout, ui->verticalLayout->indexOf(ui->frameFee));"
             echo "prepareStatus = g_gui_extension ? g_gui_extension->prepareSend(*this, *model, *m_current_transaction, *m_coin_control) : model->prepareTransaction(*m_current_transaction, *m_coin_control);"
             echo "if (g_gui_extension) g_gui_extension->describeSend(*this, *m_current_transaction, question_string, informative_text, detailed_text);"
+            echo "if (g_gui_extension) g_gui_extension->confirmSend(confirmationDialog, *this, *model, *m_current_transaction); else confirmationDialog.exec();"
             echo "WalletModel::SendCoinsReturn sendStatus = g_gui_extension ? g_gui_extension->commitSend(*this, *model, *m_current_transaction) : model->sendCoins(*m_current_transaction);"
             echo "if (g_gui_extension) g_gui_extension->clearSendPage(*this);"
             ;;
@@ -107,12 +108,13 @@ hook_lines() {
 replaced_line() {
     case "$1" in
         "setCentralWidget(g_gui_extension ? "*) echo "setCentralWidget(walletFrame);" ;;
+        "if (g_gui_extension) g_gui_extension->confirmSend("*) echo "confirmationDialog.exec();" ;;
         "WalletModel::SendCoinsReturn sendStatus = g_gui_extension ? "*) echo "WalletModel::SendCoinsReturn sendStatus = model->sendCoins(*m_current_transaction);" ;;
         "prepareStatus = g_gui_extension ? "*) echo "prepareStatus = model->prepareTransaction(*m_current_transaction, *m_coin_control);" ;;
     esac
 }
 
-# The git blob of each of the four files without the lines above and with the lines three of them replace put back
+# The git blob of each of the four files without the lines above and with the lines four of them replace put back
 # (plain_file): the file the plain GUI had before the extension points were added. Whoever changes another line of
 # one of these files changes ferrite-qt, and records the file's new blob here on purpose.
 plain_blob() {

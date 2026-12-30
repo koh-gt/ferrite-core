@@ -35,6 +35,7 @@ BOOST_AUTO_TEST_CASE(fixed_lines)
         BOOST_CHECK(line.find('?') == std::string::npos);
     }
     BOOST_CHECK_EQUAL(fext::FormatLogLine(fext::LogEvent::HOOK_CAUGHT, 10), "FEXT: an unexpected error in the guardSend hook was caught");
+    BOOST_CHECK_EQUAL(fext::FormatLogLine(fext::LogEvent::HOOK_CAUGHT, 11), "FEXT: an unexpected error in the reviewSend hook was caught");
     for (int64_t hook = 0; hook < int64_t(fext::HOOK_COUNT); ++hook) {
         BOOST_CHECK(fext::FormatLogLine(fext::LogEvent::HOOK_CAUGHT, hook).find('?') == std::string::npos);
     }

@@ -446,7 +446,7 @@ WalletModel::SendCoinsReturn FextWalletPublisher::PreparePayment(WalletModel& mo
         return WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed};
     };
     const fext::PublishFacts now{FactsOf(model)};
-    if (now.state != PublishState::READY || note.empty() || note.size() > std::min(now.max_bytes, fext::LEGACY_RELAY_BYTES)) {
+    if (now.state != PublishState::READY || note.empty() || note.size() > now.max_bytes) {
         return refuse(tr("This wallet or this node cannot send the note of this payment. Remove the note."));
     }
 

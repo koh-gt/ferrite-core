@@ -29,7 +29,7 @@ enum class LogEvent : uint8_t {
 static constexpr size_t LOG_EVENT_COUNT{3};
 
 //! The number of GUI hooks the log names; FextExtension::Hook has exactly this many (a static_assert there).
-static constexpr size_t HOOK_COUNT{11};
+static constexpr size_t HOOK_COUNT{12};
 
 /**
  * Where FEXT code that Qt or a thread calls caught an exception (safeconnect.h): each place where an exception
