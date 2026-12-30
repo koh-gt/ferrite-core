@@ -10,6 +10,7 @@
 #include <pow.h>
 #include <test/util/setup_common.h>
 #include <util/time.h>
+#include <validation.h>
 
 #include <deque>
 #include <functional>
@@ -412,6 +413,65 @@ BOOST_AUTO_TEST_CASE(presync_difficulty_regtest)
     CheckWholeSync(consensus, chain, 0);
     CheckPresyncRefuses(consensus, chain, 0, 40);
     SetMockTime(0);
+}
+
+// Before a headers message reaches the headers sync, the proof of work of each of its headers is checked against
+// the target that it claims, with the scrypt hash, on every network.
+BOOST_AUTO_TEST_CASE(headers_proof_of_work)
+{
+    const auto main_params = CreateChainParams(*m_node.args, CBaseChainParams::MAIN);
+    const Consensus::Params& main = main_params->GetConsensus();
+    BOOST_CHECK(HasValidProofOfWork({}, main));
+
+    // The genesis block and the header of mainnet block 1,149,000 (see ChainParams_MAIN_last_checkpoint).
+    const CBlockHeader genesis = main_params->GenesisBlock();
+    CBlockHeader block;
+    block.nVersion = 0x20000000;
+    block.hashPrevBlock = uint256S("0xc4e32b2d23b336b108f3ed9f4125f59ba2bc10a6c0cee129c8e1fb7da465e8c2");
+    block.hashMerkleRoot = uint256S("0xa7a15567abed27bedd357ac107ed7e8ea5260d7c962631711c9b3f2386841631");
+    block.nTime = 1798186064;
+    block.nBits = 0x1c27561b;
+    block.nNonce = 2099578903;
+    BOOST_CHECK(HasValidProofOfWork({genesis, block}, main));
+    // It is the scrypt hash that counts: the hash that names the block does not meet the target.
+    BOOST_CHECK(!CheckProofOfWork(block.GetHash(), block.nBits, main));
+
+    // One wrong header is enough, wherever it stands, and whatever field is wrong.
+    CBlockHeader other_nonce = block, other_time = block, harder = block;
+    other_nonce.nNonce ^= 1;
+    other_time.nTime += 1;
+    harder.nBits = 0x1b27561b;
+    for (const CBlockHeader& wrong : {other_nonce, other_time, harder}) {
+        BOOST_CHECK(!HasValidProofOfWork({wrong}, main));
+        BOOST_CHECK(!HasValidProofOfWork({wrong, genesis, block}, main));
+        BOOST_CHECK(!HasValidProofOfWork({genesis, wrong, block}, main));
+        BOOST_CHECK(!HasValidProofOfWork({genesis, block, wrong}, main));
+    }
+
+    const auto testnet_params = CreateChainParams(*m_node.args, CBaseChainParams::TESTNET);
+    BOOST_CHECK(HasValidProofOfWork({testnet_params->GenesisBlock()}, testnet_params->GetConsensus()));
+
+    // Headers mined on regtest, and the work that they add up to.
+    const auto regtest_params = CreateChainParams(*m_node.args, CBaseChainParams::REGTEST);
+    const Consensus::Params& regtest = regtest_params->GetConsensus();
+    GeneratedChain chain(regtest_params->GenesisBlock());
+    std::vector<CBlockHeader> mined;
+    uint256 previous = chain.Start()->GetBlockHash();
+    for (int i = 0; i < 20; ++i) {
+        CBlockHeader header;
+        header.nVersion = 0x20000000;
+        header.hashPrevBlock = previous;
+        header.nTime = chain.Start()->nTime + 60 * (i + 1);
+        header.nBits = chain.Start()->nBits;
+        while (!CheckProofOfWork(header.GetPoWHash(), header.nBits, regtest)) ++header.nNonce;
+        mined.push_back(header);
+        previous = header.GetHash();
+    }
+    BOOST_CHECK(HasValidProofOfWork(mined, regtest));
+    BOOST_CHECK(CalculateHeadersWork(mined) == 20 * GetBlockProof(*chain.Start()));
+    BOOST_CHECK(CalculateHeadersWork({}) == 0);
+    while (CheckProofOfWork(mined[10].GetPoWHash(), mined[10].nBits, regtest)) ++mined[10].nNonce;
+    BOOST_CHECK(!HasValidProofOfWork(mined, regtest));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

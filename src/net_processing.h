@@ -6,6 +6,7 @@
 #ifndef BITCOIN_NET_PROCESSING_H
 #define BITCOIN_NET_PROCESSING_H
 
+#include <arith_uint256.h>
 #include <consensus/params.h>
 #include <net.h>
 #include <sync.h>
@@ -140,7 +141,26 @@ private:
      */
     void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded);
     /** Process a single headers message from a peer. */
-    void ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHeader>& headers, bool via_compact_block);
+    void ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&& headers, bool via_compact_block);
+    /** Check that the headers are continuous and have valid proof of work; punish the peer if not.
+     *  @return true if they pass */
+    bool CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>& headers);
+    /** The work a chain of headers must have before its headers are stored: the minimum chain work, or the
+     *  work of our tip less 144 of its blocks if that is more. */
+    arith_uint256 GetAntiDoSWorkThreshold();
+    /** Give the headers to the low-work headers sync with this peer, if one runs.
+     *  @param[in,out] headers  the headers; replaced by the headers that the sync releases for storing, which
+     *                          may be none
+     *  @return true if the sync took the headers, so that those it released need no further work check */
+    bool IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<CBlockHeader>& headers);
+    /** Whether this peer may start a low-work headers sync now. While the best header has less than the
+     *  minimum chain work, a peer other than the initial sync peer takes the one place for an extra sync,
+     *  and ends the sync that holds it if that has stalled or reached its limit. */
+    bool MayStartLowWorkHeadersSync(CNode& pfrom);
+    /** If the chain of these headers has less work than GetAntiDoSWorkThreshold(), start a low-work headers sync
+     *  with the peer if the message was full and the peer may, and empty the headers.
+     *  @return true if the chain has too little work, so that the headers are not to be stored */
+    bool TryLowWorkHeadersSync(CNode& pfrom, const CBlockIndex* chain_start_header, std::vector<CBlockHeader>& headers);
     /** Send a getheaders message to the peer, unless one is already in flight: one that was sent
      *  less than HEADERS_RESPONSE_TIME ago and not yet answered by a headers message.
      *  @return true if the message was sent */

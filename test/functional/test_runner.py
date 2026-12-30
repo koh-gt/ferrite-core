@@ -117,6 +117,7 @@ BASE_SCRIPTS = [
     # vv Tests less than 60s vv
     'p2p_sendheaders.py',
     'p2p_getheaders_in_flight.py',
+    'p2p_initial_headers_sync.py',
     'wallet_importmulti.py --legacy-wallet',
     'mempool_limit.py',
     'rpc_txoutproof.py',
