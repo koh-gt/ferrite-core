@@ -4174,7 +4174,9 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                         std::vector<CInv> vInv(1);
                         vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
                         m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
-                        (*queuedBlockIt)->partialBlock.reset();
+                        // Keep a non-null empty partialBlock so a repeat CMPCTBLOCK from this peer is ignored
+                        // while freeing transactions/MWEB data and rejecting any later BLOCKTXN (header is null).
+                        (*queuedBlockIt)->partialBlock.reset(new PartiallyDownloadedBlock(&m_mempool, MWEB::Block{}));
                     } else {
                         // Give up for this peer and wait for the other peers. This ends partialBlock.
                         MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
@@ -4338,7 +4340,9 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     std::vector<CInv> invs;
                     invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom), resp.blockhash));
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
-                    it->second.second->partialBlock.reset();
+                    // Keep a non-null empty partialBlock so a repeat CMPCTBLOCK from this peer is ignored
+                    // while freeing MWEB data and rejecting any later BLOCKTXN (header is null).
+                    it->second.second->partialBlock.reset(new PartiallyDownloadedBlock(&m_mempool, MWEB::Block{}));
                 } else {
                     MarkBlockAsReceived(resp.blockhash, pfrom.GetId(), /*answered=*/false);
                     LogPrint(BCLog::NET, "Peer %d sent us a compact block but it failed to reconstruct, waiting on first download to complete\n", pfrom.GetId());
