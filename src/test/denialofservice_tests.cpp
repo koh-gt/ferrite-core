@@ -8,9 +8,12 @@
 #include <banman.h>
 #include <blockfilter.h>
 #include <chainparams.h>
+#include <consensus/validation.h>
+#include <core_memusage.h>
 #include <index/blockfilterindex.h>
 #include <net.h>
 #include <net_processing.h>
+#include <policy/policy.h>
 #include <pubkey.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
@@ -57,6 +60,7 @@ struct COrphanTx {
     int64_t nTimeExpire;
 };
 extern std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(g_cs_orphans);
+extern std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(g_cs_orphans);
 
 static CService ip(uint32_t i)
 {
@@ -442,6 +446,85 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
     BOOST_CHECK(mapOrphanTransactions.size() <= 10);
     LimitOrphanTxSize(0);
     BOOST_CHECK(mapOrphanTransactions.empty());
+}
+
+/** A transaction of close to the most weight that a standard one has, with as many inputs of one kind as fit */
+static CTransactionRef LargeTransaction(const std::vector<unsigned char>& script_sig, const std::vector<std::vector<unsigned char>>& witness)
+{
+    CMutableTransaction tx;
+    tx.vout.resize(2);
+    for (CTxOut& out : tx.vout) {
+        out.nValue = CENT;
+        out.scriptPubKey = CScript() << OP_0 << std::vector<unsigned char>(20, 1);
+    }
+    CTxIn input;
+    input.scriptSig = CScript(script_sig.begin(), script_sig.end());
+    input.scriptWitness.stack = witness;
+    tx.vin.push_back(input);
+    const int64_t input_weight = GetTransactionInputWeight(input);
+    while (GetTransactionWeight(CTransaction(tx)) + input_weight <= MAX_STANDARD_TX_WEIGHT) {
+        input.prevout = COutPoint(InsecureRand256(), 0);
+        tx.vin.push_back(input);
+    }
+    return MakeTransactionRef(tx);
+}
+
+BOOST_AUTO_TEST_CASE(orphans_of_the_most_standard_weight_are_kept)
+{
+    const std::vector<unsigned char> sig(72, 0x30), schnorr_sig(64, 1), pubkey(33, 2);
+    const std::vector<unsigned char> multisig_2_of_3(105, 0x52), multisig_15_of_15(513, 0x5f);
+    std::vector<std::vector<unsigned char>> multisig_15_of_15_witness{{}};
+    for (int i = 0; i < 15; ++i) multisig_15_of_15_witness.push_back(sig);
+    multisig_15_of_15_witness.push_back(multisig_15_of_15);
+    // A tapscript that checks 3 of 100 keys gets an empty item for each key that does not sign.
+    std::vector<std::vector<unsigned char>> tapscript_3_of_100_witness(97);
+    for (int i = 0; i < 3; ++i) tapscript_3_of_100_witness.push_back(schnorr_sig);
+    tapscript_3_of_100_witness.push_back(std::vector<unsigned char>(100 * 34 + 2, 0xba));
+    tapscript_3_of_100_witness.push_back(std::vector<unsigned char>(33, 0xc0));
+
+    std::vector<unsigned char> p2pkh_script_sig{71};
+    p2pkh_script_sig.insert(p2pkh_script_sig.end(), sig.begin(), sig.end() - 1);
+    p2pkh_script_sig.push_back(33);
+    p2pkh_script_sig.insert(p2pkh_script_sig.end(), pubkey.begin(), pubkey.end());
+
+    const std::vector<CTransactionRef> transactions{
+        LargeTransaction(p2pkh_script_sig, {}),                       // P2PKH
+        LargeTransaction({}, {sig, pubkey}),                          // P2WPKH
+        LargeTransaction({}, {{}, sig, sig, multisig_2_of_3}),        // P2WSH, 2 of 3
+        LargeTransaction({}, multisig_15_of_15_witness),              // P2WSH, 15 of 15
+        LargeTransaction({}, {schnorr_sig}),                          // P2TR, key path
+        LargeTransaction({}, tapscript_3_of_100_witness),             // P2TR, script path
+    };
+    LOCK(g_cs_orphans);
+    const auto in_extra_pool = [&](const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(g_cs_orphans) {
+        const uint256& wtxid = tx->GetBlockWitnessHash();
+        return std::any_of(vExtraTxnForCompact.begin(), vExtraTxnForCompact.end(),
+                           [&](const std::pair<uint256, CTransactionRef>& entry) { return entry.first == wtxid; });
+    };
+    NodeId peer{0};
+    for (const CTransactionRef& tx : transactions) {
+        BOOST_CHECK_LE(GetTransactionWeight(*tx), MAX_STANDARD_TX_WEIGHT);
+        BOOST_CHECK_GT(GetTransactionWeight(*tx), MAX_STANDARD_TX_WEIGHT * 9 / 10);
+        const size_t usage = RecursiveDynamicUsage(*tx);
+        BOOST_CHECK_LT(usage, MAX_ORPHAN_TX_MEMORY_USAGE * 3 / 4);
+        BOOST_CHECK(AddOrphanTx(tx, peer++));
+        // Transactions at or above MAX_EXTRA_TX_MEMORY_USAGE stay out of the compact-block extra pool.
+        BOOST_CHECK_EQUAL(in_extra_pool(tx), usage < MAX_EXTRA_TX_MEMORY_USAGE);
+    }
+    // Verify a small orphan IS added to vExtraTxnForCompact while a large one (>= 100 KB, < 1 MB) is NOT.
+    CMutableTransaction small_tx;
+    small_tx.vin.resize(1);
+    small_tx.vin[0].prevout = COutPoint(InsecureRand256(), 0);
+    small_tx.vout.resize(1);
+    small_tx.vout[0].nValue = CENT;
+    small_tx.vout[0].scriptPubKey = CScript() << OP_0 << std::vector<unsigned char>(20, 1);
+    const CTransactionRef small_ref = MakeTransactionRef(std::move(small_tx));
+    BOOST_CHECK_LT(RecursiveDynamicUsage(*small_ref), MAX_EXTRA_TX_MEMORY_USAGE);
+    BOOST_CHECK(AddOrphanTx(small_ref, peer++));
+    BOOST_CHECK(in_extra_pool(small_ref));
+    BOOST_CHECK_GE(RecursiveDynamicUsage(*transactions.front()), MAX_EXTRA_TX_MEMORY_USAGE);
+    BOOST_CHECK(!in_extra_pool(transactions.front()));
+    LimitOrphanTxSize(0);
 }
 
 // The filters a getcfilters request asks for are only queued while the peer's

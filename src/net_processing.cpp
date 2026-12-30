@@ -294,13 +294,14 @@ namespace {
     /** Orphan transactions in vector for quick random eviction */
     std::vector<std::map<uint256, COrphanTx>::iterator> g_orphan_list GUARDED_BY(g_cs_orphans);
 
-    /** Orphan/conflicted/etc transactions that are kept for compact block reconstruction.
-     *  The last -blockreconstructionextratxn/DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN of
-     *  these are kept in a ring buffer */
-    static std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(g_cs_orphans);
     /** Offset into vExtraTxnForCompact to insert the next tx */
     static size_t vExtraTxnForCompactIt GUARDED_BY(g_cs_orphans) = 0;
 } // namespace
+
+/** Orphan/conflicted/etc transactions that are kept for compact block reconstruction.
+ *  The last -blockreconstructionextratxn/DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN of
+ *  these are kept in a ring buffer */
+std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(g_cs_orphans);
 
 namespace {
 /**
@@ -1121,6 +1122,10 @@ static void AddToCompactExtraTransactions(const CTransactionRef& tx) EXCLUSIVE_L
     size_t max_extra_txn = gArgs.GetArg("-blockreconstructionextratxn", DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN);
     if (max_extra_txn <= 0)
         return;
+    // Every transaction kept here, whether an orphan, a rejected or a replaced one, stays in memory until it is pushed
+    // out, also after its peer has gone, so each one has to be small.
+    if (RecursiveDynamicUsage(*tx) >= MAX_EXTRA_TX_MEMORY_USAGE)
+        return;
     if (!vExtraTxnForCompact.size())
         vExtraTxnForCompact.resize(max_extra_txn);
     // Compact block short IDs are computed from in-block witness hashes, which
@@ -1140,12 +1145,19 @@ bool AddOrphanTx(const CTransactionRef& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRE
     // large transaction with a missing parent then we assume
     // it will rebroadcast it later, after the parent transaction(s)
     // have been mined or received.
-    // 100 orphans, each of which is at most 100,000 bytes big is
-    // at most 10 megabytes of orphans and somewhat more byprev index (in the worst case):
+    // 100 orphans, each of which is at most 100,000 bytes big and takes at
+    // most MAX_ORPHAN_TX_MEMORY_USAGE of memory, take at most 100 megabytes
+    // and somewhat more for the byprev index (in the worst case):
     unsigned int sz = GetTransactionWeight(*tx);
     if (sz > MAX_STANDARD_TX_WEIGHT)
     {
         LogPrint(BCLog::MEMPOOL, "ignoring large orphan tx (size: %u, hash: %s)\n", sz, hash.ToString());
+        return false;
+    }
+    // The weight does not bound the memory that a transaction takes, so that is limited as well.
+    const size_t memory_usage = RecursiveDynamicUsage(*tx);
+    if (memory_usage > MAX_ORPHAN_TX_MEMORY_USAGE) {
+        LogPrint(BCLog::MEMPOOL, "ignoring orphan tx that takes too much memory (%u bytes, hash: %s)\n", memory_usage, hash.ToString());
         return false;
     }
 
@@ -3930,9 +3942,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     recentRejects->insert(tx.GetHash());
                     m_txrequest.ForgetTxHash(tx.GetHash());
                 }
-                if (RecursiveDynamicUsage(*ptx) < 100000) {
-                    AddToCompactExtraTransactions(ptx);
-                }
+                AddToCompactExtraTransactions(ptx);
             }
         }
 

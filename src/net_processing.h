@@ -27,6 +27,12 @@ extern RecursiveMutex g_cs_orphans;
 static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
+/** The most memory, in bytes, that one orphan transaction may take. A transaction takes more memory than its
+ *  serialized size, so the limit on its weight alone does not bound this. A standard transaction of the most weight,
+ *  with inputs of any common type, takes between a half and two thirds of this. */
+static constexpr size_t MAX_ORPHAN_TX_MEMORY_USAGE{1000000};
+/** A transaction kept for the reconstruction of compact blocks takes less memory than this, in bytes */
+static constexpr size_t MAX_EXTRA_TX_MEMORY_USAGE{100000};
 static const bool DEFAULT_PEERBLOOMFILTERS = false;
 static const bool DEFAULT_PEERBLOCKFILTERS = true;
 /** Threshold for marking a node to be discouraged, e.g. disconnected and added to the discouragement filter. */
