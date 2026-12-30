@@ -27,6 +27,7 @@ struct NodeContext;
 QT_BEGIN_NAMESPACE
 class QActionGroup;
 class QBoxLayout;
+class QMessageBox;
 class QString;
 class QToolBar;
 class QWidget;
@@ -66,6 +67,10 @@ public:
     //! After the texts of the Send page's confirmation are written, before it is shown.
     virtual void describeSend(SendCoinsDialog& dialog, WalletModelTransaction& transaction,
         QString& question, QString& informative, QString& detailed) = 0;
+    enum class Review { DEFAULT, ACCEPT, CANCEL };
+    //! An extension can require explicit acknowledgements for a signed payment.
+    virtual Review reviewSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction) = 0;
+    void confirmSend(QMessageBox& confirmation, SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction);
     //! Keep a successful final check valid until the Send page finishes committing the approved transaction.
     struct SendGuard {
         virtual ~SendGuard() = default;

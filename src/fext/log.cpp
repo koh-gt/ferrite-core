@@ -25,6 +25,7 @@ const char* const HOOK_NAMES[HOOK_COUNT]{
     "describeSend",
     "clearSendPage",
     "guardSend",
+    "reviewSend",
 };
 
 //! The guard places' names, in the order of GuardPlace. Each starts with "the ", so that every line of a caught

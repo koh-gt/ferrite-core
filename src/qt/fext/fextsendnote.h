@@ -13,18 +13,20 @@
 #include <vector>
 
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
 QT_BEGIN_NAMESPACE
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QResizeEvent;
 class QShowEvent;
 QT_END_NAMESPACE
 
 /**
- * The public note of a payment, on the Send page above its fee: one line of at most MAX_BYTES bytes, which goes into an
- * OP_RETURN output of the payment's transaction. Longer texts and texts of several lines are for the FEXT tab.
+ * The public note of a payment, on the Send page above its fee: one line within the node’s limit, which goes into an
+ * OP_RETURN output of the payment's transaction. Notes above the former relay limit require an explicit acknowledgement.
  *
  * Only what the user types here is ever a note. The message of a payment link, which the Send page shows beside its
  * recipient and keeps in the wallet, never comes here.
@@ -43,8 +45,10 @@ class FextSendNote : public QWidget
     Q_OBJECT
 
 public:
-    //! Keep notes within the former default relay limit, subject to this node's policy.
-    static constexpr size_t MAX_BYTES{fext::LEGACY_RELAY_BYTES};
+    //! The facts and note come from the signed transaction. Each applicable risk needs a separate tick.
+    static bool Confirm(QWidget* parent, const QString& wallet, const QStringList& recipients,
+                        const std::vector<unsigned char>& bytes, CAmount fee, CAmount total, int delay,
+                        const std::function<QString(CAmount)>& amount);
 
     //! `facts` says what the wallet of the page can send.
     FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* parent);
@@ -72,6 +76,7 @@ public:
     QPushButton* removeButton() const { return m_remove; }
 
 protected:
+    void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
 
 private:
@@ -79,7 +84,9 @@ private:
     void refresh();
     void textChanged();
     void updateTexts();
+    void updateProblemHeight();
     size_t maxBytes() const;
+    static QString LongNoteWarning();
 
     const std::function<fext::PublishFacts()> m_facts_source;
     fext::PublishFacts m_facts;

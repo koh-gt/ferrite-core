@@ -786,12 +786,14 @@ it.
   blocks are full; without a choice, and again after each message, the wallet's own rate holds. `-maxtxfee` limits it
   as it does any other fee. For a fee of 1 FEC or more, whether the user or the wallet chose the rate, the program asks
   for a tick that names the amount before it sends.
-* **A public note with a payment.** The Send tab has a field for one line of up to 80 bytes. Nodes with stricter
-  data limits or with data relay disabled can reject the entire payment.
-  It goes into an OP_RETURN output of the payment's own transaction, so everyone can read it beside the addresses and
-  amounts, for good. The confirmation shows it. A payment with a note has no MWEB part, and a wallet without private
-  keys takes none. A payment without a note is made as in ferrite-qt, and the private message of a `ferrite:` link never
-  becomes a note.
+* **A public note with a payment.** A one-line note goes into a public OP_RETURN output beside the amounts and
+  addresses. The local `-datacarriersize` and standard transaction size still apply. Above 80 UTF-8 bytes the Send
+  tab asks you to acknowledge that the whole payment may never confirm. A higher fee can attract miners that accept
+  longer notes, but nodes with an 80-byte limit still refuse the transaction. The suggested 1 to 100 FEC, or up to
+  500 FEC for a very large note, is advice only. The program keeps your fee rate and shows the fee and total.
+  Fees from 1 FEC require a separate tick even without a note. The wallet's `-maxtxfee` defaults to 500 FEC.
+  A payment with a note has no MWEB part and requires a wallet with private keys. Without a note the wallet builds
+  the same transaction as ferrite-qt. The private message of a `ferrite:` link never becomes a public note.
 * **The index.** ferrite-qt-fext keeps the OP_RETURN index by default, except with `-disablewallet`, which also
   removes the tab. The index takes about 700 bytes of disk for each short message. Its options are the index's:
   `-opreturnindex`, `-opreturnmaxsize`, `-opreturnmempool` and `-opreturnreindex`, or `-fextindex`, `-fextmaxsize`,

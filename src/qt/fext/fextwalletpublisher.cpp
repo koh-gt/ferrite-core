@@ -58,6 +58,22 @@ CScript MessageScript(const std::vector<unsigned char>& message)
     return CScript() << OP_RETURN << message;
 }
 
+//! Whether a payment note obeys the same UTF-8, single-line and character rules as FextSendNote.
+bool ValidNote(const std::vector<unsigned char>& note)
+{
+    std::vector<uint32_t> decoded;
+    fext::DecodeUtf8(note, decoded);
+    const std::string roundtrip{fext::EncodeUtf8(decoded)};
+    if (roundtrip.size() != note.size() || !std::equal(note.begin(), note.end(), reinterpret_cast<const unsigned char*>(roundtrip.data()))) {
+        return false;
+    }
+    for (const uint32_t c : decoded) {
+        if ((c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0x2028 || c == 0x2029) return false;
+    }
+    const fext::Mapped shown{fext::DisplayMap(decoded, fext::DisplayMode::MULTI_LINE)};
+    return !fext::IsBlank(shown) && shown.Counts().Total() == 0;
+}
+
 //! The longest message that this node relays, and that fits into a standard transaction.
 size_t MaxMessageBytes()
 {
@@ -446,8 +462,11 @@ WalletModel::SendCoinsReturn FextWalletPublisher::PreparePayment(WalletModel& mo
         return WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed};
     };
     const fext::PublishFacts now{FactsOf(model)};
-    if (now.state != PublishState::READY || note.empty() || note.size() > std::min(now.max_bytes, fext::LEGACY_RELAY_BYTES)) {
+    if (now.state != PublishState::READY || note.empty() || note.size() > now.max_bytes) {
         return refuse(tr("This wallet or this node cannot send the note of this payment. Remove the note."));
+    }
+    if (!ValidNote(note)) {
+        return refuse(tr("This payment note contains characters that FEXT does not send. Edit or remove the note."));
     }
 
     const QList<SendCoinsRecipient> payees{transaction.getRecipients()};

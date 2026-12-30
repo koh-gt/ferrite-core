@@ -241,7 +241,7 @@ that already have the message may still bring it into a block, as long as the co
 ### A note with a payment
 
 The Send tab has a field **Public note** above the fee. What you type there goes into the chain with the payment, in an
-OP_RETURN output of the same transaction. Leave it empty and the payment is ferrite-qt's in every way.
+OP_RETURN output of the same transaction. Leave it empty and the wallet builds the same transaction as ferrite-qt.
 
 - **Everyone can read it, beside the payment.** A note stands in the same transaction as the addresses and amounts, for
   good, and nobody can take it back. An invoice number or a name in it tells every reader who paid whom for what. The
@@ -249,14 +249,21 @@ OP_RETURN output of the same transaction. Leave it empty and the payment is ferr
 - **It is no message to the recipient alone.** Many wallets show no note to the one who is paid. Ask what the recipient
   needs before you use it for a reference: an exchange or a shop that wants one gives you a field or an address of its
   own.
-- **One line of up to 80 bytes** fits the older default limit. A node with a smaller limit or `-datacarrier=0` may
-  still reject the whole payment. A higher fee cannot change that node’s policy. Line breaks in a
-  pasted text go as spaces, white space at the end is left out, and the characters that the FEXT tab does not send are
-  refused here too. Longer messages are for the FEXT tab.
-- **The confirmation shows the note** under the total, as the transaction holds it, and the fee with the note counted: it
-  makes the transaction larger by its bytes and about ten more. The estimate that the coin control section of the Send tab
-  shows does not count them. In the Transactions tab the note has a row of its own, "OP_RETURN data", with an amount of
-  0.
+- **Up to 80 UTF-8 bytes** fits the older default relay limit. Nodes with a smaller limit or with
+  `-datacarrier=0` can still reject the transaction. A note takes one line. Pasted line breaks become spaces,
+  trailing white space is removed and the same character restrictions apply as in the FEXT tab.
+- **Above 80 bytes**, you must tick a box acknowledging that the **whole payment may never confirm**.
+  Nodes that relay only 80 bytes refuse the transaction regardless of the fee. A higher fee can make it more
+  attractive to miners that accept longer notes. Consider 1 to 100 FEC, or up to 500 FEC for a very large note.
+  This advice never changes your chosen fee rate. You can shorten or remove the note instead.
+- **The local limit still applies.** The note must fit the node's `-datacarriersize`, including the script
+  overhead. An 83-byte limit allows 80 bytes of text. The standard transaction size also limits the note,
+  especially when the payment uses many inputs or recipients.
+- **Check the fee and total before sending.** The confirmation shows the note from the prepared transaction.
+  The fee includes the extra bytes even if the coin control estimate leaves them out. A fee of **1 FEC or more**
+  requires its own tick on the Send tab, with or without a note. The wallet refuses fees above `-maxtxfee`
+  (500 FEC by default). Changing the note requires a fresh review. In the Transactions tab the note appears
+  as "OP_RETURN data" with an amount of 0.
 - **No MWEB.** A payment with a note goes to transparent addresses only, and MWEB coins do not pay for it. The tab says
   so and sends nothing; without the note, the same payment goes.
 - **Where the field takes no text**: in a wallet without private keys, which makes a transaction for another wallet to

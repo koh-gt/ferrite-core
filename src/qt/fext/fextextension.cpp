@@ -6,6 +6,7 @@
 
 #include <fext/log.h>
 #include <interfaces/opreturn.h>
+#include <interfaces/wallet.h>
 #include <node/context.h>
 #include <node/ui_interface.h>
 #include <opreturn/node.h>
@@ -343,7 +344,7 @@ void FextExtension::extendSendPage(SendCoinsDialog& dialog, QBoxLayout& layout, 
             // Not known yet: prepareSend asks the wallet that pays.
             fext::PublishFacts unknown;
             unknown.state = fext::PublishState::READY;
-            unknown.max_bytes = FextSendNote::MAX_BYTES;
+            unknown.max_bytes = fext::LEGACY_RELAY_BYTES;
             return unknown;
         };
         layout.insertWidget(index, new FextSendNote(facts, &dialog));
@@ -374,7 +375,29 @@ void FextExtension::describeSend(SendCoinsDialog& dialog, WalletModelTransaction
         // What the transaction holds, not what the field does.
         if (!transaction.getWtx()) return;
         const std::vector<unsigned char> note{FextWalletPublisher::NoteOf(*transaction.getWtx())};
-        if (!note.empty()) FextSendNote::Describe(note, informative, detailed);
+        // Longer notes have their own bounded, plain-text view in the payment confirmation.
+        if (!note.empty() && note.size() <= fext::LEGACY_RELAY_BYTES) FextSendNote::Describe(note, informative, detailed);
+    });
+}
+
+GuiExtension::Review FextExtension::reviewSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction)
+{
+    return guarded(Hook::REVIEW_SEND, Review::CANCEL, [&] {
+        if (!transaction.getWtx()) return Review::CANCEL;
+        const auto bytes = FextWalletPublisher::NoteOf(*transaction.getWtx());
+        const CAmount fee{transaction.getTransactionFee()};
+        // Unsigned proposals keep the PSBT review. A note cannot accompany such a proposal.
+        if (model.wallet().privateKeysDisabled() || (bytes.size() <= fext::LEGACY_RELAY_BYTES && fee < fext::HIGH_FEE)) return Review::DEFAULT;
+
+        const OptionsModel* const options{model.getOptionsModel()};
+        const auto amount = fext::AmountFormatter(options ? options->getDisplayUnit() : fext::DefaultUnit());
+        QStringList recipients;
+        for (const auto& payee : transaction.getRecipients()) {
+            recipients << tr("%1 to %2").arg(amount(payee.amount), payee.address);
+        }
+        const bool accepted = FextSendNote::Confirm(&dialog, model.getDisplayName(), recipients, bytes,
+                                                    fee, transaction.getTotalTransactionAmount() + fee, SEND_CONFIRM_DELAY, amount);
+        return accepted ? Review::ACCEPT : Review::CANCEL;
     });
 }
 
@@ -384,11 +407,25 @@ std::unique_ptr<GuiExtension::SendGuard> FextExtension::guardSend(SendCoinsDialo
         if (!transaction.getWtx()) return nullptr;
         const auto bytes = FextWalletPublisher::NoteOf(*transaction.getWtx());
         const FextSendNote* const note{NoteField(dialog)};
-        if (bytes.empty() && (!note || note->isBlank())) return std::make_unique<SendGuard>();
-        if (!note || !note->problem().isEmpty() || note->bytes() != bytes) {
+        const bool note_active{!bytes.empty() || (note && !note->isBlank())};
+        const bool high_fee{transaction.getTransactionFee() >= fext::HIGH_FEE};
+        if (!note_active && !high_fee) return std::make_unique<SendGuard>();
+        if (note_active && (!note || !note->problem().isEmpty() || note->bytes() != bytes)) {
             Q_EMIT model.message(tr("Send Coins"), tr("The public note changed. Review the payment again."), CClientUIInterface::MSG_ERROR);
             return nullptr;
         }
+        // A queued wallet switch can hide the originating page while a modal review runs.
+        for (QWidget* widget{&dialog}; widget; widget = widget->parentWidget()) {
+            auto* frame = qobject_cast<WalletFrame*>(widget);
+            if (!frame) continue;
+            auto* current = frame->currentWalletView();
+            if (!current || current->getWalletModel() != &model) {
+                Q_EMIT model.message(tr("Send Coins"), tr("The selected wallet changed. Review the payment again."), CClientUIInterface::MSG_ERROR);
+                return nullptr;
+            }
+            break;
+        }
+        if (!note_active) return std::make_unique<SendGuard>();
         return FextWalletPublisher::GuardPayment(model, *transaction.getWtx());
     });
 }

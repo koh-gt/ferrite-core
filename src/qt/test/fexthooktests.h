@@ -54,6 +54,7 @@ private Q_SLOTS:
     void delayedPayment();
     void sameDisplayName();
     void lockDuringNote();
+    void paymentNoteLimits();
     void paymentFeeEdges();
     void publicChainPayment_data();
     void publicChainPayment();
