@@ -5,3 +5,12 @@
 #include <qt/guiextension.h>
 
 GuiExtension* g_gui_extension = nullptr;
+
+#ifdef ENABLE_WALLET
+WalletModel::SendCoinsReturn GuiExtension::commitSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction)
+{
+    const auto guard = guardSend(dialog, model, transaction);
+    if (!guard) return WalletModel::TransactionCreationFailed;
+    return model.sendCoins(transaction);
+}
+#endif

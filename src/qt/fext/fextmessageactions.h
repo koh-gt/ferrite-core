@@ -139,7 +139,7 @@ public:
 public Q_SLOTS:
     // Queued calls from the worker (FextReply), by these names.
     void onCopy(FextCopyResultPtr result);
-    void onText(FextMessageTextPtr text);
+    void onMessageText(FextMessageTextPtr text);
 
 private:
     //! The message a row menu acts on, as the list knew it when the menu opened.

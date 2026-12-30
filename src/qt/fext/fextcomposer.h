@@ -64,7 +64,7 @@ protected:
 
 /**
  * Asks before a message is sent: the message as readers will see it, what it costs, the address that readers will see
- * as Paid by, what comes back, and that it is public for good. A message of more than EVERY_NODE_MAX_BYTES bytes also
+ * as Paid by, what comes back, and that it is public for good. A message of more than LEGACY_RELAY_BYTES bytes also
  * needs a tick that it may never confirm, and a fee of HIGH_FEE or more, whatever made it so high, one that names it.
  * Send works after DELAY_SECONDS, as on the Send page, and Cancel is the default
  * button, so that neither Enter nor a second click on the composer's button sends.
@@ -90,7 +90,7 @@ private:
 
     QPushButton* const m_send;
     QPushButton* const m_cancel;
-    QCheckBox* m_may_never_confirm{nullptr}; //!< null for a message that every node relays
+    QCheckBox* m_may_never_confirm{nullptr}; //!< null within the former default limit
     QCheckBox* m_high_fee{nullptr};          //!< null for a fee below HIGH_FEE
     int m_seconds_left{DELAY_SECONDS};
     QTimer m_countdown;

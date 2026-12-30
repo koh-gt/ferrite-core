@@ -34,7 +34,7 @@ using fext::GuardPlace;
 const char* const COPY_METHOD{"onCopy"};
 const char* const COPY_TYPE{"FextCopyResultPtr"};
 //! The same for the text of a row that expands.
-const char* const TEXT_METHOD{"onText"};
+const char* const TEXT_METHOD{"onMessageText"};
 const char* const TEXT_TYPE{"FextMessageTextPtr"};
 
 //! Whether two ids name the same message.
@@ -437,7 +437,7 @@ std::shared_ptr<FextReply> FextMessageActions::readText(int row, uint64_t ticket
     return reply;
 }
 
-void FextMessageActions::onText(FextMessageTextPtr text)
+void FextMessageActions::onMessageText(FextMessageTextPtr text)
 {
     fext::Guard(GuardPlace::PAGE, [&] {
         if (m_text_view) m_text_view->showText(*text);

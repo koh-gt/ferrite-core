@@ -74,6 +74,7 @@ public:
         PREPARE_SEND,
         DESCRIBE_SEND,
         CLEAR_SEND_PAGE,
+        GUARD_SEND,
         //! Not a hook: the number of hooks. It stays last.
         COUNT,
     };
@@ -89,6 +90,7 @@ public:
         WalletModelTransaction& transaction, const CCoinControl& coin_control) override;
     void describeSend(SendCoinsDialog& dialog, WalletModelTransaction& transaction,
         QString& question, QString& informative, QString& detailed) override;
+    std::unique_ptr<SendGuard> guardSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction) override;
     void clearSendPage(SendCoinsDialog& dialog) override;
 
     /**

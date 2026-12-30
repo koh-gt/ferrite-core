@@ -37,6 +37,7 @@ private Q_SLOTS:
     void cardsAndSearch();
     void pageGoesWhileItReads();
     void largeListStaysFast();
+    void hostileBurst();
 };
 
 #endif // BITCOIN_QT_TEST_FEXTEXPANDTESTS_H

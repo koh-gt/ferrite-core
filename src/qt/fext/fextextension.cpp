@@ -378,6 +378,21 @@ void FextExtension::describeSend(SendCoinsDialog& dialog, WalletModelTransaction
     });
 }
 
+std::unique_ptr<GuiExtension::SendGuard> FextExtension::guardSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction)
+{
+    return guarded(Hook::GUARD_SEND, std::unique_ptr<SendGuard>{}, [&]() -> std::unique_ptr<SendGuard> {
+        if (!transaction.getWtx()) return nullptr;
+        const auto bytes = FextWalletPublisher::NoteOf(*transaction.getWtx());
+        const FextSendNote* const note{NoteField(dialog)};
+        if (bytes.empty() && (!note || note->isBlank())) return std::make_unique<SendGuard>();
+        if (!note || !note->problem().isEmpty() || note->bytes() != bytes) {
+            Q_EMIT model.message(tr("Send Coins"), tr("The public note changed. Review the payment again."), CClientUIInterface::MSG_ERROR);
+            return nullptr;
+        }
+        return FextWalletPublisher::GuardPayment(model, *transaction.getWtx());
+    });
+}
+
 void FextExtension::clearSendPage(SendCoinsDialog& dialog)
 {
     guarded(Hook::CLEAR_SEND_PAGE, [&dialog] {

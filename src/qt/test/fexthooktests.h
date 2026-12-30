@@ -51,6 +51,12 @@ private Q_SLOTS:
     void cleanup();
     void titleAndUsage();
     void sendPageHooksInert();
+    void delayedPayment();
+    void sameDisplayName();
+    void lockDuringNote();
+    void paymentFeeEdges();
+    void publicChainPayment_data();
+    void publicChainPayment();
     void noteOfAPayment();
     void noteKeepsThePayment();
     void notesThatDoNotGo();

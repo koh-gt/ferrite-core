@@ -21,9 +21,11 @@
 #include <qt/walletmodel.h>
 #include <qt/walletmodeltransaction.h>
 #include <script/standard.h>
+#include <txmempool.h>
 #include <util/error.h>
 #include <util/system.h>
 #include <util/translation.h>
+#include <validation.h>
 #include <validationinterface.h>
 #include <wallet/coincontrol.h>
 #include <wallet/wallet.h>
@@ -136,6 +138,13 @@ bool AreFree(interfaces::Wallet& wallet, const std::vector<COutPoint>& coins)
     return std::all_of(coins.begin(), coins.end(), [&](const COutPoint& coin) { return free.count(coin) > 0; });
 }
 
+//! The wallet can know of an unbroadcast spend, and the mempool can know of a spend before the wallet does.
+bool Spent(interfaces::Wallet& wallet, const CTxMemPool& pool, const COutPoint& outpoint) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    const auto coin = wallet.getCoins({outpoint});
+    return coin.empty() || coin[0].depth_in_main_chain < 0 || coin[0].is_spent || pool.isSpent(outpoint);
+}
+
 //! Whether the transaction spends these coins and no others.
 bool Spends(const CTransaction& tx, const std::vector<COutPoint>& coins)
 {
@@ -195,7 +204,13 @@ fext::PublishFacts FextWalletPublisher::FactsOf(WalletModel& model)
 fext::PublishFacts FextWalletPublisher::facts() const
 {
     WalletModel* const model{currentWallet()};
-    return model ? FactsOf(*model) : fext::PublishFacts{};
+    if (m_current != model) {
+        m_current = model;
+        ++m_wallet_id;
+    }
+    auto result = model ? FactsOf(*model) : fext::PublishFacts{};
+    result.wallet_id = m_wallet_id;
+    return result;
 }
 
 fext::FeeFacts FextWalletPublisher::feeFacts() const
@@ -284,6 +299,7 @@ PublishResult FextWalletPublisher::prepare(const std::vector<unsigned char>& mes
     // An RPC unload removes the wallet from the node before Qt can destroy its model.
     // The controller defers destruction while the passphrase or confirmation dialog is open.
     m_signer = model;
+    m_signer_id = now.wallet_id;
     m_unload_watch.reset(new QObject);
     const QPointer<QObject> watch{m_unload_watch.get()};
     fext::SafeConnect(model.data(), &WalletModel::unload, watch.data(), fext::GuardPlace::PAGE, [this] { m_signer = nullptr; });
@@ -374,31 +390,38 @@ PublishResult FextWalletPublisher::publish(const fext::PreparedMessage& prepared
         reason = fext::DataText(tr("the wallet was closed"));
         return PublishResult::FAILED;
     }
-    // The confirmation can stay open while the wallet learns about locks or a change of chain tip.
-    // Never change an approved transaction. Leave the draft for a fresh confirmation instead.
-    interfaces::Wallet& wallet{m_signer->wallet()};
-    for (const auto& input : prepared.tx->vin) {
-        if (wallet.isLockedCoin(input.prevout)) {
-            reason = fext::DataText(tr("a coin was locked while you were reviewing the message"));
-            return PublishResult::FAILED;
-        }
-        // With -mempoolreplacement the node need not refuse this one: a payment that signals replacement (BIP 125) and
-        // pays a lower fee than the message would leave its mempool for the message, and never reach whom it pays.
-        const std::vector<interfaces::WalletTxOut> coin{wallet.getCoins({input.prevout})};
-        if (coin.empty() || coin[0].depth_in_main_chain < 0 || coin[0].is_spent) {
-            reason = fext::DataText(tr("a coin was spent while you were reviewing the message"));
-            return PublishResult::FAILED;
-        }
+    if (currentWallet() != m_signer || m_signer_id != m_wallet_id) {
+        reason = fext::DataText(tr("the selected wallet changed. Review the message again"));
+        return PublishResult::FAILED;
     }
-    for (size_t i = 0; i < prepared.tx->vout.size(); ++i) {
-        if (prepared.tx->vout[i].nValue > 0 && wallet.txoutIsMine(prepared.tx->GetOutput(i)) != ISMINE_SPENDABLE) {
-            reason = fext::DataText(tr("the change address is no longer available"));
-            return PublishResult::FAILED;
-        }
-    }
-    // The node tests the transaction before it takes it, so a refusal leaves nothing behind.
+
     std::string error_text;
-    const TransactionError error{BroadcastTransaction(*node, prepared.tx, error_text, wallet.getDefaultMaxTxFee(), true /* relay */, false /* wait_callback */)};
+    TransactionError error;
+    {
+        // Take the locks in the wallet's commit order. Hold cs_main from checking for another
+        // spender through mempool admission. Wallet notifications can still be in the queue.
+        interfaces::Wallet& wallet{m_signer->wallet()};
+        LOCK(wallet.wallet()->cs_wallet);
+        LOCK(cs_main);
+        for (const auto& input : prepared.tx->vin) {
+            if (wallet.isLockedCoin(input.prevout)) {
+                reason = fext::DataText(tr("a coin was locked while you were reviewing the message"));
+                return PublishResult::FAILED;
+            }
+            if (Spent(wallet, *node->mempool, input.prevout)) {
+                reason = fext::DataText(tr("a coin was spent while you were reviewing the message"));
+                return PublishResult::FAILED;
+            }
+        }
+        for (size_t i = 0; i < prepared.tx->vout.size(); ++i) {
+            if (prepared.tx->vout[i].nValue > 0 && wallet.txoutIsMine(prepared.tx->GetOutput(i)) != ISMINE_SPENDABLE) {
+                reason = fext::DataText(tr("the change address is no longer available"));
+                return PublishResult::FAILED;
+            }
+        }
+        error = BroadcastTransaction(*node, prepared.tx, error_text, wallet.getDefaultMaxTxFee(), true /* relay */, false /* wait_callback */);
+    }
+    // A wallet callback can need both locks. Never wait for it above.
     if (error == TransactionError::OK) {
         // The wallet should know the transaction before this returns. Another thread tells it, and that thread can be
         // waiting for this one, to show a message box: so do not wait for good. Until the wallet knows, prepare()
@@ -423,7 +446,7 @@ WalletModel::SendCoinsReturn FextWalletPublisher::PreparePayment(WalletModel& mo
         return WalletModel::SendCoinsReturn{WalletModel::TransactionCreationFailed};
     };
     const fext::PublishFacts now{FactsOf(model)};
-    if (now.state != PublishState::READY || note.empty() || note.size() > std::min(now.max_bytes, fext::EVERY_NODE_MAX_BYTES)) {
+    if (now.state != PublishState::READY || note.empty() || note.size() > std::min(now.max_bytes, fext::LEGACY_RELAY_BYTES)) {
         return refuse(tr("This wallet or this node cannot send the note of this payment. Remove the note."));
     }
 
@@ -490,6 +513,33 @@ WalletModel::SendCoinsReturn FextWalletPublisher::PreparePayment(WalletModel& mo
     if (fee_from_amount) transaction.reassignAmounts(wallet, change_position);
     if (fee > wallet.getDefaultMaxTxFee()) return WalletModel::AbsurdFee;
     return WalletModel::OK;
+}
+
+std::unique_ptr<GuiExtension::SendGuard> FextWalletPublisher::GuardPayment(WalletModel& model, const CTransaction& tx)
+{
+    NodeContext* const node{model.node().context()};
+    interfaces::Wallet& wallet{model.wallet()};
+    if (!node || !node->mempool || !wallet.wallet() || tx.vin.empty()) return nullptr;
+
+    // A payment can have been signed seconds ago. Keep the wallet and chain locks in commit order
+    // until the Send page has committed it. Drop both before reporting any error to the user.
+    struct Guard final : GuiExtension::SendGuard {
+        explicit Guard(CWallet& owner) : wallet_lock(owner.cs_wallet, "cs_wallet", __FILE__, __LINE__) {}
+        DebugLock<RecursiveMutex> wallet_lock;
+        DebugLock<RecursiveMutex> chain_lock{cs_main, "cs_main", __FILE__, __LINE__};
+    };
+    auto guard = std::make_unique<Guard>(*wallet.wallet());
+    AssertLockHeld(cs_main);
+    const CCoinsViewMemPool view{&::ChainstateActive().CoinsTip(), *node->mempool};
+    for (const auto& input : tx.vin) {
+        Coin coin;
+        if (wallet.isLockedCoin(input.prevout) || Spent(wallet, *node->mempool, input.prevout) || !view.GetCoin(input.prevout, coin)) {
+            guard.reset();
+            Q_EMIT model.message(tr("Send Coins"), tr("A payment input was locked, spent or removed during confirmation. Review the payment again."), CClientUIInterface::MSG_ERROR);
+            return nullptr;
+        }
+    }
+    return guard;
 }
 
 std::vector<unsigned char> FextWalletPublisher::NoteOf(const CTransaction& tx)

@@ -222,9 +222,9 @@ one of these addresses is yours knows that the message is.
 - **What can be sent.** Text in any script and emoji, as plain text; white space at its end is left out. Control
   characters, characters that turn the direction of text, invisible characters and others that the tab would show
   with a mark are not sent; **Remove them** takes them out of the box, and Ctrl+Z brings them back.
-- **Up to 80 bytes** every node passes a message on. A letter of the English alphabet takes one byte, a letter with an
+- **Up to 80 bytes** fits the older default relay limit. A letter of the English alphabet takes one byte, a letter with an
   accent usually two, a Chinese character three and an emoji four or more.
-- **Above 80 bytes** nodes and miners of versions before 4.0.0 do not take a message, so it reaches a block only when
+- **Above 80 bytes** nodes and miners that keep that limit refuse the message. It reaches a block only when
   a miner that takes it hears of it, and it may never. You are asked to confirm that you know. This node takes up to
   99,750 bytes, or fewer with a lower `-datacarriersize`.
 - **When it cannot be sent.** The tab sends nothing while no wallet is open, while the node is still catching up with
@@ -249,7 +249,8 @@ OP_RETURN output of the same transaction. Leave it empty and the payment is ferr
 - **It is no message to the recipient alone.** Many wallets show no note to the one who is paid. Ask what the recipient
   needs before you use it for a reference: an exchange or a shop that wants one gives you a field or an address of its
   own.
-- **One line of up to 80 bytes**, which every node passes on, so that a note never holds up a payment. Line breaks in a
+- **One line of up to 80 bytes** fits the older default limit. A node with a smaller limit or `-datacarrier=0` may
+  still reject the whole payment. A higher fee cannot change that node’s policy. Line breaks in a
   pasted text go as spaces, white space at the end is left out, and the characters that the FEXT tab does not send are
   refused here too. Longer messages are for the FEXT tab.
 - **The confirmation shows the note** under the total, as the transaction holds it, and the fee with the note counted: it

@@ -18,6 +18,7 @@
 #include <qt/test/fexttestutil.h>
 #include <script/standard.h>
 #include <test/util/opreturn.h>
+#include <util/string.h>
 
 #include <algorithm>
 #include <atomic>
@@ -470,7 +471,7 @@ void FextSortTests::backToChainOrder()
 {
     PageFixture f(false);
     FakeRecord& record{*f.record};
-    for (int32_t h = 0; h < 6000; ++h) AddMessage(record, h, 0, "m" + std::to_string(h) + std::string(size_t((h * 37) % 500), 'x'), uint32_t(h + 1));
+    for (int32_t h = 0; h < 6000; ++h) AddMessage(record, h, 0, "m" + ToString(h) + std::string(size_t((h * 37) % 500), 'x'), uint32_t(h + 1));
     record.Show({{0, 5999}});
     f.page->attachRecord(f.record);
     QVERIFY(f.settle());
@@ -710,7 +711,7 @@ void FextSortTests::listsInStepWithTheIndex()
     for (int32_t h = 0; h < 50; ++h) {
         TxBrief tx{Brief(uint32_t(h + 1), 1700000000)};
         if (h == 20) tx = CoinsToCome(tx);
-        record.AddRow({h, 0}, Script("message " + std::to_string(h)), tx);
+        record.AddRow({h, 0}, Script("message " + ToString(h)), tx);
     }
     record.Show({{0, 49}});
     f.page->attachRecord(f.record);
@@ -1065,6 +1066,6 @@ void FextSortTests::largeHistorySorted()
     QVERIFY(WaitFor([&] { return !page.sortedModel()->state().reading; }, 60000));
     QVERIFY(page.sortedShown());
     QCOMPARE(page.sortedModel()->rowCount(), int(fext::SORTED_ROWS));
-    if (qEnvironmentVariableIsSet("FEXT_MEASURE")) fprintf(stderr, "sorted 200,000 messages in %lld ms\n", static_cast<long long>(timer.elapsed()));
+    if (qEnvironmentVariableIsSet("FEXT_MEASURE")) qInfo("sorted 200,000 messages in %lld ms", static_cast<long long>(timer.elapsed()));
     page.shutdown();
 }

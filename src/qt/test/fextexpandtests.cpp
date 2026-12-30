@@ -16,6 +16,7 @@
 #include <qt/fext/fexttableview.h>
 #include <qt/test/fexttestutil.h>
 #include <test/util/opreturn.h>
+#include <util/string.h>
 
 #include <cmath>
 #include <memory>
@@ -48,7 +49,7 @@ std::unique_ptr<QtMessageLog> g_qt_messages;
 std::string Words(int n, const std::string& word = "word")
 {
     std::string text;
-    for (int i = 1; i <= n; ++i) text += (i > 1 ? " " : "") + word + std::to_string(i);
+    for (int i = 1; i <= n; ++i) text += (i > 1 ? " " : "") + word + ToString(i);
     return text;
 }
 
@@ -128,7 +129,7 @@ struct ExpandFixture : public PageFixture {
 std::vector<std::string> LongMessages(int n, int words = 40)
 {
     std::vector<std::string> texts;
-    for (int i = 0; i < n; ++i) texts.push_back("m" + std::to_string(i) + " " + Words(words));
+    for (int i = 0; i < n; ++i) texts.push_back("m" + ToString(i) + " " + Words(words));
     return texts;
 }
 
@@ -342,9 +343,9 @@ void FextExpandTests::linesAndText()
 void FextExpandTests::boundedLines()
 {
     std::string breaks;
-    for (int i = 1; i <= 40; ++i) breaks += "line " + std::to_string(i) + "\n";
+    for (int i = 1; i <= 40; ++i) breaks += "line " + ToString(i) + "\n";
     std::string twelve;
-    for (int i = 1; i <= 12; ++i) twelve += "line " + std::to_string(i) + "\n";
+    for (int i = 1; i <= 12; ++i) twelve += "line " + ToString(i) + "\n";
     ExpandFixture f({breaks, Words(3000), twelve, std::string(90000, 'x')});
     FextTableView& view{f.view()};
     const int most{(FextExpandedRows::MAX_LINES + 3) * f.oneLine()};
@@ -555,7 +556,7 @@ void FextExpandTests::anotherMessageInTheRow()
 {
     PageFixture f(false);
     FakeRecord& record{*f.record};
-    for (int32_t h = 0; h < 5; ++h) AddMessage(record, h, 0, "m" + std::to_string(h) + " " + Words(50), uint32_t(h + 1));
+    for (int32_t h = 0; h < 5; ++h) AddMessage(record, h, 0, "m" + ToString(h) + " " + Words(50), uint32_t(h + 1));
     record.Show({{0, 4}});
     record.SetMempool(true);
     record.PutUnconfirmed(Unconfirmed(500, "waiting " + Words(30)));
@@ -744,7 +745,7 @@ void FextExpandTests::largeListStaysFast()
 {
     PageFixture f(false);
     FakeRecord& record{*f.record};
-    for (int32_t h = 0; h < 5000; ++h) AddMessage(record, h, 0, "m" + std::to_string(h) + " " + Words(300), uint32_t(h + 1));
+    for (int32_t h = 0; h < 5000; ++h) AddMessage(record, h, 0, "m" + ToString(h) + " " + Words(300), uint32_t(h + 1));
     record.Show({{0, 4999}});
     f.page->attachRecord(f.record);
     QVERIFY(f.settle());
@@ -756,6 +757,47 @@ void FextExpandTests::largeListStaysFast()
     for (int i = 0; i < 16; ++i) QVERIFY(Expand(*f.page, rows - 1 - i));
     Grab(*f.page);
     for (int i = 0; i < 16; ++i) view.setExpanded(rows - 1 - i, false);
-    if (qEnvironmentVariableIsSet("FEXT_MEASURE")) fprintf(stderr, "16 of %d rows expanded and folded in %lld ms\n", rows, static_cast<long long>(timer.elapsed()));
+    if (qEnvironmentVariableIsSet("FEXT_MEASURE")) qInfo("16 of %d rows expanded and folded in %lld ms", rows, static_cast<long long>(timer.elapsed()));
     QVERIFY(HeightsRight(*f.page));
+}
+
+//! Arrivals during expansion and sorting must not turn untrusted text into markup or active controls.
+void FextExpandTests::hostileBurst()
+{
+    const std::string bad = u8"<b>plain</b> <> & \u202eUSD\u2066 \x01 end\n";
+    auto series = LongMessages(250, 65);
+    series[0] = bad + std::string(90000, 'x');
+    ExpandFixture f(series);
+    auto& page = *f.page;
+    auto& view = f.view();
+    auto& record = *f.record;
+    const auto settled = [&] { return WaitFor([&] { return !page.sortedModel()->state().reading; }) && f.settle(); };
+    page.sortBy({SortKey::SIZE, true});
+    QVERIFY(settled());
+    QVERIFY(Expand(page, 0));
+    const auto* first = view.expandedRows().find(0);
+    QVERIFY(first && !first->text.empty());
+    const QString text{first->text.at(0).text.text()};
+    QVERIFY(text.contains("<b>plain</b>"));
+    QVERIFY(!text.contains(QChar(0x202e)) && !text.contains(QChar(0x2066)) && !text.contains(QChar(1)));
+    int height{250};
+    const std::string next = bad + Words(50);
+    for (int batch = 0; batch < 10; ++batch) {
+        for (int i = 0; i < 20; ++i) view.setExpanded(i, true);
+        const int start{height};
+        for (int i = 0; i < 200; ++i, ++height) AddMessage(record, height, 0, next, height + 1);
+        record.Show({{0, height - 1}});
+        record.Notify(Change(RecordChange::ROWS_ADDED, {start, height - 1}));
+        QVERIFY(TextsRead(page));
+        QVERIFY(view.expandedRows().size() <= FextExpandedRows::MAX_ROWS);
+        QCOMPARE(view.model()->rowCount(), start);
+        QVERIFY(HeightsRight(page));
+        page.sortBy({SortKey::NEWEST, false});
+        page.sortBy({SortKey::SIZE, true});
+        QVERIFY(settled());
+        QCOMPARE(view.model()->rowCount(), height);
+        QVERIFY(Expand(page, 0));
+        QVERIFY(HeightsRight(page));
+    }
+    QCOMPARE(view.model()->rowCount(), 2250);
 }

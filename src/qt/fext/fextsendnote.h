@@ -43,8 +43,8 @@ class FextSendNote : public QWidget
     Q_OBJECT
 
 public:
-    //! The longest note: what every node passes on, so that a note never holds up a payment.
-    static constexpr size_t MAX_BYTES{fext::EVERY_NODE_MAX_BYTES};
+    //! Keep notes within the former default relay limit, subject to this node's policy.
+    static constexpr size_t MAX_BYTES{fext::LEGACY_RELAY_BYTES};
 
     //! `facts` says what the wallet of the page can send.
     FextSendNote(std::function<fext::PublishFacts()> facts, QWidget* parent);

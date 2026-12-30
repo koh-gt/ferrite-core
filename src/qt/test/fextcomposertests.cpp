@@ -293,7 +293,7 @@ void FextComposerTests::whatStandsInTheWay()
     QVERIFY(!composer.sendButton()->isEnabled());
     f.type("hello");
     QVERIFY(composer.sendButton()->isEnabled());
-    QCOMPARE(composer.note(), QString("5 of 80 bytes that every node passes on."));
+    QCOMPARE(composer.note(), QString("5 of 80 bytes under the older relay limit."));
 
     const auto blocked = [&](PublishState state, const QString& wallet, const QString& note) {
         f.publisher->facts.state = state;
@@ -406,7 +406,7 @@ void FextComposerTests::sentOnceConfirmed()
     QVERIFY(f.composer().edit()->toPlainText().isEmpty());
     // The next message is another.
     f.type("again");
-    QCOMPARE(f.composer().note(), QString("5 of 80 bytes that every node passes on."));
+    QCOMPARE(f.composer().note(), QString("5 of 80 bytes under the older relay limit."));
 }
 
 //! A message that older nodes do not take needs a tick, also after the wait; one of 80 bytes does not. The confirmation
@@ -982,7 +982,7 @@ void FextComposerTests::failuresKeepTheText()
     QCOMPARE(f.composer().note(), QString("Nothing was sent: txn-mempool-conflict"));
     f.publisher->facts.wallet = "other";
     f.page->walletChanged();
-    QCOMPARE(f.composer().note(), QString("7 of 80 bytes that every node passes on."));
+    QCOMPARE(f.composer().note(), QString("7 of 80 bytes under the older relay limit."));
 }
 
 //! A program that quits while the confirmation is open sends nothing, whatever the confirmation then says.

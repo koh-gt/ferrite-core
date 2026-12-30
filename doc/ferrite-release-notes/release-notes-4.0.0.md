@@ -768,7 +768,7 @@ it.
   confirms. The transaction holds the message in an OP_RETURN output without value and returns the change to the
   wallet. The smallest confirmed coin that covers the fee pays alone where one does, and MWEB coins never pay. Where
   coins of several addresses pay, the program says so before it sends: everyone can then see that these addresses
-  belong together. Every node passes on a message of up to 80 bytes; nodes and miners of older versions do not take a
+  belong together. A message of up to 80 bytes fits the older default relay limit. Nodes that keep it refuse a
   longer one, so it may never confirm, which the program says before it sends one. A message is public for good and
   leads back to the coins that paid for it.
 * **Sorting and expanding.** A click on a header of the table sorts it by that column: by the paying address, the size,
@@ -780,12 +780,14 @@ it.
   ticked pay all together, and no other coin does. With one coin ticked, its change can go back to the address of that
   coin, for a user who wants several messages to show the same "Paid by" address; everyone can then see that they come
   from one wallet. Without a choice, and again after each message, the wallet chooses the coin and the change goes to
-  a new address. The confirmation names the coins that pay and where the change goes.
+  a new address. The confirmation shows the number and total value of the coins, the first paying address when
+  available and how the wallet will return change.
 * **The fee of a message.** The Fee button under the box chooses the fee rate of the next message, for example while
   blocks are full; without a choice, and again after each message, the wallet's own rate holds. `-maxtxfee` limits it
   as it does any other fee. For a fee of 1 FEC or more, whether the user or the wallet chose the rate, the program asks
   for a tick that names the amount before it sends.
-* **A public note with a payment.** The Send tab has a field for one line of up to 80 bytes, which every node passes on.
+* **A public note with a payment.** The Send tab has a field for one line of up to 80 bytes. Nodes with stricter
+  data limits or with data relay disabled can reject the entire payment.
   It goes into an OP_RETURN output of the payment's own transaction, so everyone can read it beside the addresses and
   amounts, for good. The confirmation shows it. A payment with a note has no MWEB part, and a wallet without private
   keys takes none. A payment without a note is made as in ferrite-qt, and the private message of a `ferrite:` link never

@@ -11,6 +11,8 @@
 
 #ifdef ENABLE_WALLET
 #include <qt/walletmodel.h>
+
+#include <memory>
 #endif
 
 #include <QtGlobal>
@@ -64,6 +66,14 @@ public:
     //! After the texts of the Send page's confirmation are written, before it is shown.
     virtual void describeSend(SendCoinsDialog& dialog, WalletModelTransaction& transaction,
         QString& question, QString& informative, QString& detailed) = 0;
+    //! Keep a successful final check valid until the Send page finishes committing the approved transaction.
+    struct SendGuard {
+        virtual ~SendGuard() = default;
+    };
+    //! After confirmation. A null guard refuses the payment and leaves the form intact.
+    virtual std::unique_ptr<SendGuard> guardSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction) = 0;
+    //! Only the Send page may initiate a payment. The extension can veto it.
+    WalletModel::SendCoinsReturn commitSend(SendCoinsDialog& dialog, WalletModel& model, WalletModelTransaction& transaction);
     //! First thing when the Send page is cleared.
     virtual void clearSendPage(SendCoinsDialog& dialog) = 0;
 #endif // ENABLE_WALLET

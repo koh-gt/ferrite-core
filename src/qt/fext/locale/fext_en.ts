@@ -559,7 +559,7 @@ One of these coins is not confirmed yet. If its transaction never confirms, this
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+56"/>
+        <location line="+60"/>
         <source>Open a wallet to send a message.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -595,12 +595,12 @@ One of these coins is not confirmed yet. If its transaction never confirms, this
     </message>
     <message>
         <location line="+2"/>
-        <source>%1 bytes. Above %2 bytes, older nodes do not pass a message on, and it may never confirm.</source>
+        <source>%1 bytes. Above %2 bytes, some nodes refuse the message and it may never confirm.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <location line="+2"/>
-        <source>%1 of %2 bytes that every node passes on.</source>
+        <source>%1 of %2 bytes under the older relay limit.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -894,7 +894,13 @@ One of these coins is not confirmed yet. If its transaction never confirms, this
     </message>
     <message>
         <location line="+115"/>
+        <location line="+26"/>
         <source>Send Coins</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>The public note changed. Review the payment again.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -2340,7 +2346,7 @@ To switch the record or the unconfirmed messages off, or to limit the size of th
 <context>
     <name>FextSendDialog</name>
     <message>
-        <location filename="../fextcomposer.cpp" line="-490"/>
+        <location filename="../fextcomposer.cpp" line="-494"/>
         <location line="+1"/>
         <source>Send this message?</source>
         <translation type="unfinished"></translation>
@@ -2467,7 +2473,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
     </message>
     <message>
         <location line="+12"/>
-        <source>Nodes and miners of older versions do not take a message of more than %1 bytes. Until a miner takes it, the transaction and its change stay unconfirmed, and there is no way to call it back.</source>
+        <source>Nodes and miners with a %1-byte limit refuse longer messages. Until a miner takes it, the transaction and its change stay unconfirmed, and there is no way to call it back.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -3778,7 +3784,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
 <context>
     <name>FextWalletPublisher</name>
     <message>
-        <location filename="../fextwalletpublisher.cpp" line="+260"/>
+        <location filename="../fextwalletpublisher.cpp" line="+275"/>
         <source>the node is still catching up with the chain</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3793,7 +3799,7 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+33"/>
+        <location line="+34"/>
         <source>a coin you chose was spent or locked since; choose the coins again</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3823,12 +3829,17 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+8"/>
+        <location line="+4"/>
+        <source>the selected wallet changed. Review the message again</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+14"/>
         <source>a coin was locked while you were reviewing the message</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+7"/>
+        <location line="+4"/>
         <source>a coin was spent while you were reviewing the message</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3839,11 +3850,12 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
     </message>
     <message>
         <location line="+27"/>
+        <location line="+93"/>
         <source>Send Coins</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <location line="+5"/>
+        <location line="-88"/>
         <source>This wallet or this node cannot send the note of this payment. Remove the note.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3870,6 +3882,11 @@ Your node gives the message to its own peers first. Without Tor or a proxy, they
     <message>
         <location line="+9"/>
         <source>The wallet made another transaction than this payment&apos;s.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location line="+27"/>
+        <source>A payment input was locked, spent or removed during confirmation. Review the payment again.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

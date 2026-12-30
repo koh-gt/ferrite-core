@@ -285,12 +285,12 @@ FextSendDialog::FextSendDialog(const std::vector<unsigned char>& message, const 
     area->viewport()->setAutoFillBackground(false);
     layout->addWidget(area, 1);
 
-    if (message.size() > fext::EVERY_NODE_MAX_BYTES) {
+    if (message.size() > fext::LEGACY_RELAY_BYTES) {
         QLabel* const large{PlainLabel(this)};
         large->setObjectName(QStringLiteral("largeLabel"));
-        large->setText(tr("Nodes and miners of older versions do not take a message of more than %1 bytes. Until a miner takes it, the transaction and "
+        large->setText(tr("Nodes and miners with a %1-byte limit refuse longer messages. Until a miner takes it, the transaction and "
                           "its change stay unconfirmed, and there is no way to call it back.")
-                           .arg(fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+                           .arg(fext::NumberText(int64_t(fext::LEGACY_RELAY_BYTES))));
         layout->addWidget(large);
         m_may_never_confirm = new QCheckBox(tr("I understand that this message may never confirm."), this);
         m_may_never_confirm->setAccessibleName(tr("I understand that this message may never confirm."));
@@ -435,11 +435,11 @@ void FextComposer::setNodeState(bool syncing, ShownIn shown_in)
 void FextComposer::refresh()
 {
     if (m_stopped) return;
-    const QString wallet_before{m_facts.wallet};
+    const auto before = m_facts;
     m_facts = m_publisher->facts();
     // What became of a message of another wallet says nothing about this one, and what was chosen for it is not chosen
     // for this one.
-    if (m_facts.wallet != wallet_before) {
+    if (m_facts.wallet_id != before.wallet_id || m_facts.wallet != before.wallet) {
         m_outcome_shown = false;
         setChoices({});
     }
@@ -517,7 +517,7 @@ void FextComposer::chooseCoins()
     if (!m_coins->isEnabled()) return;
     // As for the fee, below.
     const QPointer<FextComposer> self{this};
-    const QString wallet{m_facts.wallet};
+    const auto before = m_facts;
     const int64_t bytes{m_typed.blank ? 0 : int64_t(m_typed.bytes.size())};
     const CAmount rate{m_choices.fee_rate != 0 ? m_choices.fee_rate : m_publisher->feeFacts().wallet_rate};
     const QPointer<FextCoinDialog> dialog{new FextCoinDialog(m_publisher->coinFacts(), m_choices, rate, bytes, m_amount, this)};
@@ -528,7 +528,9 @@ void FextComposer::chooseCoins()
         for (const fext::PayingCoin& coin : dialog->model()->ticked()) value += coin.value;
     }
     delete dialog.data();
-    if (!self || m_stopped || !chosen || wallet != m_facts.wallet) return;
+    if (!self || m_stopped || !chosen) return;
+    refresh();
+    if (m_facts.wallet_id != before.wallet_id || m_facts.wallet != before.wallet) return;
     setChoices(choices, value);
 }
 
@@ -539,13 +541,15 @@ void FextComposer::chooseFee()
     if (!m_fee->isEnabled()) return;
     // The dialog runs an event loop: the composer may be gone after it, and another wallet may be the one to pay.
     const QPointer<FextComposer> self{this};
-    const QString wallet{m_facts.wallet};
+    const auto before = m_facts;
     const int64_t bytes{m_typed.blank ? 0 : int64_t(m_typed.bytes.size())};
     const QPointer<FextFeeDialog> dialog{new FextFeeDialog(m_publisher->feeFacts(), m_choices.fee_rate, bytes, m_amount, this)};
     const bool chosen{dialog->exec() == QDialog::Accepted};
     const CAmount rate{chosen && dialog ? dialog->rate() : 0};
     delete dialog.data();
-    if (!self || m_stopped || !chosen || wallet != m_facts.wallet) return;
+    if (!self || m_stopped || !chosen) return;
+    refresh();
+    if (m_facts.wallet_id != before.wallet_id || m_facts.wallet != before.wallet) return;
     fext::PaymentChoices choices{m_choices};
     choices.fee_rate = rate;
     setChoices(choices, m_chosen_value);
@@ -583,10 +587,10 @@ void FextComposer::updateNote()
         showNote(tr("%1 bytes. FEXT does not send control characters or invisible characters, and this text holds %2.").arg(size, fext::NumberText(int64_t(m_typed.refused))), true);
     } else if (m_typed.blank) {
         showNote(tr("Everyone can read a message, and nobody can take it back."));
-    } else if (m_typed.bytes.size() > fext::EVERY_NODE_MAX_BYTES) {
-        showNote(tr("%1 bytes. Above %2 bytes, older nodes do not pass a message on, and it may never confirm.").arg(size, fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+    } else if (m_typed.bytes.size() > fext::LEGACY_RELAY_BYTES) {
+        showNote(tr("%1 bytes. Above %2 bytes, some nodes refuse the message and it may never confirm.").arg(size, fext::NumberText(int64_t(fext::LEGACY_RELAY_BYTES))));
     } else {
-        showNote(tr("%1 of %2 bytes that every node passes on.").arg(size, fext::NumberText(int64_t(fext::EVERY_NODE_MAX_BYTES))));
+        showNote(tr("%1 of %2 bytes under the older relay limit.").arg(size, fext::NumberText(int64_t(fext::LEGACY_RELAY_BYTES))));
     }
 }
 

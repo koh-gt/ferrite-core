@@ -26,9 +26,8 @@
  */
 namespace fext {
 
-//! The most bytes of a message that every node relays: before v4.0.0 the default of -datacarriersize was a script of 83
-//! bytes. Nodes and miners that keep that limit take no longer message, so one may never confirm.
-static constexpr size_t EVERY_NODE_MAX_BYTES{80};
+//! Payload that fits the former default 83-byte script limit. Individual nodes can set stricter relay policies.
+static constexpr size_t LEGACY_RELAY_BYTES{80};
 
 //! From this fee on, the user confirms the fee by itself before a message is sent: -maxtxfee leaves room for far more,
 //! so that a long message can pay what a full block takes, and with it for a costly slip.
@@ -54,6 +53,7 @@ struct PublishFacts {
     PublishState state{PublishState::NO_WALLET};
     QString wallet;      //!< the name of the wallet that pays, as the window's title has it; empty without one
     size_t max_bytes{0}; //!< the longest message this node sends
+    uint64_t wallet_id{0}; //!< changes whenever the publisher sees a different wallet instance
 };
 
 //! What the user chose about how a message is paid for. As made, the wallet decides everything.

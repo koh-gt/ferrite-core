@@ -98,6 +98,7 @@ hook_lines() {
             echo "if (g_gui_extension) g_gui_extension->extendSendPage(*this, *ui->verticalLayout, ui->verticalLayout->indexOf(ui->frameFee));"
             echo "prepareStatus = g_gui_extension ? g_gui_extension->prepareSend(*this, *model, *m_current_transaction, *m_coin_control) : model->prepareTransaction(*m_current_transaction, *m_coin_control);"
             echo "if (g_gui_extension) g_gui_extension->describeSend(*this, *m_current_transaction, question_string, informative_text, detailed_text);"
+            echo "WalletModel::SendCoinsReturn sendStatus = g_gui_extension ? g_gui_extension->commitSend(*this, *model, *m_current_transaction) : model->sendCoins(*m_current_transaction);"
             echo "if (g_gui_extension) g_gui_extension->clearSendPage(*this);"
             ;;
     esac
@@ -106,11 +107,12 @@ hook_lines() {
 replaced_line() {
     case "$1" in
         "setCentralWidget(g_gui_extension ? "*) echo "setCentralWidget(walletFrame);" ;;
+        "WalletModel::SendCoinsReturn sendStatus = g_gui_extension ? "*) echo "WalletModel::SendCoinsReturn sendStatus = model->sendCoins(*m_current_transaction);" ;;
         "prepareStatus = g_gui_extension ? "*) echo "prepareStatus = model->prepareTransaction(*m_current_transaction, *m_coin_control);" ;;
     esac
 }
 
-# The git blob of each of the four files without the lines above and with the lines two of them replace put back
+# The git blob of each of the four files without the lines above and with the lines three of them replace put back
 # (plain_file): the file the plain GUI had before the extension points were added. Whoever changes another line of
 # one of these files changes ferrite-qt, and records the file's new blob here on purpose.
 plain_blob() {

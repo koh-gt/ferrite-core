@@ -6,6 +6,7 @@
 #define BITCOIN_QT_FEXT_FEXTWALLETPUBLISHER_H
 
 #include <qt/fext/fextpublisher.h>
+#include <qt/guiextension.h>
 #include <qt/walletmodel.h>
 
 #include <future>
@@ -76,6 +77,9 @@ public:
      */
     static WalletModel::SendCoinsReturn PreparePayment(WalletModel& model, WalletModelTransaction& transaction, const CCoinControl& coin_control, const std::vector<unsigned char>& note);
 
+    //! Recheck the signed inputs and keep them free until the Send page commits. A null guard refuses the payment.
+    static std::unique_ptr<GuiExtension::SendGuard> GuardPayment(WalletModel& model, const CTransaction& tx);
+
     //! The bytes of the note that a transaction carries: of its first OP_RETURN output. Empty without one.
     static std::vector<unsigned char> NoteOf(const CTransaction& tx);
 
@@ -83,6 +87,10 @@ private:
     WalletModel* currentWallet() const;
 
     const QPointer<WalletFrame> m_frame;
+    // Display names can collide. The weak pointer also detects an unload and reload at the same address.
+    mutable QPointer<WalletModel> m_current;
+    mutable uint64_t m_wallet_id{0};
+    uint64_t m_signer_id{0};
     //! The wallet that signed the message prepared last: it may be closed before the user confirms.
     QPointer<WalletModel> m_signer;
     std::unique_ptr<QObject> m_unload_watch;
