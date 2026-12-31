@@ -1,0 +1,49 @@
+Do not read a font's outline metrics when Windows gives none
+
+GetOutlineTextMetrics() can fail for a font that has a character map all the
+same, for example a font that holds only colour bitmaps. Qt 5.9 did not check
+for that and read the names and sizes from memory that nothing had filled in,
+so the program stopped as soon as a text needed such a font. The Options
+window shows the names of all languages in their own scripts, so it tries
+more fonts than any other window.
+
+Use the general metrics of the font then, as for a font without outlines.
+
+--- old/qtbase/src/platformsupport/fontdatabases/windows/qwindowsfontengine.cpp
++++ new/qtbase/src/platformsupport/fontdatabases/windows/qwindowsfontengine.cpp
+@@ -113,8 +113,13 @@
+ {
+     int size;
+     size = GetOutlineTextMetrics(hdc, 0, 0);
++    if (size <= 0)
++        return 0;
+     OUTLINETEXTMETRIC *otm = (OUTLINETEXTMETRIC *)malloc(size);
+-    GetOutlineTextMetrics(hdc, size, otm);
++    if (otm && !GetOutlineTextMetrics(hdc, size, otm)) {
++        free(otm);
++        otm = 0;
++    }
+     return otm;
+ }
+ 
+@@ -173,8 +178,7 @@
+     symbol = symb;
+     designToDevice = 1;
+     _faceId.index = 0;
+-    if(cmap) {
+-        OUTLINETEXTMETRIC *otm = getOutlineTextMetric(hdc);
++    if (OUTLINETEXTMETRIC *otm = cmap ? getOutlineTextMetric(hdc) : 0) {
+         unitsPerEm = int(otm->otmEMSquare);
+         const QFixed unitsPerEmF(unitsPerEm);
+         designToDevice = unitsPerEmF / QFixed::fromReal(fontDef.pixelSize);
+@@ -920,6 +924,10 @@
+     HDC hdc = m_fontEngineData->hdc;
+     HGDIOBJ oldfont = SelectObject(hdc, hf);
+     OUTLINETEXTMETRIC *otm = getOutlineTextMetric(hdc);
++    if (!otm) {
++        DeleteObject(SelectObject(hdc, oldfont));
++        return QFontEngine::properties();
++    }
+     Properties p;
+     p.emSquare = unitsPerEm;
+     p.italicAngle = otm->otmItalicAngle;

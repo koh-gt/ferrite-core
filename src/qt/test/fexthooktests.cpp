@@ -3468,6 +3468,71 @@ void FextHookTests::lastWalletClosedKeepsFext()
     window.removeWallet(fixture.wallet_models[0].get());
 }
 
+//! With no wallet open, Overview still leads back from the FEXT page to the page where a wallet is created or opened:
+//! in a new window, after the last wallet closed and after the sync overlay, which disables all the tabs, was hidden.
+//! The tabs that need a wallet stay disabled.
+void FextHookTests::overviewWithoutWallet()
+{
+    if (SkipOnMacMinimal()) return;
+    WalletFixture fixture(*this, {"only"});
+    FextExtension extension;
+    const ExtensionScope scope{&extension};
+    BitcoinGUI& window{makeWindow()};
+    window.resize(1000, 700);
+    window.show();
+    WalletFrame* const frame{window.findChild<WalletFrame*>()};
+    frame->setClientModel(fixture.client_model.get());
+    QStackedWidget* const stack{window.findChild<QStackedWidget*>("fextStack")};
+    FextPage* const page{stack->findChild<FextPage*>()};
+    ModalOverlay* const overlay{window.findChild<ModalOverlay*>()};
+    QAction* const fext{window.findChild<QAction*>("fextAction")};
+    const QList<QAction*> actions{fext->actionGroup()->actions()};
+    QAction* const overview{actions.at(0)};
+    const auto check_way_back = [&] {
+        QTest::qWait(50);
+        QVERIFY(overview->isEnabled());
+        for (const int needs_wallet : {1, 2, 3}) QVERIFY(!actions.at(needs_wallet)->isEnabled());
+        fext->trigger();
+        QCOMPARE(stack->currentWidget(), static_cast<QWidget*>(page));
+        overview->trigger();
+        QCOMPARE(stack->currentWidget(), static_cast<QWidget*>(frame));
+        QVERIFY(overview->isChecked());
+        QVERIFY(!fext->isChecked());
+    };
+    const auto check_overlay = [&] {
+        overlay->showHide(false, true);
+        QTest::qWait(50);
+        for (QAction* const action : actions) QVERIFY(!action->isEnabled());
+        overlay->showHide(true, true);
+    };
+    // A new window.
+    check_way_back();
+    check_overlay();
+    check_way_back();
+    // The last wallet closes, from its own page and from the FEXT page.
+    for (const bool from_fext : {false, true}) {
+        window.addWallet(fixture.wallet_models[0].get());
+        QTest::qWait(50);
+        for (QAction* const action : actions) QVERIFY(action->isEnabled());
+        if (from_fext) fext->trigger();
+        window.removeWallet(fixture.wallet_models[0].get());
+        QTest::qWait(50);
+        QCOMPARE(stack->currentWidget(), from_fext ? static_cast<QWidget*>(page) : static_cast<QWidget*>(frame));
+        check_way_back();
+    }
+    // A wallet opens and closes while the overlay shows.
+    overlay->showHide(false, true);
+    window.addWallet(fixture.wallet_models[0].get());
+    QTest::qWait(50);
+    window.removeWallet(fixture.wallet_models[0].get());
+    QTest::qWait(50);
+    for (QAction* const action : actions) QVERIFY(!action->isEnabled());
+    overlay->showHide(true, true);
+    check_way_back();
+    frame->setClientModel(nullptr);
+    window.hide();
+}
+
 //! When the page's constructor throws inside wrapCentralWidget, the hook undoes what it made: no container, stack or
 //! page is left anywhere, and the window is ferrite-qt's, with the wallet frame in the middle, and works as that
 //! (a wallet is added and every tab is chosen). A window made later, without the fault, gets its tab.

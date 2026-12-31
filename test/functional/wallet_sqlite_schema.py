@@ -6,6 +6,7 @@
 
 - A wallet opens again after a restart, after it was encrypted, from a backup
   and after another program has rewritten the file without changing what is in it.
+- A wallet opens again after a crash in the middle of a write.
 - A file with another table, index, view or trigger, or with another main table,
   is refused with a message that names it, and stays as it was.
 
@@ -17,6 +18,8 @@ import os
 import shutil
 import sqlite3
 import struct
+import subprocess
+import sys
 from contextlib import closing
 
 from test_framework.descriptors import descsum_create
@@ -32,6 +35,20 @@ MAIN_TABLE = "CREATE TABLE main(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NU
 WALLET_FLAG_BLANK_WALLET = 1 << 33
 WALLET_FLAG_DESCRIPTORS = 1 << 34
 KEY = "tprv8ZgxMBicQKsPeuVhWwi6wuMQGfPKi9Li5GtX35jVNknACgqe3CY4g5xgkfDDJcmtF7o1QnxWDRYw4H5P26PXq7sbcUkEqeR4fg3Kxp2tigg"
+
+
+# Changes a wallet file and stops in the middle, as a node does that crashes. The small cache makes SQLite write to the
+# file before the change is complete, so that the file needs its journal.
+CRASH = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size = 2")
+db.execute("BEGIN EXCLUSIVE")
+db.execute("UPDATE main SET value = zeroblob(length(value))")
+db.execute("CREATE TABLE notes(note TEXT)")
+db.execute("INSERT INTO notes VALUES (zeroblob(100000))")
+os._exit(1)
+"""
 
 
 class WalletSQLiteSchemaTest(BitcoinTestFramework):
@@ -142,6 +159,15 @@ class WalletSQLiteSchemaTest(BitcoinTestFramework):
             db.execute("PRAGMA application_id = %d" % numbers[0])
             db.execute("PRAGMA user_version = %d" % numbers[1])
         self.check_opens('dumped')
+
+        self.log.info("A wallet opens after a crash in the middle of a write")
+        self.copy_wallet('crashed')
+        before = sha256sum_file(self.file_of('crashed'))
+        subprocess.run([sys.executable, '-c', CRASH, self.file_of('crashed')], check=False)
+        assert os.path.getsize(self.file_of('crashed') + '-journal') > 0
+        assert sha256sum_file(self.file_of('crashed')) != before
+        self.check_opens('crashed')
+        assert_equal(self.schema_of('crashed'), self.schema_of('plain'))
 
         self.log.info("A file with anything else in it is refused and not changed")
         self.copy_wallet('table', ["CREATE TABLE notes(note TEXT)"])

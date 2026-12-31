@@ -263,6 +263,13 @@ static bool CheckSchema(sqlite3* db)
     return table_exists;
 }
 
+/** Whether the program stopped in the middle of a change to the file, by a crash or a power cut. The connection must
+ * be one that only reads: SQLite undoes such a change before anything else is read, and such a connection cannot. */
+static bool HasUnfinishedChange(sqlite3* read_only_db)
+{
+    return sqlite3_exec(read_only_db, "SELECT name FROM sqlite_master", nullptr, nullptr, nullptr) == SQLITE_READONLY;
+}
+
 void SQLiteDatabase::Open()
 {
     int flags = SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
@@ -285,7 +292,8 @@ void SQLiteDatabase::Open()
             }
             try {
                 SetConnectionOptions(ro_db);
-                if (!CheckSchema(ro_db)) {
+                // A wallet with an unfinished change is checked below, once SQLite has undone the change
+                if (!HasUnfinishedChange(ro_db) && !CheckSchema(ro_db)) {
                     throw std::runtime_error("SQLiteDatabase: The file does not contain a wallet table.\n");
                 }
             } catch (...) {
