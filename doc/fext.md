@@ -52,7 +52,8 @@ is set), and when ferrite-qt-fext starts again, the index reads the blocks that 
 Ferrite Core on system login" starts whichever of the two programs last switched it on.
 
 With `-disablewallet` the program shows no FEXT tab, and keeps no index unless `-opreturnindex` is set. Otherwise the
-tab needs no wallet to show messages: it stays when every wallet is closed.
+tab needs no wallet to show messages: it stays when every wallet is closed. Overview then leads back to the page where a
+wallet is created or opened.
 
 The tab's own texts are in English in this release; the rest of the window follows the language you chose.
 

@@ -674,8 +674,9 @@ blocks are valid.
   tips inconsistent. Each waiting block is now recorded only once.
 * Network, builds other than Linux, such as the Windows release (CVE-2026-117350, Bitcoin Core #36665): the node
   watched every peer connection for exceptional conditions, also while it had paused receiving from that peer, and a
-  peer could use this to keep the node reading from it. Connections are now watched for these conditions only while the
-  node reads from them. Linux builds wait for sockets with `poll()` instead of `select()` and were not affected.
+  peer could use this to keep the node reading from it. Connections are no longer watched for these conditions: the node
+  wakes up when a connection can be read from or written to. Linux builds wait for sockets with `poll()` instead of
+  `select()` and were not affected.
 * Network (CVE-2026-117349, Bitcoin Core #36667): a peer whose send buffer stays full for more than 20 minutes is now
   disconnected. Before, a peer that read too slowly to drain its send buffer could keep its connection slot for much
   longer, in some cases indefinitely.
@@ -694,6 +695,19 @@ blocks are valid.
 * Tor control (Bitcoin Core #35087): a reply of the Tor control port with more than 1,000 lines now closes the control
   connection, as an overlong line already did, so that such replies cannot make the node's memory use grow without
   bound.
+* Compact blocks (Ferrite and Bitcoin Core): the node can ask up to three peers for the missing transactions of one
+  compact block at the same time, so a peer that does not answer no longer holds the block up alone. It asks only one
+  peer at a time for a whole block.
+* Orphan transactions (Ferrite fix): a transaction whose inputs the node does not know yet is kept only while it takes
+  at most 1,000,000 bytes of memory. Standard transactions stay well below this.
+* Signature checks (Bitcoin Core): the node keeps the first part of the signature hash of an input and uses it again for
+  the next signature of that input. It checks the scripts of a transaction that it refuses for the mempool once, and it
+  no longer disconnects the peer that sent such a transaction. Every signature hash and the checks of blocks stay the
+  same.
+* `debug.log`: how much one place in the code can write within an hour is limited, see "Size of debug.log" below.
+* Wallet files: a descriptor wallet file is opened only if it holds a wallet and nothing else, see "Wallet files" below.
+* Permissions of Tor peers: `-whitelist` gives no permission to peers that connect through Tor, see "Updated settings"
+  below.
 
 > An upgrade does not repair an MWEB block of the kind described under "MWEB blocks" above that an earlier version
 > already stored. A node holding
@@ -937,6 +951,32 @@ watch-only balances; the Transactions tab and the RPCs are unchanged. ferrite-qt
   and a `-bind=<addr>=onion` without a port, use the P2P port plus one: 9575, testnet 19575, regtest 19445;
   signet 39574 as before (was: the P2P port, which the ordinary listener holds by default, so that this
   listener was not bound). The help of `-bind` shows the new defaults.
+* `-whitelist`: it no longer gives permissions to peers that connect through Tor to the address that the node keeps for
+  Tor. This is `127.0.0.1:9575`, or each address given with `-bind=<addr>:<port>=onion`. Such a peer reaches the node
+  from the address of the local Tor daemon, which says nothing about who the peer is. If you set up an onion service
+  yourself in `torrc`, let it lead to this address (see `doc/tor.md`) and not to the ordinary port 9574: the node cannot
+  tell that a peer on the ordinary port comes through Tor, so `-whitelist` still gives it permissions there. To give
+  permissions to peers that connect through Tor, point an onion service at an address of its own and name this address
+  in `-whitebind`.
+* `-maxmempool`: at most 1000000 MB (1 TB) on 64-bit systems and 500 MB on 32-bit systems. A node with a higher value
+  does not start and says why. The option takes megabytes, so this also catches a value given in bytes. The default of
+  300 MB is not affected.
+
+#### Size of debug.log
+Each place in the code now writes at most 1 MiB to `debug.log` within an hour. After that its messages are left out of
+the file until the hour is over, so that messages which other nodes cause cannot fill the disk. The file says when this
+starts, marks every line with `[*]` while messages are being left out, and says afterwards how much is missing.
+Messages of the categories that `-debug` turns on, the message for each new block and the output of `-printtoconsole`
+are not limited. If this output is kept, for example by Docker or by the system journal, set a limit on its size there.
+`-logratelimit=0` turns the limit off.
+
+The limit also holds for a wallet's own messages. If a rescan finds more than about 7,000 transactions of a wallet
+within an hour, `debug.log` names only some of them. The wallet has all of them.
+
+#### Positions in the block files
+Positions in the block files and undo files are now kept in 64 bits, on Windows and on 32-bit systems too. The files and
+the block index are stored as before, so nothing has to be built again, and an earlier release can read them as long as
+none of the files is larger than 4 GiB.
 
 ### Wallet and raw transactions
 The problem that "Restoring a wallet that holds MWEB coins" in the v3.3.0 release notes describes is fixed; see
@@ -1176,6 +1216,16 @@ A wallet can also hold transactions of these kinds from an earlier version:
   shows the coins that are unspent. The conflicted transaction can stay in the wallet or be removed with
   `removeprunedfunds`; `abandontransaction` does not apply to it.
 
+#### Wallet files
+A descriptor wallet file must hold the table of a wallet and nothing else. Ferrite Core refuses a file with another
+table, an index, a view or a trigger, leaves it as it is and says what it found. No version of Ferrite Core writes such
+a file. If you added something to a wallet file with another program, remove it with that program on a copy of the file,
+and open the copy.
+
+Open a wallet file only if it is your own or comes from somebody you trust, as you would with a program. The files of
+legacy wallets are read by Berkeley DB 4.8, which its maker no longer updates. Ferrite Core keeps this version because
+newer ones change the files, so that older releases could not open them.
+
 #### Known limits of wallets with MWEB coins
 v3.3.0 has these limits too, and this release removes none of them. No coins are lost in any of these cases, but a
 wallet can fail to show them, or lists a payment with a wrong amount.
@@ -1267,6 +1317,12 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   not, as `encryptwallet` under "Other RPC changes" explains, and the message now says so.
 * "Increase transaction fee" now asks for the passphrase before it makes the new transaction, because that can take MWEB
   coins to pay the fee.
+* Payment links: the address, the label and the message of a `ferrite:` link are cut after 1,000 characters each and then
+  end in "…". A character in them keeps its first eight accents or other marks. Marks that change the direction of the
+  text and control characters are left out, and a line break becomes a space.
+* Fonts on Windows: the program stopped when a text, for example the list of languages in the options, needed a font for
+  which Windows gives no outline metrics, such as a font of colour bitmaps only. It now uses the general metrics of such
+  a font.
 
 ### Network
 * Listener for inbound Tor connections (Ferrite fix): a node listens on 127.0.0.1 at a port of its own for connections
@@ -1504,7 +1560,17 @@ get data of another wallet file from the same directory. If you build with a Ber
 package of your system, keep each wallet in a directory of its own (see `doc/build-unix.md`).
 
 `depends` builds Qt 5.9.8 for Windows with newer mingw-w64 headers too, such as those of Ubuntu 24.04. The release is
-built on Ubuntu 22.04, as `doc/build-windows.md` describes.
+built on Ubuntu 22.04, as `doc/build-windows.md` describes. The Windows installer of a release needs NSIS 3.12 or later;
+the packages of Ubuntu 22.04 and 24.04 are older, and `configure` warns about that.
+
+`depends`, which builds the libraries of the release programs, has these changes:
+* ZeroMQ 4.3.4. The `-zmqpub...` options and their messages are the same.
+* libevent 2.1.13. Its HTTP server, which answers RPC and REST requests, reads requests more strictly: it refuses a
+  request that gives both a `Content-Length` and a `Transfer-Encoding` or more than one `Content-Length`, and it drops
+  headers that come after a chunked body.
+* SQLite is built without its modules for full-text search, JSON and R-trees. A wallet uses none of them, and wallet
+  files stay as they are.
+* miniupnpc stops at the end of a router's answer. UPnP stays off by default.
 
 ### Documentation
 `doc/p2mr.md` is a guide to P2MR outputs for developers: what they protect and what they do not, the rules of a
@@ -1583,5 +1649,16 @@ Uploaded on <date>.
   https://github.com/koh-gt/ferrite-core/pull/112
 * sending messages from the FEXT tab (#105 and #110) in https://github.com/koh-gt/ferrite-core/pull/105
 * faster drawing of messages in the FEXT tab in https://github.com/koh-gt/ferrite-core/pull/113
+* the fee and the coins of a FEXT message, the order of the FEXT list and public notes of payments (#115 and #116) in
+  https://github.com/koh-gt/ferrite-core/pull/116
+* permissions of Tor peers in https://github.com/koh-gt/ferrite-core/pull/118
+* limits of `-maxmempool` (#119 and #127) and positions in the block files in
+  https://github.com/koh-gt/ferrite-core/pull/119
+* the size of debug.log in https://github.com/koh-gt/ferrite-core/pull/120
+* orphan transactions in https://github.com/koh-gt/ferrite-core/pull/121
+* compact blocks from up to three peers in https://github.com/koh-gt/ferrite-core/pull/122
+* signature and script checks in https://github.com/koh-gt/ferrite-core/pull/124
+* the libraries of the release programs in https://github.com/koh-gt/ferrite-core/pull/125
+* wallet files, payment links and waiting for connections in https://github.com/koh-gt/ferrite-core/pull/126
 
 **Full Changelog**: https://github.com/koh-gt/ferrite-core/compare/v3.3.0...v4.0.0

@@ -6,10 +6,12 @@
 #ifndef BITCOIN_SCRIPT_INTERPRETER_H
 #define BITCOIN_SCRIPT_INTERPRETER_H
 
+#include <hash.h>
 #include <script/script_error.h>
 #include <span.h>
 #include <primitives/transaction.h>
 
+#include <memory>
 #include <vector>
 #include <stdint.h>
 
@@ -231,8 +233,33 @@ static constexpr size_t P2MR_CONTROL_BASE_SIZE = 1;
 static constexpr size_t P2MR_CONTROL_MAX_SIZE = P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
 static_assert(WITNESS_V2_P2MR_SIZE == WITNESS_V1_TAPROOT_SIZE, "PrecomputedTransactionData::Init relies on equal sizes");
 
+/** The SHA256 midstates of the ECDSA signature hashes (bare, P2SH, P2WPKH, P2WSH) of one input,
+ *  so that a script that checks many signatures does not hash the transaction again for each. */
+class SigHashCache
+{
+    /** For each sighash mode (ALL, SINGLE, NONE, ALL|ANYONE, SINGLE|ANYONE, NONE|ANYONE), the
+     *  signature version and scriptCode a midstate is for, and the midstate just before the
+     *  hash type itself is added. */
+    struct Entry {
+        SigVersion sigversion{SigVersion::BASE};
+        CScript script_code;
+        std::unique_ptr<CHashWriter> midstate; //!< null while the entry is empty
+    };
+    Entry m_cache_entries[6];
+
+    /** Which of the 6 entries a hash type uses. */
+    static int CacheIndex(int32_t hash_type) noexcept;
+
+public:
+    /** The midstate stored for this hash type, signature version and scriptCode, or nullptr. */
+    const CHashWriter* Load(int32_t hash_type, SigVersion sigversion, const CScript& script_code) const noexcept;
+    /** Store a midstate for this hash type, signature version and scriptCode. If the memory for it
+     *  cannot be allocated, the program ends: the failure is never taken for a script error. */
+    void Store(int32_t hash_type, SigVersion sigversion, const CScript& script_code, const CHashWriter& writer) noexcept;
+};
+
 template <class T>
-uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
+uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr, SigHashCache* sighash_cache = nullptr);
 
 class BaseSignatureChecker
 {
@@ -283,6 +310,7 @@ private:
     unsigned int nIn;
     const CAmount amount;
     const PrecomputedTransactionData* txdata;
+    mutable SigHashCache m_sighash_cache;
 
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;

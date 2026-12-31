@@ -205,4 +205,93 @@ BOOST_AUTO_TEST_CASE(sighash_from_data)
         BOOST_CHECK_MESSAGE(sh.GetHex() == sigHashHex, strTest);
     }
 }
+BOOST_AUTO_TEST_CASE(sighash_caching)
+{
+    // A script, a transaction and the other inputs of the sighash function.
+    CScript scriptcode;
+    RandomScript(scriptcode);
+    CScript diff_scriptcode{scriptcode};
+    diff_scriptcode << OP_1;
+    CMutableTransaction tx;
+    RandomTransaction(tx, /* fSingle= */ false);
+    const unsigned int in_index = InsecureRandRange(tx.vin.size());
+    const CAmount amount = InsecureRand32();
+
+    // Both versions of ECDSA signature hashes.
+    for (const auto sigversion : {SigVersion::BASE, SigVersion::WITNESS_V0}) {
+        // The 6 standard hash types and a few others.
+        std::vector<int32_t> hash_types{{SIGHASH_ALL, SIGHASH_SINGLE, SIGHASH_NONE, SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+                                         SIGHASH_SINGLE | SIGHASH_ANYONECANPAY, SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+                                         SIGHASH_ANYONECANPAY, 0, std::numeric_limits<int32_t>::max()}};
+        for (int i = 0; i < 10; ++i) {
+            hash_types.push_back(i % 2 == 0 ? (int32_t)(int8_t)InsecureRandBits(8) : (int32_t)InsecureRand32());
+        }
+
+        // One cache for all hash types: the midstate of one must never be used for another.
+        SigHashCache cache;
+        for (const auto hash_type : hash_types) {
+            const bool expect_one = sigversion == SigVersion::BASE && ((hash_type & 0x1f) == SIGHASH_SINGLE) && in_index >= tx.vout.size();
+
+            // The same result with and without the cache.
+            const uint256 sighash_with_cache = SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache);
+            const uint256 sighash_no_cache = SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, nullptr);
+            BOOST_CHECK_EQUAL(sighash_with_cache, sighash_no_cache);
+
+            // And again from the cache.
+            BOOST_CHECK_EQUAL(sighash_with_cache, SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache));
+
+            // For legacy, the same as the old function.
+            if (sigversion == SigVersion::BASE) {
+                BOOST_CHECK_EQUAL(sighash_with_cache, SignatureHashOld(scriptcode, CTransaction(tx), in_index, hash_type));
+            }
+
+            // Another scriptCode (after an OP_CODESEPARATOR, for example) does not use the stored midstate
+            // but replaces it. The hash differs except for the legacy SIGHASH_SINGLE case.
+            const uint256 sighash_with_cache2 = SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache);
+            const uint256 sighash_no_cache2 = SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, nullptr);
+            BOOST_CHECK_EQUAL(sighash_with_cache2, sighash_no_cache2);
+            if (!expect_one) {
+                BOOST_CHECK(sighash_with_cache != sighash_with_cache2);
+            } else {
+                BOOST_CHECK_EQUAL(sighash_with_cache, sighash_with_cache2);
+                BOOST_CHECK_EQUAL(sighash_with_cache, uint256::ONE);
+            }
+            BOOST_CHECK_EQUAL(sighash_with_cache2, SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache));
+
+            // A midstate stored for the other signature version is not used.
+            const SigVersion other = sigversion == SigVersion::BASE ? SigVersion::WITNESS_V0 : SigVersion::BASE;
+            if (!expect_one) BOOST_CHECK(cache.Load(hash_type, sigversion, diff_scriptcode) != nullptr);
+            BOOST_CHECK(cache.Load(hash_type, other, diff_scriptcode) == nullptr);
+            BOOST_CHECK_EQUAL(SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, other, nullptr, &cache),
+                              SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, other, nullptr, nullptr));
+            BOOST_CHECK_EQUAL(sighash_with_cache2, SignatureHash(diff_scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache));
+
+            // A different midstate stored for this scriptCode and hash type is what the function then uses.
+            {
+                CHashWriter h(SER_GETHASH, 0);
+                h << 42;
+                cache.Store(hash_type, sigversion, scriptcode, h);
+                const CHashWriter* loaded = cache.Load(hash_type, sigversion, scriptcode);
+                BOOST_REQUIRE(loaded != nullptr);
+                CHashWriter h2(*loaded);
+                BOOST_CHECK_EQUAL(h.GetHash(), h2.GetHash());
+            }
+            if (!expect_one) {
+                CHashWriter h(*cache.Load(hash_type, sigversion, scriptcode));
+                h << hash_type;
+                const uint256 new_hash = h.GetHash();
+                BOOST_CHECK(new_hash != sighash_with_cache);
+                BOOST_CHECK_EQUAL(SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache), new_hash);
+            } else {
+                BOOST_CHECK_EQUAL(SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache), uint256::ONE);
+            }
+
+            // Put the right midstate back before the next hash type.
+            cache.Store(hash_type, sigversion, diff_scriptcode, CHashWriter(SER_GETHASH, 0));
+            (void)SignatureHash(scriptcode, tx, in_index, hash_type, amount, sigversion, nullptr, &cache);
+            BOOST_CHECK(cache.Load(hash_type, sigversion, scriptcode) != nullptr || expect_one);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,41 @@
+Stop reading at the end of the XML
+
+The parser checks for the end of the text before each character that it looks
+at. Upstream commits, without their changes to comments:
+
+3cfb4fb78d5ac04ed0dadc8dd842fc9e448916db (after the '=' of an attribute)
+64ef08a12aabab57be0bf7e40f047c8f14dedf9c (after the ':' of a name)
+42965d7e763b4f894986dd8feb19db7920ea0766 (after the '<' behind a value)
+
+diff --git a/minixml.c b/minixml.c
+index 935ec44..8cc688e 100644
+--- a/minixml.c
++++ b/minixml.c
+@@ -63,6 +63,9 @@ static int parseatt(struct xmlparser * p)
+ 				if(p->xml >= p->xmlend)
+ 					return -1;
+ 			}
++			/* p->xml points now to the character right after the '=' */
++			if(p->xml >= p->xmlend)
++				return -1;
+ 			while(IS_WHITE_SPACE(*p->xml))
+ 			{
+ 				p->xml++;
+@@ -142,6 +145,8 @@ static void parseelt(struct xmlparser * p)
+ 				{
+ 					i = 0;
+ 					elementname = ++p->xml;
++					if (p->xml >= p->xmlend)
++						return;
+ 				}
+ 			}
+ 			if(i>0)
+@@ -192,7 +197,7 @@ static void parseelt(struct xmlparser * p)
+ 							if ((p->xml + 1) >= p->xmlend)
+ 								return;
+ 						}
+-						if(i>0 && p->datafunc && *(p->xml + 1) == '/')
++						if(i>0 && p->datafunc && (p->xml + 1) < p->xmlend && *(p->xml + 1) == '/')
+ 							p->datafunc(p->data, data, i);
+ 					}
+ 				}

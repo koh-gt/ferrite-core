@@ -278,6 +278,19 @@ void FextExtension::addTabActions(BitcoinGUI& gui, QActionGroup& tabs)
                 stack->setCurrentWidget(frame);
             });
         }
+
+        // With no wallet open, the main window disables every tab but this one. Its Overview tab leads to the page
+        // where a wallet is created or opened, so it is made available again: without it the FEXT page has no way
+        // back. This happens once the main window is done, since the lines above tell the closing of the last wallet
+        // from a click by the disabled action. While the sync overlay disables all the tabs, Overview stays disabled
+        // with them and comes back with them.
+        QAction* const overview{tabs.actions().first()};
+        fext::SafeConnect(overview, &QAction::changed, action, fext::GuardPlace::TAB_SWITCH, [overview, action] {
+            if (overview->isEnabled()) return;
+            QTimer::singleShot(0, action, [overview] {
+                fext::Guard(fext::GuardPlace::TAB_SWITCH, [&] { overview->setEnabled(true); });
+            });
+        });
     });
 }
 

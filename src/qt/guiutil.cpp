@@ -54,6 +54,7 @@
 #include <QTextDocument> // for Qt::mightBeRichText
 #include <QThread>
 #include <QUrlQuery>
+#include <QVector>
 #include <QtGlobal>
 
 #if defined(Q_OS_MAC)
@@ -115,6 +116,74 @@ void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent)
     widget->setCheckValidator(new BitcoinAddressCheckValidator(parent));
 }
 
+//! The most characters of each text of a payment link that are kept. An address is much shorter.
+static constexpr int MAX_URI_TEXT_LENGTH{1000};
+//! The most combining marks (accents, vowel signs and the like) that one character of them keeps
+static constexpr int MAX_URI_TEXT_MARKS{8};
+
+static bool IsBidiControl(uint c)
+{
+    return c == 0x061C || // ARABIC LETTER MARK
+           c == 0x200E || // LEFT-TO-RIGHT MARK
+           c == 0x200F || // RIGHT-TO-LEFT MARK
+           (c >= 0x202A && c <= 0x202E) || // LRE, RLE, PDF, LRO, RLO
+           (c >= 0x2066 && c <= 0x2069);   // LRI, RLI, FSI, PDI
+}
+
+/** A text of a payment link with a limit on its length, so that it is quick to show wherever it goes.
+ * Strips direction-override and control characters, collapses line breaks to spaces, bounds combining
+ * marks per base character, and ends longer text in an ellipsis. */
+static QString LimitURIText(const QString& text)
+{
+    QString out;
+    out.reserve(std::min(text.size(), MAX_URI_TEXT_LENGTH + 1));
+    int kept_chars{0};
+    int marks{0};
+    const int n = text.size();
+    for (int i = 0; i < n; ++i) {
+        uint c = text.at(i).unicode();
+        bool surrogate_pair{false};
+        if (QChar::isHighSurrogate(c) && i + 1 < n && QChar::isLowSurrogate(text.at(i + 1).unicode())) {
+            c = QChar::surrogateToUcs4(static_cast<ushort>(c), text.at(i + 1).unicode());
+            surrogate_pair = true;
+            ++i;
+        } else if (QChar::isSurrogate(c)) {
+            continue;
+        }
+
+        if (IsBidiControl(c)) continue;
+
+        const QChar::Category category{QChar::category(c)};
+        if (category == QChar::Other_Control || category == QChar::Separator_Line || category == QChar::Separator_Paragraph) {
+            if (c == '\r' || c == '\n' || c == '\t' || category == QChar::Separator_Line || category == QChar::Separator_Paragraph) {
+                if (c == '\r' && i + 1 < n && text.at(i + 1).unicode() == '\n') ++i;
+                c = ' ';
+                surrogate_pair = false;
+                marks = 0;
+            } else {
+                continue;
+            }
+        } else if (category == QChar::Mark_NonSpacing || category == QChar::Mark_SpacingCombining || category == QChar::Mark_Enclosing) {
+            if (++marks > MAX_URI_TEXT_MARKS) continue;
+        } else if (category != QChar::Other_Format) { // a joiner can stand between two marks of a character
+            marks = 0;
+        }
+
+        if (kept_chars == MAX_URI_TEXT_LENGTH) {
+            out.append(QChar(0x2026)); // HORIZONTAL ELLIPSIS
+            break;
+        }
+        if (surrogate_pair) {
+            out.append(QChar::highSurrogate(c));
+            out.append(QChar::lowSurrogate(c));
+        } else {
+            out.append(QChar(static_cast<ushort>(c)));
+        }
+        ++kept_chars;
+    }
+    return out;
+}
+
 bool parseBitcoinURI(const QUrl &uri, SendCoinsRecipient *out)
 {
     // return if URI is not valid or is no bitcoin: URI
@@ -127,6 +196,8 @@ bool parseBitcoinURI(const QUrl &uri, SendCoinsRecipient *out)
     if (rv.address.endsWith("/")) {
         rv.address.truncate(rv.address.length() - 1);
     }
+    // An error message shows the address when it is not valid
+    rv.address = LimitURIText(rv.address);
     rv.amount = 0;
 
     QUrlQuery uriQuery(uri);
@@ -142,12 +213,12 @@ bool parseBitcoinURI(const QUrl &uri, SendCoinsRecipient *out)
 
         if (i->first == "label")
         {
-            rv.label = i->second;
+            rv.label = LimitURIText(i->second);
             fShouldReturnFalse = false;
         }
         if (i->first == "message")
         {
-            rv.message = i->second;
+            rv.message = LimitURIText(i->second);
             fShouldReturnFalse = false;
         }
         else if (i->first == "amount")

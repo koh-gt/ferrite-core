@@ -71,6 +71,7 @@ private Q_SLOTS:
     void tabPlacement();
     void stackSwitching();
     void lastWalletClosedKeepsFext();
+    void overviewWithoutWallet();
     void containerUndo();
     void burnedFollowsTheDisplayUnit();
     void startOptionsReachThePage();

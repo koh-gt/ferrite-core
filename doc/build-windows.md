@@ -70,7 +70,9 @@ packages need to build host utilities that are used in the build process.
 See [dependencies.md](dependencies.md) for a complete overview.
 
 `make deploy` builds the Windows installer with [NSIS](https://nsis.sourceforge.io/Main_Page) (`nsis`).
-Without it, configure warns "makensis not found. Cannot create installer." and `make deploy` prints
+Build the installer of a release with NSIS 3.12 or later; `makensis -VERSION` prints the version. The `nsis` packages
+in Ubuntu 22.04 and Ubuntu 24.04 are older than 3.12, so install NSIS 3.12 or later from upstream on a release build host.
+Without `makensis`, configure warns "makensis not found. Cannot create installer." and `make deploy` prints
 "error: could not build ..." and then "built ...", and exits without an error, but makes no installer.
 
 Acquire the source in the usual way:

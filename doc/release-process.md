@@ -49,7 +49,7 @@ If `build.h` holds `BUILD_GIT_COMMIT` instead, the tag is lightweight or not on 
 file is modified (the commit then ends in `-dirty`). Fix that and run `make` again.
 
 - Windows: the depends build for `HOST=x86_64-w64-mingw32` in [build-windows.md](build-windows.md), up to and including
-  `make deploy`, which needs `nsis`.
+  `make deploy`, which needs `nsis` 3.12 or later (see `doc/build-windows.md`).
 - Linux: the depends build for `HOST=x86_64-pc-linux-gnu` in [build-unix.md](build-unix.md).
 
 depends takes each source file from the project's mirror first (see "Source mirror" in [depends/README.md](../depends/README.md)).
