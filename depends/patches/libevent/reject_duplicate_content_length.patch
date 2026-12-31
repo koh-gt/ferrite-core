@@ -1,0 +1,13 @@
+--- a/http.c
++++ b/http.c
+@@ -2268,8 +2268,8 @@ evhttp_validate_len_and_encoding_(struct evhttp_request *req)
+ 	int is_chunked = 0;
+ 	int dup_cl = 0;
+ 
+-	if (evhttp_find_header(headers, "Transfer-Encoding") != NULL &&
+-	    evhttp_find_unique_header(headers, "Content-Length", &dup_cl) != NULL) {
++	const char *cl = evhttp_find_unique_header(headers, "Content-Length", &dup_cl);
++	if (evhttp_find_header(headers, "Transfer-Encoding") != NULL && cl != NULL) {
+ 		/* Both TE and CL were present: Not allowed. */
+ 		return -1;
+ 	}
