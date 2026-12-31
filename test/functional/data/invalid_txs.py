@@ -201,8 +201,8 @@ class CreateSumTooLarge(BadTxTemplate):
 
 
 class InvalidOPIFConstruction(BadTxTemplate):
-    reject_reason = "mandatory-script-verify-flag-failed (Invalid OP_IF construction)"
-    expect_disconnect = True
+    reject_reason = "non-mandatory-script-verify-flag (Invalid OP_IF construction)"
+    expect_disconnect = False
     valid_in_block = True
 
     def get_tx(self):
@@ -236,7 +236,7 @@ def getDisabledOpcodeTemplate(opcode):
 
     return type('DisabledOpcode_' + str(opcode), (BadTxTemplate,), {
         'reject_reason': "disabled opcode",
-        'expect_disconnect': True,
+        'expect_disconnect': False,
         'get_tx': get_tx,
         'valid_in_block' : True
         })
