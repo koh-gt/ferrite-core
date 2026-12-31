@@ -259,7 +259,9 @@ namespace {
         std::unique_ptr<PartiallyDownloadedBlock> partialBlock;  //!< Optional, used for CMPCTBLOCK downloads
         std::chrono::microseconds request_time;                  //!< When the block was requested.
     };
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> > mapBlocksInFlight GUARDED_BY(cs_main);
+    /** The requests for blocks that are in flight, in the order they were made. A block is asked for from one peer, and
+     *  its compact block from at most MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK peers at a time. */
+    std::multimap<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> > mapBlocksInFlight GUARDED_BY(cs_main);
 
     /** Stack of nodes which we have set to announce using compact blocks */
     std::list<NodeId> lNodesAnnouncingHeaderAndIDs GUARDED_BY(cs_main);
@@ -589,29 +591,36 @@ static void PushNodeVersion(CNode& pnode, CConnman& connman, int64_t nTime)
 }
 
 /**
- * End the request for a block (mapBlocksInFlight holds at most one per block).
+ * End requests for a block. A block can be in flight from several peers at a
+ * time, as compact blocks (MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK).
  * Also used if a block was /not/ received and timed out or started with another peer.
  *
  * @param[in] hash       The block.
- * @param[in] from_peer  A peer id ends the request only if that peer holds it;
+ * @param[in] from_peer  A peer id ends only the request that this peer holds;
  *                       use it when a peer answers a request for the block.
- *                       nullopt ends the request whichever peer holds it.
+ *                       nullopt ends the requests of all peers.
+ * @param[in] answered   false if the node gives this peer's request up and the
+ *                       peer sent no block for it. The peer then gets no more
+ *                       blocks at a time for it, and if the download waits for
+ *                       this peer, the time that it has left goes on.
  * @return  true if the block was requested (from any peer), false if not.
  *
  * Rule for nullopt: another peer's request for a block ends only when the
  * block has connected. Code that ends other peers' requests because a copy
  * of the block has arrived must ask CanClearOtherPeersRequests() first, as the
- * compact-block handler does. PeerManager::BlockConnected() ends the request
- * of every block that connects, and MarkBlockAsInFlight() uses nullopt to move
- * a request to a new peer; neither needs to ask.
+ * compact-block handler does. PeerManager::BlockConnected() ends the requests
+ * of every block that connects, and needs not ask.
  */
-static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
-    if (itInFlight != mapBlocksInFlight.end()) {
-        auto node_id = itInFlight->second.first;
-        if (from_peer && node_id != *from_peer) {
-            // Block was requested by another peer
-            return true;
+static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer, bool answered = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    auto range = mapBlocksInFlight.equal_range(hash);
+    if (range.first == range.second) return false;
+
+    while (range.first != range.second) {
+        const auto itInFlight = range.first;
+        if (from_peer && itInFlight->second.first != *from_peer) {
+            // Requested from another peer
+            ++range.first;
+            continue;
         }
 
         CNodeState *state = State(itInFlight->second.first);
@@ -625,7 +634,7 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
             // First block on the queue was received, update the start download time for the next one
             state->nDownloadingSince = std::max(state->nDownloadingSince, count_microseconds(GetTime<std::chrono::microseconds>()));
         }
-        if (from_peer) {
+        if (from_peer && answered) {
             // Each block that comes quickly allows the peer one more at a time, and one that does not ends that: for good if
             // the other peers had to wait for it.
             const bool quick = GetTime<std::chrono::microseconds>() - itInFlight->second.second->request_time < QUICK_BLOCK_TIME;
@@ -638,9 +647,25 @@ static bool MarkBlockAsReceived(const uint256& hash, Optional<NodeId> from_peer)
         }
         state->vBlocksInFlight.erase(itInFlight->second.second);
         state->nBlocksInFlight--;
-        state->nStallingSince = 0;
-        mapBlocksInFlight.erase(itInFlight);
-        return true;
+        if (answered) state->nStallingSince = 0;
+        range.first = mapBlocksInFlight.erase(itInFlight);
+    }
+    return true;
+}
+
+/** Whether the node has asked this peer to announce new blocks to it as compact blocks (BIP152 high-bandwidth mode). */
+static bool IsHighBandwidthCompactBlockPeer(NodeId nodeid) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    return std::find(lNodesAnnouncingHeaderAndIDs.begin(), lNodesAnnouncingHeaderAndIDs.end(), nodeid) != lNodesAnnouncingHeaderAndIDs.end();
+}
+
+/** Whether a block is in flight from an outbound peer. */
+static bool IsBlockRequestedFromOutbound(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
+        const CNodeState* state = State(range.first->second.first);
+        assert(state != nullptr);
+        if (!state->m_is_inbound) return true;
     }
     return false;
 }
@@ -684,21 +709,22 @@ static bool CanClearOtherPeersRequests(const CBlockIndex& index) EXCLUSIVE_LOCKS
 
 // returns false, still setting pit, if the block was already in flight from the same peer
 // pit will only be valid as long as the same cs_main lock is being held
+// Requests to other peers for the block stay: only compact blocks are asked for from several peers at a time, and the
+// callers that ask for a block in full ask only for blocks that are not in flight.
 static bool MarkBlockAsInFlight(CTxMemPool& mempool, NodeId nodeid, const uint256& hash, const CBlockIndex* pindex = nullptr, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
 
     // Short-circuit most stuff in case it is from the same node
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
-    if (itInFlight != mapBlocksInFlight.end() && itInFlight->second.first == nodeid) {
-        if (pit) {
-            *pit = &itInFlight->second.second;
+    for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
+        if (range.first->second.first == nodeid) {
+            if (pit) {
+                *pit = &range.first->second.second;
+            }
+            return false;
         }
-        return false;
     }
 
-    // Make sure it's not listed somewhere already.
-    MarkBlockAsReceived(hash, nullopt);
     MWEB::Block mweb_block;
     if (pit && (*pit)) {
         mweb_block = (*(*pit))->partialBlock->mweb_block;
@@ -714,7 +740,8 @@ static bool MarkBlockAsInFlight(CTxMemPool& mempool, NodeId nodeid, const uint25
     if (state->nBlocksInFlightValidHeaders == 1 && pindex != nullptr) {
         nPeersWithValidatedDownloads++;
     }
-    itInFlight = mapBlocksInFlight.insert(std::make_pair(hash, std::make_pair(nodeid, it))).first;
+    // A multimap puts the new request after the others for the block.
+    const auto itInFlight = mapBlocksInFlight.insert(std::make_pair(hash, std::make_pair(nodeid, it)));
     if (pit)
         *pit = &itInFlight->second.second;
     return true;
@@ -935,7 +962,7 @@ static void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vec
                 }
             } else if (waitingfor == -1) {
                 // This is the first already-in-flight block.
-                waitingfor = mapBlocksInFlight[pindex->GetBlockHash()].first;
+                waitingfor = mapBlocksInFlight.find(pindex->GetBlockHash())->second.first;
             }
         }
     }
@@ -1063,7 +1090,15 @@ void PeerManager::FinalizeNode(const CNode& node, bool& fUpdateConnectionTime) {
     }
 
     for (const QueuedBlock& entry : state->vBlocksInFlight) {
-        mapBlocksInFlight.erase(entry.hash);
+        // End this peer's requests only: other peers may have the block in flight as well.
+        auto range = mapBlocksInFlight.equal_range(entry.hash);
+        while (range.first != range.second) {
+            if (range.first->second.first == nodeid) {
+                range.first = mapBlocksInFlight.erase(range.first);
+            } else {
+                ++range.first;
+            }
+        }
     }
     EraseOrphansFor(nodeid);
     m_txrequest.DisconnectedPeer(nodeid);
@@ -4048,21 +4083,30 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             nodestate->m_last_block_announcement = GetTime();
         }
 
-        std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator blockInFlightIt = mapBlocksInFlight.find(pindex->GetBlockHash());
-        bool fAlreadyInFlight = blockInFlightIt != mapBlocksInFlight.end();
+        // The block may be in flight from several peers, the first of them first in the multimap.
+        auto range_flight = mapBlocksInFlight.equal_range(pindex->GetBlockHash());
+        const size_t already_in_flight = std::distance(range_flight.first, range_flight.second);
+        const bool first_in_flight = already_in_flight == 0 || range_flight.first->second.first == pfrom.GetId();
+        bool requested_block_from_this_peer{false};
+        for (; range_flight.first != range_flight.second; ++range_flight.first) {
+            if (range_flight.first->second.first == pfrom.GetId()) {
+                requested_block_from_this_peer = true;
+                break;
+            }
+        }
 
         if (pindex->nStatus & BLOCK_HAVE_DATA) {
-            // Nothing to do with the block. But if it was requested from this
-            // peer, this compact block answers that request: end it, or the
-            // peer would be disconnected at the download timeout for a block
-            // that the node has.
-            MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId());
+            // Nothing to do with the block. If it was requested from this peer,
+            // end the request without counting this unverified compact block as
+            // an answer, so a stalling peer cannot reset its stall timer by
+            // sending a dummy compact block for a block we already have.
+            MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
             return;
         }
 
         if (pindex->nChainWork <= ::ChainActive().Tip()->nChainWork || // We know something better
                 pindex->nTx != 0) { // We had this block at some point, but pruned it
-            if (fAlreadyInFlight) {
+            if (requested_block_from_this_peer) {
                 // We requested this block for some reason, but our mempool will probably be useless
                 // so we just grab the block via normal getdata
                 std::vector<CInv> vInv(1);
@@ -4072,8 +4116,8 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
             return;
         }
 
-        // If we're not close to tip yet, give up and let parallel block fetch work its magic
-        if (!fAlreadyInFlight && !CanDirectFetch(m_chainparams.GetConsensus()))
+        // If we're not close to tip yet, give up unless we specifically requested this block from this peer
+        if (!requested_block_from_this_peer && !CanDirectFetch(m_chainparams.GetConsensus()))
             return;
 
         if (IsWitnessEnabled(pindex->pprev, m_chainparams.GetConsensus()) && !nodestate->fWantsCmpctWitness) {
@@ -4091,8 +4135,21 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         // We want to be a bit conservative just to be extra careful about DoS
         // possibilities in compact block processing...
         if (pindex->nHeight <= ::ChainActive().Height() + 2) {
-            if ((!fAlreadyInFlight && nodestate->nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER) ||
-                 (fAlreadyInFlight && blockInFlightIt->second.first == pfrom.GetId())) {
+            // Up to MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK peers download the block at a time, so that one peer that does
+            // not answer, or answers with a changed copy, cannot hold the block up alone. Only the first peer, a peer
+            // we explicitly requested the block from, or an eligible high-bandwidth peer may take an in-flight slot;
+            // all others fall through to optimistic reconstruction without occupying a slot or triggering GETDATA.
+            const bool can_use_parallel_slot =
+                first_in_flight ||
+                requested_block_from_this_peer ||
+                (IsHighBandwidthCompactBlockPeer(pfrom.GetId()) &&
+                 (!nodestate->m_is_inbound ||
+                  IsBlockRequestedFromOutbound(pindex->GetBlockHash()) ||
+                  already_in_flight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK - 1));
+            if ((already_in_flight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK &&
+                 nodestate->nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                 can_use_parallel_slot) ||
+                 requested_block_from_this_peer) {
                 std::list<QueuedBlock>::iterator* queuedBlockIt = nullptr;
                 if (!MarkBlockAsInFlight(m_mempool, pfrom.GetId(), pindex->GetBlockHash(), pindex, &queuedBlockIt)) {
                     if (!(*queuedBlockIt)->partialBlock)
@@ -4107,15 +4164,23 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
-                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false); // Reset in-flight state in case Misbehaving does not result in a disconnect
                     nodestate->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
                     return;
                 } else if (status == READ_STATUS_FAILED) {
-                    // Duplicate txindexes, the block is now in-flight, so just request it
-                    std::vector<CInv> vInv(1);
-                    vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
-                    m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
+                    if (first_in_flight) {
+                        // Duplicate txindexes, the block is now in-flight, so just request it
+                        std::vector<CInv> vInv(1);
+                        vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
+                        m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
+                        // Keep a non-null empty partialBlock so a repeat CMPCTBLOCK from this peer is ignored
+                        // while freeing transactions/MWEB data and rejecting any later BLOCKTXN (header is null).
+                        (*queuedBlockIt)->partialBlock.reset(new PartiallyDownloadedBlock(&m_mempool, MWEB::Block{}));
+                    } else {
+                        // Give up for this peer and wait for the other peers. This ends partialBlock.
+                        MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
+                    }
                     return;
                 }
 
@@ -4130,9 +4195,24 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                     txn.blockhash = cmpctblock.header.GetHash();
                     blockTxnMsg << txn;
                     fProcessBLOCKTXN = true;
-                } else {
+                } else if (first_in_flight) {
+                    // We will try to round-trip any compact blocks we get on failure,
+                    // as long as it's first...
                     req.blockhash = pindex->GetBlockHash();
                     m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
+                } else if (IsHighBandwidthCompactBlockPeer(pfrom.GetId()) &&
+                           (!nodestate->m_is_inbound ||
+                            IsBlockRequestedFromOutbound(pindex->GetBlockHash()) ||
+                            already_in_flight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK - 1)) {
+                    // ... or it's a hb relay peer and:
+                    // - peer is outbound, or
+                    // - we already have an outbound attempt in flight (so we'll take what we can get), or
+                    // - it's not the final parallel download slot (which we may reserve for first outbound)
+                    req.blockhash = pindex->GetBlockHash();
+                    m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
+                } else {
+                    // Give up for this peer and wait for the other peers
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom.GetId(), /*answered=*/false);
                 }
             } else {
                 // This block is either already in flight from a different
@@ -4153,7 +4233,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
                 }
             }
         } else {
-            if (fAlreadyInFlight) {
+            if (requested_block_from_this_peer) {
                 // We requested this block, but its far into the future, so our
                 // mempool will probably be useless - request the block normally
                 std::vector<CInv> vInv(1);
@@ -4227,30 +4307,47 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         {
             LOCK(cs_main);
 
-            std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator it = mapBlocksInFlight.find(resp.blockhash);
-            if (it == mapBlocksInFlight.end() || !it->second.second->partialBlock ||
-                    it->second.first != pfrom.GetId()) {
+            // The block may be in flight from several peers, the first of them first in the multimap.
+            auto range_flight = mapBlocksInFlight.equal_range(resp.blockhash);
+            const bool first_in_flight = range_flight.first != range_flight.second && range_flight.first->second.first == pfrom.GetId();
+            for (; range_flight.first != range_flight.second; ++range_flight.first) {
+                if (range_flight.first->second.first == pfrom.GetId()) break;
+            }
+            if (range_flight.first == range_flight.second || !range_flight.first->second.second->partialBlock) {
                 LogPrint(BCLog::NET, "Peer %d sent us block transactions for block we weren't expecting\n", pfrom.GetId());
                 return;
             }
+            const auto it = range_flight.first;
 
             PartiallyDownloadedBlock& partialBlock = *it->second.second->partialBlock;
             ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn);
             // Some of the transactions came from other peers, and a changed copy of one can have the same IDs. A block
-            // that does not match what its hash commits to is therefore not this peer's fault: ask it for the block.
+            // that does not match what its hash commits to is therefore not this peer's fault: ask it for the block,
+            // whether it was asked first or not, as anyone can send such a copy.
+            bool changed_copy{false};
             if (status == READ_STATUS_OK && IsBlockMutated(*pblock, m_chainparams.GetConsensus(), it->second.second->pindex->pprev)) {
                 status = READ_STATUS_FAILED;
+                changed_copy = true;
             }
             if (status == READ_STATUS_INVALID) {
-                MarkBlockAsReceived(resp.blockhash, pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
+                MarkBlockAsReceived(resp.blockhash, pfrom.GetId(), /*answered=*/false); // Reset in-flight state in case Misbehaving does not result in a disconnect
                 State(pfrom.GetId())->m_refused_copy_time = GetTime(); // see FindNextBlocksToDownload
                 Misbehaving(pfrom.GetId(), 100, "invalid compact block/non-matching block transactions");
                 return;
             } else if (status == READ_STATUS_FAILED) {
-                // Might have collided, fall back to getdata now :(
-                std::vector<CInv> invs;
-                invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom), resp.blockhash));
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
+                if (first_in_flight || changed_copy) {
+                    // Might have collided, fall back to getdata now :(
+                    std::vector<CInv> invs;
+                    invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom), resp.blockhash));
+                    m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
+                    // Keep a non-null empty partialBlock so a repeat CMPCTBLOCK from this peer is ignored
+                    // while freeing MWEB data and rejecting any later BLOCKTXN (header is null).
+                    it->second.second->partialBlock.reset(new PartiallyDownloadedBlock(&m_mempool, MWEB::Block{}));
+                } else {
+                    MarkBlockAsReceived(resp.blockhash, pfrom.GetId(), /*answered=*/false);
+                    LogPrint(BCLog::NET, "Peer %d sent us a compact block but it failed to reconstruct, waiting on first download to complete\n", pfrom.GetId());
+                    return;
+                }
             } else {
                 // Block is either okay, or possibly we received
                 // READ_STATUS_CHECKBLOCK_FAILED.

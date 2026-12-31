@@ -25,6 +25,8 @@ extern RecursiveMutex g_cs_orphans;
 
 /** Default for -maxorphantx, maximum number of orphan transactions kept in memory */
 static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
+/** The most peers from which a block is downloaded as a compact block at the same time */
+static constexpr unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK{3};
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
 /** The most memory, in bytes, that one orphan transaction may take. A transaction takes more memory than its
