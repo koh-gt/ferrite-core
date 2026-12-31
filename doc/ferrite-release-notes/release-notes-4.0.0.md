@@ -1353,6 +1353,16 @@ v3.3.0 has these faults. The fixes are in both ferrite-qt and ferrite-qt-fext.
   is now kept, and one thread at a time writes `banlist.dat`.
 * Headers (Bitcoin Core #24178): the node answers `getheaders` from every peer once its chain has the minimum chain
   work, also during initial block download, which a node is in after each start until its tip is less than a day old.
+* Work of a header chain (Bitcoin Core): the node checks how much work a chain of headers holds before it stores the
+  headers. It downloads the headers of such a chain once to add up their work, and once more to store them when there is
+  enough of it: at least the minimum chain work of the release, and about the work of the node's own chain once it is
+  synced. A first sync therefore downloads the headers twice and takes some minutes longer, more on a slow computer. The
+  first pass shows in the log as `Pre-synchronizing blockheaders` and in the window as `Pre-syncing Headers`.
+  During the initial headers sync, a node disconnects an outbound peer whose chain of headers turns out to have too
+  little work, and asks another peer. Peers with the `noban` permission are trusted to send a useful chain, and their
+  headers are stored at once. A node asks a peer for headers once at a time and waits up to two minutes for the answer.
+  It asks a peer to announce blocks by their headers (`sendheaders`, BIP 130) only once that peer has shown a chain with
+  the minimum chain work. `getpeerinfo` has a new field `presynced_headers`, see "Other RPC changes".
 * Address fetching (Bitcoin Core #22096): a connection made to ask a peer for addresses (for `-seednode`, and to a DNS
   seed whose lookup fails or goes through a proxy) stays open until the peer sends more than one address, at most five
   minutes. Before, it closed at the peer's first address message, usually its announcement of itself.
@@ -1490,6 +1500,8 @@ No user restricted by `-rpcwhitelist` may call them until an operator adds them 
   with a segmentation fault).
 
 #### Other RPC changes
+* `getpeerinfo` has a new field `presynced_headers`: the height that the first pass of a headers sync has reached with
+  this peer, or -1 when none runs.
 * In a legacy watch-only wallet with keys imported into the key pool, `getnewaddress` and `getrawchangeaddress`
   return error -12 if the wallet does not track the requested form of the next key. Retry with the imported address
   type. The original key remains available. The Receive tab makes the same check.
@@ -1657,6 +1669,7 @@ Uploaded on <date>.
 * the size of debug.log in https://github.com/koh-gt/ferrite-core/pull/120
 * orphan transactions in https://github.com/koh-gt/ferrite-core/pull/121
 * compact blocks from up to three peers in https://github.com/koh-gt/ferrite-core/pull/122
+* the work of a header chain in https://github.com/koh-gt/ferrite-core/pull/123
 * signature and script checks in https://github.com/koh-gt/ferrite-core/pull/124
 * the libraries of the release programs in https://github.com/koh-gt/ferrite-core/pull/125
 * wallet files, payment links and waiting for connections in https://github.com/koh-gt/ferrite-core/pull/126
