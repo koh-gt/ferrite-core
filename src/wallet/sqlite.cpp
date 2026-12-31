@@ -19,6 +19,8 @@
 
 static const char* const DATABASE_FILENAME = "wallet.dat";
 static constexpr int32_t WALLET_SCHEMA_VERSION = 0;
+//! The one table of a wallet, as SQLite keeps it in the schema of the file
+static const char* const CREATE_MAIN_TABLE = "CREATE TABLE main(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL)";
 
 static Mutex g_sqlite_mutex;
 static int g_sqlite_count GUARDED_BY(g_sqlite_mutex) = 0;
@@ -198,11 +200,100 @@ bool SQLiteDatabase::Verify(bilingual_str& error)
     return error.empty();
 }
 
+/** Switch one of SQLite's features on or off for this connection */
+static void SetConnectionOption(sqlite3* db, int option, bool enable, const char* name)
+{
+    const int ret = sqlite3_db_config(db, option, enable ? 1 : 0, nullptr);
+    if (ret != SQLITE_OK) {
+        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to set the option %s: %s\n", name, sqlite3_errstr(ret)));
+    }
+}
+
+/** Set up the connection for a file that holds keys and values only: SQL inside
+ * the file is not run, and SQL statements cannot damage the structure of the file. */
+static void SetConnectionOptions(sqlite3* db)
+{
+#ifdef SQLITE_DBCONFIG_ENABLE_TRIGGER // SQLite 3.8.6
+    SetConnectionOption(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, false, "enable_trigger");
+#endif
+#ifdef SQLITE_DBCONFIG_ENABLE_VIEW // SQLite 3.30.0
+    SetConnectionOption(db, SQLITE_DBCONFIG_ENABLE_VIEW, false, "enable_view");
+#endif
+#ifdef SQLITE_DBCONFIG_TRUSTED_SCHEMA // SQLite 3.31.0
+    SetConnectionOption(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, false, "trusted_schema");
+#endif
+#ifdef SQLITE_DBCONFIG_DEFENSIVE // SQLite 3.26.0
+    SetConnectionOption(db, SQLITE_DBCONFIG_DEFENSIVE, true, "defensive");
+#endif
+}
+
+/** Check that the file holds nothing but the table of a wallet and the index
+ * that SQLite makes for its primary key. Throws if it holds anything else.
+ * @returns whether the table exists. A new file has nothing in it yet. */
+static bool CheckSchema(sqlite3* db)
+{
+    sqlite3_stmt* stmt{nullptr};
+    int ret = sqlite3_prepare_v2(db, "SELECT type, name, tbl_name, sql FROM sqlite_master", -1, &stmt, nullptr);
+    if (ret != SQLITE_OK) {
+        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to prepare statement to check the schema: %s\n", sqlite3_errstr(ret)));
+    }
+
+    bool table_exists{false};
+    std::string unexpected;
+    while (unexpected.empty() && (ret = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const auto column = [&](int i) {
+            const unsigned char* text = sqlite3_column_text(stmt, i);
+            return text ? std::string(reinterpret_cast<const char*>(text)) : std::string();
+        };
+        const std::string type{column(0)}, name{column(1)}, table{column(2)}, sql{column(3)};
+        if (type == "table" && name == "main" && table == "main" && sql == CREATE_MAIN_TABLE) {
+            table_exists = true;
+        } else if (!(type == "index" && name == "sqlite_autoindex_main_1" && table == "main" && sql.empty())) {
+            // The names come from the file, so only show plain and short ones
+            unexpected = strprintf("%s \"%s\"", SanitizeString(type.substr(0, 20)), SanitizeString(name.substr(0, 60)));
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (!unexpected.empty()) {
+        throw std::runtime_error(strprintf("SQLiteDatabase: The file holds something that is not part of a wallet: %s\n", unexpected));
+    }
+    if (ret != SQLITE_DONE) {
+        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to execute statement to check the schema: %s\n", sqlite3_errstr(ret)));
+    }
+    return table_exists;
+}
+
 void SQLiteDatabase::Open()
 {
     int flags = SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     if (m_mock) {
         flags |= SQLITE_OPEN_MEMORY; // In memory database for mock db
+    }
+
+    bool existing_nonempty_file = false;
+    if (m_db == nullptr && !m_mock) {
+        boost::system::error_code ec;
+        if (fs::exists(m_file_path, ec) && !ec && fs::file_size(m_file_path, ec) > 0 && !ec) {
+            existing_nonempty_file = true;
+            // Inspect an existing file read-only before opening read-write or starting an exclusive transaction,
+            // so a rejected file (including a WAL-mode database) is left completely untouched on disk.
+            sqlite3* ro_db{nullptr};
+            int ret = sqlite3_open_v2(m_file_path.c_str(), &ro_db, SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READONLY, nullptr);
+            if (ret != SQLITE_OK) {
+                if (ro_db) sqlite3_close(ro_db);
+                throw std::runtime_error(strprintf("SQLiteDatabase: Failed to open database: %s\n", sqlite3_errstr(ret)));
+            }
+            try {
+                SetConnectionOptions(ro_db);
+                if (!CheckSchema(ro_db)) {
+                    throw std::runtime_error("SQLiteDatabase: The file does not contain a wallet table.\n");
+                }
+            } catch (...) {
+                sqlite3_close(ro_db);
+                throw;
+            }
+            sqlite3_close(ro_db);
+        }
     }
 
     if (m_db == nullptr) {
@@ -211,6 +302,7 @@ void SQLiteDatabase::Open()
         if (ret != SQLITE_OK) {
             throw std::runtime_error(strprintf("SQLiteDatabase: Failed to open database: %s\n", sqlite3_errstr(ret)));
         }
+        SetConnectionOptions(m_db);
     }
 
     if (sqlite3_db_readonly(m_db, "main") != 0) {
@@ -239,29 +331,15 @@ void SQLiteDatabase::Open()
         throw std::runtime_error(strprintf("SQLiteDatabase: Failed to enable fullfsync: %s\n", sqlite3_errstr(ret)));
     }
 
-    // Make the table for our key-value pairs
-    // First check that the main table exists
-    sqlite3_stmt* check_main_stmt{nullptr};
-    ret = sqlite3_prepare_v2(m_db, "SELECT name FROM sqlite_master WHERE type='table' AND name='main'", -1, &check_main_stmt, nullptr);
-    if (ret != SQLITE_OK) {
-        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to prepare statement to check table existence: %s\n", sqlite3_errstr(ret)));
-    }
-    ret = sqlite3_step(check_main_stmt);
-    if (sqlite3_finalize(check_main_stmt) != SQLITE_OK) {
-        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to finalize statement checking table existence: %s\n", sqlite3_errstr(ret)));
-    }
-    bool table_exists;
-    if (ret == SQLITE_DONE) {
-        table_exists = false;
-    } else if (ret == SQLITE_ROW) {
-        table_exists = true;
-    } else {
-        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to execute statement to check table existence: %s\n", sqlite3_errstr(ret)));
-    }
+    // Re-check what the file holds under the exclusive lock before anything reads or changes it
+    const bool table_exists = CheckSchema(m_db);
 
-    // Do the db setup things because the table doesn't exist only when we are creating a new wallet
+    // Do the db setup things only when creating a new wallet (never overwrite an existing non-empty file)
     if (!table_exists) {
-        ret = sqlite3_exec(m_db, "CREATE TABLE main(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL)", nullptr, nullptr, nullptr);
+        if (existing_nonempty_file) {
+            throw std::runtime_error("SQLiteDatabase: The file does not contain a wallet table.\n");
+        }
+        ret = sqlite3_exec(m_db, CREATE_MAIN_TABLE, nullptr, nullptr, nullptr);
         if (ret != SQLITE_OK) {
             throw std::runtime_error(strprintf("SQLiteDatabase: Failed to create new database: %s\n", sqlite3_errstr(ret)));
         }
