@@ -120,7 +120,7 @@ replaced_line() {
 plain_blob() {
     case "$1" in
         src/qt/bitcoin.cpp) echo b42a251a23f21a4aa9c156be5d6498c8d1c9e769 ;;
-        src/qt/bitcoingui.cpp) echo 06896f6326535a957790b6fe7f842072dbffb6c8 ;;
+        src/qt/bitcoingui.cpp) echo ecc25bfd1abd24bc6a192d147fc1eea308d0a592 ;;
         src/qt/utilitydialog.cpp) echo 92dfcb57af39eab97b940ba2dc725848ffb0bf7e ;;
         src/qt/sendcoinsdialog.cpp) echo a9e329c2d5462b7c24dffcb8ae1c68860cdcb5fe ;;
     esac

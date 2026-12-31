@@ -18,6 +18,7 @@
 #include <mw/mmr/Segment.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <node/ui_interface.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
@@ -681,9 +682,9 @@ static void EndOtherHeadersSyncs(NodeId nodeid)
     }
 }
 
-/** Say in the log how far the first pass of the headers sync with a peer has come, during the initial headers sync
- *  only, if no other low-work headers sync has more work, and at most once a second. */
-static void LogHeadersPresync(NodeId nodeid, const Consensus::Params& consensusParams)
+/** Say in the log and to the interface how far the first pass of the headers sync with a peer has come, during the
+ *  initial headers sync only, if no other low-work headers sync has more work, and at most once a second. */
+static void ReportHeadersPresync(NodeId nodeid, const Consensus::Params& consensusParams)
 {
     HeadersPresyncStats stats;
     {
@@ -695,14 +696,17 @@ static void LogHeadersPresync(NodeId nodeid, const Consensus::Params& consensusP
             if (entry.second.work > stats.work) return;
         }
     }
-    LOCK(cs_main);
-    if (!BestHeaderBelowMinimumWork() || !::ChainstateActive().IsInitialBlockDownload()) return;
-    static int64_t last_log{0};
-    const int64_t now = GetTimeMillis();
-    if (now >= last_log && now < last_log + 1000) return;
-    last_log = now;
+    {
+        LOCK(cs_main);
+        if (!BestHeaderBelowMinimumWork() || !::ChainstateActive().IsInitialBlockDownload()) return;
+        static int64_t last_report{0};
+        const int64_t now = GetTimeMillis();
+        if (now >= last_report && now < last_report + 1000) return;
+        last_report = now;
+    }
     const int64_t blocks_left = std::max<int64_t>(0, GetAdjustedTime() - stats.time) / consensusParams.nPowTargetSpacing;
     LogPrintf("Pre-synchronizing blockheaders, height: %d (~%.2f%%)\n", stats.height, 100.0 * stats.height / (stats.height + blocks_left));
+    uiInterface.NotifyHeadersPresync(stats.height, stats.time);
 }
 
 /** Whether a header is stored and an ancestor of the best header or of the tip */
@@ -5025,7 +5029,7 @@ void PeerManager::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDat
         }
 
         ProcessHeadersMessage(pfrom, std::move(headers), /*via_compact_block=*/false);
-        LogHeadersPresync(pfrom.GetId(), m_chainparams.GetConsensus());
+        ReportHeadersPresync(pfrom.GetId(), m_chainparams.GetConsensus());
         return;
     }
 

@@ -40,6 +40,8 @@
 #include <util/translation.h>
 #include <validation.h>
 
+#include <algorithm>
+
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
@@ -594,6 +596,7 @@ void BitcoinGUI::setClientModel(ClientModel *_clientModel, interfaces::BlockAndH
         modalOverlay->setKnownBestHeight(tip_info->header_height, QDateTime::fromTime_t(tip_info->header_time));
         setNumBlocks(tip_info->block_height, QDateTime::fromTime_t(tip_info->block_time), tip_info->verification_progress, false, SynchronizationState::INIT_DOWNLOAD);
         connect(_clientModel, &ClientModel::numBlocksChanged, this, &BitcoinGUI::setNumBlocks);
+        connect(_clientModel, &ClientModel::headersPresyncChanged, this, &BitcoinGUI::setHeadersPresync);
 
         // Receive and report messages from client model
         connect(_clientModel, &ClientModel::message, [this](const QString &title, const QString &message, unsigned int style){
@@ -946,6 +949,13 @@ void BitcoinGUI::updateHeadersSyncProgressLabel()
     int estHeadersLeft = (GetTime() - headersTipTime) / Params().GetConsensus().nPowTargetSpacing;
     if (estHeadersLeft > HEADER_HEIGHT_DELTA_SYNC)
         progressBarLabel->setText(tr("Syncing Headers (%1%)...").arg(QString::number(100.0 / (headersTipHeight+estHeadersLeft)*headersTipHeight, 'f', 1)));
+}
+
+void BitcoinGUI::setHeadersPresync(int height, const QDateTime& headerDate)
+{
+    if (modalOverlay) modalOverlay->setHeadersPresync(height, headerDate);
+    const int64_t est_headers_left = std::max<int64_t>(0, GetTime() - headerDate.toTime_t()) / Params().GetConsensus().nPowTargetSpacing;
+    progressBarLabel->setText(tr("Pre-syncing Headers (%1%)...").arg(QString::number(100.0 / std::max<int64_t>(1, height + est_headers_left) * height, 'f', 1)));
 }
 
 void BitcoinGUI::openOptionsDialogWithTab(OptionsDialog::Tab tab)

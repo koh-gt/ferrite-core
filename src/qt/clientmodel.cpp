@@ -291,6 +291,15 @@ static void BlockTipChanged(ClientModel* clientmodel, SynchronizationState sync_
     nLastUpdateNotification = now;
 }
 
+static void HeadersPresyncChanged(ClientModel* clientmodel, int64_t height, int64_t header_time)
+{
+    // The node says this once a second at most, so there is nothing to throttle.
+    bool invoked = QMetaObject::invokeMethod(clientmodel, "headersPresyncChanged", Qt::QueuedConnection,
+        Q_ARG(int, height),
+        Q_ARG(QDateTime, QDateTime::fromTime_t(header_time)));
+    assert(invoked);
+}
+
 void ClientModel::subscribeToCoreSignals()
 {
     // Connect signals to client
@@ -301,6 +310,7 @@ void ClientModel::subscribeToCoreSignals()
     m_handler_banned_list_changed = m_node.handleBannedListChanged(std::bind(BannedListChanged, this));
     m_handler_notify_block_tip = m_node.handleNotifyBlockTip(std::bind(BlockTipChanged, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, false));
     m_handler_notify_header_tip = m_node.handleNotifyHeaderTip(std::bind(BlockTipChanged, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, true));
+    m_handler_notify_headers_presync = m_node.handleNotifyHeadersPresync(std::bind(HeadersPresyncChanged, this, std::placeholders::_1, std::placeholders::_2));
 }
 
 void ClientModel::unsubscribeFromCoreSignals()
@@ -313,6 +323,7 @@ void ClientModel::unsubscribeFromCoreSignals()
     m_handler_banned_list_changed->disconnect();
     m_handler_notify_block_tip->disconnect();
     m_handler_notify_header_tip->disconnect();
+    m_handler_notify_headers_presync->disconnect();
 }
 
 bool ClientModel::getProxyInfo(std::string& ip_port) const

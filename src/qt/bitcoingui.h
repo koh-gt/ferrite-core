@@ -223,6 +223,8 @@ public Q_SLOTS:
     void setNetworkActive(bool networkActive);
     /** Set number of blocks and last block date shown in the UI */
     void setNumBlocks(int count, const QDateTime& blockDate, double nVerificationProgress, bool headers, SynchronizationState sync_state);
+    /** Show how far the first pass of the initial headers sync is, which stores no header yet */
+    void setHeadersPresync(int height, const QDateTime& headerDate);
 
     /** Notify the user of an event from the core network or transaction handling code.
        @param[in] title             the message box / notification title

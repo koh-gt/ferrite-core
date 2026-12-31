@@ -105,6 +105,10 @@ public:
     /** Best header has changed */
     ADD_SIGNALS_DECL_WRAPPER(NotifyHeaderTip, void, SynchronizationState, const CBlockIndex*);
 
+    /** The first pass of the initial headers sync has reached the header with this height and time. That pass stores
+     *  no header, so NotifyHeaderTip says nothing about it. */
+    ADD_SIGNALS_DECL_WRAPPER(NotifyHeadersPresync, void, int64_t height, int64_t header_time);
+
     /** Banlist did change. */
     ADD_SIGNALS_DECL_WRAPPER(BannedListChanged, void, void);
 };

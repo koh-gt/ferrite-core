@@ -7,7 +7,7 @@ P2P and network changes
   chain work of the release, and about the work of the node's own chain once it
   is synced. A first sync therefore downloads the headers twice and takes some
   minutes longer, more on a slow computer. The first pass shows in the log as
-  `Pre-synchronizing blockheaders`.
+  `Pre-synchronizing blockheaders` and in the window as `Pre-syncing Headers`.
 
 - During the initial headers sync, a node disconnects an outbound peer whose
   chain of headers turns out to have too little work, and asks another peer.
