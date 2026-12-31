@@ -155,6 +155,9 @@ private:
     /** The work a chain of headers must have before its headers are stored: the minimum chain work, or the
      *  work of our tip less 144 of its blocks if that is more. */
     arith_uint256 GetAntiDoSWorkThreshold();
+    /** During the initial headers sync, disconnect an outbound peer whose chain of headers turned out to have too
+     *  little work or not to be valid: another peer takes its place at once. */
+    void DisconnectPeerWithUselessChain(CNode& pfrom);
     /** Give the headers to the low-work headers sync with this peer, if one runs.
      *  @param[in,out] headers  the headers; replaced by the headers that the sync releases for storing, which
      *                          may be none

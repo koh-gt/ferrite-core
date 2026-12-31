@@ -191,6 +191,7 @@ public:
         std::vector<CBlockHeader> pow_validated_headers;
         bool success{false};
         bool request_more{false};
+        bool complete{false};
     };
 
     /** Process a batch of headers, once a sync via this mechanism has started

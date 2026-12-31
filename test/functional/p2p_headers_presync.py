@@ -12,6 +12,8 @@ chain reaches the work it requires (presync), and then downloaded them again (re
 - while the initial headers sync with an outbound sync peer advances this way, the peer is neither
   evicted for its chain nor dropped for a slow headers sync, up to a limit that depends on the number
   of headers expected; a sync peer that stops sending is dropped after the usual time;
+- an outbound peer whose chain ends before it has the minimum chain work, or is not valid, is dropped at
+  once, and the next peer is asked;
 - during the initial sync, at most one such sync runs besides the sync peer's: the place is freed when
   that sync has not advanced for ten minutes or has reached its limit, and the answer that was in flight
   for an ended sync is dropped without punishment and the peer is asked again;
@@ -259,6 +261,39 @@ class HeadersPresyncTest(BitcoinTestFramework):
             peer_b.wait_for_disconnect()
         node.disconnect_p2ps()
 
+    def test_useless_sync_peer(self, chain):
+        self.log.info("Test that an outbound sync peer whose chain does not help is dropped at once and the next one is asked")
+        node = self.nodes[3]
+        wrong = CBlock()
+        wrong.nVersion = 0x20000000
+        wrong.hashPrevBlock = chain[3000].sha256
+        wrong.nTime = chain[3000].nTime + 60
+        wrong.nBits = 0x207ffffe
+        wrong.solve()
+        wrong_difficulty = chain[:3001] + [CBlockHeader(wrong)]
+        wrong_difficulty += self.extend_headers(wrong_difficulty, 4001 - len(wrong_difficulty))
+        for name, headers, answers in [
+                ("ends in the first message", chain[:1501], 1),
+                ("ends in the third message", chain[:4501], 3),
+                ("ends with the second message", chain[:4001], 3),
+                ("has a wrong difficulty in the second message", wrong_difficulty, 2)]:
+            self.log.info("- its chain %s" % name)
+            peer_a = node.add_outbound_p2p_connection(HeadersServer(headers), p2p_idx=0)
+            peer_a.wait_for_requests(1)
+            peer_b = node.add_outbound_p2p_connection(HeadersServer(chain), p2p_idx=1)
+            with p2p_lock:
+                assert_equal(len(peer_b.requests), 0)
+            with node.assert_debug_log(expected_msgs=["headers chain has insufficient work"]):
+                for i in range(answers):
+                    peer_a.wait_for_requests(i + 1)
+                    peer_a.answer()
+                peer_a.wait_for_disconnect()
+            peer_b.wait_for_requests(1)
+            peer_b.answer()
+            peer_b.wait_for_requests(2)
+            assert peer_b.is_connected
+            node.disconnect_p2ps()
+
     def test_extra_sync_place(self, chain):
         self.log.info("Test the place for one extra headers sync during the initial sync")
         node = self.nodes[4]
@@ -420,6 +455,7 @@ class HeadersPresyncTest(BitcoinTestFramework):
         assert len(chain) > 18 * MAX_HEADERS_RESULTS
 
         self.test_sync_peer_timers(chain)
+        self.test_useless_sync_peer(chain)
         self.test_extra_sync_place(chain)
         self.test_presync_end(self.get_headers(self.nodes[0], 0, self.nodes[0].getblockcount()))
         self.test_local_paths()

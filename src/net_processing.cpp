@@ -2702,13 +2702,30 @@ arith_uint256 PeerManager::GetAntiDoSWorkThreshold()
     return std::max(near_chaintip_work, arith_uint256(nMinimumChainWork));
 }
 
+void PeerManager::DisconnectPeerWithUselessChain(CNode& pfrom)
+{
+    // ProcessHeadersMessage() does the same once the headers of a peer are stored. Those of a low-work headers sync
+    // that fails are not, and until the peer's timers run out no other peer would be asked in its place.
+    LOCK(cs_main);
+    if (pfrom.IsOutboundOrBlockRelayConn() && BestHeaderBelowMinimumWork() && ::ChainstateActive().IsInitialBlockDownload()) {
+        LogPrintf("Disconnecting outbound peer %d -- headers chain has insufficient work\n", pfrom.GetId());
+        pfrom.fDisconnect = true;
+    }
+}
+
 bool PeerManager::IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<CBlockHeader>& headers)
 {
     PeerRef peer = GetPeerRef(pfrom.GetId());
     if (peer == nullptr) return false;
-    LOCK(peer->m_headers_sync_mutex);
-    if (peer->m_headers_sync) {
-        auto result = peer->m_headers_sync->ProcessNextHeaders(headers, headers.size() == MAX_HEADERS_RESULTS);
+    HeadersSyncState::ProcessingResult result;
+    bool given_up{false};
+    {
+        LOCK(peer->m_headers_sync_mutex);
+        // Either we didn't have a sync in progress, or something went wrong
+        // processing these headers, or we are returning headers to the caller to
+        // process.
+        if (!peer->m_headers_sync) return false;
+        result = peer->m_headers_sync->ProcessNextHeaders(headers, headers.size() == MAX_HEADERS_RESULTS);
         if (result.request_more) {
             auto locator = peer->m_headers_sync->NextHeadersRequestLocator();
             // If we were instructed to ask for a locator, it should not be empty.
@@ -2733,6 +2750,7 @@ bool PeerManager::IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<C
         if (peer->m_headers_sync->GetState() == HeadersSyncState::State::FINAL) {
             // Done, or given up.
             EndHeadersSync(*peer);
+            given_up = !result.complete;
         } else {
             // The headers were taken: the sync advances.
             const int64_t now = GetTime();
@@ -2749,13 +2767,9 @@ bool PeerManager::IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<C
             // successful.
             headers.swap(result.pow_validated_headers);
         }
-
-        return result.success;
     }
-    // Either we didn't have a sync in progress, or something went wrong
-    // processing these headers, or we are returning headers to the caller to
-    // process.
-    return false;
+    if (given_up) DisconnectPeerWithUselessChain(pfrom);
+    return result.success;
 }
 
 bool PeerManager::MayStartLowWorkHeadersSync(CNode& pfrom)
@@ -2844,6 +2858,7 @@ bool PeerManager::TryLowWorkHeadersSync(CNode& pfrom, const CBlockIndex* chain_s
             }
         } else {
             LogPrint(BCLog::NET, "Ignoring low-work chain (height=%u) from peer=%d\n", chain_start_header->nHeight + headers.size(), pfrom.GetId());
+            DisconnectPeerWithUselessChain(pfrom);
         }
 
         // The peer has not yet given us a chain that meets our work threshold,
@@ -2867,8 +2882,15 @@ void PeerManager::ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&
         // If we were in the middle of headers sync, receiving an empty headers
         // message suggests that the peer suddenly has nothing to give us
         // (perhaps it reorged to our chain). Clear download state for this peer.
-        LOCK(peer->m_headers_sync_mutex);
-        if (peer->m_headers_sync) EndHeadersSync(*peer);
+        bool ended{false};
+        {
+            LOCK(peer->m_headers_sync_mutex);
+            if (peer->m_headers_sync) {
+                EndHeadersSync(*peer);
+                ended = true;
+            }
+        }
+        if (ended) DisconnectPeerWithUselessChain(pfrom);
         return;
     }
 

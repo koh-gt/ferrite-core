@@ -9,6 +9,9 @@ P2P and network changes
   minutes longer, more on a slow computer. The first pass shows in the log as
   `Pre-synchronizing blockheaders`.
 
+- During the initial headers sync, a node disconnects an outbound peer whose
+  chain of headers turns out to have too little work, and asks another peer.
+
 - Peers with the `noban` permission are trusted to send a useful chain, and their
   headers are stored at once.
 
