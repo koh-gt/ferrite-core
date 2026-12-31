@@ -633,6 +633,15 @@ case $host in
      AC_PATH_PROG([MAKENSIS], [makensis], none)
      if test x$MAKENSIS = xnone; then
        AC_MSG_WARN("makensis not found. Cannot create installer.")
+     else
+       nsis_ver=`$MAKENSIS -VERSION 2>/dev/null | sed 's/^v//'`
+       nsis_maj=`echo "$nsis_ver" | cut -d. -f1 | sed 's/[^0-9].*//'`
+       nsis_min=`echo "$nsis_ver" | cut -d. -f2 | sed 's/[^0-9].*//'`
+       if test -n "$nsis_maj" && test -n "$nsis_min"; then
+         if test "$nsis_maj" -lt 3 || { test "$nsis_maj" -eq 3 && test "$nsis_min" -lt 12; }; then
+           AC_MSG_WARN([makensis $nsis_ver is older than 3.12; build release installers with NSIS 3.12 or later.])
+         fi
+       fi
      fi
 
      AC_PATH_TOOL(WINDRES, windres, none)

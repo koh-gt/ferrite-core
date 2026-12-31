@@ -96,8 +96,9 @@ static const bool DEFAULT_PROXYRANDOMIZE = true;
 static const bool DEFAULT_REST_ENABLE = false;
 static const bool DEFAULT_STOPAFTERBLOCKIMPORT = false;
 
-//! The most that -maxmempool can be on a 32-bit system, in MB, because a process has 4 GiB of address space at most there
-static constexpr int64_t MAX_32BIT_MEMPOOL_MB{500};
+//! The most that -maxmempool can be, in MB: 500 on a 32-bit system, because a process has 4 GiB of address space at
+//! most there, and otherwise 1 TB, far above what a node needs, so that a value given in bytes by mistake is noticed
+static constexpr int64_t MAX_MEMPOOL_MB{sizeof(void*) == 4 ? 500 : 1000000};
 
 #ifdef WIN32
 // Win32 LevelDB doesn't use filedescriptors, and the ones used for
@@ -420,7 +421,7 @@ void SetupServerArgs(NodeContext& node)
     argsman.AddArg("-feefilter", strprintf("Tell other nodes to filter invs to us by our mempool min fee (default: %u)", DEFAULT_FEEFILTER), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
     argsman.AddArg("-includeconf=<file>", "Specify additional configuration file, relative to the -datadir path (only useable from configuration file, not command line)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-loadblock=<file>", "Imports blocks from external file on startup", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (default: %u)", DEFAULT_MAX_MEMPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (at most %d, default: %u)", MAX_MEMPOOL_MB, DEFAULT_MAX_MEMPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mempoolexpiry=<n>", strprintf("Do not keep transactions in the mempool longer than <n> hours (default: %u)", DEFAULT_MEMPOOL_EXPIRY), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mempoolreplacement", strprintf("Enable transaction replacement in the memory pool (default: %u)", DEFAULT_ENABLE_REPLACEMENT), false, OptionsCategory::NODE_RELAY);
@@ -1180,11 +1181,12 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     }
 
     // mempool limits
-    int64_t nMempoolSizeMax = args.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
-    int64_t nMempoolSizeMin = args.GetArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000 * 40;
-    if (sizeof(void*) == 4 && nMempoolSizeMax > MAX_32BIT_MEMPOOL_MB * 1000000) {
-        return InitError(strprintf(_("-maxmempool is set to %d MB but can't be over %d MB on 32-bit systems"), nMempoolSizeMax / 1000000, MAX_32BIT_MEMPOOL_MB));
+    const int64_t mempool_max_mb = args.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE);
+    if (mempool_max_mb > MAX_MEMPOOL_MB) {
+        return InitError(strprintf(_("-maxmempool is set to %d MB but can't be over %d MB"), mempool_max_mb, MAX_MEMPOOL_MB));
     }
+    int64_t nMempoolSizeMax = std::max<int64_t>(mempool_max_mb, -1) * 1000000;
+    int64_t nMempoolSizeMin = args.GetArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000 * 40;
     if (nMempoolSizeMax < 0 || nMempoolSizeMax < nMempoolSizeMin)
         return InitError(strprintf(_("-maxmempool must be at least %d MB"), std::ceil(nMempoolSizeMin / 1000000.0)));
     // incremental relay fee sets the minimum feerate increase necessary for BIP 125 replacement in the mempool
