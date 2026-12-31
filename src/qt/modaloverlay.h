@@ -27,6 +27,8 @@ public:
 
     void tipUpdate(int count, const QDateTime& blockDate, double nVerificationProgress);
     void setKnownBestHeight(int count, const QDateTime& blockDate);
+    //! Show how far the first pass of the initial headers sync is, which stores no header yet
+    void setHeadersPresync(int height, const QDateTime& headerDate);
 
     // will show or hide the modal layer
     void showHide(bool hide = false, bool userRequested = false);

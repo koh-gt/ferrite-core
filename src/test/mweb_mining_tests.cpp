@@ -144,7 +144,7 @@ struct MWEBMiningSetup : public TestChain100Setup {
         block.vtx[0] = MakeTransactionRef(std::move(coinbase));
         block.hashMerkleRoot = BlockMerkleRoot(block);
         while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, Params().GetConsensus())) ++block.nNonce;
-        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, nullptr));
+        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, /* min_pow_checked= */ true, nullptr));
         BOOST_REQUIRE(WITH_LOCK(cs_main, return ::ChainActive().Tip()->GetBlockHash()) == block.GetHash());
         return block;
     }

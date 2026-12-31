@@ -12,6 +12,8 @@
 #include <QPropertyAnimation>
 #include <QResizeEvent>
 
+#include <algorithm>
+
 ModalOverlay::ModalOverlay(bool enable_wallet, QWidget *parent) :
 QWidget(parent),
 ui(new Ui::ModalOverlay),
@@ -85,6 +87,12 @@ void ModalOverlay::setKnownBestHeight(int count, const QDateTime& blockDate)
         bestHeaderDate = blockDate;
         UpdateHeaderSyncLabel();
     }
+}
+
+void ModalOverlay::setHeadersPresync(int height, const QDateTime& headerDate)
+{
+    const qint64 est_headers_left = std::max<qint64>(0, headerDate.secsTo(QDateTime::currentDateTime())) / Params().GetConsensus().nPowTargetSpacing;
+    ui->numberOfBlocksLeft->setText(tr("Unknown. Pre-syncing Headers (%1, %2%)...").arg(height).arg(QString::number(100.0 / std::max<qint64>(1, height + est_headers_left) * height, 'f', 1)));
 }
 
 void ModalOverlay::tipUpdate(int count, const QDateTime& blockDate, double nVerificationProgress)

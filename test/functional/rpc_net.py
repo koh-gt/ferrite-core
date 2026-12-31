@@ -95,6 +95,10 @@ class NetTest(BitcoinTestFramework):
         for info in peer_info:
             assert_net_servicesnames(int(info[0]["services"], 0x10), info[0]["servicesnames"])
 
+        # no headers sync of a chain with too little work runs
+        for info in peer_info:
+            assert_equal([peer['presynced_headers'] for peer in info], [-1, -1])
+
         assert_equal(peer_info[0][0]['connection_type'], 'inbound')
         assert_equal(peer_info[0][1]['connection_type'], 'manual')
 

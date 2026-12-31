@@ -6,15 +6,18 @@
 
 #include <chainparams.h>
 #include <key.h>
+#include <node/ui_interface.h>
 #include <qt/bitcoin.h>
 #include <qt/bitcoingui.h>
 #include <qt/guiextension.h>
+#include <qt/modaloverlay.h>
 #include <qt/networkstyle.h>
 #include <qt/rpcconsole.h>
 #include <qt/utilitydialog.h>
 #include <shutdown.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
+#include <util/time.h>
 #include <validation.h>
 
 #if defined(HAVE_CONFIG_H)
@@ -28,6 +31,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QEventLoop>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QScopedPointer>
@@ -142,6 +146,18 @@ void AppTests::guiTests(BitcoinGUI* window)
     const HelpMessageDialog* help = window->findChild<HelpMessageDialog*>();
     QVERIFY(help);
     QVERIFY(help->findChild<QTextEdit*>("helpMessage")->toPlainText().contains("\nUsage:  ferrite-qt [command-line options] "));
+
+    // The first pass of the initial headers sync stores no header: the window shows how far it is all the same.
+    const QLabel* blocks_left = window->findChild<ModalOverlay*>()->findChild<QLabel*>("numberOfBlocksLeft");
+    QVERIFY(blocks_left);
+    QCOMPARE(blocks_left->text(), QString{"Unknown..."});
+    uiInterface.NotifyHeadersPresync(3000, GetTime() - 1000 * Params().GetConsensus().nPowTargetSpacing);
+    QTRY_COMPARE(blocks_left->text(), QString{"Unknown. Pre-syncing Headers (3000, 75.0%)..."});
+    bool status_bar_says_so{false};
+    for (const QLabel* label : window->findChildren<QLabel*>()) {
+        if (label->text() == "Pre-syncing Headers (75.0%)...") status_bar_says_so = true;
+    }
+    QVERIFY(status_bar_says_so);
 
     connect(window, &BitcoinGUI::consoleShown, this, &AppTests::consoleTests);
     expectCallback("consoleTests");

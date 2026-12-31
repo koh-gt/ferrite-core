@@ -118,7 +118,7 @@ struct TimewarpChainSetup : public TestingSetup {
     bool Process(const CBlock& block)
     {
         bool new_block{false};
-        Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, &new_block);
+        Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, /* min_pow_checked= */ true, &new_block);
         return Tip()->GetBlockHash() == block.GetHash();
     }
 
@@ -146,7 +146,7 @@ struct TimewarpChainSetup : public TestingSetup {
     BlockValidationState OfferHeader(const CBlockHeader& header)
     {
         BlockValidationState state;
-        Assert(m_node.chainman)->ProcessNewBlockHeaders({header}, state, Params());
+        Assert(m_node.chainman)->ProcessNewBlockHeaders({header}, /* min_pow_checked= */ true, state, Params());
         return state;
     }
 

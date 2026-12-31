@@ -6,11 +6,15 @@
 #ifndef BITCOIN_NET_PROCESSING_H
 #define BITCOIN_NET_PROCESSING_H
 
+#include <arith_uint256.h>
 #include <consensus/params.h>
 #include <net.h>
 #include <sync.h>
 #include <txrequest.h>
+#include <uint256.h>
 #include <validationinterface.h>
+
+#include <set>
 
 class BlockTransactionsRequest;
 class BlockValidationState;
@@ -138,9 +142,42 @@ private:
      *                             entry for this block, as opposed to finding
      *                             one left by an earlier delivery.
      */
-    void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool source_recorded);
+    void ProcessBlock(CNode& pfrom, const std::shared_ptr<const CBlock>& pblock, bool fForceProcessing, bool min_pow_checked, bool source_recorded);
     /** Process a single headers message from a peer. */
-    void ProcessHeadersMessage(CNode& pfrom, const std::vector<CBlockHeader>& headers, bool via_compact_block);
+    void ProcessHeadersMessage(CNode& pfrom, std::vector<CBlockHeader>&& headers, bool via_compact_block);
+    /** Check that each header builds on the one before it; punish the peer if not.
+     *  @return true if they pass */
+    bool CheckHeadersAreContinuous(CNode& pfrom, const std::vector<CBlockHeader>& headers);
+    /** Check that the headers have valid proof of work; punish the peer if not. The scrypt hash is only computed for
+     *  headers that were not checked before.
+     *  @return true if they pass */
+    bool CheckHeadersPoW(CNode& pfrom, const std::vector<CBlockHeader>& headers);
+    /** The work a chain of headers must have before its headers are stored: the minimum chain work, or the
+     *  work of our tip less 144 of its blocks if that is more. */
+    arith_uint256 GetAntiDoSWorkThreshold();
+    /** During the initial headers sync, disconnect an outbound peer whose chain of headers turned out to have too
+     *  little work or not to be valid: another peer takes its place at once. */
+    void DisconnectPeerWithUselessChain(CNode& pfrom);
+    /** Give the headers to the low-work headers sync with this peer, if one runs.
+     *  @param[in,out] headers  the headers; replaced by the headers that the sync releases for storing, which
+     *                          may be none
+     *  @return true if the sync took the headers, so that those it released need no further work check */
+    bool IsContinuationOfLowWorkHeadersSync(CNode& pfrom, std::vector<CBlockHeader>& headers);
+    /** Whether this peer may start a low-work headers sync now. While the best header has less than the
+     *  minimum chain work, a peer other than the initial sync peer takes the one place for an extra sync,
+     *  and ends the sync that holds it if that has stalled or reached its limit. */
+    bool MayStartLowWorkHeadersSync(CNode& pfrom);
+    /** If the chain of these headers has less work than GetAntiDoSWorkThreshold(), start a low-work headers sync
+     *  with the peer if the message was full and the peer may, and empty the headers.
+     *  @return true if the chain has too little work, so that the headers are not to be stored */
+    bool TryLowWorkHeadersSync(CNode& pfrom, const CBlockIndex* chain_start_header, std::vector<CBlockHeader>& headers);
+    /** Send a getheaders message to the peer, unless one is already in flight: one that was sent
+     *  less than HEADERS_RESPONSE_TIME ago and not yet answered by a headers message.
+     *  @return true if the message was sent */
+    bool MaybeSendGetHeaders(CNode& pfrom, const CBlockLocator& locator);
+    /** Send sendheaders (BIP 130) once the peer has shown a chain with the minimum chain work, so
+     *  that it does not announce new blocks by headers while our headers sync with it runs. */
+    void MaybeSendSendHeaders(CNode& node);
 
     void SendBlockTransactions(CNode& pfrom, const CBlock& block, const BlockTransactionsRequest& req);
 
@@ -158,6 +195,12 @@ private:
     CTxMemPool& m_mempool;
     TxRequestTracker m_txrequest GUARDED_BY(::cs_main);
 
+    /** Hashes of headers whose proof of work was checked and which were not in the block index then, as the headers of
+     *  a chain with too little work are not stored. The hash of a header covers every field that its proof of work
+     *  depends on, so a hash that is here needs no second check. This is an exact set, so that no header passes
+     *  unchecked, and it is emptied before it grows past MAX_CHECKED_HEADERS (about 2.5 MB). */
+    std::set<uint256> m_checked_headers GUARDED_BY(::cs_main);
+
     int64_t m_stale_tip_check_time; //!< Next time to check for stale tip
 };
 
@@ -168,6 +211,8 @@ struct CNodeStateStats {
     std::vector<int> vHeightInFlight;
     uint64_t m_addr_processed = 0;
     uint64_t m_addr_rate_limited = 0;
+    //! The height that a low-work headers sync with this peer has reached, or -1 when none runs
+    int64_t m_presync_height = -1;
 };
 
 /** Get statistics from node state */

@@ -224,6 +224,10 @@ public:
         std::function<void(SynchronizationState, interfaces::BlockTip tip, double verification_progress)>;
     virtual std::unique_ptr<Handler> handleNotifyHeaderTip(NotifyHeaderTipFn fn) = 0;
 
+    //! Register handler for the progress of the first pass of the initial headers sync.
+    using NotifyHeadersPresyncFn = std::function<void(int64_t height, int64_t header_time)>;
+    virtual std::unique_ptr<Handler> handleNotifyHeadersPresync(NotifyHeadersPresyncFn fn) = 0;
+
     //! Get and set internal node context. Useful for testing, but not
     //! accessible across processes.
     virtual NodeContext* context() { return nullptr; }

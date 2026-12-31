@@ -265,7 +265,7 @@ struct RecordSetup : public TestChain100Setup {
     const CBlockIndex* Process(const std::shared_ptr<CBlock>& block)
     {
         bool fresh = false;
-        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), block, /*fForceProcessing=*/true, &fresh));
+        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), block, /*fForceProcessing=*/true, /* min_pow_checked= */ true, &fresh));
         return WITH_LOCK(cs_main, return LookupBlockIndex(block->GetHash()));
     }
 
@@ -1640,7 +1640,7 @@ BOOST_AUTO_TEST_CASE(node_state_snapshot)
     BOOST_CHECK_EQUAL(record->getStatus().node_tip, mined->nHeight);
     const std::shared_ptr<CBlock> next = MakeBlock(mined, {});
     BlockValidationState state;
-    BOOST_REQUIRE(m_node.chainman->ProcessNewBlockHeaders({next->GetBlockHeader()}, state, Params()));
+    BOOST_REQUIRE(m_node.chainman->ProcessNewBlockHeaders({next->GetBlockHeader()}, /* min_pow_checked= */ true, state, Params()));
     status = record->getStatus();
     BOOST_CHECK_EQUAL(status.header_tip, mined->nHeight + 1);
     BOOST_CHECK_EQUAL(status.node_tip, mined->nHeight);

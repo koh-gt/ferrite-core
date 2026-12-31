@@ -189,6 +189,7 @@ BITCOIN_CORE_H = \
   dbwrapper.h \
   flatfile.h \
   fs.h \
+  headerssync.h \
   httprpc.h \
   httpserver.h \
   index/base.h \
@@ -370,6 +371,7 @@ libbitcoin_server_a_SOURCES = \
   consensus/tx_verify.cpp \
   dbwrapper.cpp \
   flatfile.cpp \
+  headerssync.cpp \
   httprpc.cpp \
   httpserver.cpp \
   index/base.cpp \

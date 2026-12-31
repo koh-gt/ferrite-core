@@ -98,7 +98,7 @@ struct UpgradeChainSetup : public TestingSetup {
     bool Process(const CBlock& block)
     {
         bool new_block{false};
-        Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, &new_block);
+        Assert(m_node.chainman)->ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, /* min_pow_checked= */ true, &new_block);
         LOCK(cs_main);
         const CBlockIndex* index = LookupBlockIndex(block.GetHash());
         return index != nullptr && (index->nStatus & BLOCK_HAVE_DATA);
@@ -149,7 +149,7 @@ struct UpgradeChainSetup : public TestingSetup {
         header.nBits = GetNextWorkRequired(prev, &header, Params().GetConsensus());
         Solve(header);
         BlockValidationState state;
-        Assert(m_node.chainman)->ProcessNewBlockHeaders({header}, state, Params());
+        Assert(m_node.chainman)->ProcessNewBlockHeaders({header}, /* min_pow_checked= */ true, state, Params());
         BOOST_REQUIRE_MESSAGE(state.IsValid(), state.ToString());
         LOCK(cs_main);
         return LookupBlockIndex(header.GetHash());

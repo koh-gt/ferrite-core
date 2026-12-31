@@ -297,6 +297,10 @@ public:
                     /* verification progress is unused when a header was received */ 0);
             }));
     }
+    std::unique_ptr<Handler> handleNotifyHeadersPresync(NotifyHeadersPresyncFn fn) override
+    {
+        return MakeHandler(::uiInterface.NotifyHeadersPresync_connect(fn));
+    }
     NodeContext* context() override { return m_context; }
     void setContext(NodeContext* context) override
     {
