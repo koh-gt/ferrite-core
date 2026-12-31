@@ -236,6 +236,7 @@ BASE_SCRIPTS = [
     'feature_p2mr_activation.py',
     'feature_lockin_delay.py',
     'feature_lockin_delay_args.py',
+    'feature_mempool_limit_args.py',
     'feature_p2mr.py',
     'feature_p2mr_guide.py',
     'wallet_p2mr.py --legacy-wallet',
