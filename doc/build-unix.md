@@ -27,7 +27,7 @@ cd ferrite-core
 ./autogen.sh
 ./configure --with-incompatible-bdb --with-miniupnpc --enable-upnp-default --disable-tests --disable-shared --enable-static LDFLAGS="-static"
 make -j$(nproc) # $(nproc) runs one compile job per CPU core
-strip src/ferrite-cli src/ferrited src/ferrite-tx src/ferrite-wallet src/qt/ferrite-qt
+strip src/ferrite-cli src/ferrited src/ferrite-tx src/ferrite-wallet src/qt/ferrite-qt src/qt/ferrite-qt-fext
 sudo make install # optional, installs into /usr/local
 ```
 
